@@ -1,0 +1,21 @@
+# Security policy
+
+corelane is designed to run with administrator rights and to start
+automatically, so security reports are taken seriously.
+
+## Supported versions
+
+There are no releases yet. Once there are, only the latest release will receive
+security fixes.
+
+## Reporting a vulnerability
+
+Please do not open a public issue for a security problem.
+
+Report it privately through GitHub: open the repository's **Security** tab and
+choose **Report a vulnerability**. Include the corelane version, the Windows
+version, and the steps needed to reproduce the problem.
+
+You should receive an acknowledgement within a week. Once a fix is available it
+will be released together with an advisory that credits you, unless you prefer
+to stay anonymous.

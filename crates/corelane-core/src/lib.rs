@@ -1,0 +1,13 @@
+//! Core library for corelane.
+//!
+//! corelane keeps games and background work on separate CPU cores by assigning
+//! Windows CPU Sets to processes. This crate will hold everything that is not
+//! user interface: CPU topology detection, the configuration model, and the
+//! code that applies and reverts core assignments.
+//!
+//! Logic that does not need the operating system is kept platform independent
+//! so that it can be tested anywhere; Windows API access lives behind
+//! `cfg(windows)`.
+
+/// Version of the corelane release this library was built for.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
