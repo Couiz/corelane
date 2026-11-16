@@ -12,6 +12,7 @@ publish = false
 
 [workspace.dependencies]
 corelane-core = { path = "crates/corelane-core", version = "0.0.0" }
+windows-sys = "0.61.2"
 
 [workspace.lints.rust]
 missing_docs = "warn"

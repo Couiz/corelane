@@ -4,8 +4,9 @@ A lightweight Windows tool that keeps games and background work on separate
 CPU cores.
 
 > [!WARNING]
-> corelane is in early development. Nothing in this repository is usable yet;
-> the sections below describe what is being built, not what exists.
+> corelane is in early development. It can describe a processor
+> (`corelane topology`) but does not assign cores yet; the rest of this page
+> describes what is being built, not what exists.
 
 ## The problem
 
@@ -40,6 +41,53 @@ and usable with most games that reject affinity changes. Hard affinity will be
 available as an explicit per-rule opt-in.
 
 [CPU Sets]: https://learn.microsoft.com/windows/win32/procthread/cpu-sets
+
+## Core groups
+
+A configuration names cores by role, and corelane works out which cores those
+are on the machine it runs on.
+
+| Group     | Meaning |
+| --------- | ------- |
+| `all`     | Every logical processor. |
+| `cache`   | The cores with the largest L3 cache. On an X3D processor with one stacked-cache complex these are the V-Cache cores. |
+| `freq`    | Every core that is not in `cache`. |
+| `ccdN`    | The cores sharing L3 domain `N`, counted from zero. On AMD processors an L3 domain is a core complex. |
+| `p-cores` | The cores in the highest efficiency class of a hybrid processor. |
+| `e-cores` | Every core that is not in `p-cores`. |
+
+Append `:no-smt` to use one logical processor per physical core, for example
+`cache:no-smt`.
+
+A group only exists where it means something: `cache` and `freq` need cores
+that differ in L3 size, `p-cores` and `e-cores` need more than one efficiency
+class. A rule that names a group the processor does not have is left inactive;
+corelane never substitutes other cores.
+
+`corelane topology` shows the layout of your processor and what each group
+resolves to on it:
+
+```console
+> corelane topology
+AMD Ryzen 9 9950X3D 16-Core Processor
+16 cores, 32 logical processors
+
+L3 cache
+  ccd0  96 MiB  CPUs 0-15
+  ccd1  32 MiB  CPUs 16-31
+
+Core groups
+  all      0-31
+  cache    0-15
+  freq     16-31
+  ccd0     0-15
+  ccd1     16-31
+  p-cores  unavailable: every core has the same efficiency class
+  e-cores  unavailable: every core has the same efficiency class
+
+Append :no-smt to a group for one logical processor per core,
+for example cache:no-smt is 0,2,4,6,8,10,12,14.
+```
 
 ## Building
 
