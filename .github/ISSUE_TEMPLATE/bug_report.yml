@@ -37,6 +37,12 @@ body:
     validations:
       required: true
   - type: textarea
+    id: topology
+    attributes:
+      label: Processor layout
+      description: Output of `corelane topology --dump`. It contains only the processor's name and core layout.
+      render: text
+  - type: textarea
     id: details
     attributes:
       label: Configuration and logs

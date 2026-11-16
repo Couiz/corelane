@@ -1,0 +1,487 @@
+//! Symbolic core groups and how they resolve against a [`Topology`].
+//!
+//! A configuration names cores by role (`cache`, `p-cores`, ...) instead of
+//! by number. The same configuration then picks the matching cores on any
+//! processor, and reports that a group is unavailable on a processor that has
+//! no such cores rather than guessing.
+//!
+//! Groups are defined by how a processor is built (cache sizes, efficiency
+//! classes, the order Windows lists processors in), not by how fast its
+//! cores are. `freq` is the cores with less L3 cache: the second complex of
+//! a 9950X3D, but the efficiency cores of a hybrid processor whose
+//! efficiency cores have a smaller L3 or none.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::str::FromStr;
+
+use super::{CpuSetId, LogicalProcessor, Topology};
+
+const NO_SMT: &str = "no-smt";
+
+/// A named set of cores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    /// `all`: every logical processor.
+    All,
+    /// `cache`: the processors with the largest L3 cache, on a processor
+    /// whose cores do not all have the same amount of L3. On an AMD X3D
+    /// processor with one stacked-cache complex these are the V-Cache cores.
+    Cache,
+    /// `freq`: every processor that is not in `cache`. Available exactly when
+    /// `cache` is.
+    Freq,
+    /// `ccdN`: the processors that share L3 domain `N`, counted from zero in
+    /// processor order. On AMD processors an L3 domain is a core complex.
+    Ccd(u16),
+    /// `p-cores`: the processors in the highest efficiency class, on a
+    /// processor that has more than one class.
+    PCores,
+    /// `e-cores`: every processor that is not in `p-cores`. Available exactly
+    /// when `p-cores` is.
+    ECores,
+}
+
+/// A core group with optional modifiers, as written in a configuration.
+///
+/// The text form is the group name followed by `:modifier` for each
+/// modifier, for example `cache` or `cache:no-smt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupExpr {
+    /// The group to select.
+    pub group: Group,
+    /// Keep one logical processor per physical core (`:no-smt`).
+    pub no_smt: bool,
+}
+
+impl From<Group> for GroupExpr {
+    fn from(group: Group) -> Self {
+        Self {
+            group,
+            no_smt: false,
+        }
+    }
+}
+
+impl fmt::Display for GroupExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.group {
+            Group::All => f.write_str("all")?,
+            Group::Cache => f.write_str("cache")?,
+            Group::Freq => f.write_str("freq")?,
+            Group::Ccd(n) => write!(f, "ccd{n}")?,
+            Group::PCores => f.write_str("p-cores")?,
+            Group::ECores => f.write_str("e-cores")?,
+        }
+        if self.no_smt {
+            write!(f, ":{NO_SMT}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Why a piece of text is not a core group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParseGroupError {
+    /// The group name is not one corelane knows.
+    UnknownGroup(String),
+    /// The modifier after a `:` is not one corelane knows.
+    UnknownModifier(String),
+    /// The same modifier appears twice.
+    DuplicateModifier(String),
+}
+
+impl fmt::Display for ParseGroupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownGroup(name) => write!(
+                f,
+                "unknown core group '{name}' (expected all, cache, freq, ccdN, \
+                 p-cores or e-cores)"
+            ),
+            Self::UnknownModifier(name) => {
+                write!(f, "unknown modifier '{name}' (expected {NO_SMT})")
+            }
+            Self::DuplicateModifier(name) => write!(f, "modifier '{name}' is given twice"),
+        }
+    }
+}
+
+impl std::error::Error for ParseGroupError {}
+
+impl FromStr for GroupExpr {
+    type Err = ParseGroupError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let mut parts = text.split(':');
+        let name = parts.next().unwrap_or_default();
+        let group = match name {
+            "all" => Group::All,
+            "cache" => Group::Cache,
+            "freq" => Group::Freq,
+            "p-cores" => Group::PCores,
+            "e-cores" => Group::ECores,
+            _ => parse_ccd(name).ok_or_else(|| ParseGroupError::UnknownGroup(name.to_owned()))?,
+        };
+
+        let mut no_smt = false;
+        for modifier in parts {
+            if modifier != NO_SMT {
+                return Err(ParseGroupError::UnknownModifier(modifier.to_owned()));
+            }
+            if no_smt {
+                return Err(ParseGroupError::DuplicateModifier(modifier.to_owned()));
+            }
+            no_smt = true;
+        }
+        Ok(Self { group, no_smt })
+    }
+}
+
+/// Parses `ccdN`, where `N` is a decimal number without sign or leading
+/// zeros, so that every group has exactly one spelling.
+fn parse_ccd(name: &str) -> Option<Group> {
+    let digits = name.strip_prefix("ccd")?;
+    let canonical = digits == "0" || !digits.starts_with('0');
+    if digits.is_empty() || !canonical || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().map(Group::Ccd)
+}
+
+/// Why a core group does not exist on a particular processor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unavailable {
+    /// `cache` and `freq` need cores that differ in L3 size.
+    UniformL3,
+    /// `p-cores` and `e-cores` need more than one efficiency class.
+    UniformEfficiency,
+    /// `ccdN` names an L3 domain the processor does not have.
+    NoSuchL3Domain {
+        /// The `N` that was asked for.
+        requested: u16,
+        /// How many L3 domains the processor has.
+        available: u16,
+    },
+}
+
+impl fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UniformL3 => f.write_str("every core has the same amount of L3 cache"),
+            Self::UniformEfficiency => f.write_str("every core has the same efficiency class"),
+            Self::NoSuchL3Domain {
+                requested,
+                available,
+            } => write!(
+                f,
+                "there is no L3 domain {requested}; this processor has {available}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
+/// The logical processors a core group resolved to. Never empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selection<'a> {
+    processors: Vec<&'a LogicalProcessor>,
+}
+
+impl<'a> Selection<'a> {
+    /// The selected processors, ordered by group and index.
+    #[must_use]
+    pub fn processors(&self) -> &[&'a LogicalProcessor] {
+        &self.processors
+    }
+
+    /// CPU Set identifiers of the selected processors.
+    #[must_use]
+    pub fn ids(&self) -> Vec<CpuSetId> {
+        self.processors.iter().map(|p| p.id).collect()
+    }
+}
+
+impl Topology {
+    /// Resolves a core group to the logical processors it names here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Unavailable`] when this processor has no such group. The
+    /// caller must then leave the affected rule inactive: falling back to
+    /// some other set of cores would silently do something the configuration
+    /// did not ask for.
+    pub fn resolve(&self, expr: GroupExpr) -> Result<Selection<'_>, Unavailable> {
+        let all = self.processors();
+        let l3_size = |p: &LogicalProcessor| p.l3.map_or(0, |l3| l3.size_kib);
+        let largest_l3 = all.iter().map(l3_size).max().unwrap_or(0);
+        let top_class = all.iter().map(|p| p.efficiency_class).max().unwrap_or(0);
+
+        let mut processors: Vec<&LogicalProcessor> = match expr.group {
+            Group::All => all.iter().collect(),
+            Group::Cache | Group::Freq => {
+                if all.iter().all(|p| l3_size(p) == largest_l3) {
+                    return Err(Unavailable::UniformL3);
+                }
+                let want_largest = expr.group == Group::Cache;
+                all.iter()
+                    .filter(|p| (l3_size(p) == largest_l3) == want_largest)
+                    .collect()
+            }
+            Group::Ccd(requested) => {
+                let available = self.l3_domain_count();
+                if requested >= available {
+                    return Err(Unavailable::NoSuchL3Domain {
+                        requested,
+                        available,
+                    });
+                }
+                all.iter()
+                    .filter(|p| p.l3.is_some_and(|l3| l3.domain == requested))
+                    .collect()
+            }
+            Group::PCores | Group::ECores => {
+                if all.iter().all(|p| p.efficiency_class == top_class) {
+                    return Err(Unavailable::UniformEfficiency);
+                }
+                let want_top = expr.group == Group::PCores;
+                all.iter()
+                    .filter(|p| (p.efficiency_class == top_class) == want_top)
+                    .collect()
+            }
+        };
+
+        if expr.no_smt {
+            // Processors are ordered by group and index, so the first one
+            // seen for a core is its lowest-numbered logical processor.
+            let mut seen = BTreeSet::new();
+            processors.retain(|p| seen.insert((p.group, p.core)));
+        }
+        Ok(Selection { processors })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testing;
+    use super::*;
+
+    fn parse(text: &str) -> Result<GroupExpr, ParseGroupError> {
+        text.parse()
+    }
+
+    /// Group-relative indices a group resolves to.
+    fn indices(topology: &Topology, text: &str) -> Result<Vec<u8>, Unavailable> {
+        let selection = topology.resolve(parse(text).unwrap())?;
+        Ok(selection.processors().iter().map(|p| p.index).collect())
+    }
+
+    fn range(r: std::ops::Range<u8>) -> Vec<u8> {
+        r.collect()
+    }
+
+    fn evens(r: std::ops::Range<u8>) -> Vec<u8> {
+        r.step_by(2).collect()
+    }
+
+    #[test]
+    fn parses_every_group() {
+        assert_eq!(parse("all"), Ok(Group::All.into()));
+        assert_eq!(parse("cache"), Ok(Group::Cache.into()));
+        assert_eq!(parse("freq"), Ok(Group::Freq.into()));
+        assert_eq!(parse("p-cores"), Ok(Group::PCores.into()));
+        assert_eq!(parse("e-cores"), Ok(Group::ECores.into()));
+        assert_eq!(parse("ccd0"), Ok(Group::Ccd(0).into()));
+        assert_eq!(parse("ccd12"), Ok(Group::Ccd(12).into()));
+    }
+
+    #[test]
+    fn parses_the_no_smt_modifier() {
+        assert_eq!(
+            parse("cache:no-smt"),
+            Ok(GroupExpr {
+                group: Group::Cache,
+                no_smt: true
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_groups() {
+        for text in [
+            "", "Cache", "cache ", " cache", "cores", "ccd", "ccd-1", "ccd+1", "ccd01", "ccd1x",
+            "ccd65536", "ccd١",
+        ] {
+            assert_eq!(
+                parse(text),
+                Err(ParseGroupError::UnknownGroup(text.to_owned())),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_bad_modifiers() {
+        assert_eq!(
+            parse("cache:smt"),
+            Err(ParseGroupError::UnknownModifier("smt".to_owned()))
+        );
+        assert_eq!(
+            parse("cache:"),
+            Err(ParseGroupError::UnknownModifier(String::new()))
+        );
+        assert_eq!(
+            parse("cache:no-smt:no-smt"),
+            Err(ParseGroupError::DuplicateModifier("no-smt".to_owned()))
+        );
+    }
+
+    #[test]
+    fn display_round_trips() {
+        for text in [
+            "all",
+            "cache",
+            "freq",
+            "ccd0",
+            "ccd3",
+            "p-cores",
+            "e-cores",
+            "freq:no-smt",
+        ] {
+            assert_eq!(parse(text).unwrap().to_string(), text);
+        }
+    }
+
+    #[test]
+    fn x3d_with_one_cache_complex_splits_into_cache_and_freq() {
+        for topology in [testing::ryzen_9950x3d(), testing::ryzen_7950x3d()] {
+            assert_eq!(indices(&topology, "all"), Ok(range(0..32)));
+            assert_eq!(indices(&topology, "cache"), Ok(range(0..16)));
+            assert_eq!(indices(&topology, "freq"), Ok(range(16..32)));
+            assert_eq!(indices(&topology, "ccd0"), Ok(range(0..16)));
+            assert_eq!(indices(&topology, "ccd1"), Ok(range(16..32)));
+            assert_eq!(indices(&topology, "cache:no-smt"), Ok(evens(0..16)));
+            assert_eq!(indices(&topology, "freq:no-smt"), Ok(evens(16..32)));
+            assert_eq!(
+                indices(&topology, "ccd2"),
+                Err(Unavailable::NoSuchL3Domain {
+                    requested: 2,
+                    available: 2
+                })
+            );
+            assert_eq!(
+                indices(&topology, "p-cores"),
+                Err(Unavailable::UniformEfficiency)
+            );
+            assert_eq!(
+                indices(&topology, "e-cores"),
+                Err(Unavailable::UniformEfficiency)
+            );
+        }
+    }
+
+    #[test]
+    fn six_core_complexes_split_at_the_complex_boundary() {
+        let topology = testing::ryzen_9900x3d();
+        assert_eq!(indices(&topology, "cache"), Ok(range(0..12)));
+        assert_eq!(indices(&topology, "freq"), Ok(range(12..24)));
+    }
+
+    #[test]
+    fn cache_and_freq_need_cores_that_differ_in_l3() {
+        // One complex, or two complexes with equal caches: there is nothing
+        // to tell apart, so neither group exists.
+        for topology in [
+            testing::ryzen_9800x3d(),
+            testing::dual_ccd(98_304, 98_304),
+            testing::dual_ccd(32_768, 32_768),
+            testing::intel_8p_16e(),
+        ] {
+            assert_eq!(indices(&topology, "cache"), Err(Unavailable::UniformL3));
+            assert_eq!(indices(&topology, "freq"), Err(Unavailable::UniformL3));
+        }
+    }
+
+    #[test]
+    fn equal_complexes_are_still_addressable_by_number() {
+        let topology = testing::dual_ccd(98_304, 98_304);
+        assert_eq!(indices(&topology, "ccd0"), Ok(range(0..16)));
+        assert_eq!(indices(&topology, "ccd1"), Ok(range(16..32)));
+    }
+
+    #[test]
+    fn hybrid_processor_splits_into_p_and_e_cores() {
+        let topology = testing::intel_8p_16e();
+        assert_eq!(indices(&topology, "p-cores"), Ok(range(0..16)));
+        assert_eq!(indices(&topology, "e-cores"), Ok(range(16..32)));
+        assert_eq!(indices(&topology, "p-cores:no-smt"), Ok(evens(0..16)));
+        // Efficiency cores have one thread each, so nothing is dropped.
+        assert_eq!(indices(&topology, "e-cores:no-smt"), Ok(range(16..32)));
+        assert_eq!(indices(&topology, "ccd0"), Ok(range(0..32)));
+    }
+
+    #[test]
+    fn cores_without_l3_count_as_having_the_least_cache() {
+        let topology = testing::hybrid_ecores_without_l3();
+        assert_eq!(indices(&topology, "cache"), Ok(range(0..4)));
+        assert_eq!(indices(&topology, "freq"), Ok(range(4..8)));
+        assert_eq!(indices(&topology, "ccd0"), Ok(range(0..4)));
+        assert_eq!(
+            indices(&topology, "ccd1"),
+            Err(Unavailable::NoSuchL3Domain {
+                requested: 1,
+                available: 1
+            })
+        );
+    }
+
+    #[test]
+    fn no_smt_keeps_one_processor_per_core_across_groups() {
+        let topology = testing::two_groups();
+        let selection = topology.resolve(parse("all:no-smt").unwrap()).unwrap();
+        let positions: Vec<_> = selection
+            .processors()
+            .iter()
+            .map(|p| (p.group, p.index))
+            .collect();
+        assert_eq!(
+            positions,
+            [
+                (0, 0),
+                (0, 2),
+                (0, 4),
+                (0, 6),
+                (1, 0),
+                (1, 2),
+                (1, 4),
+                (1, 6)
+            ]
+        );
+    }
+
+    #[test]
+    fn selection_reports_cpu_set_identifiers() {
+        let topology = testing::ryzen_9950x3d();
+        let selection = topology.resolve(parse("ccd1:no-smt").unwrap()).unwrap();
+        let expected: Vec<_> = (272..288).step_by(2).map(CpuSetId).collect();
+        assert_eq!(selection.ids(), expected);
+    }
+
+    #[test]
+    fn every_resolved_selection_is_non_empty() {
+        let groups = [
+            "all", "cache", "freq", "ccd0", "ccd1", "ccd2", "p-cores", "e-cores",
+        ];
+        for topology in testing::all() {
+            for group in groups {
+                for suffix in ["", ":no-smt"] {
+                    let text = format!("{group}{suffix}");
+                    if let Ok(found) = indices(&topology, &text) {
+                        assert_ne!(found, [], "{text} on {}", topology.name());
+                    }
+                }
+            }
+        }
+    }
+}

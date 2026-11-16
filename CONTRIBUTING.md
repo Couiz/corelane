@@ -43,6 +43,21 @@ cargo deny --locked check
 
 [cargo-deny]: https://embarkstudios.github.io/cargo-deny/
 
+## Contributing your processor's layout
+
+Core groups are tested against real processor layouts, and the project can
+only capture the ones its maintainers own. If corelane resolves groups wrongly
+on your processor, or you have one that is not covered yet, attach the output
+of
+
+```console
+corelane topology --dump
+```
+
+to an issue. The dump contains the processor's name and the arrangement of its
+cores and caches, nothing else. Captured dumps live in
+`crates/corelane-core/fixtures/topology/`.
+
 ## Code standards
 
 - Every `unsafe` block carries a `// SAFETY:` comment explaining why the
