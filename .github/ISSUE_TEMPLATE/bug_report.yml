@@ -1,0 +1,44 @@
+name: Bug report
+description: Something does not work as described
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please redact user names, machine names and personal paths before
+        submitting. Security problems must not be reported here; see the
+        security policy instead.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: corelane version
+      description: Output of `corelane --version`.
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: Windows 11 25H2 (build 26200)
+    validations:
+      required: true
+  - type: input
+    id: cpu
+    attributes:
+      label: Processor
+      placeholder: AMD Ryzen 9 9950X3D
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Configuration and logs
+      description: Relevant parts of your configuration and log, redacted.
+      render: text

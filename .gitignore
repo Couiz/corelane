@@ -1,0 +1,15 @@
+# Build output
+/target/
+
+# Editor and OS clutter
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Local configuration, logs and captures must never be committed: they can
+# contain user names, machine paths and lists of installed software.
+*.log
+*.etl
+/local/

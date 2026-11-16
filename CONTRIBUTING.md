@@ -1,0 +1,56 @@
+# Contributing to corelane
+
+Thanks for your interest in improving corelane.
+
+## Ground rules
+
+- **English only** in code, comments, commit messages, issues and pull requests.
+- **No private data.** Do not paste user names, machine names, full local paths
+  or lists of installed software into issues, pull requests, tests or fixtures.
+  Redact them first.
+- **Do no harm comes first.** A change that can leave a process or the system
+  in a worse state after a crash needs a recovery story before it is merged.
+
+## Workflow
+
+1. Create a branch from `main`.
+2. Make the change, with tests.
+3. Open a pull request. `main` only accepts squash merges of pull requests
+   whose checks are green and whose review threads are resolved.
+
+Pull request titles follow [Conventional Commits], for example
+`feat(topology): detect L3 cache domains`. The title becomes the commit on
+`main`.
+
+[Conventional Commits]: https://www.conventionalcommits.org/
+
+## Checks
+
+Run these before pushing; CI runs the same commands.
+
+```console
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo doc --workspace --no-deps --locked
+```
+
+Dependency licences and advisories are checked with [cargo-deny]:
+
+```console
+cargo deny --locked check
+```
+
+[cargo-deny]: https://embarkstudios.github.io/cargo-deny/
+
+## Code standards
+
+- Every `unsafe` block carries a `// SAFETY:` comment explaining why the
+  operation is sound, and wraps a single unsafe operation where practical.
+- Logic that does not need the operating system stays platform independent and
+  is unit tested. Windows API access lives behind `cfg(windows)`.
+- New dependencies need a reason. corelane stays resident for the whole
+  session, so binary size and memory use are features.
+- Behaviour that cannot be exercised on hosted CI runners (processor topology,
+  vendor drivers, real games) is listed in the pull request together with how
+  it was checked by hand.

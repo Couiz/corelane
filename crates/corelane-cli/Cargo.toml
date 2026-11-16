@@ -1,0 +1,19 @@
+[package]
+name = "corelane-cli"
+description = "Command-line interface for corelane"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "corelane"
+path = "src/main.rs"
+
+[dependencies]
+corelane-core.workspace = true
+
+[lints]
+workspace = true
