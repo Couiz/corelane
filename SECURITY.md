@@ -16,6 +16,10 @@ Report it privately through GitHub: open the repository's **Security** tab and
 choose **Report a vulnerability**. Include the corelane version, the Windows
 version, and the steps needed to reproduce the problem.
 
+> [!NOTE]
+> The reporting form is switched on when the repository is published. It is
+> not available while the repository is still private.
+
 You should receive an acknowledgement within a week. Once a fix is available it
 will be released together with an advisory that credits you, unless you prefer
 to stay anonymous.
