@@ -17,8 +17,9 @@ choose **Report a vulnerability**. Include the corelane version, the Windows
 version, and the steps needed to reproduce the problem.
 
 > [!NOTE]
-> The reporting form is switched on when the repository is published. It is
-> not available while the repository is still private.
+> GitHub only offers the reporting form on public repositories, so it is not
+> available while this repository is still private. The maintainers enable it
+> as part of publishing the repository.
 
 You should receive an acknowledgement within a week. Once a fix is available it
 will be released together with an advisory that credits you, unless you prefer
