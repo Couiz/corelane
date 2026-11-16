@@ -38,7 +38,7 @@ cargo doc --workspace --no-deps --locked
 Dependency licences and advisories are checked with [cargo-deny]:
 
 ```console
-cargo deny check
+cargo deny --locked check
 ```
 
 [cargo-deny]: https://embarkstudios.github.io/cargo-deny/

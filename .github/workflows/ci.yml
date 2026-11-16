@@ -1,9 +1,10 @@
 name: CI
 
 on:
+  # No push to main: the branch rules require a pull request to be up to date
+  # before it merges, so the merged tree has already been tested here.
   pull_request:
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,73 +18,72 @@ env:
   CARGO_TERM_COLOR: always
   RUSTDOCFLAGS: -D warnings
 
-jobs:
-  fmt:
-    name: Format
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install the pinned toolchain
-        run: rustup toolchain install
-      - run: cargo fmt --all --check
+defaults:
+  run:
+    shell: pwsh
 
-  check:
-    name: Lint, test and build
-    runs-on: windows-latest
+jobs:
+  ci:
+    # The branch rules on main require a status check with exactly this name.
+    name: CI
+    # The repository variable CI_RUNNER, a JSON list of labels such as
+    # ["self-hosted","corelane"], sends the job to a runner of our own, which
+    # must already provide rustup, git, pwsh and cargo-deny. Without the
+    # variable the job runs on GitHub's Windows runner.
+    #
+    # A self-hosted runner executes whatever a pull request contains. The
+    # variable must be removed before the repository can receive pull requests
+    # from people who are not maintainers.
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"windows-latest"') }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
       - name: Install the pinned toolchain
         run: rustup toolchain install
+
+      - name: Install cargo-deny
+        if: runner.environment == 'github-hosted'
+        env:
+          DENY: cargo-deny-0.20.2-x86_64-pc-windows-msvc
+          DENY_SHA256: 975a22143262fd27476d19ee00c7af67978426e40e1dee94eed6bbade1cf87dc
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'cargo-deny.tar.gz'
+          Invoke-WebRequest -Uri "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/$env:DENY.tar.gz" -OutFile $archive
+          $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+          if ($actual -ne $env:DENY_SHA256) {
+            throw "cargo-deny checksum mismatch: $actual"
+          }
+          tar -xzf $archive -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw 'could not extract cargo-deny' }
+          Copy-Item (Join-Path $env:RUNNER_TEMP "$env:DENY/cargo-deny.exe") (Join-Path $env:USERPROFILE '.cargo/bin/cargo-deny.exe')
+
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+        if: runner.environment == 'github-hosted'
+
+      - name: Format
+        run: cargo fmt --all --check
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
       - name: Test
         run: cargo test --workspace --locked
+
       - name: Documentation
         run: cargo doc --workspace --no-deps --locked
+
+      - name: Dependencies
+        run: cargo deny --locked check
+
       - name: Release build
         run: cargo build --workspace --release --locked
+
       - name: Report binary size
-        shell: pwsh
         run: |
-          "### Release binary size" >> $env:GITHUB_STEP_SUMMARY
+          '### Release binary size' >> $env:GITHUB_STEP_SUMMARY
           Get-ChildItem target/release -Filter *.exe | ForEach-Object {
             "- ``$($_.Name)``: $([math]::Round($_.Length / 1KB)) KiB" >> $env:GITHUB_STEP_SUMMARY
           }
-
-  deny:
-    name: Dependencies
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
-
-  # Single required status check: stays stable while the jobs above change.
-  ci:
-    name: CI
-    if: always()
-    needs: [fmt, check, deny]
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Require every job to have succeeded
-        env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
-        run: |
-          echo "job results: $RESULTS"
-          for result in $RESULTS; do
-            if [ "$result" != "success" ]; then
-              exit 1
-            fi
-          done
