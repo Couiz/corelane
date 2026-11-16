@@ -64,6 +64,15 @@ that differ in L3 size, `p-cores` and `e-cores` need more than one efficiency
 class. A rule that names a group the processor does not have is left inactive;
 corelane never substitutes other cores.
 
+Groups describe how a processor is built, not how fast its cores are. `freq`
+is "the cores with less cache", whatever they are: the full-speed second
+complex of a 9950X3D, but the efficiency cores of a hybrid processor whose
+efficiency cores have a smaller L3 or none. On a processor with more than two
+efficiency classes, `e-cores` is everything below the fastest class. `ccdN`
+follows the order in which Windows lists the processors. Check what a group
+means on your machine before relying on a configuration written for another
+one.
+
 `corelane topology` shows the layout of your processor and what each group
 resolves to on it:
 

@@ -31,6 +31,10 @@ const GROUP_SIZE: u8 = 64;
 /// what Windows supports. The bound keeps untrusted dumps small.
 const MAX_PROCESSORS: usize = 4096;
 
+/// Longest processor name that is kept, in characters. Brand strings are at
+/// most 48.
+const MAX_NAME_CHARS: usize = 128;
+
 /// Identifier of a Windows CPU Set.
 ///
 /// Every logical processor has one. These are the values that
@@ -156,6 +160,10 @@ impl Topology {
     /// The processors are sorted by group and index, and their L3 domains are
     /// renumbered from zero in that order.
     ///
+    /// The name is tidied so that it is always a single line of text: control
+    /// characters become spaces, runs of white space collapse to one space,
+    /// and anything beyond 128 characters is dropped.
+    ///
     /// # Errors
     ///
     /// Returns a [`TopologyError`] when the processors are not a consistent
@@ -218,7 +226,7 @@ impl Topology {
         }
 
         Ok(Self {
-            name: name.into().trim().to_owned(),
+            name: tidy_name(&name.into()),
             processors,
             l3_domain_count: u16::try_from(domains.len()).unwrap_or(u16::MAX),
         })
@@ -259,6 +267,18 @@ impl Topology {
         let first = self.processors[0].group;
         self.processors.iter().any(|p| p.group != first)
     }
+}
+
+/// Makes a processor name a single line of bounded length.
+fn tidy_name(name: &str) -> String {
+    let spaced: String = name
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let single_spaced = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    let kept: String = single_spaced.chars().take(MAX_NAME_CHARS).collect();
+    // Cutting may have left a space at the end.
+    kept.trim_end().to_owned()
 }
 
 #[cfg(test)]
@@ -356,6 +376,25 @@ mod tests {
             .map(|p| (p.index, p.l3.map(|l3| l3.domain)))
             .collect();
         assert_eq!(seen, [(0, Some(0)), (1, Some(1))]);
+    }
+
+    #[test]
+    fn tidies_the_name_into_one_bounded_line() {
+        let name = |text: &str| {
+            let topology = Topology::new(text, vec![lp(1, 0, 0, 0, 0, None)]).unwrap();
+            topology.name().to_owned()
+        };
+
+        assert_eq!(name("  AMD   Ryzen\t9 \n"), "AMD Ryzen 9");
+        assert_eq!(name("a\nb\r\nc\0d\u{1b}e"), "a b c d e");
+        assert_eq!(name("a\u{a0}\u{2028}b"), "a b");
+        assert_eq!(name(" \t "), "");
+
+        let long = "x".repeat(MAX_NAME_CHARS - 1) + " yz";
+        assert_eq!(name(&long), "x".repeat(MAX_NAME_CHARS - 1));
+        assert_eq!(name(&"é".repeat(300)), "é".repeat(MAX_NAME_CHARS));
+        // Tidying a tidy name changes nothing.
+        assert_eq!(name(&name("  a   b  ")), "a b");
     }
 
     #[test]

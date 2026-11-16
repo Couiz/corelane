@@ -4,6 +4,12 @@
 //! by number. The same configuration then picks the matching cores on any
 //! processor, and reports that a group is unavailable on a processor that has
 //! no such cores rather than guessing.
+//!
+//! Groups are defined by how a processor is built (cache sizes, efficiency
+//! classes, the order Windows lists processors in), not by how fast its
+//! cores are. `freq` is the cores with less L3 cache: the second complex of
+//! a 9950X3D, but the efficiency cores of a hybrid processor whose
+//! efficiency cores have a smaller L3 or none.
 
 use std::collections::BTreeSet;
 use std::fmt;

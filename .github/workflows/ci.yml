@@ -74,6 +74,23 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      # Tests that only hold on one particular machine are ignored by default.
+      # The repository variable CI_HARDWARE says which machine the runner is,
+      # for example ryzen_9950x3d, and selects the tests named
+      # hardware_<machine>_*. Naming a machine that has no tests is an error,
+      # so a mistyped value cannot pass by running nothing.
+      - name: Hardware tests
+        if: vars.CI_HARDWARE != ''
+        env:
+          HARDWARE: ${{ vars.CI_HARDWARE }}
+        run: |
+          $output = cargo test -p corelane-core --lib --locked -- --ignored "hardware_$env:HARDWARE" 2>&1 | Out-String
+          Write-Host $output
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($output -notmatch 'test result: ok\. [1-9]') {
+            throw "no hardware test matches CI_HARDWARE=$env:HARDWARE"
+          }
+
       - name: Documentation
         run: cargo doc --workspace --no-deps --locked
 

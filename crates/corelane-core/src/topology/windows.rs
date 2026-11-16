@@ -7,16 +7,19 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError};
 use windows_sys::Win32::System::SystemInformation::{
-    CACHE_RELATIONSHIP, CpuSetInformation, GROUP_AFFINITY, GetLogicalProcessorInformationEx,
-    GetSystemCpuSetInformation, RelationCache, SYSTEM_CPU_SET_INFORMATION,
-    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    CACHE_RELATIONSHIP, CacheData, CacheUnified, CpuSetInformation, GROUP_AFFINITY,
+    GetLogicalProcessorInformationEx, GetSystemCpuSetInformation, RelationCache,
+    SYSTEM_CPU_SET_INFORMATION, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
 
 use super::{CpuSetId, GROUP_SIZE, L3Cache, LogicalProcessor, Topology, TopologyError};
 
-/// How often a query is repeated when the amount of data changes between
-/// asking for its size and fetching it (processors can be added at run time).
+/// How often a query is repeated when what it reads changes underneath it
+/// (processors can be added while the system runs).
 const ATTEMPTS: usize = 4;
+
+/// The L3 cache of each logical processor that has one, by `(group, index)`.
+type CacheMap = BTreeMap<(u16, u8), L3Cache>;
 
 /// Why the topology of the running system could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +33,16 @@ pub enum DetectError {
     },
     /// Windows returned data that does not have the documented layout.
     Malformed(&'static str),
+    /// Two L3 caches claim the same logical processor, so it is not clear
+    /// which one describes it.
+    OverlappingL3 {
+        /// Processor group of the processor.
+        group: u16,
+        /// Index of the processor inside its group.
+        index: u8,
+    },
+    /// The set of processors kept changing while it was being read.
+    Unstable,
     /// The processors Windows reported do not form a valid topology.
     Invalid(TopologyError),
 }
@@ -39,6 +52,13 @@ impl fmt::Display for DetectError {
         match self {
             Self::Os { call, code } => write!(f, "{call} failed with error {code}"),
             Self::Malformed(what) => write!(f, "Windows returned malformed {what}"),
+            Self::OverlappingL3 { group, index } => write!(
+                f,
+                "two L3 caches are reported for processor {index} in group {group}"
+            ),
+            Self::Unstable => {
+                f.write_str("the set of processors kept changing while it was being read")
+            }
             Self::Invalid(error) => {
                 write!(f, "Windows reported an inconsistent topology: {error}")
             }
@@ -59,20 +79,37 @@ impl std::error::Error for DetectError {
 ///
 /// # Errors
 ///
-/// Returns a [`DetectError`] when Windows refuses the queries or answers
-/// with data that cannot be understood.
+/// Returns a [`DetectError`] when Windows refuses the queries, answers with
+/// data that cannot be understood, or the processors keep changing.
 pub fn detect() -> Result<Topology, DetectError> {
-    let l3_by_processor = read_l3_caches()?;
-    let processors = read_cpu_sets()?
-        .into_iter()
-        .map(|mut processor| {
-            processor.l3 = l3_by_processor
-                .get(&(processor.group, processor.index))
-                .copied();
-            processor
-        })
-        .collect();
+    let (mut processors, caches) = stable_snapshot(read_cpu_sets, read_l3_caches)?;
+    for processor in &mut processors {
+        processor.l3 = caches.get(&(processor.group, processor.index)).copied();
+    }
     Topology::new(processor_name(), processors).map_err(DetectError::Invalid)
+}
+
+/// Reads the processors and their caches so that both describe the same
+/// moment.
+///
+/// The two come from separate queries. A processor added between them would
+/// be listed without a cache, which would look like a core that really has
+/// none. The processors are therefore read before and after the caches, and
+/// everything is read again until they agree.
+fn stable_snapshot(
+    mut read_processors: impl FnMut() -> Result<Vec<LogicalProcessor>, DetectError>,
+    mut read_caches: impl FnMut() -> Result<CacheMap, DetectError>,
+) -> Result<(Vec<LogicalProcessor>, CacheMap), DetectError> {
+    let mut before = read_processors()?;
+    for _ in 0..ATTEMPTS {
+        let caches = read_caches()?;
+        let after = read_processors()?;
+        if after == before {
+            return Ok((after, caches));
+        }
+        before = after;
+    }
+    Err(DetectError::Unstable)
 }
 
 /// Types that are valid for every bit pattern, so that they can be read from
@@ -86,6 +123,8 @@ unsafe trait PlainData: Copy {}
 
 // SAFETY: an integer.
 unsafe impl PlainData for u32 {}
+// SAFETY: an integer.
+unsafe impl PlainData for i32 {}
 // SAFETY: integers and unions of integers, as generated from the Windows
 // headers.
 unsafe impl PlainData for SYSTEM_CPU_SET_INFORMATION {}
@@ -181,6 +220,9 @@ impl RecordBuffer {
     }
 }
 
+const CPU_SETS: &str = "CPU Set information";
+const CACHES: &str = "cache information";
+
 /// Reads one [`LogicalProcessor`] per CPU Set, without cache information.
 fn read_cpu_sets() -> Result<Vec<LogicalProcessor>, DetectError> {
     let call = "GetSystemCpuSetInformation";
@@ -194,17 +236,25 @@ fn read_cpu_sets() -> Result<Vec<LogicalProcessor>, DetectError> {
         };
         ok != 0
     })?;
+    let size_offset = offset_of!(SYSTEM_CPU_SET_INFORMATION, Size);
+    parse_cpu_sets(&buffer.records(CPU_SETS, size_offset)?)
+}
 
-    let what = "CPU Set information";
+/// Turns CPU Set records into logical processors.
+fn parse_cpu_sets(records: &[&[u8]]) -> Result<Vec<LogicalProcessor>, DetectError> {
+    let malformed = || DetectError::Malformed(CPU_SETS);
+    let type_offset = offset_of!(SYSTEM_CPU_SET_INFORMATION, Type);
+
     let mut processors = Vec::new();
-    for record in buffer.records(what, offset_of!(SYSTEM_CPU_SET_INFORMATION, Size))? {
-        let info: SYSTEM_CPU_SET_INFORMATION =
-            read_at(record, 0).ok_or(DetectError::Malformed(what))?;
-        if info.Type != CpuSetInformation {
-            // The documentation asks callers to skip record types they do
-            // not know.
+    for record in records {
+        // The type is checked before anything else is read: the
+        // documentation asks callers to skip record types they do not know,
+        // and such a record may be shorter than the one known here.
+        let kind: i32 = read_at(record, type_offset).ok_or_else(malformed)?;
+        if kind != CpuSetInformation {
             continue;
         }
+        let info: SYSTEM_CPU_SET_INFORMATION = read_at(record, 0).ok_or_else(malformed)?;
         // SAFETY: `Type` says the union holds the `CpuSet` variant, which is
         // plain data that is valid for any bit pattern.
         let set = unsafe { info.Anonymous.CpuSet };
@@ -220,9 +270,8 @@ fn read_cpu_sets() -> Result<Vec<LogicalProcessor>, DetectError> {
     Ok(processors)
 }
 
-/// Maps `(group, index)` of every logical processor that has an L3 cache to
-/// that cache.
-fn read_l3_caches() -> Result<BTreeMap<(u16, u8), L3Cache>, DetectError> {
+/// Maps every logical processor that has an L3 cache to that cache.
+fn read_l3_caches() -> Result<CacheMap, DetectError> {
     let call = "GetLogicalProcessorInformationEx";
     let buffer = RecordBuffer::fill(call, |buffer, capacity, needed| {
         *needed = capacity;
@@ -233,43 +282,54 @@ fn read_l3_caches() -> Result<BTreeMap<(u16, u8), L3Cache>, DetectError> {
         let ok = unsafe { GetLogicalProcessorInformationEx(RelationCache, buffer.cast(), needed) };
         ok != 0
     })?;
+    let size_offset = offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Size);
+    parse_l3_caches(&buffer.records(CACHES, size_offset)?)
+}
 
-    let what = "cache information";
+/// Turns logical processor information records into the L3 cache of each
+/// processor.
+///
+/// Only unified and data caches count: they are what a core's working set
+/// lives in. Every such cache becomes one L3 domain.
+fn parse_l3_caches(records: &[&[u8]]) -> Result<CacheMap, DetectError> {
+    let malformed = || DetectError::Malformed(CACHES);
+    let relationship_offset = offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Relationship);
     // A record is a small header followed by the relationship it describes.
     // The full record type is not read: it is sized for its largest variant,
     // and a cache record is shorter than that.
     let cache_offset = offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
     let masks_offset = cache_offset + offset_of!(CACHE_RELATIONSHIP, Anonymous);
 
-    let mut caches = BTreeMap::new();
+    let mut caches = CacheMap::new();
     let mut domain: u16 = 0;
-    for record in buffer.records(
-        what,
-        offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Size),
-    )? {
-        // Only cache records were asked for, so every record holds one.
-        let cache: CACHE_RELATIONSHIP =
-            read_at(record, cache_offset).ok_or(DetectError::Malformed(what))?;
-        if cache.Level != 3 {
+    for record in records {
+        let relationship: i32 = read_at(record, relationship_offset).ok_or_else(malformed)?;
+        if relationship != RelationCache {
+            continue;
+        }
+        let cache: CACHE_RELATIONSHIP = read_at(record, cache_offset).ok_or_else(malformed)?;
+        if cache.Level != 3 || !(cache.Type == CacheUnified || cache.Type == CacheData) {
             continue;
         }
         let l3 = L3Cache {
             domain,
             size_kib: cache.CacheSize / 1024,
         };
-        domain = domain.checked_add(1).ok_or(DetectError::Malformed(what))?;
+        domain = domain.checked_add(1).ok_or_else(malformed)?;
 
         // Windows versions that predate `GroupCount` leave it zero and
         // report a single group mask.
         let group_count = usize::from(cache.GroupCount.max(1));
         for n in 0..group_count {
             let offset = masks_offset + n * size_of::<GROUP_AFFINITY>();
-            let affinity: GROUP_AFFINITY =
-                read_at(record, offset).ok_or(DetectError::Malformed(what))?;
+            let affinity: GROUP_AFFINITY = read_at(record, offset).ok_or_else(malformed)?;
             for index in 0..GROUP_SIZE {
                 let bit = affinity.Mask.checked_shr(u32::from(index)).unwrap_or(0) & 1;
-                if bit == 1 {
-                    caches.insert((affinity.Group, index), l3);
+                if bit == 1 && caches.insert((affinity.Group, index), l3).is_some() {
+                    return Err(DetectError::OverlappingL3 {
+                        group: affinity.Group,
+                        index,
+                    });
                 }
             }
         }
@@ -296,11 +356,8 @@ fn processor_name() -> String {
         }
     }
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    // Vendors pad the string with spaces, sometimes in the middle.
-    String::from_utf8_lossy(&bytes[..end])
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    // Vendors pad the string with spaces; `Topology::new` tidies it.
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
 /// The processor's brand string, or an empty string when it has none.
@@ -311,8 +368,105 @@ fn processor_name() -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
+    use windows_sys::Win32::System::SystemInformation::{
+        CacheInstruction, SYSTEM_CPU_SET_INFORMATION_0_0,
+    };
+
     use super::super::{GroupExpr, testing};
     use super::*;
+
+    /// What `stable_snapshot` returns.
+    type Snapshot = Result<(Vec<LogicalProcessor>, CacheMap), DetectError>;
+
+    const KNOWN: usize = size_of::<SYSTEM_CPU_SET_INFORMATION>();
+
+    /// Writes `value` into `bytes` at `offset`.
+    fn put(bytes: &mut [u8], offset: usize, value: &[u8]) {
+        bytes[offset..offset + value.len()].copy_from_slice(value);
+    }
+
+    /// A CPU Set record of `len` bytes for a processor in group 0 with
+    /// efficiency class 1.
+    fn cpu_set_record(len: usize, kind: i32, id: u32, index: u8, core: u8) -> Vec<u8> {
+        let set = offset_of!(SYSTEM_CPU_SET_INFORMATION, Anonymous);
+        let mut bytes = vec![0; len];
+        put(&mut bytes, 0, &u32::try_from(len).unwrap().to_le_bytes());
+        put(
+            &mut bytes,
+            offset_of!(SYSTEM_CPU_SET_INFORMATION, Type),
+            &kind.to_le_bytes(),
+        );
+        put(
+            &mut bytes,
+            set + offset_of!(SYSTEM_CPU_SET_INFORMATION_0_0, Id),
+            &id.to_le_bytes(),
+        );
+        bytes[set + offset_of!(SYSTEM_CPU_SET_INFORMATION_0_0, LogicalProcessorIndex)] = index;
+        bytes[set + offset_of!(SYSTEM_CPU_SET_INFORMATION_0_0, CoreIndex)] = core;
+        bytes[set + offset_of!(SYSTEM_CPU_SET_INFORMATION_0_0, EfficiencyClass)] = 1;
+        bytes
+    }
+
+    /// A cache record with one group mask per entry of `masks`, declaring
+    /// `group_count` of them.
+    fn cache_record(
+        level: u8,
+        kind: i32,
+        size_bytes: u32,
+        group_count: u16,
+        masks: &[(u16, usize)],
+    ) -> Vec<u8> {
+        let cache = offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
+        let first_mask = cache + offset_of!(CACHE_RELATIONSHIP, Anonymous);
+        let len = first_mask + masks.len() * size_of::<GROUP_AFFINITY>();
+        let mut bytes = vec![0; len];
+        put(&mut bytes, 0, &RelationCache.to_le_bytes());
+        put(
+            &mut bytes,
+            offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Size),
+            &u32::try_from(len).unwrap().to_le_bytes(),
+        );
+        bytes[cache + offset_of!(CACHE_RELATIONSHIP, Level)] = level;
+        put(
+            &mut bytes,
+            cache + offset_of!(CACHE_RELATIONSHIP, CacheSize),
+            &size_bytes.to_le_bytes(),
+        );
+        put(
+            &mut bytes,
+            cache + offset_of!(CACHE_RELATIONSHIP, Type),
+            &kind.to_le_bytes(),
+        );
+        put(
+            &mut bytes,
+            cache + offset_of!(CACHE_RELATIONSHIP, GroupCount),
+            &group_count.to_le_bytes(),
+        );
+        for (n, (group, mask)) in masks.iter().enumerate() {
+            let at = first_mask + n * size_of::<GROUP_AFFINITY>();
+            put(
+                &mut bytes,
+                at + offset_of!(GROUP_AFFINITY, Mask),
+                &mask.to_le_bytes(),
+            );
+            put(
+                &mut bytes,
+                at + offset_of!(GROUP_AFFINITY, Group),
+                &group.to_le_bytes(),
+            );
+        }
+        bytes
+    }
+
+    fn slices(records: &[Vec<u8>]) -> Vec<&[u8]> {
+        records.iter().map(Vec::as_slice).collect()
+    }
+
+    fn l3(domain: u16, size_kib: u32) -> L3Cache {
+        L3Cache { domain, size_kib }
+    }
 
     #[test]
     fn detects_a_consistent_topology_on_this_machine() {
@@ -331,15 +485,209 @@ mod tests {
     }
 
     #[test]
-    fn detection_matches_the_captured_dump_of_this_processor() {
+    #[ignore = "needs a Ryzen 9 9950X3D with every core and SMT enabled"]
+    fn hardware_ryzen_9950x3d_matches_the_captured_dump() {
         let topology = detect().expect("the running system has a readable topology");
         let captured = Topology::from_dump(testing::CAPTURED_RYZEN_9950X3D).unwrap();
-        if topology.name() != captured.name() {
-            // Not the processor the dump was captured from; nothing to
-            // compare against.
-            return;
-        }
         assert_eq!(topology, captured);
+    }
+
+    #[test]
+    fn parses_cpu_set_records() {
+        let records = [
+            cpu_set_record(KNOWN, CpuSetInformation, 256, 0, 0),
+            cpu_set_record(KNOWN, CpuSetInformation, 257, 1, 0),
+        ];
+        assert_eq!(
+            parse_cpu_sets(&slices(&records)),
+            Ok(vec![
+                testing::lp(256, 0, 0, 0, 1, None),
+                testing::lp(257, 0, 1, 0, 1, None)
+            ])
+        );
+    }
+
+    #[test]
+    fn skips_cpu_set_records_of_an_unknown_type_even_when_they_are_short() {
+        let mut unknown = vec![0; 12];
+        put(&mut unknown, 0, &12u32.to_le_bytes());
+        put(&mut unknown, 4, &7i32.to_le_bytes());
+        let records = [
+            unknown,
+            cpu_set_record(KNOWN, CpuSetInformation, 256, 0, 0),
+            cpu_set_record(KNOWN, 7, 999, 9, 9),
+        ];
+        assert_eq!(
+            parse_cpu_sets(&slices(&records)),
+            Ok(vec![testing::lp(256, 0, 0, 0, 1, None)])
+        );
+    }
+
+    #[test]
+    fn accepts_cpu_set_records_that_grew_in_a_later_windows_version() {
+        let records = [cpu_set_record(KNOWN + 16, CpuSetInformation, 256, 3, 2)];
+        assert_eq!(
+            parse_cpu_sets(&slices(&records)),
+            Ok(vec![testing::lp(256, 0, 3, 2, 1, None)])
+        );
+    }
+
+    #[test]
+    fn rejects_cpu_set_records_too_short_for_what_they_claim_to_be() {
+        let mut short = vec![0; 16];
+        put(&mut short, 0, &16u32.to_le_bytes());
+        put(&mut short, 4, &CpuSetInformation.to_le_bytes());
+        assert_eq!(
+            parse_cpu_sets(&[&short]),
+            Err(DetectError::Malformed(CPU_SETS))
+        );
+        // Too short to even say what it is.
+        assert_eq!(
+            parse_cpu_sets(&[&4u32.to_le_bytes()]),
+            Err(DetectError::Malformed(CPU_SETS))
+        );
+    }
+
+    #[test]
+    fn maps_processors_to_their_l3_cache() {
+        let mib = 1024 * 1024;
+        let records = [
+            cache_record(3, CacheUnified, 96 * mib, 1, &[(0, 0x0F)]),
+            cache_record(3, CacheData, 32 * mib, 1, &[(0, 0xF0)]),
+        ];
+        let expected: CacheMap = (0..4)
+            .map(|index| ((0, index), l3(0, 96 * 1024)))
+            .chain((4..8).map(|index| ((0, index), l3(1, 32 * 1024))))
+            .collect();
+        assert_eq!(parse_l3_caches(&slices(&records)), Ok(expected));
+    }
+
+    #[test]
+    fn ignores_other_cache_levels_and_instruction_caches() {
+        let records = [
+            cache_record(2, CacheUnified, 1024, 1, &[(0, 0b01)]),
+            cache_record(3, CacheInstruction, 2048, 1, &[(0, 0b01)]),
+            cache_record(3, CacheUnified, 4096, 1, &[(0, 0b10)]),
+        ];
+        // The ignored records do not use up a domain number either.
+        assert_eq!(
+            parse_l3_caches(&slices(&records)),
+            Ok(CacheMap::from([((0, 1), l3(0, 4))]))
+        );
+    }
+
+    #[test]
+    fn reads_a_single_mask_when_the_group_count_is_zero() {
+        let records = [cache_record(3, CacheUnified, 1024, 0, &[(2, 0b11)])];
+        assert_eq!(
+            parse_l3_caches(&slices(&records)),
+            Ok(CacheMap::from([((2, 0), l3(0, 1)), ((2, 1), l3(0, 1))]))
+        );
+    }
+
+    #[test]
+    fn reads_a_cache_that_spans_processor_groups() {
+        let last = u8::try_from(usize::BITS - 1).unwrap();
+        let records = [cache_record(
+            3,
+            CacheUnified,
+            1024,
+            2,
+            &[(0, 1 << last), (1, 0b1)],
+        )];
+        assert_eq!(
+            parse_l3_caches(&slices(&records)),
+            Ok(CacheMap::from([((0, last), l3(0, 1)), ((1, 0), l3(0, 1))]))
+        );
+    }
+
+    #[test]
+    fn rejects_two_l3_caches_for_one_processor() {
+        let records = [
+            cache_record(3, CacheUnified, 1024, 1, &[(0, 0b011)]),
+            cache_record(3, CacheData, 2048, 1, &[(0, 0b110)]),
+        ];
+        assert_eq!(
+            parse_l3_caches(&slices(&records)),
+            Err(DetectError::OverlappingL3 { group: 0, index: 1 })
+        );
+    }
+
+    #[test]
+    fn rejects_a_cache_record_too_short_for_its_group_masks() {
+        // Declares two masks but carries one.
+        let records = [cache_record(3, CacheUnified, 1024, 2, &[(0, 0b1)])];
+        assert_eq!(
+            parse_l3_caches(&slices(&records)),
+            Err(DetectError::Malformed(CACHES))
+        );
+    }
+
+    /// Runs `stable_snapshot` against a scripted sequence of processor
+    /// readings, where each reading is the identifier of the only processor.
+    /// Returns the snapshot and how many processor readings were taken.
+    ///
+    /// The cache reading reports, as its size, how many processor readings
+    /// came before it, which shows which reading of the caches was kept.
+    fn snapshot_of(readings: &[u32]) -> (Snapshot, usize) {
+        let taken = Cell::new(0);
+        let result = stable_snapshot(
+            || {
+                let id = readings[taken.get().min(readings.len() - 1)];
+                taken.set(taken.get() + 1);
+                Ok(vec![testing::lp(id, 0, 0, 0, 0, None)])
+            },
+            || {
+                let preceding = u32::try_from(taken.get()).unwrap();
+                Ok(CacheMap::from([((0, 0), l3(0, preceding))]))
+            },
+        );
+        (result, taken.get())
+    }
+
+    #[test]
+    fn a_snapshot_is_accepted_when_the_processors_did_not_change() {
+        let (result, readings) = snapshot_of(&[5, 5]);
+        assert_eq!(
+            result,
+            Ok((
+                vec![testing::lp(5, 0, 0, 0, 0, None)],
+                CacheMap::from([((0, 0), l3(0, 1))])
+            ))
+        );
+        assert_eq!(readings, 2);
+    }
+
+    #[test]
+    fn a_snapshot_is_retried_until_the_processors_stop_changing() {
+        // The processors change once, between the first two readings.
+        let (result, readings) = snapshot_of(&[5, 6, 6]);
+        // The caches kept are the ones read between the two equal readings.
+        assert_eq!(
+            result,
+            Ok((
+                vec![testing::lp(6, 0, 0, 0, 0, None)],
+                CacheMap::from([((0, 0), l3(0, 2))])
+            ))
+        );
+        assert_eq!(readings, 3);
+    }
+
+    #[test]
+    fn a_snapshot_that_never_settles_is_an_error() {
+        let (result, readings) = snapshot_of(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(result, Err(DetectError::Unstable));
+        assert_eq!(readings, ATTEMPTS + 1);
+    }
+
+    #[test]
+    fn a_snapshot_reports_a_failed_reading() {
+        let failure = DetectError::Os {
+            call: "test",
+            code: 5,
+        };
+        let result = stable_snapshot(|| Ok(Vec::new()), || Err(failure.clone()));
+        assert_eq!(result, Err(failure));
     }
 
     #[test]
