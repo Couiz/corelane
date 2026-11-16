@@ -100,10 +100,19 @@ fn stable_snapshot(
     mut read_processors: impl FnMut() -> Result<Vec<LogicalProcessor>, DetectError>,
     mut read_caches: impl FnMut() -> Result<CacheMap, DetectError>,
 ) -> Result<(Vec<LogicalProcessor>, CacheMap), DetectError> {
-    let mut before = read_processors()?;
+    // Windows does not promise an order, and the same processors listed in
+    // a different order are not a change.
+    let mut read_sorted = || {
+        read_processors().map(|mut processors| {
+            processors.sort_by_key(|p| (p.group, p.index, p.id));
+            processors
+        })
+    };
+
+    let mut before = read_sorted()?;
     for _ in 0..ATTEMPTS {
         let caches = read_caches()?;
-        let after = read_processors()?;
+        let after = read_sorted()?;
         if after == before {
             return Ok((after, caches));
         }
@@ -678,6 +687,27 @@ mod tests {
         let (result, readings) = snapshot_of(&[1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(result, Err(DetectError::Unstable));
         assert_eq!(readings, ATTEMPTS + 1);
+    }
+
+    #[test]
+    fn a_snapshot_does_not_mind_the_order_processors_are_listed_in() {
+        let a = testing::lp(1, 0, 0, 0, 0, None);
+        let b = testing::lp(2, 0, 1, 1, 0, None);
+        let readings = Cell::new(0);
+        let result = stable_snapshot(
+            || {
+                readings.set(readings.get() + 1);
+                // Alternates between the two orders.
+                Ok(if readings.get() % 2 == 1 {
+                    vec![a.clone(), b.clone()]
+                } else {
+                    vec![b.clone(), a.clone()]
+                })
+            },
+            || Ok(CacheMap::new()),
+        );
+        assert_eq!(result, Ok((vec![a.clone(), b.clone()], CacheMap::new())));
+        assert_eq!(readings.get(), 2);
     }
 
     #[test]
