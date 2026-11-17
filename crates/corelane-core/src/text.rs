@@ -474,7 +474,7 @@ mod tests {
         assert_eq!(
             problems("my.toml", &errors),
             "my.toml: line 1, column 1: unknown key 'rules' in the top of the file; expected \
-             schema, rule or background\n\
+             schema, rule, background or hotkeys\n\
              my.toml: line 2, column 1: [[rule]] needs 'cores'\n\
              2 problems found; nothing in this file would be applied\n"
         );

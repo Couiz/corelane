@@ -14,7 +14,8 @@
 //!
 //! Rules are tried from top to bottom and the first one that matches a
 //! program decides where it runs. `[background]` is for every program that
-//! no rule matched. Cores are named by role rather than by number (see
+//! no rule matched. `[hotkeys]` names key combinations that pause corelane
+//! or have the file read again. Cores are named by role rather than by number (see
 //! [`GroupExpr`]), so one file works on different processors; a rule whose
 //! groups do not exist on a processor does nothing there.
 //!
@@ -26,12 +27,14 @@
 mod case;
 mod error;
 mod file;
+mod hotkey;
 mod parse;
 mod pattern;
 mod plan;
 
 pub use error::{ConfigError, ConfigErrorKind, Section};
 pub use file::{ReadError, read, read_own};
+pub use hotkey::{Hotkey, HotkeyError, Hotkeys, Key, Modifiers, Named};
 pub use pattern::{Matcher, Pattern, PatternError};
 pub use plan::{Placement, Plan};
 
@@ -65,6 +68,7 @@ pub const MAX_PROBLEMS: usize = 100;
 pub struct Config {
     rules: Vec<Rule>,
     background: Option<Background>,
+    hotkeys: Hotkeys,
 }
 
 impl Config {
@@ -89,6 +93,14 @@ impl Config {
     #[must_use]
     pub fn background(&self) -> Option<&Background> {
         self.background.as_ref()
+    }
+
+    /// The key combinations the file asks for. They are for whoever runs
+    /// corelane with a window to receive them; nothing about placing
+    /// programs depends on them.
+    #[must_use]
+    pub fn hotkeys(&self) -> &Hotkeys {
+        &self.hotkeys
     }
 
     /// The rule that decides where the program at `image_path` runs: the

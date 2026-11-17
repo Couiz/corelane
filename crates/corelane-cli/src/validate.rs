@@ -20,6 +20,7 @@ pub(crate) fn report(name: &str, config: &Config, topology: Result<&Topology, &s
         (_, false) => format!("{name} is valid: {rules} rules.\n"),
         (_, true) => format!("{name} is valid: {rules} rules and a background rule.\n"),
     };
+    out.push_str(&hotkeys(config));
     if rules == 0 && config.background().is_none() {
         return out;
     }
@@ -75,6 +76,27 @@ pub(crate) fn report(name: &str, config: &Config, topology: Result<&Topology, &s
         ));
     }
     table(&mut out, &rows);
+    out
+}
+
+/// The key combinations a configuration asks for, and what each does.
+/// Nothing, if it asks for none.
+fn hotkeys(config: &Config) -> String {
+    let asked = [
+        (
+            config.hotkeys().pause,
+            "pauses corelane, and has it go on again",
+        ),
+        (config.hotkeys().reload, "reads the configuration again"),
+    ];
+    let mut out = String::new();
+    for (hotkey, does) in asked {
+        let Some(hotkey) = hotkey else { continue };
+        if out.is_empty() {
+            out.push_str("\nWhile corelane is in the notification area:\n\n");
+        }
+        let _ = writeln!(out, "  {hotkey} {does}");
+    }
     out
 }
 
@@ -204,6 +226,38 @@ On Model: four identical cores:
             "corelane.toml is valid: a background rule."
         );
         assert_eq!(report_on("", UNIFORM).lines().count(), 1);
+    }
+
+    #[test]
+    fn lists_the_hotkeys_with_what_they_do() {
+        let config = Config::parse(
+            "[hotkeys]\npause = 'alt+ctrl+p'\nreload = 'Ctrl+Alt+R'\n\n\
+             [[rule]]\nname = 'a.exe'\ncores = 'all'\n",
+        )
+        .unwrap();
+        let topology = Topology::from_dump(UNIFORM).unwrap();
+        let expected = "\
+corelane.toml is valid: 1 rule.
+
+While corelane is in the notification area:
+
+  Ctrl+Alt+P pauses corelane, and has it go on again
+  Ctrl+Alt+R reads the configuration again
+
+On Model: four identical cores:
+
+  line  program  cores  runs on   notes
+  5     a.exe    all    CPUs 0-3
+";
+        assert_eq!(report("corelane.toml", &config, Ok(&topology)), expected);
+
+        // One of the two, and no rules: the hotkey is listed all the same.
+        let config = Config::parse("[hotkeys]\nreload = 'F13'\n").unwrap();
+        assert_eq!(
+            report("corelane.toml", &config, Ok(&topology)),
+            "corelane.toml is valid, but it has no rules, so it does nothing.\n\n\
+             While corelane is in the notification area:\n\n  F13 reads the configuration again\n"
+        );
     }
 
     #[test]

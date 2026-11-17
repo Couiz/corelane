@@ -47,3 +47,10 @@ schema = 1
 #
 # [background]
 # cores = ["freq", "e-cores"]
+
+# Key combinations that work wherever they are pressed, while corelane is
+# in the notification area. Choose ones that nothing else uses.
+#
+# [hotkeys]
+# pause = "Ctrl+Alt+P"   # pause corelane, and have it go on again
+# reload = "Ctrl+Alt+R"  # read this file again

@@ -8,6 +8,7 @@ use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
 use super::error::{ConfigError, ConfigErrorKind as Kind, Section};
+use super::hotkey::{Hotkey, Hotkeys};
 use super::pattern::{Matcher, PatternError};
 use super::{
     Background, Config, MAX_CONFIG_BYTES, MAX_FALLBACKS, MAX_PROBLEMS, MAX_RULES, Mode, Priority,
@@ -398,12 +399,48 @@ impl Walker<'_> {
         })
     }
 
+    fn hotkey(&mut self, value: &Value<'_>, key: &'static str) -> Option<Hotkey> {
+        let text = self.string(
+            value,
+            key,
+            "a key combination in quotes, like \"Ctrl+Alt+P\"",
+        )?;
+        match text.parse() {
+            Ok(hotkey) => Some(hotkey),
+            Err(error) => {
+                self.error(value.span().start, Kind::Hotkey { key, error });
+                None
+            }
+        }
+    }
+
+    fn hotkeys(&mut self, value: &Value<'_>) -> Hotkeys {
+        let mut hotkeys = Hotkeys::default();
+        let DeValue::Table(table) = value.get_ref() else {
+            self.wrong_type(value, "hotkeys", "one table, written [hotkeys]");
+            return hotkeys;
+        };
+        let [pause, reload] = self.fields(table, Section::Hotkeys);
+        hotkeys.pause = pause.and_then(|pause| self.hotkey(pause, "pause"));
+        hotkeys.reload = reload.and_then(|reload| self.hotkey(reload, "reload"));
+        if let (Some(first), Some(second), Some(value)) = (hotkeys.pause, hotkeys.reload, reload)
+            && first == second
+        {
+            self.error(value.span().start, Kind::RepeatedHotkey(second.to_string()));
+        }
+        hotkeys
+    }
+
     fn root(&mut self, table: &DeTable<'_>) -> Config {
-        let [schema, rule, background] = self.fields(table, Section::Top);
+        let [schema, rule, background, hotkeys] = self.fields(table, Section::Top);
         let mut config = Config {
             rules: Vec::new(),
             background: None,
+            hotkeys: Hotkeys::default(),
         };
+        if let Some(hotkeys) = hotkeys {
+            config.hotkeys = self.hotkeys(hotkeys);
+        }
         if let Some(schema) = schema {
             self.schema(schema);
         }
@@ -431,6 +468,7 @@ mod tests {
     use std::fmt::Write as _;
 
     use super::*;
+    use crate::config::HotkeyError;
     use crate::topology::{Group, ParseGroupError};
 
     fn group(text: &str) -> GroupExpr {
@@ -521,9 +559,10 @@ when = "always"
     fn every_listed_key_is_one_the_parser_takes_apart() {
         // `fields` reports a listed key it has no slot for as unknown, which
         // would make a documented key unusable; these counts are the slots.
-        assert_eq!(Section::Top.keys().len(), 3);
+        assert_eq!(Section::Top.keys().len(), 4);
         assert_eq!(Section::Rule.keys().len(), 6);
         assert_eq!(Section::Background.keys().len(), 2);
+        assert_eq!(Section::Hotkeys.keys().len(), 2);
     }
 
     #[test]
@@ -1060,7 +1099,114 @@ when = "always"
     }
 
     #[test]
+    fn hotkeys_are_read() {
+        let config =
+            Config::parse("[hotkeys]\npause = 'Ctrl+Alt+P'\nreload = 'alt + ctrl + r'\n").unwrap();
+        let written = |hotkey: Option<Hotkey>| hotkey.map(|hotkey| hotkey.to_string());
+        assert_eq!(
+            written(config.hotkeys().pause).as_deref(),
+            Some("Ctrl+Alt+P")
+        );
+        assert_eq!(
+            written(config.hotkeys().reload).as_deref(),
+            Some("Ctrl+Alt+R")
+        );
+
+        let one = Config::parse("[hotkeys]\nreload = 'F13'\n").unwrap();
+        assert_eq!(one.hotkeys().pause, None);
+        assert_eq!(written(one.hotkeys().reload).as_deref(), Some("F13"));
+
+        assert!(Config::parse("").unwrap().hotkeys().is_empty());
+        assert!(Config::parse("[hotkeys]\n").unwrap().hotkeys().is_empty());
+    }
+
+    #[test]
+    fn hotkeys_must_be_key_combinations() {
+        assert_eq!(
+            problem("[hotkeys]\npause = 'P'\n"),
+            (
+                2,
+                9,
+                Kind::Hotkey {
+                    key: "pause",
+                    error: HotkeyError::NeedsModifier
+                }
+            )
+        );
+        assert_eq!(
+            problem("[hotkeys]\nreload = 'Ctrl+Escape'\n").2,
+            Kind::Hotkey {
+                key: "reload",
+                error: HotkeyError::Unknown("Escape".to_owned())
+            }
+        );
+        assert_eq!(
+            problem("[hotkeys]\npause = 1\n").2,
+            Kind::WrongType {
+                key: "pause",
+                expected: "a key combination in quotes, like \"Ctrl+Alt+P\"",
+                found: "a whole number",
+            }
+        );
+        assert_eq!(
+            problem("[hotkeys]\nexit = 'Ctrl+Alt+X'\n"),
+            (
+                2,
+                1,
+                Kind::UnknownKey {
+                    key: "exit".to_owned(),
+                    section: Section::Hotkeys
+                }
+            )
+        );
+        assert_eq!(
+            problem("hotkeys = 'Ctrl+Alt+P'\n").2,
+            Kind::WrongType {
+                key: "hotkeys",
+                expected: "one table, written [hotkeys]",
+                found: "text",
+            }
+        );
+    }
+
+    #[test]
+    fn one_key_combination_does_one_thing() {
+        assert_eq!(
+            problem("[hotkeys]\npause = 'Ctrl+Alt+P'\nreload = 'alt+ctrl+p'\n"),
+            (3, 10, Kind::RepeatedHotkey("Ctrl+Alt+P".to_owned()))
+        );
+        // A hotkey that is wrong in itself is not also a repeat.
+        assert_eq!(
+            problems("[hotkeys]\npause = 'Ctrl+Alt+P'\nreload = 'P'\n").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn hotkeys_do_not_make_a_file_place_anything() {
+        let config = Config::parse("[hotkeys]\npause = 'Ctrl+Alt+P'\n").unwrap();
+        assert_eq!(config.rules(), []);
+        assert_eq!(config.background(), None);
+    }
+
+    #[test]
     fn messages_read_well() {
+        let hotkeys =
+            |source: &str| -> String { Config::parse(source).unwrap_err()[0].to_string() };
+        assert_eq!(
+            hotkeys("[hotkeys]\npause = 'Shift+P'\n"),
+            "line 2, column 9: 'pause': a hotkey needs Ctrl, Alt or Win, so that it is not a \
+             key you type with; only F13 to F24 may stand alone"
+        );
+        assert_eq!(
+            hotkeys("[hotkeys]\npause = 'Ctrl+Alt+P'\nreload = 'Ctrl+Alt+P'\n"),
+            "line 3, column 10: Ctrl+Alt+P is asked for twice; one key combination can do one \
+             thing"
+        );
+        assert_eq!(
+            hotkeys("[hotkeys]\nstop = 'Ctrl+Alt+P'\n"),
+            "line 2, column 1: unknown key 'stop' in [hotkeys]; expected pause or reload"
+        );
         let text = |source: &str| -> Vec<String> {
             Config::parse(source)
                 .unwrap_err()

@@ -1,6 +1,8 @@
 //! What the notification area shows, worked out from what corelane is
 //! doing. Nothing here touches Windows, so all of it can be tested.
 
+use corelane_core::config::{Hotkey, Hotkeys};
+
 /// What corelane is doing, as far as its icon tells.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -188,6 +190,73 @@ impl Action {
             Self::Activity => "Show recent &activity",
             Self::Exit => "E&xit",
         }
+    }
+}
+
+/// What a hotkey is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Press {
+    /// Pause, or go on when paused.
+    Pause,
+    /// Read the configuration again.
+    Reload,
+}
+
+impl Press {
+    /// Both, in the order of their numbers.
+    pub const ALL: [Self; 2] = [Self::Pause, Self::Reload];
+
+    /// The number the hotkey is registered under.
+    #[must_use]
+    pub fn id(self) -> i32 {
+        match self {
+            Self::Pause => 1,
+            Self::Reload => 2,
+        }
+    }
+
+    /// The hotkey a number stands for.
+    #[must_use]
+    pub fn from_id(id: i32) -> Option<Self> {
+        Self::ALL.into_iter().find(|press| press.id() == id)
+    }
+
+    /// The key combination for it among `keys`, if there is one.
+    #[must_use]
+    pub fn key(self, keys: &Hotkeys) -> Option<Hotkey> {
+        match self {
+            Self::Pause => keys.pause,
+            Self::Reload => keys.reload,
+        }
+    }
+
+    /// What pressing it does in a status; `None` when there is nothing it
+    /// could do.
+    #[must_use]
+    pub fn action(self, status: &Status) -> Option<Action> {
+        match (self, status) {
+            // Nothing is being placed, so there is nothing to pause and
+            // nobody to hand a configuration to.
+            (_, Status::Stopped(_)) => None,
+            (Self::Pause, Status::Paused) => Some(Action::Resume),
+            (Self::Pause, Status::Starting | Status::Running) => Some(Action::Pause),
+            (Self::Reload, _) => Some(Action::Reload),
+        }
+    }
+}
+
+/// What a menu item says, with the hotkey that does the same after it.
+#[must_use]
+pub fn label(action: Action, keys: &Hotkeys) -> String {
+    let press = match action {
+        Action::Pause | Action::Resume => Some(Press::Pause),
+        Action::Reload => Some(Press::Reload),
+        Action::Start | Action::Why | Action::Edit | Action::Activity | Action::Exit => None,
+    };
+    match press.and_then(|press| press.key(keys)) {
+        // What follows a tab is shown at the right edge of the menu.
+        Some(hotkey) => format!("{}\t{hotkey}", action.label()),
+        None => action.label().to_owned(),
     }
 }
 
@@ -454,6 +523,60 @@ mod tests {
         // Start was chosen before there was an icon to say it with.
         board.set(Status::Starting);
         assert_eq!(board.take_news().as_deref(), Some("something went wrong"));
+    }
+
+    fn keys(pause: Option<&str>, reload: Option<&str>) -> Hotkeys {
+        let mut keys = Hotkeys::default();
+        keys.pause = pause.map(|text| text.parse().unwrap());
+        keys.reload = reload.map(|text| text.parse().unwrap());
+        keys
+    }
+
+    #[test]
+    fn every_hotkey_has_a_number_of_its_own() {
+        assert_eq!(Press::from_id(Press::Pause.id()), Some(Press::Pause));
+        assert_eq!(Press::from_id(Press::Reload.id()), Some(Press::Reload));
+        assert_ne!(Press::Pause.id(), Press::Reload.id());
+        assert_eq!(Press::from_id(0), None);
+        assert_eq!(Press::from_id(3), None);
+    }
+
+    #[test]
+    fn the_pause_hotkey_pauses_and_goes_on() {
+        assert_eq!(Press::Pause.action(&Status::Running), Some(Action::Pause));
+        assert_eq!(Press::Pause.action(&Status::Starting), Some(Action::Pause));
+        assert_eq!(Press::Pause.action(&Status::Paused), Some(Action::Resume));
+        assert_eq!(Press::Pause.action(&stopped()), None);
+    }
+
+    #[test]
+    fn the_reload_hotkey_reads_again_while_there_is_someone_to_tell() {
+        assert_eq!(Press::Reload.action(&Status::Running), Some(Action::Reload));
+        assert_eq!(Press::Reload.action(&Status::Paused), Some(Action::Reload));
+        assert_eq!(
+            Press::Reload.action(&Status::Starting),
+            Some(Action::Reload)
+        );
+        assert_eq!(Press::Reload.action(&stopped()), None);
+    }
+
+    #[test]
+    fn menu_items_show_the_hotkey_that_does_the_same() {
+        let both = keys(Some("ctrl+alt+p"), Some("Ctrl+Alt+R"));
+        assert_eq!(label(Action::Pause, &both), "&Pause\tCtrl+Alt+P");
+        assert_eq!(label(Action::Resume, &both), "&Resume\tCtrl+Alt+P");
+        assert_eq!(
+            label(Action::Reload, &both),
+            "Re&load configuration\tCtrl+Alt+R"
+        );
+        assert_eq!(label(Action::Exit, &both), "E&xit");
+        assert_eq!(label(Action::Start, &both), "&Start");
+
+        let none = keys(None, None);
+        assert_eq!(label(Action::Pause, &none), "&Pause");
+        let one = keys(None, Some("F13"));
+        assert_eq!(label(Action::Pause, &one), "&Pause");
+        assert_eq!(label(Action::Reload, &one), "Re&load configuration\tF13");
     }
 
     #[test]
