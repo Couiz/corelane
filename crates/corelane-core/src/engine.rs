@@ -444,6 +444,9 @@ pub struct Engine<P> {
     /// Values that could not be taken back. They are tried again when the
     /// engine goes over every process, not at every start and exit.
     stuck: BTreeSet<(ProcessKey, Property)>,
+    /// Values of processes the engine does not know that could not be
+    /// taken back the last time it tried, so as to say so only once.
+    stray_failures: BTreeSet<(ProcessKey, Property)>,
 }
 
 impl<P: Processes> Engine<P> {
@@ -469,6 +472,7 @@ impl<P: Processes> Engine<P> {
             by_pid: BTreeMap::new(),
             background_on: false,
             stuck: BTreeSet::new(),
+            stray_failures: BTreeSet::new(),
         };
         Ok((engine, recovered))
     }
@@ -593,24 +597,96 @@ impl<P: Processes> Engine<P> {
             }
         }
         self.settle(true, &mut notices)?;
+        self.take_back_strays(&mut notices)?;
         Ok(notices)
     }
 
-    /// Takes a new configuration in place of the one the engine has.
+    /// Deals with what the journal holds for processes the engine does not
+    /// know: left by a run that died, or by a pause, for a process that
+    /// was not in the list since. Nothing asks for those values, so they
+    /// are taken back, and what belongs to a process that is gone is
+    /// dropped. Without this they would never be looked at again, and
+    /// would fill the journal in the end.
     ///
-    /// Nothing is changed by this alone. The engine forgets what it knew
-    /// of the processes, but not what it gave them: that is in the journal.
-    /// The next [`Engine::sync`] then looks at every process with the new
-    /// configuration and touches only what differs: a value both
-    /// configurations ask for stays, one only the old one asked for is
-    /// taken back, and one that is to be another is replaced, with what
-    /// the process had before corelane still on record to go back to.
+    /// What cannot be taken back is tried again every time, and said once.
+    fn take_back_strays(&mut self, notices: &mut Vec<Notice>) -> Result<(), JournalError> {
+        let strays: BTreeSet<ProcessKey> = self
+            .applier
+            .journal()
+            .changes()
+            .map(|(process, _, _)| process)
+            .filter(|process| !self.known.contains_key(process))
+            .collect();
+        if strays.is_empty() {
+            self.stray_failures.clear();
+            return Ok(());
+        }
+        let strays: Vec<ProcessKey> = strays.into_iter().collect();
+        let mut failures = BTreeSet::new();
+        for release in self.applier.release(&strays)? {
+            let key = (release.process, release.property);
+            if release.outcome.is_err() {
+                failures.insert(key);
+                if self.stray_failures.contains(&key) {
+                    continue;
+                }
+            }
+            notices.push(self.released(release));
+        }
+        self.stray_failures = failures;
+        Ok(())
+    }
+
+    /// Takes a new configuration in place of the one the engine has, and
+    /// brings every process it knows in line with it.
+    ///
+    /// Only what differs is touched. A value both configurations ask for
+    /// stays as it is, whatever the process has made of it since and
+    /// whether or not it took it: it is not asked for a second time. One
+    /// only the old configuration asked for is taken back, and one that is
+    /// to be another is replaced, with what the process had before
+    /// corelane still on record to go back to.
     ///
     /// A process that a game started before this is the game's afterwards
     /// only if the game is still running.
-    pub fn reconfigure(&mut self, setup: Setup) {
+    ///
+    /// # Errors
+    ///
+    /// As for [`Engine::started`].
+    pub fn reconfigure(&mut self, setup: Setup) -> Result<Vec<Notice>, JournalError> {
         self.setup = setup;
-        self.forget_everyone();
+        // The position of a rule in the old configuration says nothing in
+        // the new one, so no role is kept; what was asked of each process
+        // is.
+        let mut order: Vec<(Option<u64>, ProcessKey)> = Vec::new();
+        for (process, tracked) in &mut self.known {
+            tracked.role = Role::LeftAlone(Skip::Unknown);
+            order.push((tracked.sequence, *process));
+        }
+        // Parents before the processes they started, as in `sync`.
+        order.sort_by_key(|(sequence, process)| {
+            (sequence.is_none(), *sequence, process.created, process.pid)
+        });
+        for (_, process) in order {
+            let Some(tracked) = self.known.get(&process) else {
+                continue;
+            };
+            let facts = Facts {
+                process,
+                sequence: tracked.sequence,
+                parent: tracked.parent,
+                image: tracked.image.as_deref().map(str::to_owned),
+                session: tracked.session,
+            };
+            let game = self.game_above(&facts);
+            let role = self.role_of(&facts, game);
+            if let Some(tracked) = self.known.get_mut(&process) {
+                tracked.role = role;
+            }
+        }
+        let mut notices = Vec::new();
+        self.settle(false, &mut notices)?;
+        Ok(notices)
     }
 
     /// Undoes everything the engine changed and forgets every process, but
@@ -620,8 +696,9 @@ impl<P: Processes> Engine<P> {
     /// # Errors
     ///
     /// As for [`Engine::stop`]. What could not be put back stays in the
-    /// journal, and is put back by a later `sync` unless something asks
-    /// for it again.
+    /// journal, and a later `sync` deals with it: it is put back unless
+    /// the process is placed like that again, and dropped once the process
+    /// is gone.
     pub fn release(&mut self) -> Result<Vec<Notice>, JournalError> {
         let releases = self.applier.release_all()?;
         let notices = releases

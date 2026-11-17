@@ -789,3 +789,23 @@ fn a_remote_asks_without_waiting() {
     remote.stop();
     assert!(inbox.stop.load(Ordering::Relaxed));
 }
+
+#[test]
+fn a_remote_is_turned_down_once_nobody_will_read_what_it_asks() {
+    // After a stop was asked for.
+    let inbox = Inbox::new();
+    let remote = inbox.remote();
+    remote.stop();
+    assert!(!remote.pause());
+    assert!(!remote.resume());
+    assert!(!remote.reload(Config::parse("").unwrap()));
+
+    // After serving has ended, by itself.
+    let inbox = Inbox::new();
+    let remote = inbox.remote();
+    drop(Ending(Arc::clone(&inbox.ended)));
+    assert!(!remote.pause());
+    assert!(!remote.resume());
+    assert!(!remote.reload(Config::parse("").unwrap()));
+    assert!(inbox.receiver.try_recv().is_err());
+}

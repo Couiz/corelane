@@ -113,9 +113,13 @@ impl Default for Inbox {
 /// thread.
 ///
 /// Nothing here waits for the engine. A request to pause, to go on or to
-/// take a configuration is turned down, and can be made again, when the
-/// engine is too far behind with what it was told already; a request to
-/// stop is never lost.
+/// take a configuration is turned down when the engine is too far behind
+/// with what it was told already, and can then be made again; it is also
+/// turned down once a stop was asked for or serving has ended. A request
+/// to stop is never lost.
+///
+/// A request that was taken is waiting, not done. That it was acted on
+/// shows in the [`Report`] the engine makes of it.
 #[derive(Clone)]
 pub struct Remote {
     inbox: SyncSender<Input>,
@@ -135,25 +139,42 @@ impl Remote {
 
     /// Asks for placing to pause: everything is put back, and nothing is
     /// placed until [`Remote::resume`]. Returns whether the request was
-    /// taken.
+    /// taken; see [`Remote`].
     #[must_use]
     pub fn pause(&self) -> bool {
-        self.inbox.try_send(Input::Pause).is_ok()
+        self.ask(Input::Pause)
     }
 
     /// Asks for placing to go on after a pause. Returns whether the
-    /// request was taken.
+    /// request was taken; see [`Remote`].
     #[must_use]
     pub fn resume(&self) -> bool {
-        self.inbox.try_send(Input::Resume).is_ok()
+        self.ask(Input::Resume)
     }
 
     /// Asks for `config` to take the place of the configuration in use.
     /// Only what differs between the two is changed on any process.
-    /// Returns whether the request was taken.
+    /// Returns whether the request was taken; see [`Remote`].
     #[must_use]
     pub fn reload(&self, config: Config) -> bool {
-        self.inbox.try_send(Input::Reload(Box::new(config))).is_ok()
+        self.ask(Input::Reload(Box::new(config)))
+    }
+
+    /// Puts a request where the engine will find it, and returns whether
+    /// it could: not when a stop was asked for or serving has ended, since
+    /// nobody would read it, and not when the engine is too far behind
+    /// with what it was told already.
+    ///
+    /// A request that was taken is waiting, not done. That it was acted on
+    /// shows in the report the engine makes of it.
+    fn ask(&self, input: Input) -> bool {
+        let over = self.stop.load(Ordering::Relaxed)
+            || *self
+                .ended
+                .ended
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+        !over && self.inbox.try_send(input).is_ok()
     }
 
     /// Asks for a stop and waits until serving has ended, or until
@@ -569,14 +590,11 @@ fn pump<P: Processes>(
                 continue;
             }
             Ok(Input::Reload(config)) => {
-                engine.reconfigure(prepare(*config)?);
+                let setup = prepare(*config)?;
                 report(Report::Reloaded);
-                // While paused the new configuration waits, like the old.
-                if !paused {
-                    go_over(engine, surroundings, report)?;
-                    look_at = Instant::now() + look_again;
-                }
-                continue;
+                // While paused the engine knows no process, so the new
+                // configuration waits for placing to go on, like the old.
+                engine.reconfigure(setup)?
             }
             // A pause while paused, going on while going: nothing to do.
             Ok(Input::Stop | Input::Pause | Input::Resume) | Err(RecvTimeoutError::Timeout) => {
