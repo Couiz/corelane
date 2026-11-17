@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 
+use corelane_core::text::cpu_list;
 use corelane_core::topology::{Group, GroupExpr, LogicalProcessor, Topology};
 
 /// Describes a processor and the core groups it provides, for people.
@@ -129,44 +130,6 @@ fn size_text(kib: u32) -> String {
     }
 }
 
-/// Writes processor numbers compactly, for example `0-3,8,10`.
-///
-/// The numbers are the ones Task Manager shows. With more than one processor
-/// group each group's processors are prefixed with it, for example
-/// `g0:0-63 g1:0-15`.
-pub(crate) fn cpu_list(processors: &[&LogicalProcessor], multi_group: bool) -> String {
-    let mut out = String::new();
-    let mut previous_group = None;
-    let mut rest = processors;
-    while let Some(first) = rest.first() {
-        // Longest run of consecutive processors in the same group. It
-        // includes `first` itself, so it is never empty.
-        let run = rest
-            .iter()
-            .zip(first.index..=u8::MAX)
-            .take_while(|(p, index)| p.group == first.group && p.index == *index)
-            .count();
-        let last = rest[run - 1];
-
-        if multi_group && previous_group != Some(first.group) {
-            if previous_group.is_some() {
-                out.push(' ');
-            }
-            let _ = write!(out, "g{}:", first.group);
-        } else if previous_group.is_some() {
-            out.push(',');
-        }
-        previous_group = Some(first.group);
-
-        let _ = match run {
-            1 => write!(out, "{}", first.index),
-            _ => write!(out, "{}-{}", first.index, last.index),
-        };
-        rest = &rest[run..];
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,24 +236,5 @@ Append :no-core0 to a group to leave out the first core,
 for example all:no-core0 is g0:1 g1:0,2.
 ";
         assert_eq!(render(&topology(dump)), expected);
-    }
-
-    #[test]
-    fn cpu_lists_collapse_runs() {
-        let dump = "\
-corelane-topology 1
-cpu 1 0 0 0 0 - -
-cpu 2 0 1 1 0 - -
-cpu 3 0 2 2 0 - -
-cpu 4 0 5 5 0 - -
-cpu 5 0 7 7 0 - -
-cpu 6 0 8 8 0 - -
-cpu 7 0 63 63 0 - -
-";
-        let topology = topology(dump);
-        let all: Vec<_> = topology.processors().iter().collect();
-        assert_eq!(cpu_list(&all, false), "0-2,5,7-8,63");
-        assert_eq!(cpu_list(&all, true), "g0:0-2,5,7-8,63");
-        assert_eq!(cpu_list(&[], false), "");
     }
 }

@@ -6,9 +6,10 @@ use std::path::Path;
 use corelane_core::config::{
     Config, ConfigError, ConfigErrorKind, Mode, Placement, Priority, ReadError, When,
 };
+use corelane_core::text::cpu_list;
 use corelane_core::topology::Topology;
 
-use crate::topology::{cpu_list, table};
+use crate::topology::table;
 
 /// Says why a configuration file could not be read.
 pub(crate) fn unreadable(path: &Path, error: &ReadError) -> String {
