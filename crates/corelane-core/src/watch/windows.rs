@@ -18,10 +18,10 @@ use std::{fmt, slice};
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_SUCCESS};
 use windows_sys::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-    EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES,
-    EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD,
-    PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE, ProcessTrace, StartTraceW,
-    WNODE_FLAG_TRACED_GUID,
+    EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW,
+    EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
+    EnableTraceEx2, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME,
+    PROCESSTRACE_HANDLE, ProcessTrace, StartTraceW, WNODE_FLAG_TRACED_GUID,
 };
 use windows_sys::core::GUID;
 
@@ -78,7 +78,12 @@ impl Properties {
         // Timestamps from the performance counter.
         head.Wnode.ClientContext = 1;
         head.BufferSize = BUFFER_KIB;
-        head.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | USE_MS_FLUSH_TIMER;
+        // One buffer for all processors rather than one each, so that events
+        // arrive in the order they happened: an exit never before the start
+        // it belongs to, however briefly the process lived.
+        head.LogFileMode = EVENT_TRACE_REAL_TIME_MODE
+            | EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING
+            | USE_MS_FLUSH_TIMER;
         head.FlushTimer = FLUSH_MS;
         head.LoggerNameOffset = offset_of!(Self, name) as u32;
         properties
@@ -277,21 +282,34 @@ impl Watcher {
         };
         Ok((watcher, receiver))
     }
+
+    /// Whether events have stopped coming for good: the session was stopped
+    /// from outside, by another corelane taking it over or by an
+    /// administrator, or Windows gave up on it. The receiver only falls
+    /// silent then, so a caller that waits on it should ask now and then.
+    #[must_use]
+    pub fn has_stopped(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
 }
 
 impl Drop for Watcher {
     fn drop(&mut self) {
-        let mut properties = Properties::new();
-        // Stopping the session makes `ProcessTrace` return. SAFETY: the
-        // handle is the session this watcher started, and `properties` is a
-        // buffer of the size it declares.
-        unsafe {
-            ControlTraceW(
-                self.session,
-                null(),
-                &raw mut properties.head,
-                EVENT_TRACE_CONTROL_STOP,
-            );
+        // A session that has stopped already is not ours to stop: the
+        // handle may by now stand for the session of whoever took over.
+        if !self.has_stopped() {
+            let mut properties = Properties::new();
+            // Stopping the session makes `ProcessTrace` return. SAFETY: the
+            // handle is the session this watcher started, and `properties`
+            // is a buffer of the size it declares.
+            unsafe {
+                ControlTraceW(
+                    self.session,
+                    null(),
+                    &raw mut properties.head,
+                    EVENT_TRACE_CONTROL_STOP,
+                );
+            }
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -388,9 +406,19 @@ mod tests {
         let subject = wait_for(&events, exited, target.key.pid);
         assert_eq!(subject.key(), Some(target.key));
 
-        // A second session takes over from one that was never stopped.
-        std::mem::forget(watcher);
-        let (_second, events) = Watcher::start().unwrap();
+        // A second watcher takes the session over, as a new run does from
+        // one that never stopped its own. The first one notices.
+        assert!(!watcher.has_stopped());
+        let (second, events) = Watcher::start().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !watcher.has_stopped() {
+            assert!(Instant::now() < deadline, "the old session never ended");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Dropping the first must not stop the session that replaced it.
+        drop(watcher);
+        assert!(!second.has_stopped());
         let target = Target::start();
         assert_eq!(
             wait_for(&events, started, target.key.pid).key(),
