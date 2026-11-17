@@ -9,7 +9,8 @@
 //!
 //! That only takes rights away if the shell has none itself, and only
 //! opens the right person's file if the shell is theirs. Neither is taken
-//! for granted: a shell that runs with administrator rights, or as another
+//! for granted: a shell that runs with administrator rights, or is
+//! trusted with more than a person's programs are, or runs as another
 //! account than corelane, is not used, and nothing is opened.
 
 use std::ffi::OsStr;
@@ -21,8 +22,9 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
 use windows_sys::Win32::Security::{
-    EqualSid, GetTokenInformation, PSID, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation,
-    TokenUser,
+    EqualSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, PSID,
+    SID_AND_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TokenElevation,
+    TokenIntegrityLevel, TokenUser,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::{
@@ -41,8 +43,9 @@ use crate::wide::command_line;
 pub(crate) enum OpenError {
     /// There is no desktop shell to start a program under.
     NoShell,
-    /// The desktop shell runs with administrator rights, so what is
-    /// started under it would too.
+    /// The desktop shell runs with administrator rights, or is trusted
+    /// with more than a person's programs are, so what is started under
+    /// it would be too.
     Elevated,
     /// The desktop shell runs as another account than corelane.
     OtherAccount,
@@ -62,8 +65,8 @@ impl fmt::Display for OpenError {
         match self {
             Self::NoShell => f.write_str("there is no desktop to open it on"),
             Self::Elevated => f.write_str(
-                "the desktop itself runs with administrator rights, and an editor started from \
-                 it would too",
+                "the desktop itself runs with more rights than your programs have, and an \
+                 editor started from it would too",
             ),
             Self::OtherAccount => {
                 f.write_str("the desktop belongs to another account than corelane runs as")
@@ -128,24 +131,57 @@ fn shell() -> Result<OwnedHandle, OpenError> {
     // Asked of the handle that is used afterwards, so that what is found
     // out is about the process that becomes the parent, whatever happens
     // to its id in the meantime.
-    fit_as_parent(process.as_raw_handle())?;
+    Standing::of(process.as_raw_handle())?.fit_as_parent()?;
     Ok(process)
 }
 
-/// Whether what is started under a process runs as the account corelane
-/// runs as and without administrator rights.
-fn fit_as_parent(process: HANDLE) -> Result<(), OpenError> {
-    let theirs = token_of(process)?;
-    if is_elevated(&theirs)? {
-        return Err(OpenError::Elevated);
+/// How much Windows trusts an ordinary program of a person who is signed
+/// in: the "medium" integrity level. More than this is what administrator
+/// rights bring.
+const ORDINARY_TRUST: u32 = 0x2000;
+
+/// What matters about a process that is to be the parent of a program the
+/// person chose.
+#[derive(Debug, Clone, Copy)]
+struct Standing {
+    /// Whether it has administrator rights in use.
+    elevated: bool,
+    /// How much Windows trusts it: its integrity level.
+    trust: u32,
+    /// Whether it runs as the account corelane runs as.
+    same_account: bool,
+}
+
+impl Standing {
+    /// The standing of a process.
+    fn of(process: HANDLE) -> Result<Self, OpenError> {
+        let theirs = token_of(process)?;
+        // SAFETY: the call takes no arguments; what it returns stands for
+        // this process and need not be closed.
+        let ours = token_of(unsafe { GetCurrentProcess() })?;
+        let account =
+            |token| Identifier::of(token, TokenUser, "asking which account a process runs as");
+        Ok(Self {
+            elevated: is_elevated(&theirs)?,
+            trust: trust(&theirs)?,
+            same_account: account(&theirs)?.is(&account(&ours)?),
+        })
     }
-    // SAFETY: the call takes no arguments; what it returns stands for this
-    // process and need not be closed.
-    let ours = token_of(unsafe { GetCurrentProcess() })?;
-    if !User::of(&theirs)?.is(&User::of(&ours)?) {
-        return Err(OpenError::OtherAccount);
+
+    /// Whether what is started under such a process runs as the account
+    /// corelane runs as, with the rights of an ordinary program and no
+    /// more. Each of the three is asked for itself: a process can be
+    /// trusted with more than an ordinary one without being marked as
+    /// having administrator rights.
+    fn fit_as_parent(self) -> Result<(), OpenError> {
+        if self.elevated || self.trust > ORDINARY_TRUST {
+            return Err(OpenError::Elevated);
+        }
+        if !self.same_account {
+            return Err(OpenError::OtherAccount);
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// What a process runs as, open for questions.
@@ -180,19 +216,51 @@ fn is_elevated(token: &OwnedHandle) -> Result<bool, OpenError> {
     Ok(elevation.TokenIsElevated != 0)
 }
 
-/// The account of a token.
+/// How much Windows trusts a token: its integrity level, a number that is
+/// larger the more it is trusted.
+fn trust(token: &OwnedHandle) -> Result<u32, OpenError> {
+    const DOING: &str = "asking how much a process is trusted";
+
+    let label = Identifier::of(token, TokenIntegrityLevel, DOING)?;
+    // The level is the last number of the identifier.
+    // SAFETY: the identifier was written by Windows and lives as long as
+    // `label`.
+    let count = unsafe { GetSidSubAuthorityCount(label.sid()) };
+    // SAFETY: the call returned a pointer into that identifier.
+    let count = unsafe { count.read() };
+    let Some(last) = u32::from(count).checked_sub(1) else {
+        return Err(OpenError::Os {
+            doing: DOING,
+            code: 0,
+        });
+    };
+    // SAFETY: as above, and `last` is the index of a number it has.
+    let level = unsafe { GetSidSubAuthority(label.sid(), last) };
+    // SAFETY: the call returned a pointer into the identifier, to that
+    // number.
+    Ok(unsafe { level.read() })
+}
+
+/// An identifier Windows gives for a token: of its account, or of how much
+/// it is trusted.
 ///
 /// Windows writes a small structure and, behind it, the identifier the
 /// structure points to. It is kept where it was written, on the heap, so
 /// that the pointer inside stays good wherever this value goes.
-struct User(Box<[u64; User::WORDS]>);
+struct Identifier(Box<[u64; Identifier::WORDS]>);
 
-impl User {
+impl Identifier {
     /// Enough for the structure and the longest identifier there can be,
     /// in units that are aligned the way the structure must be.
     const WORDS: usize = 16;
 
-    fn of(token: &OwnedHandle) -> Result<Self, OpenError> {
+    /// Asks for one of the kinds of information that begin with an
+    /// identifier and what goes with it.
+    fn of(
+        token: &OwnedHandle,
+        kind: TOKEN_INFORMATION_CLASS,
+        doing: &'static str,
+    ) -> Result<Self, OpenError> {
         let mut memory = Box::new([0u64; Self::WORDS]);
         let mut length = 0;
         // SAFETY: `memory` is valid for a write of the size that is
@@ -200,26 +268,26 @@ impl User {
         let read = unsafe {
             GetTokenInformation(
                 token.as_raw_handle(),
-                TokenUser,
+                kind,
                 memory.as_mut_ptr().cast(),
                 u32::try_from(size_of::<[u64; Self::WORDS]>()).unwrap_or(0),
                 &raw mut length,
             )
         };
         if read == 0 {
-            return Err(failed("asking which account a process runs as"));
+            return Err(failed(doing));
         }
         Ok(Self(memory))
     }
 
-    /// The identifier of the account.
+    /// The identifier itself.
     fn sid(&self) -> PSID {
-        // SAFETY: `of` only returns memory Windows wrote this structure
+        // SAFETY: `of` only returns memory Windows wrote such a structure
         // to, and the memory is aligned for it.
-        unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+        unsafe { (*self.0.as_ptr().cast::<SID_AND_ATTRIBUTES>()).Sid }
     }
 
-    /// Whether two tokens are of the same account.
+    /// Whether two identifiers are the same.
     fn is(&self, other: &Self) -> bool {
         // SAFETY: both identifiers were written by Windows into memory
         // that lives as long as `self` and `other`.
@@ -394,17 +462,53 @@ mod tests {
         unsafe { GetCurrentProcess() }
     }
 
-    /// Waits for a process to end and returns its exit code.
-    fn exit_code(process: &OwnedHandle) -> u32 {
-        let handle = process.as_raw_handle();
-        // SAFETY: the handle is open.
-        let waited = unsafe { WaitForSingleObject(handle, 30_000) };
-        assert_eq!(waited, WAIT_OBJECT_0);
-        let mut code = 0;
-        // SAFETY: the handle is open and `code` is valid for a write.
-        let read = unsafe { GetExitCodeProcess(handle, &raw mut code) };
-        assert_ne!(read, 0);
-        code
+    /// A process that was started for a test. It is ended when the test
+    /// is over, however the test ends.
+    struct Started(OwnedHandle);
+
+    impl Started {
+        fn id(&self) -> u32 {
+            // SAFETY: the handle is open.
+            unsafe { GetProcessId(self.0.as_raw_handle()) }
+        }
+
+        /// Waits for it to end and returns its exit code.
+        fn exit_code(&self) -> u32 {
+            let handle = self.0.as_raw_handle();
+            // SAFETY: the handle is open.
+            let waited = unsafe { WaitForSingleObject(handle, 30_000) };
+            assert_eq!(waited, WAIT_OBJECT_0, "the program did not end");
+            let mut code = 0;
+            // SAFETY: the handle is open and `code` is valid for a write.
+            let read = unsafe { GetExitCodeProcess(handle, &raw mut code) };
+            assert_ne!(read, 0);
+            code
+        }
+    }
+
+    impl Drop for Started {
+        fn drop(&mut self) {
+            // SAFETY: the handle is open. Ending a process that has ended
+            // already fails and does no harm.
+            unsafe { TerminateProcess(self.0.as_raw_handle(), 1) };
+        }
+    }
+
+    /// A folder for a test, removed when the test is over.
+    struct Folder(PathBuf);
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn standing(elevated: bool, trust: u32, same_account: bool) -> Standing {
+        Standing {
+            elevated,
+            trust,
+            same_account,
+        }
     }
 
     #[test]
@@ -415,33 +519,41 @@ mod tests {
 
     #[test]
     fn a_program_is_started_under_the_parent_that_was_named() {
+        /// Ends the parent when the test is over.
+        struct Parent(std::process::Child);
+
+        impl Drop for Parent {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
         // Something that stays until it is told to go: it waits for input
         // that never comes.
-        let mut parent = Command::new(system32("cmd.exe"))
-            .args(["/c", "pause"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        let handle = process(parent.id());
+        let parent = Parent(
+            Command::new(system32("cmd.exe"))
+                .args(["/c", "pause"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let handle = process(parent.0.id());
 
         // Something that stays a few seconds, so that it can be looked at.
-        let child = start_under(
-            &handle,
-            &system32("ping.exe"),
-            OsStr::new("127.0.0.1"),
-            &windows(),
-        )
-        .unwrap();
-        // SAFETY: the handle is open.
-        let pid = unsafe { GetProcessId(child.as_raw_handle()) };
-        let details = System.details(pid).unwrap();
-        // SAFETY: the handle is open.
-        unsafe { TerminateProcess(child.as_raw_handle(), 1) };
-        parent.kill().unwrap();
-        parent.wait().unwrap();
+        let child = Started(
+            start_under(
+                &handle,
+                &system32("ping.exe"),
+                OsStr::new("127.0.0.1"),
+                &windows(),
+            )
+            .unwrap(),
+        );
+        let details = System.details(child.id()).unwrap();
 
-        assert_eq!(details.parent, Some(parent.id()));
+        assert_eq!(details.parent, Some(parent.0.id()));
         assert!(
             details
                 .image
@@ -452,9 +564,9 @@ mod tests {
     #[test]
     fn an_argument_with_spaces_reaches_the_program_as_one() {
         let folder =
-            std::env::temp_dir().join(format!("corelane tray test {}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("it is here.txt"), "").unwrap();
+            Folder(std::env::temp_dir().join(format!("corelane tray test {}", std::process::id())));
+        std::fs::create_dir_all(&folder.0).unwrap();
+        std::fs::write(folder.0.join("it is here.txt"), "").unwrap();
         let this = process(std::process::id());
         // `where` looks in a folder for a name when it is given both with
         // a colon between them, and says by its exit code what came of it:
@@ -462,18 +574,15 @@ mod tests {
         // sense of. Taken apart at the spaces, this request is one of
         // those.
         let look_for = |name: &str| {
-            let mut request = folder.clone().into_os_string();
+            let mut request = folder.0.clone().into_os_string();
             request.push(":");
             request.push(name);
-            let child = start_under(&this, &system32("where.exe"), &request, &windows()).unwrap();
-            exit_code(&child)
+            Started(start_under(&this, &system32("where.exe"), &request, &windows()).unwrap())
+                .exit_code()
         };
-        let found = look_for("it is here.txt");
-        let missing = look_for("it is not here.txt");
-        std::fs::remove_dir_all(&folder).unwrap();
 
-        assert_eq!(found, 0);
-        assert_eq!(missing, 1);
+        assert_eq!(look_for("it is here.txt"), 0);
+        assert_eq!(look_for("it is not here.txt"), 1);
     }
 
     #[test]
@@ -500,57 +609,91 @@ mod tests {
     }
 
     #[test]
+    fn only_an_ordinary_process_of_the_same_account_is_fit_to_start_under() {
+        const HIGH: u32 = 0x3000;
+        const LOW: u32 = 0x1000;
+
+        assert_eq!(
+            standing(false, ORDINARY_TRUST, true).fit_as_parent(),
+            Ok(())
+        );
+        // Trusted with less is no harm.
+        assert_eq!(standing(false, LOW, true).fit_as_parent(), Ok(()));
+
+        // Administrator rights in use, however the trust is put.
+        assert_eq!(
+            standing(true, ORDINARY_TRUST, true).fit_as_parent(),
+            Err(OpenError::Elevated)
+        );
+        // Trusted with more, without being marked as having the rights.
+        assert_eq!(
+            standing(false, HIGH, true).fit_as_parent(),
+            Err(OpenError::Elevated)
+        );
+        assert_eq!(
+            standing(false, ORDINARY_TRUST + 0x100, true).fit_as_parent(),
+            Err(OpenError::Elevated)
+        );
+        // Someone else's.
+        assert_eq!(
+            standing(false, ORDINARY_TRUST, false).fit_as_parent(),
+            Err(OpenError::OtherAccount)
+        );
+        // Rights are looked at first: they are the greater danger.
+        assert_eq!(
+            standing(true, HIGH, false).fit_as_parent(),
+            Err(OpenError::Elevated)
+        );
+    }
+
+    #[test]
     fn a_process_is_of_its_own_account_wherever_the_answer_is_kept() {
         let ours = token_of(this_process()).unwrap();
-        let again = token_of(this_process()).unwrap();
-        assert!(User::of(&ours).unwrap().is(&User::of(&again).unwrap()));
+        let account = || Identifier::of(&ours, TokenUser, "testing").unwrap();
+        assert!(account().is(&account()));
 
         // The answer points into itself; moving it about must not matter.
-        let moved = vec![User::of(&ours).unwrap(), User::of(&again).unwrap()];
-        let moved: Vec<User> = moved.into_iter().rev().collect();
+        let moved: Vec<Identifier> = vec![account(), account()].into_iter().rev().collect();
         assert!(moved[0].is(&moved[1]));
     }
 
     #[test]
-    fn a_process_without_administrator_rights_is_fit_to_start_under() {
-        if is_elevated(&token_of(this_process()).unwrap()).unwrap() {
-            // The elevated test says what holds then.
-            return;
+    fn this_process_stands_as_windows_says() {
+        let standing = Standing::of(this_process()).unwrap();
+        assert!(standing.same_account);
+        // With administrator rights comes more trust, and the other way
+        // round.
+        assert_eq!(standing.elevated, standing.trust > ORDINARY_TRUST);
+        if !standing.elevated {
+            assert_eq!(standing.fit_as_parent(), Ok(()));
         }
-        assert_eq!(fit_as_parent(this_process()), Ok(()));
     }
 
     #[test]
     #[ignore = "needs administrator rights"]
     fn elevated_what_is_opened_for_the_person_has_no_administrator_rights() {
-        let ours = token_of(this_process()).unwrap();
-        assert!(
-            is_elevated(&ours).unwrap(),
-            "run this from an elevated terminal"
-        );
+        let ours = Standing::of(this_process()).unwrap();
+        assert!(ours.elevated, "run this from an elevated terminal");
+        assert!(ours.trust > ORDINARY_TRUST);
         // A process with administrator rights is no parent for an editor.
-        assert_eq!(fit_as_parent(this_process()), Err(OpenError::Elevated));
+        assert_eq!(ours.fit_as_parent(), Err(OpenError::Elevated));
 
         let shell = shell().unwrap();
-        let child = start_under(
-            &shell,
-            &system32("ping.exe"),
-            OsStr::new("127.0.0.1"),
-            &windows(),
-        )
-        .unwrap();
-        let elevated = is_elevated(&token_of(child.as_raw_handle()).unwrap()).unwrap();
-        let same_account = User::of(&token_of(child.as_raw_handle()).unwrap())
-            .unwrap()
-            .is(&User::of(&ours).unwrap());
-        // SAFETY: the handle is open.
-        let pid = unsafe { GetProcessId(child.as_raw_handle()) };
-        let details = System.details(pid).unwrap();
-        // SAFETY: the handle is open.
-        unsafe { TerminateProcess(child.as_raw_handle(), 1) };
+        let child = Started(
+            start_under(
+                &shell,
+                &system32("ping.exe"),
+                OsStr::new("127.0.0.1"),
+                &windows(),
+            )
+            .unwrap(),
+        );
+        let theirs = Standing::of(child.0.as_raw_handle()).unwrap();
+        let details = System.details(child.id()).unwrap();
 
-        assert!(!elevated, "the program got administrator rights");
-        assert!(same_account, "the program runs as another account");
+        assert!(!theirs.elevated, "the program got administrator rights");
+        assert!(theirs.trust <= ORDINARY_TRUST, "{:#x}", theirs.trust);
+        assert!(theirs.same_account, "the program runs as another account");
         assert_eq!(details.parent, Some(shell_id().unwrap()));
     }
 
@@ -577,14 +720,10 @@ mod tests {
         // SAFETY: the handle was just opened and nothing else owns it.
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
 
-        let theirs = token_of(handle.as_raw_handle()).unwrap();
-        let ours = token_of(this_process()).unwrap();
-        assert!(!User::of(&theirs).unwrap().is(&User::of(&ours).unwrap()));
-        // It has administrator rights as well, which is found out first.
-        assert_eq!(
-            fit_as_parent(handle.as_raw_handle()),
-            Err(OpenError::Elevated)
-        );
+        let theirs = Standing::of(handle.as_raw_handle()).unwrap();
+        assert!(!theirs.same_account);
+        assert!(theirs.trust > ORDINARY_TRUST);
+        assert_eq!(theirs.fit_as_parent(), Err(OpenError::Elevated));
     }
 
     #[test]
@@ -595,8 +734,8 @@ mod tests {
         );
         assert_eq!(
             OpenError::Elevated.to_string(),
-            "the desktop itself runs with administrator rights, and an editor started from it \
-             would too"
+            "the desktop itself runs with more rights than your programs have, and an editor \
+             started from it would too"
         );
         assert_eq!(
             OpenError::OtherAccount.to_string(),

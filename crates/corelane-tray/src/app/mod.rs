@@ -46,7 +46,8 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+    NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONHIDE, NIN_BALLOONSHOW, NIN_BALLOONTIMEOUT,
+    NIN_BALLOONUSERCLICK, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
     Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -499,14 +500,31 @@ impl App {
         }
     }
 
+    /// Puts the icon in the notification area, or finds that it is there.
+    /// Returns whether it is.
+    fn place(notice: &mut NOTIFYICONDATAW) -> bool {
+        // SAFETY: `notice` is valid for the call.
+        let added = unsafe { Shell_NotifyIconW(NIM_ADD, &raw const *notice) } != 0;
+        // An icon that is there already cannot be added, and can be
+        // changed: that it was lost was a guess, from a change that
+        // failed.
+        // SAFETY: `notice` is valid for the call.
+        if !added && unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const *notice) } == 0 {
+            return false;
+        }
+        notice.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        // SAFETY: `notice` is valid for the call.
+        unsafe { Shell_NotifyIconW(NIM_SETVERSION, &raw const *notice) };
+        true
+    }
+
     /// Makes the icon show the status as it is now, putting the icon in
     /// place first if it is not there, and says so if corelane stopped.
     fn show(&self) {
         let status = self.shared.status();
         let mut notice = self.notice(&status);
         if !self.placed.get() {
-            // SAFETY: `notice` is valid for the call.
-            if unsafe { Shell_NotifyIconW(NIM_ADD, &raw const notice) } == 0 {
+            if !Self::place(&mut notice) {
                 // There may be no taskbar yet, or it is busy. Windows says
                 // when a taskbar is made, but not when it is no longer
                 // busy.
@@ -516,9 +534,6 @@ impl App {
             }
             // SAFETY: the call takes no pointers.
             unsafe { KillTimer(self.window, RETRY) };
-            notice.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            // SAFETY: `notice` is valid for the call.
-            unsafe { Shell_NotifyIconW(NIM_SETVERSION, &raw const notice) };
             self.placed.set(true);
             *self.shown.borrow_mut() = Some(status.clone());
         }
@@ -538,20 +553,20 @@ impl App {
         }
         // SAFETY: `notice` is valid for the call.
         if unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const notice) } == 0 {
-            // The taskbar is gone, and the icon with it.
-            if let Some(why) = news {
-                self.shared.board().keep_news(why);
-            }
+            // The taskbar is gone and the icon with it, or the taskbar is
+            // too busy to answer.
             self.lost();
         }
     }
 
-    /// The icon is no longer in the notification area: put it back when
-    /// that can be done.
+    /// The icon may no longer be in the notification area, and what it
+    /// was to say may not have been said: see to both when that can be
+    /// done.
     fn lost(&self) {
         self.placed.set(false);
         // What it showed is not what is there now.
         *self.shown.borrow_mut() = None;
+        self.shared.board().unsent();
         // SAFETY: the call takes no pointers.
         unsafe { SetTimer(self.window, RETRY, RETRY_EVERY, None) };
     }
@@ -588,7 +603,7 @@ impl App {
         match action {
             Action::Pause => self.ask(Remote::pause),
             Action::Resume => self.ask(Remote::resume),
-            Action::Start => self.start(),
+            Action::Start => self.send(Errand::Start),
             Action::Reload => self.send(Errand::Reload),
             Action::Why => {
                 if let Status::Stopped(why) = status {
@@ -624,6 +639,11 @@ impl App {
                 "corelane is still reading the configuration. Try again in a moment.",
             );
             return;
+        }
+        // Only now that the errand is under way: a start that was turned
+        // down must leave the status as it was.
+        if matches!(errand, Errand::Start) {
+            self.shared.set(Status::Starting);
         }
         let found = self.errands.0.clone();
         let shared = Arc::clone(&self.shared);
@@ -668,12 +688,6 @@ impl App {
                 Back::Edit(None) => {}
             }
         }
-    }
-
-    /// Starts serving with the configuration as it is now.
-    fn start(&self) {
-        self.shared.set(Status::Starting);
-        self.send(Errand::Start);
     }
 
     fn not_started(&self, why: String) {
@@ -781,6 +795,12 @@ impl App {
                     let x = i32::from(i16::from_le_bytes([x0, x1]));
                     let y = i32::from(i16::from_le_bytes([y0, y1]));
                     self.menu(x, y);
+                } else if matches!(
+                    event,
+                    NIN_BALLOONSHOW | NIN_BALLOONHIDE | NIN_BALLOONTIMEOUT | NIN_BALLOONUSERCLICK
+                ) {
+                    // Windows got as far as showing what it was handed.
+                    self.shared.board().shown();
                 }
                 Some(0)
             }
@@ -820,6 +840,9 @@ impl App {
                 // there and could not be put in place a second time.
                 self.placed.set(true);
                 self.remove_icon();
+                // What the old taskbar was handed and did not show went
+                // with it.
+                self.shared.board().unsent();
                 self.show();
                 Some(0)
             }
@@ -977,7 +1000,7 @@ pub fn run() -> ExitCode {
         // to what it points to mutably.
         let app = unsafe { &*app };
         app.show();
-        app.start();
+        app.send(Errand::Start);
     }
 
     let mut message = MSG::default();

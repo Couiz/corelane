@@ -19,11 +19,19 @@ pub enum Status {
 /// Whoever shows the status may look late, and then sees only where things
 /// ended up: a start that failed at once looks like nothing happened. What
 /// must not be missed that way, that corelane stopped and why, is kept
-/// here until someone takes it.
+/// here until it is known to have been shown.
+///
+/// Showing it is not one step. It is handed to Windows, which may show it
+/// later or, if the taskbar goes first, never. So what was handed on is
+/// remembered until Windows says it was shown, and is told again if the
+/// icon it was handed to is lost while it is still true.
 #[derive(Debug)]
 pub struct Board {
     status: Status,
+    /// Why corelane stopped, not handed on yet.
     news: Option<String>,
+    /// The same, handed on and not known to have been shown.
+    sent: Option<String>,
 }
 
 impl Board {
@@ -33,6 +41,7 @@ impl Board {
         Self {
             status: Status::Starting,
             news: None,
+            sent: None,
         }
     }
 
@@ -43,23 +52,49 @@ impl Board {
     }
 
     /// Changes the status. That it stopped is news each time it happens,
-    /// and the latest takes the place of one that nobody took.
+    /// and the latest takes the place of what was not shown yet. Once
+    /// corelane is at work again, there is nothing left to tell.
     pub fn set(&mut self, status: Status) {
-        if let Status::Stopped(why) = &status {
-            self.news = Some(why.clone());
+        match &status {
+            Status::Stopped(why) => {
+                self.news = Some(why.clone());
+                self.sent = None;
+            }
+            Status::Running | Status::Paused => {
+                self.news = None;
+                self.sent = None;
+            }
+            // It may yet fail, and what was to be told stays true till
+            // then.
+            Status::Starting => {}
         }
         self.status = status;
     }
 
-    /// Why corelane stopped, if that was not told yet. It is told once.
+    /// Why corelane stopped, if that was not handed on yet, to hand it on
+    /// now.
     pub fn take_news(&mut self) -> Option<String> {
-        self.news.take()
+        let news = self.news.take()?;
+        self.sent = Some(news.clone());
+        Some(news)
     }
 
-    /// Puts back news that could not be told after all, unless there is
-    /// newer.
-    pub fn keep_news(&mut self, news: String) {
-        self.news.get_or_insert(news);
+    /// What was handed on has been shown.
+    pub fn shown(&mut self) {
+        self.sent = None;
+    }
+
+    /// What was handed on may never be shown: the icon it went to is
+    /// gone, or would not take it. It is told again, unless there is newer
+    /// or it is no longer why corelane is not running.
+    pub fn unsent(&mut self) {
+        let Some(sent) = self.sent.take() else {
+            return;
+        };
+        let still_true = matches!(&self.status, Status::Stopped(why) if *why == sent);
+        if self.news.is_none() && still_true {
+            self.news = Some(sent);
+        }
     }
 }
 
@@ -295,6 +330,8 @@ mod tests {
         assert_eq!(board.status(), &stopped());
         assert_eq!(board.take_news().as_deref(), Some("something went wrong"));
         assert_eq!(board.take_news(), None);
+        board.shown();
+        assert_eq!(board.take_news(), None);
         // Still stopped, and nothing new about it.
         assert_eq!(board.status(), &stopped());
     }
@@ -304,6 +341,7 @@ mod tests {
         let mut board = Board::new();
         board.set(stopped());
         let _ = board.take_news();
+        board.shown();
 
         // Nobody looked in between: all there is to see is "stopped", as
         // before.
@@ -313,16 +351,59 @@ mod tests {
     }
 
     #[test]
-    fn news_that_could_not_be_told_is_kept_unless_there_is_newer() {
+    fn what_was_handed_on_and_not_shown_is_told_again() {
         let mut board = Board::new();
         board.set(stopped());
-        let news = board.take_news().unwrap();
-        board.keep_news(news);
+        assert!(board.take_news().is_some());
+        // The icon went before Windows said it had shown anything.
+        board.unsent();
         assert_eq!(board.take_news().as_deref(), Some("something went wrong"));
 
+        // And again, for as long as it is not shown.
+        board.unsent();
+        assert_eq!(board.take_news().as_deref(), Some("something went wrong"));
+
+        // Once it was shown, losing the icon tells nothing again.
+        board.shown();
+        board.unsent();
+        assert_eq!(board.take_news(), None);
+    }
+
+    #[test]
+    fn nothing_is_told_again_that_is_no_longer_so() {
+        // Newer news takes the place of what was on its way.
+        let mut board = Board::new();
+        board.set(stopped());
+        let _ = board.take_news();
         board.set(Status::Stopped("newer".to_owned()));
-        board.keep_news("older".to_owned());
+        board.unsent();
         assert_eq!(board.take_news().as_deref(), Some("newer"));
+        assert_eq!(board.take_news(), None);
+
+        // What was on its way when corelane got going again is dropped.
+        let mut board = Board::new();
+        board.set(stopped());
+        let _ = board.take_news();
+        board.set(Status::Starting);
+        board.set(Status::Running);
+        board.unsent();
+        assert_eq!(board.take_news(), None);
+
+        // So is what nobody had taken yet.
+        let mut board = Board::new();
+        board.set(stopped());
+        board.set(Status::Starting);
+        board.set(Status::Running);
+        assert_eq!(board.take_news(), None);
+    }
+
+    #[test]
+    fn what_is_untold_while_starting_stays_to_be_told() {
+        let mut board = Board::new();
+        board.set(stopped());
+        // Start was chosen before there was an icon to say it with.
+        board.set(Status::Starting);
+        assert_eq!(board.take_news().as_deref(), Some("something went wrong"));
     }
 
     #[test]
