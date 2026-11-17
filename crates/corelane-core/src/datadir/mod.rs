@@ -13,8 +13,9 @@
 //! - it belongs to Administrators or SYSTEM and grants access to nobody
 //!   else, which is how corelane creates it and how nobody without
 //!   administrator rights can make it;
-//! - it passes that protection on to the files created in it, so that what
-//!   corelane writes there is protected without further ado;
+//! - it passes that protection on to the files created in it, and corelane
+//!   itself creates files that belong to Administrators or SYSTEM, so that
+//!   what it writes there is protected without further ado;
 //! - everything already in it is protected the same way, because a file
 //!   keeps its own protection wherever it is, and one that others can write
 //!   to stays writable in the best protected directory.
@@ -156,6 +157,24 @@ pub(crate) fn judge_directory(protection: &Protection) -> Result<(), Unprotected
     }
 }
 
+/// Decides whether a process may use the data directory: only one with
+/// administrator rights, whose files belong to Administrators or SYSTEM.
+///
+/// A directory hands its access list on to a new file, but not its owner.
+/// That is whoever the creating process names as the owner of what it
+/// makes, and the owner of a file may give anyone access to it. A process
+/// that makes files in someone else's name would leave files that corelane
+/// refuses the next time it looks.
+pub(crate) fn admit(administrator: bool, creates_as: Trustee) -> Result<(), DataDirError> {
+    if !administrator {
+        Err(DataDirError::NeedsAdministrator)
+    } else if !creates_as.is_trusted() {
+        Err(DataDirError::CreatesAsOther)
+    } else {
+        Ok(())
+    }
+}
+
 /// Why the data directory cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DataDirError {
@@ -170,6 +189,10 @@ pub enum DataDirError {
     /// Creating or opening the directory takes administrator rights, which
     /// this process does not have.
     NeedsAdministrator,
+    /// This process has administrator rights, but the files it creates
+    /// belong to someone other than Administrators or SYSTEM, so what it
+    /// wrote to the directory could not be trusted afterwards.
+    CreatesAsOther,
     /// Windows refused a step, with its error code.
     Os {
         /// What was being done.
@@ -191,6 +214,10 @@ impl fmt::Display for DataDirError {
             Self::NeedsAdministrator => {
                 f.write_str("corelane's data directory takes administrator rights to use")
             }
+            Self::CreatesAsOther => f.write_str(
+                "this process creates files that belong to someone other than Administrators \
+                 or SYSTEM, so corelane could not trust what it writes to its data directory",
+            ),
             Self::Os { doing, code } => write!(f, "{doing} failed with Windows error {code}"),
         }
     }
@@ -333,6 +360,24 @@ mod tests {
         let empty = protection(Trustee::Administrators, &[]);
         assert_eq!(judge(&empty), Ok(()));
         assert_eq!(judge_directory(&empty), Err(Unprotected::NotPassedOn));
+    }
+
+    #[test]
+    fn only_an_administrator_whose_files_are_administrators_is_admitted() {
+        assert_eq!(admit(true, Trustee::Administrators), Ok(()));
+        assert_eq!(admit(true, Trustee::System), Ok(()));
+        // Elevated, but making files in the name of the account itself.
+        assert_eq!(
+            admit(true, Trustee::Other),
+            Err(DataDirError::CreatesAsOther)
+        );
+        // Without the rights, whose the files would be does not come up.
+        for creates_as in [Trustee::Other, Trustee::Administrators, Trustee::System] {
+            assert_eq!(
+                admit(false, creates_as),
+                Err(DataDirError::NeedsAdministrator)
+            );
+        }
     }
 
     #[test]

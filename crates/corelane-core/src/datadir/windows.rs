@@ -18,7 +18,7 @@ use std::fs::{self, File};
 use std::mem::{offset_of, size_of, zeroed};
 use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
-use std::os::windows::io::AsRawHandle as _;
+use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::{io, slice};
@@ -34,8 +34,9 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
     CheckTokenMembership, CreateWellKnownSid, DACL_SECURITY_INFORMATION, GetAce, GetAclInformation,
-    IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-    SECURITY_MAX_SID_SIZE, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    GetTokenInformation, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, TOKEN_OWNER, TOKEN_QUERY, TokenOwner,
+    WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -43,9 +44,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath};
 
-use super::{DataDirError, Entry, Protection, Trustee, Unprotected, judge, judge_directory};
+use super::{DataDirError, Entry, Protection, Trustee, Unprotected, admit, judge, judge_directory};
 
 /// Name of the directory, inside the machine's folder for program data.
 const NAME: &str = "corelane";
@@ -102,13 +104,15 @@ impl DataDir {
     /// # Errors
     ///
     /// Returns [`DataDirError::NeedsAdministrator`] without looking any
-    /// further when this process has no administrator rights, and
+    /// further when this process has no administrator rights,
+    /// [`DataDirError::CreatesAsOther`] when the files it creates would not
+    /// belong to Administrators or SYSTEM, and
     /// [`DataDirError::Unprotected`] when a directory is there that others
     /// could have written to, or that holds something they still can. Such
     /// a directory is never repaired: corelane cannot know what was put in
     /// it.
     pub fn open() -> Result<Self, DataDirError> {
-        require_administrator()?;
+        require_fit_process()?;
         Self::open_at(&location()?)
     }
 
@@ -118,7 +122,7 @@ impl DataDir {
     ///
     /// As for [`DataDir::open`].
     pub fn find() -> Result<Option<Self>, DataDirError> {
-        require_administrator()?;
+        require_fit_process()?;
         Self::find_at(&location()?)
     }
 
@@ -250,11 +254,64 @@ fn is_administrator() -> bool {
     checked != 0 && member != 0
 }
 
-fn require_administrator() -> Result<(), DataDirError> {
+/// Who the files this process creates belong to, unless it names an owner
+/// for one. The process is asked, not the thread: corelane never acts in
+/// anyone else's name.
+fn default_owner() -> Result<Trustee, DataDirError> {
+    const READING: &str = "reading who this process creates files as";
+    /// Room for a pointer to the owner and the owner itself, which Windows
+    /// puts right behind it, aligned for both.
+    const ROOM: usize = (size_of::<TOKEN_OWNER>() + SECURITY_MAX_SID_SIZE as usize).div_ceil(8);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the buffer is less than a hundred bytes"
+    )]
+    const ROOM_BYTES: u32 = (ROOM * 8) as u32;
+
+    // SAFETY: gives a pseudo handle that is always valid and never closed.
+    let process = unsafe { GetCurrentProcess() };
+    let mut token = null_mut();
+    // SAFETY: the process handle is valid, and the last argument is where
+    // the function leaves the handle it opened.
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) } == 0 {
+        return Err(last_error(READING));
+    }
+    // SAFETY: the handle was just opened, is owned by nothing else, and is
+    // closed by this and nothing else.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let mut buffer = [0u64; ROOM];
+    let mut used = 0;
+    // SAFETY: the token is open for querying, and the buffer is as long as
+    // it is said to be.
+    let read = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenOwner,
+            buffer.as_mut_ptr().cast(),
+            ROOM_BYTES,
+            &raw mut used,
+        )
+    };
+    if read == 0 {
+        return Err(last_error(READING));
+    }
+    // SAFETY: the call succeeded, so the buffer begins with this structure,
+    // for which it is large enough and aligned.
+    let owner = unsafe { buffer.as_ptr().cast::<TOKEN_OWNER>().read() }.Owner;
+    if owner.is_null() {
+        return Ok(Trustee::Other);
+    }
+    // SAFETY: Windows wrote a valid identifier into the buffer, which is
+    // still alive, and pointed the structure at it.
+    Ok(unsafe { trustee(owner) })
+}
+
+/// Lets through a process that may use the data directory.
+fn require_fit_process() -> Result<(), DataDirError> {
     if is_administrator() {
-        Ok(())
+        admit(true, default_owner()?)
     } else {
-        Err(DataDirError::NeedsAdministrator)
+        admit(false, Trustee::Other)
     }
 }
 
@@ -595,6 +652,17 @@ mod tests {
         }
     }
 
+    /// Why something made with [`LETS_USERS_IN`] is refused: for its owner
+    /// when this process makes things in a name that is not trusted, and
+    /// for the grant when not even that is wrong with it.
+    fn why_what_lets_users_in_is_refused() -> Unprotected {
+        if default_owner().unwrap().is_trusted() {
+            Unprotected::AccessList
+        } else {
+            Unprotected::Owner
+        }
+    }
+
     /// A junction, which takes no special rights to make.
     fn link(from: &Path, to: &Path) {
         let made = Command::new("cmd")
@@ -645,14 +713,8 @@ mod tests {
         let temp = TempDir::new("datadir-users");
         let path = temp.path().join("data");
         create(&path, LETS_USERS_IN).unwrap();
-        // It is the creator's. Without administrator rights that alone
-        // rules it out; with them, the grant does.
         let why = refused(&path);
-        if is_administrator() {
-            assert_eq!(why, Unprotected::AccessList);
-        } else {
-            assert_eq!(why, Unprotected::Owner);
-        }
+        assert_eq!(why, why_what_lets_users_in_is_refused());
         // Opening does not repair it.
         assert!(matches!(
             DataDir::open_at(&path),
@@ -715,11 +777,7 @@ mod tests {
         create(&inside, LETS_USERS_IN).unwrap();
         let (path, why) = refused_inside(temp.path());
         assert_eq!(path, inside);
-        if is_administrator() {
-            assert_eq!(why, Unprotected::AccessList);
-        } else {
-            assert_eq!(why, Unprotected::Owner);
-        }
+        assert_eq!(why, why_what_lets_users_in_is_refused());
     }
 
     #[test]
@@ -729,6 +787,23 @@ mod tests {
         let from = temp.path().join("journal");
         link(&from, outside.path());
         assert_eq!(refused_inside(temp.path()), (from, Unprotected::Link));
+    }
+
+    #[test]
+    fn what_this_process_creates_belongs_to_whom_it_says() {
+        let owner = default_owner().unwrap();
+        if !is_administrator() {
+            // An account without the rights cannot name Administrators or
+            // the system as the owner of anything.
+            assert_eq!(owner, Trustee::Other);
+        }
+        // A directory made without naming an owner bears it out. It lets
+        // users in so that this process can look at it whatever its rights.
+        let temp = TempDir::new("datadir-owner");
+        let path = temp.path().join("made");
+        create(&path, LETS_USERS_IN).unwrap();
+        let made = protection_of(&look_at(&path).unwrap()).unwrap();
+        assert_eq!(made.owner, owner);
     }
 
     #[test]
