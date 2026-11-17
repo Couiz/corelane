@@ -193,6 +193,20 @@ fn problems(found: &Found) -> Vec<String> {
         ),
         Configured::Missing(_) | Configured::Valid(..) => {}
     }
+    // A corelane that starts goes through everything in its data
+    // directory, and refuses all of it for one file others can change.
+    let refused = matches!(seen.on_record, Some(Err(Unread::Refused(_))))
+        || matches!(seen.lately, Err(Unread::Refused(_)));
+    if refused {
+        problems.push(
+            "corelane does not use a data directory that is not protected the way it leaves \
+             one, and does not start while that is in its place: deleting it from an elevated \
+             terminal lets corelane make a new one."
+                .to_owned(),
+        );
+        // Nor does `corelane reset` use it.
+        return problems;
+    }
     match &seen.on_record {
         Some(Ok(lines)) if !lines.is_empty() => {
             // Whoever runs puts them back when it stops. With nobody
@@ -212,12 +226,6 @@ fn problems(found: &Found) -> Vec<String> {
                 ));
             }
         }
-        Some(Err(Unread::Refused(_))) => problems.push(
-            "corelane does not use a data directory that is not protected the way it leaves \
-             one, and does not start while that is in its place: deleting it from an elevated \
-             terminal lets corelane make a new one."
-                .to_owned(),
-        ),
         Some(Err(Unread::Damaged(_))) => problems.push(
             "What corelane has on record makes no sense, so nothing can be put back from it. \
              The next corelane to start, or `corelane reset`, sets the record aside as \
@@ -296,6 +304,9 @@ pub(crate) fn report(found: &Found) -> Report {
     let _ = writeln!(out, "{}", status::installation(seen));
     out.push_str(&parking(found));
     let _ = writeln!(out, "{}", record(seen));
+    if let Err(unread) = &seen.lately {
+        let _ = writeln!(out, "Its log could not be read: {}", unread.why());
+    }
 
     let problems = problems(found);
     let notes = notes(found);
@@ -731,6 +742,35 @@ mod tests {
             ]
         );
         assert_eq!(report(&refused).problems, 1);
+
+        // One file of the directory that others can change is enough,
+        // whichever it is: a corelane that starts refuses the directory
+        // for it. `corelane reset` does too, so it is not what to do.
+        let exposed =
+            || Unread::Refused("log.txt is not out of the reach of others: its list".to_owned());
+        let log = with(Seen {
+            trays: Vec::new(),
+            lately: Err(exposed()),
+            ..found().seen
+        });
+        assert_eq!(problems(&log), problems(&refused));
+        let said = report(&log);
+        assert_eq!(said.problems, 1);
+        assert!(said.text.contains(
+            "\nIts log could not be read: log.txt is not out of the reach of others: its list\n"
+        ));
+        assert!(!said.text.contains("corelane reset"));
+        // A log that was only not read is said, and no more.
+        let unread = with(Seen {
+            lately: Err(Unread::Unknown("it is in use".to_owned())),
+            ..found().seen
+        });
+        assert_eq!(advice(&unread), (vec![], vec![]));
+        assert!(
+            report(&unread)
+                .text
+                .contains("\nIts log could not be read: it is in use\n")
+        );
     }
 
     #[test]

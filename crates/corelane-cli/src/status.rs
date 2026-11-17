@@ -72,6 +72,22 @@ pub(crate) enum Unread {
 }
 
 impl Unread {
+    /// Why a file of the data directory could not be read. One that was
+    /// looked at and is not out of the reach of others is refused, as the
+    /// whole directory is by a corelane that starts; anything else says
+    /// nothing about the file.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn of(error: &std::io::Error) -> Self {
+        let why = error.to_string();
+        if let Some(inner) = error.get_ref()
+            && inner.is::<corelane_core::datadir::Exposed>()
+        {
+            Self::Refused(why)
+        } else {
+            Self::Unknown(why)
+        }
+    }
+
     /// Why, in words.
     pub(crate) fn why(&self) -> &str {
         match self {
@@ -112,7 +128,7 @@ pub(crate) struct Seen {
     pub(crate) on_record: Option<Result<Vec<String>, Unread>>,
     /// The last lines of the log, oldest first, or why they could not be
     /// read.
-    pub(crate) lately: Result<Vec<String>, String>,
+    pub(crate) lately: Result<Vec<String>, Unread>,
 }
 
 impl Default for Seen {
@@ -265,8 +281,8 @@ pub(crate) fn report(seen: &Seen) -> String {
                 let _ = writeln!(out, "  {line}");
             }
         }
-        Err(why) => {
-            let _ = writeln!(out, "\nIts log could not be read: {why}");
+        Err(unread) => {
+            let _ = writeln!(out, "\nIts log could not be read: {}", unread.why());
         }
     }
     if let Some(rivals) = rivals(seen) {
@@ -400,7 +416,7 @@ mod windows {
     fn records(data: &Located) -> (Option<Result<Vec<String>, Unread>>, Lately) {
         let on_record = on_record(data);
         let lately =
-            logfile::tail_with(|name| data.open(name), LATELY).map_err(|error| error.to_string());
+            logfile::tail_with(|name| data.open(name), LATELY).map_err(|error| Unread::of(&error));
         // What Windows says of a file in a directory that is gone is not
         // what went wrong.
         if (on_record.is_err() || lately.is_err()) && data.is_removed() {
@@ -414,7 +430,7 @@ mod windows {
     }
 
     /// The last lines of the log, or why they could not be read.
-    type Lately = Result<Vec<String>, String>;
+    type Lately = Result<Vec<String>, Unread>;
 
     /// What the journal lists, a line for each setting: what corelane
     /// changed, or had begun to change, and has not put back. That is what
@@ -422,7 +438,7 @@ mod windows {
     /// themselves.
     fn on_record(data: &Located) -> Result<Vec<String>, Unread> {
         let changes = Journal::peek(|name| data.open(name))
-            .map_err(|error| Unread::Unknown(error.to_string()))?
+            .map_err(|error| Unread::of(&error))?
             .map_err(|problem| Unread::Damaged(format!("the record makes no sense ({problem})")))?;
         if changes.is_empty() {
             return Ok(Vec::new());
@@ -468,6 +484,45 @@ mod tests {
                 Config::parse(two_rules).unwrap(),
             ),
             ..Seen::default()
+        }
+    }
+
+    #[test]
+    fn a_file_that_was_looked_at_and_refused_is_told_from_one_that_was_not_read() {
+        use std::io;
+
+        use corelane_core::datadir::{Exposed, Unprotected};
+
+        // What `Located::open` gives for a file others can change, which
+        // a corelane that starts refuses the whole directory for.
+        let exposed = io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            Exposed {
+                name: "journal".to_owned(),
+                why: Unprotected::AccessList,
+            },
+        );
+        let Unread::Refused(why) = Unread::of(&exposed) else {
+            panic!("a file that was refused was taken for one that was not read");
+        };
+        assert!(
+            why.starts_with("journal is not out of the reach of others: "),
+            "{why}"
+        );
+
+        // Windows not letting the file be opened is of the same kind, and
+        // says nothing about the file.
+        let denied = io::Error::from_raw_os_error(5);
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        for unread in [
+            denied,
+            io::Error::from(io::ErrorKind::ResourceBusy),
+            io::Error::new(io::ErrorKind::PermissionDenied, "something else"),
+        ] {
+            assert!(
+                matches!(Unread::of(&unread), Unread::Unknown(_)),
+                "{unread}"
+            );
         }
     }
 
@@ -601,7 +656,7 @@ mod tests {
 
         let unread = Seen {
             on_record: Some(Err(Unread::Unknown("it is in use".to_owned()))),
-            lately: Err("access is denied".to_owned()),
+            lately: Err(Unread::Unknown("access is denied".to_owned())),
             ..seen()
         };
         let text = report(&unread);

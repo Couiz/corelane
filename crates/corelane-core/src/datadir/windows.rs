@@ -59,7 +59,9 @@ use windows_sys::Win32::UI::Shell::FOLDERID_ProgramData;
 
 use crate::paths::known_folder;
 
-use super::{DataDirError, Entry, Protection, Trustee, Unprotected, admit, judge, judge_directory};
+use super::{
+    DataDirError, Entry, Exposed, Protection, Trustee, Unprotected, admit, judge, judge_directory,
+};
 
 /// Name of the directory, inside the machine's folder for program data.
 const NAME: &str = "corelane";
@@ -147,10 +149,11 @@ impl Located {
     /// # Errors
     ///
     /// Returns an error when `name` is not the name of a file, when what
-    /// has the name is not a file, when it is one that others than
-    /// administrators can change or that another program is asking to be
-    /// left alone, and when Windows would not open it, which it will not
-    /// once the directory has been removed.
+    /// has the name is not a file, when another program is asking to be
+    /// left alone with it, and when Windows would not open it, which it
+    /// will not once the directory has been removed. When the file was
+    /// opened and is a link, or one that others than administrators can
+    /// change, the error holds an [`Exposed`] that says so.
     pub fn open(&self, name: &str) -> io::Result<Option<File>> {
         let Some(file) = open_in(&self.judged, name)? else {
             return Ok(None);
@@ -163,10 +166,7 @@ impl Located {
         })?;
         match judge(&protection) {
             Ok(()) => Ok(Some(file)),
-            Err(why) => Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("{name} is not out of the reach of others: {why}"),
-            )),
+            Err(why) => Err(exposed(name, why)),
         }
     }
 
@@ -189,6 +189,13 @@ impl Located {
     }
 }
 
+/// The error for a file of the directory that was looked at and is not
+/// out of the reach of others.
+fn exposed(name: &str, why: Unprotected) -> io::Error {
+    let name = name.to_owned();
+    io::Error::new(io::ErrorKind::PermissionDenied, Exposed { name, why })
+}
+
 /// The size of what Windows says about a file's standing, in bytes.
 #[expect(clippy::cast_possible_truncation, reason = "a few bytes")]
 const STANDARD_BYTES: u32 = size_of::<FILE_STANDARD_INFO>() as u32;
@@ -203,11 +210,11 @@ fn open_in(dir: &File, name: &str) -> io::Result<Option<File>> {
     if !is_a_name {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
-    let mut name: Vec<u16> = name.encode_utf16().collect();
+    let mut wide: Vec<u16> = name.encode_utf16().collect();
     // A file and not a folder.
     let file = match open_without_waiting(
         Some(dir),
-        &mut name,
+        &mut wide,
         FILE_GENERIC_READ,
         FILE_NON_DIRECTORY_FILE,
     ) {
@@ -216,10 +223,7 @@ fn open_in(dir: &File, name: &str) -> io::Result<Option<File>> {
         Err(status) => return Err(failure(status)),
     };
     if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "it is a link, not a file",
-        ));
+        return Err(exposed(name, Unprotected::Link));
     }
     Ok(Some(file))
 }
@@ -1022,6 +1026,13 @@ mod tests {
                 .starts_with("journal is not out of the reach of others: "),
             "{refused}"
         );
+        // That it was looked at and found wanting can be told from a file
+        // Windows would not let be looked at.
+        let found = refused.get_ref().unwrap().downcast_ref::<Exposed>();
+        assert_eq!(found.map(|found| found.name.as_str()), Some("journal"));
+        let denied = io::Error::from_raw_os_error(5);
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        assert!(denied.get_ref().is_none());
 
         // A name is all that is taken: not a way out of the directory, to
         // another, or to a stream of a file.
@@ -1280,7 +1291,13 @@ mod tests {
             .unwrap();
         assert!(granted.status.success(), "{granted:?}");
         let refused = read("log.txt").unwrap_err();
-        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            refused.get_ref().unwrap().downcast_ref::<Exposed>(),
+            Some(&Exposed {
+                name: "log.txt".to_owned(),
+                why: Unprotected::AccessList
+            })
+        );
         assert_eq!(read("journal").unwrap(), "kept");
 
         // It is not kept in place. Once it is removed, what is put in

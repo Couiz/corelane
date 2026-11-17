@@ -39,6 +39,27 @@ mod windows;
 
 #[cfg(windows)]
 pub use windows::{DataDir, Located, is_administrator};
+
+/// Why a file of the data directory was not given to someone who asked to
+/// read it: it was looked at, and is not out of the reach of others. This
+/// is what is inside the [`std::io::Error`] then, to tell it from a file
+/// that could not be looked at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exposed {
+    /// The name of the file in the directory.
+    pub name: String,
+    /// What is wrong with it.
+    pub why: Unprotected,
+}
+
+impl fmt::Display for Exposed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { name, why } = self;
+        write!(f, "{name} is not out of the reach of others: {why}")
+    }
+}
+
+impl std::error::Error for Exposed {}
 #[cfg(windows)]
 pub(crate) use windows::{inspect, make};
 
