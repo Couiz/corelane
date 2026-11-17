@@ -538,6 +538,8 @@ fn pump<P: Processes>(
         processes: engine.known(),
     });
     let mut paused = false;
+    // A configuration that came in while paused.
+    let mut waiting: Option<Setup> = None;
     let mut look_at = Instant::now() + look_again;
     loop {
         let wait = look_at.saturating_duration_since(Instant::now());
@@ -585,6 +587,9 @@ fn pump<P: Processes>(
             Ok(Input::Resume) if paused => {
                 paused = false;
                 report(Report::Resumed);
+                if let Some(setup) = waiting.take() {
+                    tell(report, engine.reconfigure(setup)?);
+                }
                 go_over(engine, surroundings, report)?;
                 look_at = Instant::now() + look_again;
                 continue;
@@ -592,8 +597,13 @@ fn pump<P: Processes>(
             Ok(Input::Reload(config)) => {
                 let setup = prepare(*config)?;
                 report(Report::Reloaded);
-                // While paused the engine knows no process, so the new
-                // configuration waits for placing to go on, like the old.
+                if paused {
+                    // It waits for placing to go on, like the one it
+                    // replaces. Handing it to the engine now would have it
+                    // say that the background applies while nothing does.
+                    waiting = Some(setup);
+                    continue;
+                }
                 engine.reconfigure(setup)?
             }
             // A pause while paused, going on while going: nothing to do.

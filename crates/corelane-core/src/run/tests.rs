@@ -809,3 +809,42 @@ fn a_remote_is_turned_down_once_nobody_will_read_what_it_asks() {
     assert!(!remote.reload(Config::parse("").unwrap()));
     assert!(inbox.receiver.try_recv().is_err());
 }
+
+#[test]
+fn nothing_is_said_to_apply_while_paused() {
+    let world = World::default();
+    let browser = world.start(100, "browser.exe");
+
+    pumping(&world, Duration::from_secs(60), |inbox, reports| {
+        wait_for(reports, ready);
+        inbox.send(Input::Pause).unwrap();
+        wait_for(reports, |report| {
+            is(report, |report| matches!(report, Report::Paused))
+        });
+
+        // A configuration whose background applies at all times, which it
+        // cannot do while nothing is placed.
+        let always = "[background]\ncores = \"freq\"\nwhen = \"always\"\n";
+        inbox
+            .send(Input::Reload(Box::new(Config::parse(always).unwrap())))
+            .unwrap();
+        inbox.send(Input::Resume).unwrap();
+
+        // Until placing goes on, nothing is said about the background...
+        let mut said_early = false;
+        wait_for(reports, |report| {
+            said_early |= matches!(report, Report::Notice(Notice::BackgroundOn));
+            is(report, |report| matches!(report, Report::Resumed))
+        });
+        assert!(!said_early);
+        // ...and then it is, before the browser is moved.
+        wait_for(reports, |report| {
+            is(report, |report| {
+                matches!(report, Report::Notice(Notice::BackgroundOn))
+            })
+        });
+        wait_for(reports, |report| moved(report, browser.process));
+        assert_eq!(world.fake.cores(browser.process), sets("freq"));
+    })
+    .unwrap();
+}
