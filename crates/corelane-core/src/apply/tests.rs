@@ -1177,3 +1177,22 @@ fn a_real_process_is_changed_and_put_back_by_a_later_run() {
     }
     assert!(second.journal().is_empty());
 }
+
+#[test]
+fn a_process_is_known_to_have_exited_only_when_it_is_gone() {
+    let dir = TempDir::new("apply-has-exited");
+    let fake = Fake::default();
+    let process = fake.start(1);
+    let applier = applier(&fake, dir.path());
+    assert!(!applier.has_exited(process));
+
+    // One that cannot be looked at may well be alive.
+    fake.unreadable
+        .borrow_mut()
+        .insert((process, Property::Priority));
+    assert!(!applier.has_exited(process));
+
+    fake.unreadable.borrow_mut().clear();
+    fake.exit(1);
+    assert!(applier.has_exited(process));
+}

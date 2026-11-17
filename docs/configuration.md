@@ -78,9 +78,21 @@ compares them, and match only in the case they are written in.
 
 ### `game`
 
-Rules with `game = true` are what [`[background]`](#background) waits for. A
-game rule also covers the processes the game starts, such as a launcher that
-starts the real executable.
+Rules with `game = true` are what [`[background]`](#background) waits for.
+
+A game rule also covers the processes the game starts, and what those start
+in turn: they get the same cores and priority, unless a rule of their own
+matches them. One rule therefore covers a launcher that starts the real
+executable, and a game together with its helpers.
+
+A game counts as running until the last of those processes is gone. If one
+stays behind after you close the game, the background stays where it was
+moved until that process exits too.
+
+corelane only takes a process for a game's if the game is still running when
+it learns of the process, a fraction of a second after the process starts. A
+launcher that exits the moment it has started the real executable does not
+bring it along; give that executable a rule of its own.
 
 ### `mode`
 
@@ -96,8 +108,9 @@ and a program that had pinned its own threads does not get that back when the
 rule stops applying. Some programs also refuse an affinity change or behave
 badly under one.
 
-Until that is settled, a rule with `mode = "affinity"` gives no hard limit.
-If you need one today, corelane cannot provide it.
+Until that is settled, a rule with `mode = "affinity"` gets its cores as CPU
+Sets, like every other rule, and gives no hard limit. If you need one today,
+corelane cannot provide it.
 
 ### `priority`
 
@@ -118,9 +131,22 @@ program matched by a `game = true` rule is running, and get the whole
 processor back afterwards. A configuration that asks for this but marks no
 rule as a game is rejected, because the table would never do anything.
 
-Background placement always uses CPU Sets, and it leaves alone the programs
-Windows itself depends on. To keep one particular program out of it, give the
-program a rule of its own with `cores = "all"`.
+Background placement always uses CPU Sets. To keep one particular program out
+of it, give the program a rule of its own with `cores = "all"`.
+
+Some programs are never moved by `[background]`, because moving them could
+do more harm than good:
+
+- programs in another session than yours, which are services and the programs
+  of other users;
+- everything in the Windows directory, such as the desktop compositor and the
+  audio engine;
+- anti-cheat services, game launchers and their helpers, and the companions
+  and overlays of graphics drivers, by their file names;
+- programs Windows will not let corelane look at or change.
+
+A rule still applies to any of them: `[background]` is cautious on its own
+account, and a rule says what you want.
 
 ## Cores
 
@@ -149,11 +175,14 @@ tried in order:
 cores = ["cache", "p-cores"]
 ```
 
-If none of the groups exists, the rule does nothing on that processor.
-corelane never substitutes other cores for a group it cannot find.
+If none of the groups exists, the rule does nothing on that processor, its
+`priority` included. corelane never substitutes other cores for a group it
+cannot find.
 
-`cores = "all"` is no restriction. It is useful for a program that must be
-left alone, because a program with a rule of its own is not background.
+`cores = "all"` is no restriction: the cores of the program are left as they
+are, and only the rule's `priority` applies, if it has one. It is useful for a
+program that must be left alone, because a program with a rule of its own is
+not background.
 
 ## Checking a file
 
