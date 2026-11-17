@@ -9,6 +9,7 @@ use corelane_core::config::Config;
 use corelane_core::topology::Topology;
 
 mod reset;
+mod run;
 mod topology;
 mod validate;
 
@@ -20,6 +21,7 @@ Usage: corelane <COMMAND>
 Commands:
   topology  Show this processor's layout and the core groups it provides
   validate  Check a configuration file and show what it does on this processor
+  run       Place programs as a configuration file says, until stopped
   reset     Put back everything corelane changed on running programs
 
 Options:
@@ -33,6 +35,21 @@ Check a configuration file and show what it does on this processor.
 Nothing is changed: the file is only read.
 
 Usage: corelane validate <FILE>
+
+Options:
+  -h, --help  Print this help
+";
+
+const RUN_USAGE: &str = "\
+Place programs as a configuration file says, until stopped.
+
+corelane watches programs start and exit, and gives each one the cores and
+the priority the configuration asks for. Press Ctrl+C to stop: everything it
+changed is then put back.
+
+Needs an elevated terminal. Only one corelane can run at a time.
+
+Usage: corelane run <FILE>
 
 Options:
   -h, --help  Print this help
@@ -72,6 +89,8 @@ enum Command {
     Topology { dump: bool },
     ValidateHelp,
     Validate { file: PathBuf },
+    RunHelp,
+    Run { file: PathBuf },
     ResetHelp,
     Reset,
 }
@@ -80,8 +99,31 @@ enum Command {
 #[derive(Debug, PartialEq, Eq)]
 enum UsageError {
     UnknownArgument(String),
-    /// `validate` was not told which file to check.
-    MissingFile,
+    /// A command that works on a configuration file was not told which.
+    MissingFile(FileCommand),
+}
+
+/// The commands that take a configuration file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileCommand {
+    Validate,
+    Run,
+}
+
+impl FileCommand {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Validate => "validate",
+            Self::Run => "run",
+        }
+    }
+
+    fn usage(self) -> &'static str {
+        match self {
+            Self::Validate => VALIDATE_USAGE,
+            Self::Run => RUN_USAGE,
+        }
+    }
 }
 
 /// Parses the arguments that follow the program name.
@@ -98,7 +140,10 @@ where
             // A command takes every argument after it, so an option that
             // came before it would be silently dropped.
             Some("topology") if command == Command::Help => return parse_topology(args),
-            Some("validate") if command == Command::Help => return parse_validate(args),
+            Some("validate") if command == Command::Help => {
+                return parse_file(args, FileCommand::Validate);
+            }
+            Some("run") if command == Command::Help => return parse_file(args, FileCommand::Run),
             Some("reset") if command == Command::Help => return parse_reset(args),
             _ => return Err(unknown(&arg)),
         }
@@ -106,22 +151,30 @@ where
     Ok(command)
 }
 
-/// Parses the arguments that follow `validate`: one file.
-fn parse_validate<I>(args: I) -> Result<Command, UsageError>
+/// Parses the arguments that follow a command that takes one file.
+fn parse_file<I>(args: I, command: FileCommand) -> Result<Command, UsageError>
 where
     I: IntoIterator<Item = OsString>,
 {
     let mut file = None;
     for arg in args {
         match arg.to_str() {
-            Some("-h" | "--help") => return Ok(Command::ValidateHelp),
+            Some("-h" | "--help") => {
+                return Ok(match command {
+                    FileCommand::Validate => Command::ValidateHelp,
+                    FileCommand::Run => Command::RunHelp,
+                });
+            }
             Some(option) if option.starts_with('-') => return Err(unknown(&arg)),
             _ if file.is_some() => return Err(unknown(&arg)),
             _ => file = Some(PathBuf::from(arg)),
         }
     }
-    file.map(|file| Command::Validate { file })
-        .ok_or(UsageError::MissingFile)
+    let file = file.ok_or(UsageError::MissingFile(command))?;
+    Ok(match command {
+        FileCommand::Validate => Command::Validate { file },
+        FileCommand::Run => Command::Run { file },
+    })
 }
 
 /// Parses the arguments that follow `reset`, which takes none of its own.
@@ -181,28 +234,68 @@ fn topology_text(dump: bool) -> Result<String, String> {
     })
 }
 
-/// Checks a configuration file. The report goes to standard output and
-/// problems go to standard error, so a script can tell them apart.
-fn validate(file: &Path) -> ExitCode {
-    let name = file.display().to_string();
+/// Reads a configuration file. What is wrong with one that cannot be used
+/// goes to standard error, and the caller gets nothing.
+fn load(file: &Path) -> Option<Config> {
     let text = match validate::read(file) {
         Ok(text) => text,
         Err(message) => {
             eprintln!("error: {message}");
-            return ExitCode::FAILURE;
+            return None;
         }
     };
     match Config::parse(&text) {
-        Ok(config) => {
-            let topology = detect();
-            let topology = topology.as_ref().map_err(String::as_str);
-            print(&validate::report(&name, &config, topology))
-        }
+        Ok(config) => Some(config),
         Err(errors) => {
-            eprint!("{}", validate::problems(&name, &errors));
+            eprint!(
+                "{}",
+                validate::problems(&file.display().to_string(), &errors)
+            );
+            None
+        }
+    }
+}
+
+/// Checks a configuration file. The report goes to standard output and
+/// problems go to standard error, so a script can tell them apart.
+fn validate(file: &Path) -> ExitCode {
+    let Some(config) = load(file) else {
+        return ExitCode::FAILURE;
+    };
+    let topology = detect();
+    let topology = topology.as_ref().map_err(String::as_str);
+    print(&validate::report(
+        &file.display().to_string(),
+        &config,
+        topology,
+    ))
+}
+
+/// Places programs as a configuration file says until Ctrl+C. What happens
+/// goes to standard output as it happens.
+fn run(file: &Path) -> ExitCode {
+    let Some(config) = load(file) else {
+        return ExitCode::FAILURE;
+    };
+    match detect() {
+        Ok(topology) if serve(config, &topology) => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
+        Err(message) => {
+            eprintln!("error: {message}");
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(windows)]
+use run::serve;
+
+/// Places programs as `config` says until Ctrl+C, and returns whether all
+/// went well.
+#[cfg(not(windows))]
+fn serve(_config: Config, _topology: &Topology) -> bool {
+    eprintln!("error: run is only supported on Windows");
+    false
 }
 
 /// Puts back everything corelane changed. The result goes to standard
@@ -255,14 +348,20 @@ fn main() -> ExitCode {
         },
         Ok(Command::ValidateHelp) => print(VALIDATE_USAGE),
         Ok(Command::Validate { file }) => validate(&file),
+        Ok(Command::RunHelp) => print(RUN_USAGE),
+        Ok(Command::Run { file }) => run(&file),
         Ok(Command::ResetHelp) => print(RESET_USAGE),
         Ok(Command::Reset) => reset(),
         Err(UsageError::UnknownArgument(arg)) => {
             eprintln!("error: unknown argument '{arg}'\n\n{USAGE}");
             ExitCode::from(2)
         }
-        Err(UsageError::MissingFile) => {
-            eprintln!("error: validate needs a configuration file\n\n{VALIDATE_USAGE}");
+        Err(UsageError::MissingFile(command)) => {
+            eprintln!(
+                "error: {} needs a configuration file\n\n{}",
+                command.name(),
+                command.usage()
+            );
             ExitCode::from(2)
         }
     }
@@ -345,7 +444,10 @@ mod tests {
             parse_strs(&["validate", "a.toml", "--help"]),
             Ok(Command::ValidateHelp)
         );
-        assert_eq!(parse_strs(&["validate"]), Err(UsageError::MissingFile));
+        assert_eq!(
+            parse_strs(&["validate"]),
+            Err(UsageError::MissingFile(FileCommand::Validate))
+        );
         assert_eq!(
             parse_strs(&["validate", "a.toml", "b.toml"]),
             unknown_argument("b.toml")
@@ -353,6 +455,29 @@ mod tests {
         assert_eq!(
             parse_strs(&["validate", "--strict", "a.toml"]),
             unknown_argument("--strict")
+        );
+    }
+
+    #[test]
+    fn run_takes_one_file() {
+        assert_eq!(
+            parse_strs(&["run", "my config.toml"]),
+            Ok(Command::Run {
+                file: PathBuf::from("my config.toml")
+            })
+        );
+        assert_eq!(parse_strs(&["run", "--help"]), Ok(Command::RunHelp));
+        assert_eq!(
+            parse_strs(&["run"]),
+            Err(UsageError::MissingFile(FileCommand::Run))
+        );
+        assert_eq!(
+            parse_strs(&["run", "a.toml", "b.toml"]),
+            unknown_argument("b.toml")
+        );
+        assert_eq!(
+            parse_strs(&["run", "--once", "a.toml"]),
+            unknown_argument("--once")
         );
     }
 

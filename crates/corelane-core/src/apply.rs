@@ -32,6 +32,7 @@
 //!   the instant between the two is overwritten.
 
 use std::collections::BTreeSet;
+use std::fmt;
 
 use crate::journal::{Change, Journal, JournalError};
 use crate::process::{ProcessError, ProcessKey, Processes, Property, Replaced, Value};
@@ -64,6 +65,19 @@ pub enum ApplyError {
     /// It was left as they set it.
     Interfered,
 }
+
+impl fmt::Display for ApplyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Process(error) => error.fmt(f),
+            Self::JournalFull => f.write_str("the journal has no room for another change"),
+            Self::Repeated => f.write_str("the same value was asked for twice at once"),
+            Self::Interfered => f.write_str("something else changed it at the same moment"),
+        }
+    }
+}
+
+impl std::error::Error for ApplyError {}
 
 /// What came of undoing a change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

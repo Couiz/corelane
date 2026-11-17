@@ -1,0 +1,642 @@
+//! Tests of serving: the loop against a machine that is made up, and its
+//! parts against the machine the tests run on.
+
+use std::collections::BTreeMap;
+use std::sync::mpsc::{self, Receiver};
+
+use super::*;
+use crate::engine::Source;
+use crate::process::{PriorityClass, ProcessKey, Property, Value};
+use crate::testing::{Target, TempDir};
+use crate::topology::testing::ryzen_9950x3d;
+
+const CONFIG: &str = r#"
+[[rule]]
+name = "game.exe"
+cores = "cache"
+game = true
+
+[background]
+cores = "freq"
+"#;
+
+/// The session the made-up engine runs in.
+const SESSION: u32 = 1;
+
+/// Processes that exist only in memory.
+#[derive(Default)]
+struct Fake {
+    values: Mutex<BTreeMap<(ProcessKey, Property), Value>>,
+}
+
+impl Fake {
+    /// A process as Windows starts it: no CPU Sets, normal priority.
+    fn start(&self, process: ProcessKey) {
+        let mut values = self.values.lock().unwrap();
+        values.insert((process, Property::CpuSets), Value::cpu_sets([]));
+        values.insert(
+            (process, Property::Priority),
+            Value::Priority(PriorityClass::Normal),
+        );
+    }
+
+    fn exit(&self, process: ProcessKey) {
+        self.values
+            .lock()
+            .unwrap()
+            .retain(|(known, _), _| *known != process);
+    }
+
+    fn cores(&self, process: ProcessKey) -> Value {
+        self.values.lock().unwrap()[&(process, Property::CpuSets)].clone()
+    }
+}
+
+impl Processes for Fake {
+    fn read(&self, process: ProcessKey, property: Property) -> Result<Value, ProcessError> {
+        self.values
+            .lock()
+            .unwrap()
+            .get(&(process, property))
+            .cloned()
+            .ok_or(ProcessError::Gone)
+    }
+
+    fn write(&self, process: ProcessKey, value: &Value) -> Result<(), ProcessError> {
+        let mut values = self.values.lock().unwrap();
+        let slot = values
+            .get_mut(&(process, value.property()))
+            .ok_or(ProcessError::Gone)?;
+        *slot = value.clone();
+        Ok(())
+    }
+}
+
+/// A machine that is made up: what it says is running, and what its
+/// reports are doing.
+#[derive(Default)]
+struct World {
+    fake: Fake,
+    running: Mutex<Vec<Facts>>,
+    lost: AtomicBool,
+    ended: AtomicBool,
+}
+
+impl World {
+    /// Starts an ordinary program of the user and lists it as running.
+    fn start(&self, pid: u32, name: &str) -> Facts {
+        let facts = Facts {
+            process: ProcessKey {
+                pid,
+                created: u64::from(pid),
+            },
+            sequence: Some(u64::from(pid)),
+            parent: None,
+            image: Some(format!(r"C:\Programs\{name}")),
+            session: Some(SESSION),
+        };
+        self.fake.start(facts.process);
+        self.running.lock().unwrap().push(facts.clone());
+        facts
+    }
+
+    /// Ends a program without a report of it.
+    fn exit(&self, facts: &Facts) {
+        self.fake.exit(facts.process);
+        self.running
+            .lock()
+            .unwrap()
+            .retain(|running| running.process != facts.process);
+    }
+}
+
+impl Surroundings for World {
+    fn running(&self) -> Result<Vec<Facts>, ProcessError> {
+        Ok(self.running.lock().unwrap().clone())
+    }
+
+    fn facts_of(&self, subject: Subject, _parent: Option<u32>) -> Option<Facts> {
+        let running = self.running.lock().unwrap();
+        running
+            .iter()
+            .find(|facts| facts.process.pid == subject.pid)
+            .cloned()
+    }
+
+    fn lost_reports(&self) -> bool {
+        self.lost.swap(false, Ordering::Relaxed)
+    }
+
+    fn reports_ended(&self) -> bool {
+        self.ended.load(Ordering::Relaxed)
+    }
+}
+
+/// The CPU Sets of a core group on the processor of the made-up machine.
+fn sets(group: &str) -> Value {
+    let topology = ryzen_9950x3d();
+    let selection = topology.resolve(group.parse().unwrap()).unwrap();
+    Value::cpu_sets(selection.ids().into_iter().map(|id| id.0))
+}
+
+/// A report that means nothing to the engine: the exit of a process it
+/// never knew. It still wakes the loop.
+fn idle_report() -> Input {
+    Input::Event(ProcessEvent::Exited {
+        process: Subject {
+            pid: 999_999,
+            created: Some(1),
+        },
+    })
+}
+
+/// Waits for a report that `wanted` picks out, and returns what it made of
+/// it.
+fn wait_for<T>(reports: &Receiver<Report>, mut wanted: impl FnMut(&Report) -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let report = reports
+            .recv_timeout(left)
+            .expect("the report did not come in time");
+        if let Some(found) = wanted(&report) {
+            return found;
+        }
+    }
+}
+
+fn ready(report: &Report) -> Option<usize> {
+    match report {
+        Report::Ready { processes } => Some(*processes),
+        _ => None,
+    }
+}
+
+/// The placement of `process` by `[background]`, if that is what a report
+/// is.
+fn moved(report: &Report, process: ProcessKey) -> Option<()> {
+    match report {
+        Report::Notice(Notice::Placed {
+            process: placed,
+            source: Source::Background,
+            ..
+        }) if *placed == process => Some(()),
+        _ => None,
+    }
+}
+
+/// Asks for a stop when it goes out of scope, so that a test that fails
+/// does not leave the loop running, and the test waiting for it for ever.
+struct StopAtTheEnd(Stopper);
+
+impl Drop for StopAtTheEnd {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// Sets a flag when it goes out of scope, however that comes about.
+struct SetAtTheEnd<'a>(&'a AtomicBool);
+
+impl Drop for SetAtTheEnd<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Waits until the loop has ended by itself: the reports stop coming for
+/// good when the thread that makes them is gone.
+fn wait_until_over(reports: &Receiver<Report>) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match reports.recv_timeout(left) {
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("the loop did not end in time"),
+        }
+    }
+}
+
+/// Runs the loop over a made-up machine on a thread of its own while
+/// `test` plays the machine, and returns what the loop came to.
+fn pumping(
+    world: &World,
+    look_again: Duration,
+    test: impl FnOnce(&SyncSender<Input>, &Receiver<Report>),
+) -> Result<(), RunError> {
+    let dir = TempDir::new("run-pump");
+    let inbox = Inbox::new();
+    let (sender, stopper) = (inbox.sender.clone(), inbox.stopper());
+    let (told, reports) = mpsc::channel();
+    thread::scope(|scope| {
+        let pumping = scope.spawn(move || {
+            let host = Host {
+                pid: 4,
+                session: SESSION,
+                windows: r"C:\Windows".to_owned(),
+            };
+            let setup = Setup::new(Config::parse(CONFIG).unwrap(), &ryzen_9950x3d(), host).unwrap();
+            let (journal, _) = Journal::open(dir.path()).unwrap();
+            let (mut engine, _) = Engine::new(setup, Applier::new(&world.fake, journal)).unwrap();
+            let served = pump(&mut engine, world, &inbox, look_again, &mut |report| {
+                let _ = told.send(report);
+            });
+            engine.stop().unwrap();
+            served
+        });
+        {
+            // Whatever the test does, even if it panics, the loop is not
+            // left running: the scope waits for it.
+            let _stop = StopAtTheEnd(stopper);
+            test(&sender, &reports);
+        }
+        pumping.join().unwrap()
+    })
+}
+
+#[test]
+fn every_process_is_looked_at_when_serving_starts() {
+    let world = World::default();
+    let browser = world.start(100, "browser.exe");
+    let game = world.start(200, "game.exe");
+
+    let served = pumping(&world, Duration::from_secs(60), |_, reports| {
+        assert_eq!(wait_for(reports, ready), 2);
+        assert_eq!(world.fake.cores(game.process), sets("cache"));
+        assert_eq!(world.fake.cores(browser.process), sets("freq"));
+    });
+
+    // A stop is how serving ends well, and everything is put back.
+    assert!(served.is_ok(), "{served:?}");
+    assert_eq!(world.fake.cores(game.process), Value::cpu_sets([]));
+    assert_eq!(world.fake.cores(browser.process), Value::cpu_sets([]));
+}
+
+#[test]
+fn a_reported_start_is_placed_and_a_reported_exit_is_acted_on() {
+    let world = World::default();
+    let browser = world.start(100, "browser.exe");
+
+    pumping(&world, Duration::from_secs(60), |inbox, reports| {
+        wait_for(reports, ready);
+        let game = world.start(200, "game.exe");
+        let started = ProcessEvent::Started {
+            process: Subject {
+                pid: 200,
+                created: Some(200),
+            },
+            parent: None,
+        };
+        inbox.send(Input::Event(started)).unwrap();
+        wait_for(reports, |report| moved(report, browser.process));
+        assert_eq!(world.fake.cores(game.process), sets("cache"));
+
+        world.exit(&game);
+        let exited = ProcessEvent::Exited {
+            process: Subject {
+                pid: 200,
+                created: Some(200),
+            },
+        };
+        inbox.send(Input::Event(exited)).unwrap();
+        wait_for(reports, |report| {
+            matches!(report, Report::Notice(Notice::BackgroundOff)).then_some(())
+        });
+    })
+    .unwrap();
+}
+
+#[test]
+fn the_look_at_every_process_does_not_wait_for_a_quiet_moment() {
+    let world = World::default();
+    world.start(100, "browser.exe");
+    let game = world.start(200, "game.exe");
+
+    pumping(&world, Duration::from_millis(200), |inbox, reports| {
+        wait_for(reports, ready);
+        // The game exits and Windows drops the report of it, while other
+        // reports keep coming far more often than the look is due.
+        world.exit(&game);
+        let done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    // Never waiting on the inbox, so that this ends when
+                    // it is told to whatever has become of the loop.
+                    let _ = inbox.try_send(idle_report());
+                    thread::sleep(Duration::from_millis(10));
+                }
+            });
+            // Set even if the wait below gives up, or the scope would wait
+            // for the thread above for ever.
+            let _done = SetAtTheEnd(&done);
+            // Only the look can find that the game is gone.
+            wait_for(reports, |report| {
+                matches!(report, Report::Notice(Notice::BackgroundOff)).then_some(())
+            });
+        });
+    })
+    .unwrap();
+}
+
+#[test]
+fn lost_reports_make_the_engine_look_before_it_believes_the_next() {
+    let world = World::default();
+    world.start(100, "game.exe");
+
+    pumping(&world, Duration::from_secs(60), |inbox, reports| {
+        wait_for(reports, ready);
+        // An editor starts, and the report of it is lost.
+        let editor = world.start(300, "editor.exe");
+        world.lost.store(true, Ordering::Relaxed);
+        inbox.send(idle_report()).unwrap();
+
+        wait_for(reports, |report| {
+            matches!(report, Report::LostReports).then_some(())
+        });
+        wait_for(reports, |report| moved(report, editor.process));
+    })
+    .unwrap();
+}
+
+#[test]
+fn reports_that_ended_end_serving() {
+    let world = World::default();
+    world.start(100, "browser.exe");
+
+    let served = pumping(&world, Duration::from_secs(60), |inbox, reports| {
+        wait_for(reports, ready);
+        world.ended.store(true, Ordering::Relaxed);
+        inbox.send(idle_report()).unwrap();
+        // The loop ends by itself, before the stop that follows every
+        // test is asked for.
+        wait_until_over(reports);
+    });
+
+    assert!(matches!(served, Err(RunError::WatchEnded)), "{served:?}");
+}
+
+#[test]
+fn forwarding_stops_when_told_even_with_a_full_inbox() {
+    let (reports, events) = mpsc::channel();
+    let (inbox, _never_read) = sync_channel(1);
+    for _ in 0..3 {
+        reports
+            .send(ProcessEvent::Exited {
+                process: Subject {
+                    pid: 1,
+                    created: None,
+                },
+            })
+            .unwrap();
+    }
+    let forwarding = Forwarding::start(events, inbox).unwrap();
+    // It is now stuck on an inbox that is full and that nobody reads,
+    // with the source of its reports still there.
+    thread::sleep(Duration::from_millis(50));
+    assert!(!forwarding.thread.is_finished());
+
+    let before = Instant::now();
+    forwarding.end();
+    assert!(before.elapsed() < Duration::from_secs(5));
+    drop(reports);
+}
+
+#[test]
+fn forwarding_ends_when_the_source_of_reports_is_gone() {
+    let (reports, events) = mpsc::channel::<ProcessEvent>();
+    let (inbox, received) = sync_channel(4);
+    let forwarding = Forwarding::start(events, inbox).unwrap();
+    reports
+        .send(ProcessEvent::Exited {
+            process: Subject {
+                pid: 7,
+                created: None,
+            },
+        })
+        .unwrap();
+    assert!(matches!(
+        received.recv_timeout(Duration::from_secs(5)),
+        Ok(Input::Event(ProcessEvent::Exited { process })) if process.pid == 7
+    ));
+
+    // The watcher is dropped before the forwarding is ended.
+    drop(reports);
+    forwarding.end();
+}
+
+/// A session name of this test's own, so that no test touches the session
+/// a running corelane depends on.
+fn session(tag: &str) -> String {
+    format!("corelane-test-{}-{tag}", std::process::id())
+}
+
+#[test]
+fn every_running_process_is_described_by_itself() {
+    let target = Target::start();
+
+    let running = running().unwrap();
+
+    let own = std::process::id();
+    assert!(running.iter().any(|facts| facts.process.pid == own));
+    let child = running
+        .iter()
+        .find(|facts| facts.process == target.key)
+        .unwrap();
+    assert_eq!(child.parent, Some(own));
+    assert!(child.image.is_some());
+    assert_eq!(child.session, session_of(own));
+}
+
+#[test]
+fn a_reported_start_is_matched_with_the_process_that_has_the_id() {
+    let mut target = Target::start();
+    let own = std::process::id();
+    let reported = Subject {
+        pid: target.key.pid,
+        created: Some(target.key.created),
+    };
+
+    // What Windows has on record for the process comes before what the
+    // report says.
+    let facts = facts_of(reported, Some(7)).unwrap();
+    assert_eq!(facts.process, target.key);
+    assert_eq!(facts.parent, Some(own));
+    assert!(facts.image.is_some());
+    assert_eq!(facts.session, session_of(own));
+
+    // A report without a creation time is about whoever has the id now.
+    let bare = Subject {
+        created: None,
+        ..reported
+    };
+    assert_eq!(facts_of(bare, None).unwrap().process, target.key);
+
+    // A report that names another process than the one that has the id is
+    // about a process that is gone.
+    let earlier = Subject {
+        created: Some(target.key.created - 1),
+        ..reported
+    };
+    assert_eq!(facts_of(earlier, None), None);
+
+    // And so is a report about a process that has exited since.
+    target.finish();
+    assert_eq!(facts_of(reported, None), None);
+    assert_eq!(facts_of(bare, None), None);
+}
+
+#[test]
+fn the_host_is_this_process_on_this_windows() {
+    let host = host().unwrap();
+    assert_eq!(host.pid, std::process::id());
+    assert_eq!(Some(host.session), session_of(host.pid));
+    let windows = Path::new(&host.windows);
+    assert!(windows.is_absolute(), "{}", windows.display());
+    assert!(windows.join("System32").is_dir(), "{}", windows.display());
+}
+
+#[test]
+fn a_stopper_wakes_the_engine_and_learns_when_serving_has_ended() {
+    let inbox = Inbox::new();
+    let stopper = inbox.stopper();
+
+    // Nobody serves, so nothing ends; but the request is there to be seen.
+    assert!(!stopper.stop_and_wait(Duration::from_millis(10)));
+    assert!(inbox.stop.load(Ordering::Relaxed));
+    assert!(matches!(inbox.receiver.try_recv(), Ok(Input::Stop)));
+
+    drop(Ending(Arc::clone(&inbox.ended)));
+    assert!(stopper.clone().stop_and_wait(Duration::from_millis(10)));
+}
+
+#[test]
+fn a_stop_asked_for_beforehand_ends_serving_before_it_begins_to_wait() {
+    let dir = TempDir::new("run-stopped");
+    let inbox = Inbox::new();
+    let stopper = inbox.stopper();
+    stopper.stop();
+    // No rules, so no process is changed even where serving is possible.
+    let config = Config::parse("").unwrap();
+    let name = session("stopped");
+
+    let served = serve_in(dir.path(), Some(&name), config, &inbox, |_| {});
+
+    // Without administrator rights the session cannot be started; with
+    // them, serving starts and stops at once. Either way it has ended, and
+    // has left no session behind.
+    assert!(
+        matches!(served, Ok(()) | Err(RunError::Watch(_))),
+        "{served:?}"
+    );
+    assert!(stopper.stop_and_wait(Duration::from_millis(10)));
+    assert!(!matches!(
+        Watcher::stop_leftover_named(dir.path(), &name),
+        Ok(true)
+    ));
+}
+
+/// Serving on a thread of its own, for a test. However the test ends,
+/// serving is stopped and waited for, and its session is stopped if it is
+/// still going.
+struct Serving {
+    stopper: Stopper,
+    thread: Option<JoinHandle<Result<(), RunError>>>,
+    dir: TempDir,
+    session: String,
+}
+
+impl Serving {
+    fn stop(&mut self) -> Option<Result<(), RunError>> {
+        let _ = self.stopper.stop_and_wait(Duration::from_secs(20));
+        self.thread.take()?.join().ok()
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        let _ = self.stop();
+        let _ = Watcher::stop_leftover_named(self.dir.path(), &self.session);
+    }
+}
+
+#[test]
+#[ignore = "needs administrator rights"]
+fn elevated_serving_places_programs_and_puts_them_back() {
+    // One program that runs before serving starts, to be found by looking
+    // at every process.
+    let early = Target::start();
+    let before = System.read(early.key, Property::Priority).unwrap();
+    // A priority other than the one the programs of these tests start
+    // with, which they have from the test program.
+    let (word, class) = if before == Value::Priority(PriorityClass::Normal) {
+        ("below-normal", PriorityClass::BelowNormal)
+    } else {
+        ("normal", PriorityClass::Normal)
+    };
+    let wanted = Value::Priority(class);
+    // The programs are this test program run again.
+    let exe = std::env::current_exe().unwrap();
+    let name = exe.file_name().unwrap().to_str().unwrap();
+    let config = format!("[[rule]]\nname = \"{name}\"\ncores = \"all\"\npriority = \"{word}\"\n");
+    let config = Config::parse(&config).unwrap();
+
+    let inbox = Inbox::new();
+    let (told, reports) = mpsc::channel();
+    let dir = TempDir::new("run-serve");
+    let mut serving = Serving {
+        stopper: inbox.stopper(),
+        thread: None,
+        session: session("serve"),
+        dir,
+    };
+    serving.thread = Some(thread::spawn({
+        let dir = serving.dir.path().to_owned();
+        let session = serving.session.clone();
+        move || {
+            serve_in(&dir, Some(&session), config, &inbox, |report| {
+                let _ = told.send(report);
+            })
+        }
+    }));
+
+    let processes = wait_for(&reports, ready);
+    assert!(processes > 1, "{processes}");
+    assert_eq!(
+        System.read(early.key, Property::Priority),
+        Ok(wanted.clone())
+    );
+    // The test program itself matches the rule too, and is left alone.
+    let own = System.key(std::process::id()).unwrap();
+    assert_eq!(System.read(own, Property::Priority), Ok(before.clone()));
+
+    // One that starts while serving, to be found by its start.
+    let late = Target::start();
+    let source = wait_for(&reports, |report| match report {
+        Report::Notice(Notice::Placed {
+            process,
+            source,
+            outcome,
+            ..
+        }) if *process == late.key => {
+            assert!(outcome.is_ok(), "{outcome:?}");
+            Some(*source)
+        }
+        _ => None,
+    });
+    assert_eq!(source, Source::Rule { line: 1 });
+    assert_eq!(System.read(late.key, Property::Priority), Ok(wanted));
+
+    // Stopping puts both back, and leaves no session behind.
+    serving.stop().unwrap().unwrap();
+    assert_eq!(
+        System.read(early.key, Property::Priority),
+        Ok(before.clone())
+    );
+    assert_eq!(System.read(late.key, Property::Priority), Ok(before));
+    assert_eq!(
+        Watcher::stop_leftover_named(serving.dir.path(), &serving.session).ok(),
+        Some(false)
+    );
+}

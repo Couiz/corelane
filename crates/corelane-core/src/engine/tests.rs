@@ -48,6 +48,10 @@ struct Fake {
     /// How many of the next changes are refused, whichever process they
     /// are for.
     refuse_next: Cell<u32>,
+    /// Ids that belong to something that cannot be looked at: every read
+    /// of a process with such an id is denied, whether or not the process
+    /// is still there.
+    closed: RefCell<BTreeSet<u32>>,
 }
 
 impl Fake {
@@ -71,6 +75,9 @@ impl Fake {
 
 impl Processes for Fake {
     fn read(&self, process: ProcessKey, property: Property) -> Result<Value, ProcessError> {
+        if self.closed.borrow().contains(&process.pid) {
+            return Err(ProcessError::Denied);
+        }
         self.values
             .borrow()
             .get(&(process, property))
@@ -121,6 +128,8 @@ fn anywhere() -> Value {
 fn program(pid: u32, name: &str) -> Facts {
     Facts {
         process: key(pid),
+        // Created in the order of their ids.
+        sequence: Some(u64::from(pid)),
         parent: None,
         image: Some(format!(r"C:\Programs\{name}")),
         session: Some(SESSION),
@@ -949,6 +958,8 @@ fn not_released(facts: &Facts, property: Property, error: ProcessError) -> Notic
 fn successor(machine: &Machine, pid: u32, created: u64, name: &str) -> Facts {
     let facts = Facts {
         process: ProcessKey { pid, created },
+        // After everything the tests start by its id.
+        sequence: Some(created),
         ..program(pid, name)
     };
     machine.fake.values.borrow_mut().extend([
@@ -1239,9 +1250,13 @@ fn a_list_that_lacks_a_live_process_does_not_make_it_forgotten() {
     run(&machine, &mut engine, program(200, "game.exe"));
 
     // A list taken too early to have the game in it.
-    assert_eq!(engine.sync(Vec::new()).unwrap(), []);
-
+    let game = program(200, "game.exe");
+    assert_eq!(engine.sync(Vec::new()).unwrap(), [Notice::BackgroundOff]);
+    // Its record is kept, though it no longer counts as running...
     assert_eq!(engine.known(), 1);
+    assert!(!engine.background_applies());
+    // ...until a list has it again.
+    assert_eq!(engine.sync(vec![game]).unwrap(), [Notice::BackgroundOn]);
     assert!(engine.background_applies());
     engine.stop().unwrap();
     assert_eq!(machine.cores(200), anywhere());
@@ -1791,4 +1806,178 @@ fn an_unfinished_replacement_nothing_asks_for_is_taken_back() {
         );
         assert_eq!(machine.cores(210), anywhere(), "had {had}");
     }
+}
+
+#[test]
+fn a_list_that_names_a_game_that_is_gone_makes_nobody_its_child() {
+    let machine = Machine::new("engine-stale-list");
+    let mut engine = machine.engine();
+    // A list put together while ids changed hands: it still names the
+    // game, which has exited, and next to it a program whose parent has
+    // the id the game had.
+    let game = program(100, "game.exe");
+    let stranger = child_of(100, program(200, "tool.exe"));
+    machine.start(&stranger);
+
+    engine.sync(vec![game, stranger]).unwrap();
+
+    // The game is not running, so it started nothing that is.
+    assert_eq!(machine.cores(200), anywhere());
+    assert_eq!(machine.priority(200), NORMAL);
+    assert_eq!(engine.known(), 1);
+    assert!(!engine.background_applies());
+}
+
+#[test]
+fn a_game_that_only_looks_older_is_nobodys_parent() {
+    let machine = Machine::new("engine-clock-back");
+    let mut engine = machine.engine();
+    // An ordinary program started a tool and exited. Then the clock was
+    // set back, and a game got the id the program had: going by creation
+    // times the game is the older of the two, but Windows created it long
+    // after the tool.
+    let tool = child_of(100, program(200, "tool.exe"));
+    machine.start(&tool);
+    let game = Facts {
+        sequence: Some(900),
+        ..successor(&machine, 100, 5, "game.exe")
+    };
+    assert!(game.process.created < tool.process.created);
+
+    engine.sync(vec![game.clone(), tool.clone()]).unwrap();
+
+    // The game is running and has the id the tool names as its parent,
+    // and still the tool is not the game's: it makes room like any other.
+    assert_eq!(cores_of(&machine, &game), sets("cache"));
+    assert_eq!(machine.cores(200), sets("freq"));
+    assert_eq!(machine.priority(200), NORMAL);
+
+    // A report of a start is judged the same way: created before the game,
+    // not its child...
+    let earlier = child_of(100, program(300, "tool.exe"));
+    run(&machine, &mut engine, earlier);
+    assert_eq!(machine.cores(300), sets("freq"));
+    // ...created after it, its child.
+    let later = Facts {
+        sequence: Some(950),
+        ..child_of(100, program(400, "helper.exe"))
+    };
+    run(&machine, &mut engine, later);
+    assert_eq!(machine.cores(400), sets("cache"));
+    assert_eq!(machine.priority(400), ABOVE);
+}
+
+#[test]
+fn where_the_order_of_creation_is_not_known_nobody_is_a_games_child() {
+    let machine = Machine::new("engine-no-order");
+    let mut engine = machine.engine();
+    run(&machine, &mut engine, program(200, "game.exe"));
+
+    // Windows would not say when this one was created among the others.
+    let unordered = Facts {
+        sequence: None,
+        ..child_of(200, program(210, "helper.exe"))
+    };
+    run(&machine, &mut engine, unordered);
+    assert_eq!(machine.cores(210), sets("freq"));
+
+    // Nor does it help when it is the game whose place is not known.
+    let machine = Machine::new("engine-no-order-game");
+    let mut engine = machine.engine();
+    let game = Facts {
+        sequence: None,
+        ..program(200, "game.exe")
+    };
+    run(&machine, &mut engine, game);
+    run(
+        &machine,
+        &mut engine,
+        child_of(200, program(210, "helper.exe")),
+    );
+    assert_eq!(machine.cores(210), sets("freq"));
+}
+
+#[test]
+fn reports_about_another_holder_of_an_id_cost_a_live_process_nothing() {
+    let machine = Machine::new("engine-other-holder");
+    let mut engine = machine.engine();
+    run(&machine, &mut engine, program(100, "browser.exe"));
+    run(&machine, &mut engine, program(200, "game.exe"));
+
+    // After the clock was set back, a process that had the id before the
+    // game can have a later creation time than the game. Neither its exit
+    // nor its start, reported late, says anything about the game.
+    assert_eq!(engine.exited(200, Some(9000)).unwrap(), []);
+    let other = Facts {
+        process: ProcessKey {
+            pid: 200,
+            created: 9000,
+        },
+        ..program(200, "tool.exe")
+    };
+    assert_eq!(engine.started(other).unwrap(), []);
+
+    assert_eq!(engine.known(), 2);
+    assert!(engine.background_applies());
+    // The record of what the game had is still there to be acted on.
+    engine.stop().unwrap();
+    assert_eq!(machine.cores(200), anywhere());
+    assert_eq!(machine.priority(200), NORMAL);
+}
+
+#[test]
+fn a_game_whose_exit_cannot_be_confirmed_does_not_keep_the_background_away() {
+    let machine = Machine::new("engine-unconfirmed-exit");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    run(&machine, &mut engine, browser.clone());
+    run(&machine, &mut engine, program(200, "game.exe"));
+    assert_eq!(machine.cores(100), sets("freq"));
+
+    // The game exits unreported, and its id goes to a process that cannot
+    // be looked at: whether the game is gone cannot be told, and the
+    // process that has its id is in no list.
+    machine.fake.exit(200);
+    machine.fake.closed.borrow_mut().insert(200);
+
+    let notices = engine.sync(vec![browser.clone()]).unwrap();
+
+    // The browser gets its cores back all the same.
+    assert_eq!(
+        notices,
+        [
+            Notice::BackgroundOff,
+            released(&browser, Property::CpuSets, Released::Restored),
+        ]
+    );
+    assert!(!engine.background_applies());
+    // What the game had stays on record for as long as nothing shows that
+    // it is gone, and nothing more is made of it.
+    assert_eq!(engine.known(), 2);
+    assert_eq!(engine.sync(vec![browser.clone()]).unwrap(), []);
+    assert_eq!(run(&machine, &mut engine, program(300, "editor.exe")), []);
+
+    // Once the id is free again, the game is seen to be gone.
+    machine.fake.closed.borrow_mut().clear();
+    let editor = program(300, "editor.exe");
+    assert_eq!(engine.sync(vec![browser, editor]).unwrap(), []);
+    assert_eq!(engine.known(), 2);
+}
+
+#[test]
+fn a_game_that_cannot_be_looked_at_but_is_listed_still_counts() {
+    let machine = Machine::new("engine-closed-but-listed");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    let game = program(200, "game.exe");
+    run(&machine, &mut engine, browser.clone());
+    run(&machine, &mut engine, game.clone());
+
+    // The game stops letting itself be looked at, but whoever lists the
+    // processes still finds it.
+    machine.fake.closed.borrow_mut().insert(200);
+
+    assert_eq!(engine.sync(vec![browser, game]).unwrap(), []);
+    assert!(engine.background_applies());
+    assert_eq!(machine.cores(100), sets("freq"));
 }

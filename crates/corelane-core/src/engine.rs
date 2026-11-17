@@ -209,6 +209,14 @@ fn values(placement: &Placement<'_>, priority: Option<Priority>) -> Vec<Value> {
 pub struct Facts {
     /// The process.
     pub process: ProcessKey,
+    /// Its place in the order in which Windows created processes since it
+    /// started: a number that only goes up. `None` when Windows would not
+    /// say.
+    ///
+    /// This, and not the creation time, is what tells which of two
+    /// processes is the older. Creation times are read from the clock,
+    /// and the clock can be set back.
+    pub sequence: Option<u64>,
     /// The id of the process that started it, if that is known. Like every
     /// bare id, it may have passed to another process since.
     pub parent: Option<u32>,
@@ -313,7 +321,8 @@ struct Asked {
     refused: bool,
 }
 
-/// A process the engine knows to be running.
+/// A process the engine has on record: one it takes to be running, or one
+/// that it cannot show to be gone.
 #[derive(Debug)]
 struct Tracked {
     role: Role,
@@ -321,6 +330,12 @@ struct Tracked {
     session: Option<u32>,
     /// The id of the process that started it.
     parent: Option<u32>,
+    /// Its place in the order in which processes were created.
+    sequence: Option<u64>,
+    /// Whether it was missing from the last list of running processes
+    /// while its exit could not be confirmed. Its record is kept, but it
+    /// is not taken to be running.
+    unaccounted: bool,
     /// What was asked for its CPU Sets and for its priority.
     asked: [Asked; 2],
 }
@@ -396,14 +411,18 @@ impl Setup {
 /// proof, not on what a report could be read to mean:
 ///
 /// - **A process is forgotten**, and the record of what it had with it,
-///   only when an exit names it exactly, when its id turns up on a younger
-///   process, or when the operating system says it is gone.
+///   only when an exit names it exactly, or when the operating system says
+///   it is gone.
+/// - **Which of two processes came first** is read off the order Windows
+///   numbers them in, never off their creation times, which follow a clock
+///   that can be set back.
 /// - **A process is a game's** only if the game is shown to have been alive
-///   when the process started: because it is alive now, or because it is
-///   in the same list of running processes. A game that is gone by the
-///   time the process is reported proves nothing, since the engine may know
-///   by an id a process that exited unreported; so a launcher that exits
-///   the moment it has started the game does not bring the game along.
+///   when the process started: Windows created it before the process, and
+///   says that it is running now. A game that is gone by
+///   the time the process is looked at proves nothing, since the engine may
+///   know by an id a process that exited unreported; so a launcher that
+///   exits the moment it has started the game does not bring the game
+///   along.
 /// - **What is in place is what the journal says.** The engine keeps no
 ///   account of its own of the values it gave. A process is changed when
 ///   what it should have differs from what the journal holds for it, and a
@@ -420,8 +439,6 @@ pub struct Engine<P> {
     known: BTreeMap<ProcessKey, Tracked>,
     /// The process that has each id.
     by_pid: BTreeMap<u32, ProcessKey>,
-    /// How many of the known processes are games or were started by one.
-    games: usize,
     /// Whether `[background]` applies at the moment.
     background_on: bool,
     /// Values that could not be taken back. They are tried again when the
@@ -450,14 +467,15 @@ impl<P: Processes> Engine<P> {
             applier,
             known: BTreeMap::new(),
             by_pid: BTreeMap::new(),
-            games: 0,
             background_on: false,
             stuck: BTreeSet::new(),
         };
         Ok((engine, recovered))
     }
 
-    /// How many processes the engine knows to be running.
+    /// How many processes the engine has on record: the ones it takes to
+    /// be running, and the ones that were missing from the last list of
+    /// running processes while their exit could not be confirmed.
     #[must_use]
     pub fn known(&self) -> usize {
         self.known.len()
@@ -471,9 +489,10 @@ impl<P: Processes> Engine<P> {
 
     /// Takes note of a process that started, and places it.
     ///
-    /// A start that is older than what the engine knows of the id is
-    /// ignored: it was overtaken by the start of the process that has the
-    /// id now.
+    /// A start of a process whose id the engine knows another process by
+    /// is believed only if the operating system says that other process
+    /// is gone. Otherwise it is a report that was overtaken by the start
+    /// of the process that has the id now.
     ///
     /// # Errors
     ///
@@ -482,16 +501,18 @@ impl<P: Processes> Engine<P> {
     /// on after that.
     pub fn started(&mut self, facts: Facts) -> Result<Vec<Notice>, JournalError> {
         let mut notices = Vec::new();
-        self.admit(facts, None);
+        self.admit(facts);
         self.settle(false, &mut notices)?;
         Ok(notices)
     }
 
     /// Takes note of a process that exited.
     ///
-    /// Without `created` the exit does not say which of the processes that
-    /// have had the id it is about. The one the engine knows by the id is
-    /// then forgotten only if the operating system confirms it is gone.
+    /// An exit that names the process the engine knows by the id, creation
+    /// time and all, is taken at its word. One that names another process
+    /// that has had the id, or does not say which, proves nothing about
+    /// the one the engine knows, which is then forgotten only if the
+    /// operating system confirms it is gone.
     ///
     /// # Errors
     ///
@@ -499,10 +520,10 @@ impl<P: Processes> Engine<P> {
     pub fn exited(&mut self, pid: u32, created: Option<u64>) -> Result<Vec<Notice>, JournalError> {
         let mut notices = Vec::new();
         match (self.by_pid.get(&pid).copied(), created) {
-            // The process itself, or a younger one with its id, which
-            // could only have had the id once this one was gone.
-            (Some(known), Some(created)) if created >= known.created => self.forget(known),
-            (Some(known), None) if self.applier.has_exited(known) => self.forget(known),
+            (Some(known), Some(created)) if created == known.created => self.forget(known),
+            // Another process that has had the id, or no telling which.
+            // That says nothing certain about the one the engine knows.
+            (Some(known), _) if self.applier.has_exited(known) => self.forget(known),
             _ => {}
         }
         self.settle(false, &mut notices)?;
@@ -516,10 +537,13 @@ impl<P: Processes> Engine<P> {
     /// - A process the engine knows that is not listed is forgotten once
     ///   the operating system confirms it is gone. A list that is older
     ///   than it should be therefore costs no live process its record.
+    ///   Until then it is kept on record but not taken to be running: a
+    ///   game among them no longer keeps the background out of the way.
     /// - A listed process the engine does not know is placed.
     /// - A process it knows is looked at again with what the list says. One
-    ///   whose executable can be read now, or whose parent is in the list
-    ///   and is a game, changes hands; what a process was given because a
+    ///   whose executable can be read now, or whose parent turns out to be
+    ///   a game that is still running, changes hands; what a process was
+    ///   given because a
     ///   game started it stays, whether or not that game is still there.
     ///   What was read about a process once is kept when the list leaves
     ///   it out.
@@ -530,30 +554,42 @@ impl<P: Processes> Engine<P> {
     /// As for [`Engine::started`].
     pub fn sync(&mut self, mut running: Vec<Facts>) -> Result<Vec<Notice>, JournalError> {
         let mut notices = Vec::new();
-        // A process is older than the processes it starts, so this puts
-        // every parent in front of its children.
-        running.sort_by_key(|facts| (facts.process.created, facts.process.pid));
-        // Should an id be listed twice, the younger process has it.
-        let listed: BTreeMap<u32, ProcessKey> = running
-            .iter()
-            .map(|facts| (facts.process.pid, facts.process))
-            .collect();
+        // A process was created before the processes it started, so this
+        // puts every parent in front of its children. Where the order of
+        // creation is not known, the creation time decides the order they
+        // are gone through in and nothing else: nobody is taken for a
+        // game's child without that order.
+        running.sort_by_key(|facts| {
+            (
+                facts.sequence.is_none(),
+                facts.sequence,
+                facts.process.created,
+                facts.process.pid,
+            )
+        });
+        let listed: BTreeSet<ProcessKey> = running.iter().map(|facts| facts.process).collect();
         let missing: Vec<ProcessKey> = self
             .known
             .keys()
-            .filter(|process| listed.get(&process.pid) != Some(process))
+            .filter(|process| !listed.contains(process))
             .copied()
             .collect();
         for process in missing {
             if self.applier.has_exited(process) {
                 self.forget(process);
+            } else if let Some(tracked) = self.known.get_mut(&process) {
+                // Not in the list, and not shown to be gone: its id may
+                // have passed to a process that cannot be looked at. What
+                // it had stays on record, but it is not taken to be
+                // running.
+                tracked.unaccounted = true;
             }
         }
         for facts in running {
             if self.known.contains_key(&facts.process) {
-                self.review(facts, &listed);
+                self.review(facts);
             } else {
-                self.admit(facts, Some(&listed));
+                self.admit(facts);
             }
         }
         self.settle(true, &mut notices)?;
@@ -574,27 +610,25 @@ impl<P: Processes> Engine<P> {
             .collect())
     }
 
-    /// Records a process the engine did not know. `listed` is the list of
-    /// running processes it comes from, if it comes from one.
-    fn admit(&mut self, facts: Facts, listed: Option<&BTreeMap<u32, ProcessKey>>) {
+    /// Records a process the engine did not know.
+    fn admit(&mut self, facts: Facts) {
         let process = facts.process;
         if self.known.contains_key(&process) {
             return;
         }
         if let Some(&holder) = self.by_pid.get(&process.pid) {
-            if holder.created > process.created {
-                // A younger process has the id: this one is long gone.
+            // Windows gives an id to one process at a time. Which of the
+            // two has it now is asked of Windows, not read off creation
+            // times, which follow a clock that can be set back.
+            if !self.applier.has_exited(holder) {
+                // The one the engine knows is there, so this is a report
+                // about a process that had the id before it.
                 return;
             }
-            // Windows gives an id to one process at a time, so the older
-            // one exited without the engine being told.
             self.forget(holder);
         }
-        let game = self.game_above(process, facts.parent, listed);
+        let game = self.game_above(&facts);
         let role = self.role_of(&facts, game);
-        if self.setup.game_rule(role).is_some() {
-            self.games += 1;
-        }
         self.known.insert(
             process,
             Tracked {
@@ -602,6 +636,8 @@ impl<P: Processes> Engine<P> {
                 image: facts.image.map(Arc::from),
                 session: facts.session,
                 parent: facts.parent,
+                sequence: facts.sequence,
+                unaccounted: false,
                 asked: Default::default(),
             },
         );
@@ -610,23 +646,24 @@ impl<P: Processes> Engine<P> {
 
     /// Looks again at a process the engine knows, with what a list of
     /// running processes says about it.
-    fn review(&mut self, facts: Facts, listed: &BTreeMap<u32, ProcessKey>) {
+    fn review(&mut self, facts: Facts) {
         let process = facts.process;
         let Some(tracked) = self.known.get(&process) else {
             return;
         };
         let before = tracked.role;
-        // The executable, the session and the parent of a process never
-        // change, so what was read once holds when it cannot be read again.
+        // Nothing of this ever changes for a process, so what was read
+        // once holds when it cannot be read again.
         let facts = Facts {
             process,
+            sequence: facts.sequence.or(tracked.sequence),
             parent: facts.parent.or(tracked.parent),
             image: facts
                 .image
                 .or_else(|| tracked.image.as_deref().map(str::to_owned)),
             session: facts.session.or(tracked.session),
         };
-        let game = self.game_above(process, facts.parent, Some(listed));
+        let game = self.game_above(&facts);
         let role = match (before, self.role_of(&facts, game)) {
             // Once a game's, always a game's: that the game is gone makes
             // it no less part of the game. Only a rule of its own takes it
@@ -634,8 +671,6 @@ impl<P: Processes> Engine<P> {
             (Role::GameChild(rule), now) if !matches!(now, Role::Rule(_)) => Role::GameChild(rule),
             (_, now) => now,
         };
-        let was_game = self.setup.game_rule(before).is_some();
-        let is_game = self.setup.game_rule(role).is_some();
         let Some(tracked) = self.known.get_mut(&process) else {
             return;
         };
@@ -643,21 +678,15 @@ impl<P: Processes> Engine<P> {
         tracked.image = facts.image.map(Arc::from);
         tracked.session = facts.session;
         tracked.parent = facts.parent;
-        match (was_game, is_game) {
-            (true, false) => self.games = self.games.saturating_sub(1),
-            (false, true) => self.games += 1,
-            _ => {}
-        }
+        tracked.sequence = facts.sequence;
+        // It is in the list, so it is there.
+        tracked.unaccounted = false;
     }
 
     /// Drops a process that is known to be gone, and the record of what it
     /// had.
     fn forget(&mut self, process: ProcessKey) {
-        if let Some(tracked) = self.known.remove(&process)
-            && self.setup.game_rule(tracked.role).is_some()
-        {
-            self.games = self.games.saturating_sub(1);
-        }
+        self.known.remove(&process);
         if self.by_pid.get(&process.pid) == Some(&process) {
             self.by_pid.remove(&process.pid);
         }
@@ -691,34 +720,47 @@ impl<P: Processes> Engine<P> {
     /// The position of the rule that placed the game a process was started
     /// by, if it is shown to have been started by one.
     ///
-    /// The process that has the parent's id is the parent if it is the
-    /// older of the two and was alive when the younger one started: an id
-    /// passes on only when its holder is gone, and then to a process
-    /// younger than everything the holder started. Being older is not
-    /// enough, because the engine may know by that id a process that
-    /// exited unreported. So the holder must be in the same list of running
-    /// processes, or be running now.
-    fn game_above(
-        &self,
-        process: ProcessKey,
-        parent: Option<u32>,
-        listed: Option<&BTreeMap<u32, ProcessKey>>,
-    ) -> Option<usize> {
-        let holder = *listed.unwrap_or(&self.by_pid).get(&parent?)?;
-        if holder.created > process.created {
+    /// The process the engine knows by the parent's id is the parent if it
+    /// was created before the other and is running now. It then has had
+    /// the id since before the other started, because an id passes on only
+    /// when its holder is gone.
+    ///
+    /// Which was created first is read off the order Windows numbers
+    /// processes in, never off creation times: those follow the clock, and
+    /// after the clock is set back a process can look older than one that
+    /// was there long before it. Where Windows does not give that order,
+    /// nobody is taken for anybody's child.
+    ///
+    /// Being created first is not enough either: the engine may know by
+    /// that id a process that exited unreported. Nor is being in the same
+    /// list of running processes, which is put together one process at a
+    /// time while ids go on changing hands. So the operating system is
+    /// asked about that very process, each time.
+    fn game_above(&self, facts: &Facts) -> Option<usize> {
+        let holder = *self.by_pid.get(&facts.parent?)?;
+        let parent = self.known.get(&holder)?;
+        if parent.sequence? >= facts.sequence? {
             return None;
         }
-        let rule = self.setup.game_rule(self.known.get(&holder)?.role)?;
-        (listed.is_some() || self.applier.is_running(holder)).then_some(rule)
+        let rule = self.setup.game_rule(parent.role)?;
+        self.applier.is_running(holder).then_some(rule)
     }
 
     /// Whether `[background]` should apply, going by the games that are
     /// known to be running.
+    ///
+    /// A game that was missing from the last list of running processes
+    /// does not count, even while its exit cannot be confirmed and the
+    /// record of what it had is kept: keeping a record too long costs
+    /// nothing, but taking a game that is gone for one that runs would
+    /// keep every other program out of the way for no one.
     fn background_wanted(&self) -> bool {
         match self.setup.background {
             None => false,
             Some((_, When::Always)) => true,
-            Some((_, When::GameRunning)) => self.games > 0,
+            Some((_, When::GameRunning)) => self.known.values().any(|tracked| {
+                !tracked.unaccounted && self.setup.game_rule(tracked.role).is_some()
+            }),
         }
     }
 

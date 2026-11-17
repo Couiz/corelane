@@ -130,13 +130,27 @@ mod windows {
     use corelane_core::datadir::{DataDir, DataDirError};
     use corelane_core::journal::{Journal, JournalError};
     use corelane_core::process::System;
+    use corelane_core::watch::Watcher;
 
     use super::{Outcome, report};
+
+    const LEFTOVER_SESSION: &str =
+        "Stopped listening for process starts, which an earlier run had left going.\n";
 
     /// Undoes every change on record on this machine.
     pub(crate) fn run() -> Result<Outcome, String> {
         match DataDir::find() {
-            Ok(Some(dir)) => run_in(dir.path()),
+            Ok(Some(dir)) => {
+                let mut outcome = run_in(dir.path())?;
+                // The journal was free, so no corelane is running, and a
+                // session that is still going is one that was left behind.
+                let stopped =
+                    Watcher::stop_leftover(dir.path()).map_err(|error| error.to_string())?;
+                if stopped {
+                    outcome.text.push_str(LEFTOVER_SESSION);
+                }
+                Ok(outcome)
+            }
             // corelane has never kept anything here.
             Ok(None) => Ok(Outcome::nothing()),
             Err(DataDirError::NeedsAdministrator) => {
