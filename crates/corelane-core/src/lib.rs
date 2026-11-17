@@ -16,6 +16,7 @@ pub mod process;
 #[cfg(test)]
 mod testing;
 pub mod topology;
+pub mod watch;
 
 /// Version of the corelane release this library was built for.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
