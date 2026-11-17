@@ -399,11 +399,12 @@ impl Setup {
 ///   only when an exit names it exactly, when its id turns up on a younger
 ///   process, or when the operating system says it is gone.
 /// - **A process is a game's** only if the game is shown to have been alive
-///   when the process started: because it is alive now, or because it is
-///   in the same list of running processes. A game that is gone by the
-///   time the process is reported proves nothing, since the engine may know
-///   by an id a process that exited unreported; so a launcher that exits
-///   the moment it has started the game does not bring the game along.
+///   when the process started: it is older than the process, and the
+///   operating system says that it is running now. A game that is gone by
+///   the time the process is looked at proves nothing, since the engine may
+///   know by an id a process that exited unreported; so a launcher that
+///   exits the moment it has started the game does not bring the game
+///   along.
 /// - **What is in place is what the journal says.** The engine keeps no
 ///   account of its own of the values it gave. A process is changed when
 ///   what it should have differs from what the journal holds for it, and a
@@ -482,7 +483,7 @@ impl<P: Processes> Engine<P> {
     /// on after that.
     pub fn started(&mut self, facts: Facts) -> Result<Vec<Notice>, JournalError> {
         let mut notices = Vec::new();
-        self.admit(facts, None);
+        self.admit(facts);
         self.settle(false, &mut notices)?;
         Ok(notices)
     }
@@ -518,8 +519,9 @@ impl<P: Processes> Engine<P> {
     ///   than it should be therefore costs no live process its record.
     /// - A listed process the engine does not know is placed.
     /// - A process it knows is looked at again with what the list says. One
-    ///   whose executable can be read now, or whose parent is in the list
-    ///   and is a game, changes hands; what a process was given because a
+    ///   whose executable can be read now, or whose parent turns out to be
+    ///   a game that is still running, changes hands; what a process was
+    ///   given because a
     ///   game started it stays, whether or not that game is still there.
     ///   What was read about a process once is kept when the list leaves
     ///   it out.
@@ -551,9 +553,9 @@ impl<P: Processes> Engine<P> {
         }
         for facts in running {
             if self.known.contains_key(&facts.process) {
-                self.review(facts, &listed);
+                self.review(facts);
             } else {
-                self.admit(facts, Some(&listed));
+                self.admit(facts);
             }
         }
         self.settle(true, &mut notices)?;
@@ -574,9 +576,8 @@ impl<P: Processes> Engine<P> {
             .collect())
     }
 
-    /// Records a process the engine did not know. `listed` is the list of
-    /// running processes it comes from, if it comes from one.
-    fn admit(&mut self, facts: Facts, listed: Option<&BTreeMap<u32, ProcessKey>>) {
+    /// Records a process the engine did not know.
+    fn admit(&mut self, facts: Facts) {
         let process = facts.process;
         if self.known.contains_key(&process) {
             return;
@@ -590,7 +591,7 @@ impl<P: Processes> Engine<P> {
             // one exited without the engine being told.
             self.forget(holder);
         }
-        let game = self.game_above(process, facts.parent, listed);
+        let game = self.game_above(process, facts.parent);
         let role = self.role_of(&facts, game);
         if self.setup.game_rule(role).is_some() {
             self.games += 1;
@@ -610,7 +611,7 @@ impl<P: Processes> Engine<P> {
 
     /// Looks again at a process the engine knows, with what a list of
     /// running processes says about it.
-    fn review(&mut self, facts: Facts, listed: &BTreeMap<u32, ProcessKey>) {
+    fn review(&mut self, facts: Facts) {
         let process = facts.process;
         let Some(tracked) = self.known.get(&process) else {
             return;
@@ -626,7 +627,7 @@ impl<P: Processes> Engine<P> {
                 .or_else(|| tracked.image.as_deref().map(str::to_owned)),
             session: facts.session.or(tracked.session),
         };
-        let game = self.game_above(process, facts.parent, Some(listed));
+        let game = self.game_above(process, facts.parent);
         let role = match (before, self.role_of(&facts, game)) {
             // Once a game's, always a game's: that the game is gone makes
             // it no less part of the game. Only a rule of its own takes it
@@ -691,25 +692,21 @@ impl<P: Processes> Engine<P> {
     /// The position of the rule that placed the game a process was started
     /// by, if it is shown to have been started by one.
     ///
-    /// The process that has the parent's id is the parent if it is the
-    /// older of the two and was alive when the younger one started: an id
-    /// passes on only when its holder is gone, and then to a process
-    /// younger than everything the holder started. Being older is not
-    /// enough, because the engine may know by that id a process that
-    /// exited unreported. So the holder must be in the same list of running
-    /// processes, or be running now.
-    fn game_above(
-        &self,
-        process: ProcessKey,
-        parent: Option<u32>,
-        listed: Option<&BTreeMap<u32, ProcessKey>>,
-    ) -> Option<usize> {
-        let holder = *listed.unwrap_or(&self.by_pid).get(&parent?)?;
+    /// The process the engine knows by the parent's id is the parent if it
+    /// is the older of the two and is running now. It then has had the id
+    /// since before the younger one started, because an id passes on only
+    /// when its holder is gone. Being older is not enough: the engine may
+    /// know by that id a process that exited unreported. Nor is being in
+    /// the same list of running processes, which is put together one
+    /// process at a time while ids go on changing hands. So the operating
+    /// system is asked about that very process, each time.
+    fn game_above(&self, process: ProcessKey, parent: Option<u32>) -> Option<usize> {
+        let holder = *self.by_pid.get(&parent?)?;
         if holder.created > process.created {
             return None;
         }
         let rule = self.setup.game_rule(self.known.get(&holder)?.role)?;
-        (listed.is_some() || self.applier.is_running(holder)).then_some(rule)
+        self.applier.is_running(holder).then_some(rule)
     }
 
     /// Whether `[background]` should apply, going by the games that are

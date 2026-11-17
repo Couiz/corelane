@@ -4,6 +4,8 @@
 //! each thing worth knowing.
 
 use std::io::{self, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, channel, sync_channel};
 use std::thread;
 use std::time::Duration;
@@ -134,12 +136,19 @@ const WAITING_LINES: usize = 1024;
 /// never waits for the reader: the engine must go on placing programs, and
 /// must hear a request to stop, whatever becomes of its output. When lines
 /// pile up faster than they are read, the newest are left out and counted,
-/// and the count is said once there is room again.
+/// and the count is said once there is room again, or at the end.
 pub(crate) struct Lines {
     waiting: SyncSender<String>,
-    left_out: usize,
+    /// How many lines were left out and not owned up to yet. The writing
+    /// thread looks at it once, when no more lines can come.
+    left_out: Arc<AtomicUsize>,
     /// Closed by the writing thread when it has written all there was.
     written: Receiver<()>,
+}
+
+/// What is said in place of lines that were left out.
+fn left_out_note(count: usize) -> String {
+    format!("({count} lines were left out: the output was not being read)")
 }
 
 impl Lines {
@@ -147,40 +156,51 @@ impl Lines {
     pub(crate) fn to(mut out: impl Write + Send + 'static) -> io::Result<Self> {
         let (waiting, lines) = sync_channel::<String>(WAITING_LINES);
         let (busy, written) = channel();
+        let left_out = Arc::new(AtomicUsize::new(0));
         thread::Builder::new()
             .name("corelane-output".to_owned())
-            .spawn(move || {
-                for line in lines {
-                    // A reader that went away is no reason to go on.
-                    if writeln!(out, "{line}").is_err() {
-                        break;
+            .spawn({
+                let left_out = Arc::clone(&left_out);
+                move || {
+                    let mut reading = true;
+                    for line in lines {
+                        // A reader that went away is no reason to go on.
+                        if writeln!(out, "{line}").is_err() {
+                            reading = false;
+                            break;
+                        }
                     }
+                    // No more lines can come, so what is still left out
+                    // would otherwise never be owned up to.
+                    let count = left_out.load(Ordering::Relaxed);
+                    if reading && count > 0 {
+                        let _ = writeln!(out, "{}", left_out_note(count));
+                    }
+                    let _ = out.flush();
+                    drop(busy);
                 }
-                let _ = out.flush();
-                drop(busy);
             })?;
         Ok(Self {
             waiting,
-            left_out: 0,
+            left_out,
             written,
         })
     }
 
     /// Says a line, without waiting for anyone to read it.
     pub(crate) fn say(&mut self, line: String) {
-        if self.left_out > 0 {
-            let note = format!(
-                "({} lines were left out: the output was not being read)",
-                self.left_out
-            );
-            if self.waiting.try_send(note).is_err() {
-                self.left_out += 1;
+        // Only this thread changes the count while lines can still be
+        // said.
+        let left_out = self.left_out.load(Ordering::Relaxed);
+        if left_out > 0 {
+            if self.waiting.try_send(left_out_note(left_out)).is_err() {
+                self.left_out.store(left_out + 1, Ordering::Relaxed);
                 return;
             }
-            self.left_out = 0;
+            self.left_out.store(0, Ordering::Relaxed);
         }
         if self.waiting.try_send(line).is_err() {
-            self.left_out += 1;
+            self.left_out.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -234,8 +254,25 @@ mod windows {
     }
 
     /// Places programs as `config` says until Ctrl+C, saying what happens
-    /// on standard output.
-    pub(crate) fn serve(config: Config, topology: &Topology) -> Result<(), String> {
+    /// on standard output and what went wrong on standard error. Returns
+    /// whether all went well.
+    pub(crate) fn serve(config: Config, topology: &Topology) -> bool {
+        match serve_until_stopped(config, topology) {
+            Ok(()) => true,
+            Err(message) => {
+                // By now everything is put back, and a reader that is
+                // stuck must not keep the program from ending: this is not
+                // waited for either.
+                if let Ok(mut errors) = Lines::to(std::io::stderr()) {
+                    errors.say(format!("error: {message}"));
+                    let _ = errors.finish(LAST_WORDS);
+                }
+                false
+            }
+        }
+    }
+
+    fn serve_until_stopped(config: Config, topology: &Topology) -> Result<(), String> {
         let inbox = Inbox::new();
         run::stop_on_break(inbox.stopper())
             .map_err(|error| format!("could not listen for Ctrl+C: {error}"))?;
@@ -378,12 +415,12 @@ mod tests {
         for number in 0..WAITING_LINES + 500 {
             lines.say(format!("line {number}"));
         }
-        assert_eq!(lines.left_out, 500);
+        assert_eq!(lines.left_out.load(Ordering::Relaxed), 500);
         assert_eq!(page.text(), "");
 
         // Once it is read again, what was left out is owned up to.
         drop(let_go);
-        while lines.left_out > 0 {
+        while lines.left_out.load(Ordering::Relaxed) > 0 {
             lines.say("later".to_owned());
             thread::sleep(Duration::from_millis(1));
         }
@@ -393,6 +430,34 @@ mod tests {
         assert!(text.contains(&format!("line {}\n", WAITING_LINES - 1)));
         assert!(!text.contains(&format!("line {WAITING_LINES}\n")));
         assert!(text.contains(" lines were left out: the output was not being read)\nlater\n"));
+    }
+
+    #[test]
+    fn what_was_left_out_is_owned_up_to_at_the_end_if_not_before() {
+        let page = Page::default();
+        let (let_go, gate) = channel();
+        let (waiting, stuck) = channel();
+        let mut lines = Lines::to(Stuck {
+            page: page.clone(),
+            let_go: gate,
+            waiting: Some(waiting),
+        })
+        .unwrap();
+        lines.say("first".to_owned());
+        assert!(stuck.recv().is_err());
+        for number in 0..WAITING_LINES + 7 {
+            lines.say(format!("line {number}"));
+        }
+
+        // Nothing more is said, and the reader comes back.
+        drop(let_go);
+        assert!(lines.finish(Duration::from_secs(10)));
+
+        let last = format!(
+            "line {}\n(7 lines were left out: the output was not being read)\n",
+            WAITING_LINES - 1
+        );
+        assert!(page.text().ends_with(&last), "{}", page.text().len());
     }
 
     #[test]

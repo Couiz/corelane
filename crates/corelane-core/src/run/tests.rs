@@ -184,6 +184,39 @@ fn moved(report: &Report, process: ProcessKey) -> Option<()> {
     }
 }
 
+/// Asks for a stop when it goes out of scope, so that a test that fails
+/// does not leave the loop running, and the test waiting for it for ever.
+struct StopAtTheEnd(Stopper);
+
+impl Drop for StopAtTheEnd {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// Sets a flag when it goes out of scope, however that comes about.
+struct SetAtTheEnd<'a>(&'a AtomicBool);
+
+impl Drop for SetAtTheEnd<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Waits until the loop has ended by itself: the reports stop coming for
+/// good when the thread that makes them is gone.
+fn wait_until_over(reports: &Receiver<Report>) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match reports.recv_timeout(left) {
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("the loop did not end in time"),
+        }
+    }
+}
+
 /// Runs the loop over a made-up machine on a thread of its own while
 /// `test` plays the machine, and returns what the loop came to.
 fn pumping(
@@ -211,9 +244,12 @@ fn pumping(
             engine.stop().unwrap();
             served
         });
-        test(&sender, &reports);
-        // Whatever the test did, the loop is not left running.
-        stopper.stop();
+        {
+            // Whatever the test does, even if it panics, the loop is not
+            // left running: the scope waits for it.
+            let _stop = StopAtTheEnd(stopper);
+            test(&sender, &reports);
+        }
         pumping.join().unwrap()
     })
 }
@@ -285,15 +321,19 @@ fn the_look_at_every_process_does_not_wait_for_a_quiet_moment() {
         thread::scope(|scope| {
             scope.spawn(|| {
                 while !done.load(Ordering::Relaxed) {
-                    let _ = inbox.send(idle_report());
+                    // Never waiting on the inbox, so that this ends when
+                    // it is told to whatever has become of the loop.
+                    let _ = inbox.try_send(idle_report());
                     thread::sleep(Duration::from_millis(10));
                 }
             });
+            // Set even if the wait below gives up, or the scope would wait
+            // for the thread above for ever.
+            let _done = SetAtTheEnd(&done);
             // Only the look can find that the game is gone.
             wait_for(reports, |report| {
                 matches!(report, Report::Notice(Notice::BackgroundOff)).then_some(())
             });
-            done.store(true, Ordering::Relaxed);
         });
     })
     .unwrap();
@@ -328,9 +368,9 @@ fn reports_that_ended_end_serving() {
         wait_for(reports, ready);
         world.ended.store(true, Ordering::Relaxed);
         inbox.send(idle_report()).unwrap();
-        // The loop ends by itself; give it the time to, before the stop
-        // that follows every test.
-        thread::sleep(Duration::from_millis(200));
+        // The loop ends by itself, before the stop that follows every
+        // test is asked for.
+        wait_until_over(reports);
     });
 
     assert!(matches!(served, Err(RunError::WatchEnded)), "{served:?}");

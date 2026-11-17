@@ -277,8 +277,9 @@ fn run(file: &Path) -> ExitCode {
     let Some(config) = load(file) else {
         return ExitCode::FAILURE;
     };
-    match detect().and_then(|topology| serve(config, &topology)) {
-        Ok(()) => ExitCode::SUCCESS,
+    match detect() {
+        Ok(topology) if serve(config, &topology) => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
         Err(message) => {
             eprintln!("error: {message}");
             ExitCode::FAILURE
@@ -289,10 +290,12 @@ fn run(file: &Path) -> ExitCode {
 #[cfg(windows)]
 use run::serve;
 
-/// Places programs as `config` says until Ctrl+C.
+/// Places programs as `config` says until Ctrl+C, and returns whether all
+/// went well.
 #[cfg(not(windows))]
-fn serve(_config: Config, _topology: &Topology) -> Result<(), String> {
-    Err("run is only supported on Windows".to_owned())
+fn serve(_config: Config, _topology: &Topology) -> bool {
+    eprintln!("error: run is only supported on Windows");
+    false
 }
 
 /// Puts back everything corelane changed. The result goes to standard

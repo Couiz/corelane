@@ -1792,3 +1792,23 @@ fn an_unfinished_replacement_nothing_asks_for_is_taken_back() {
         assert_eq!(machine.cores(210), anywhere(), "had {had}");
     }
 }
+
+#[test]
+fn a_list_that_names_a_game_that_is_gone_makes_nobody_its_child() {
+    let machine = Machine::new("engine-stale-list");
+    let mut engine = machine.engine();
+    // A list put together while ids changed hands: it still names the
+    // game, which has exited, and next to it a program whose parent has
+    // the id the game had.
+    let game = program(100, "game.exe");
+    let stranger = child_of(100, program(200, "tool.exe"));
+    machine.start(&stranger);
+
+    engine.sync(vec![game, stranger]).unwrap();
+
+    // The game is not running, so it started nothing that is.
+    assert_eq!(machine.cores(200), anywhere());
+    assert_eq!(machine.priority(200), NORMAL);
+    assert_eq!(engine.known(), 1);
+    assert!(!engine.background_applies());
+}
