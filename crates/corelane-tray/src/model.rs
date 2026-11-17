@@ -496,9 +496,12 @@ mod tests {
             .collect()
     }
 
-    /// Everything the board has to do with notifications just now.
+    /// Everything the board has to do with notifications just now. It is
+    /// never much: more than a handful means it does not come to rest.
     fn steps(board: &mut Board) -> Vec<Step> {
-        std::iter::from_fn(|| board.step()).collect()
+        let steps: Vec<Step> = std::iter::from_fn(|| board.step()).take(8).collect();
+        assert!(steps.len() <= 3, "{steps:?}");
+        steps
     }
 
     fn tell_stopped(why: &str) -> Step {
@@ -778,81 +781,98 @@ mod tests {
 
     #[test]
     fn whatever_happens_the_board_comes_to_rest_and_says_what_is_so() {
-        // Every sequence of six things that can happen, each followed by
-        // the board being emptied: it never has more than a few steps,
-        // and a stop that is still the reason is never left unsaid once
-        // an icon was lost.
-        #[derive(Clone, Copy)]
+        // Every sequence of five things that can happen, with the board
+        // emptied at the end: the icon then holds the reason corelane is
+        // stopped for, and nothing when corelane is at work.
+        #[derive(Clone, Copy, Debug)]
         enum Event {
             Stop(&'static str),
             Starting,
             Running,
+            Paused,
             Note,
+            /// The icon is taken for lost and is still there, with what it
+            /// holds.
+            TakenForLost,
+            /// The icon is gone, and what it held with it.
             Lost,
-            Drain,
+            /// Everything the board has to do is done.
+            Look,
+            /// The first thing the board has to do fails, and the icon is
+            /// taken for lost.
+            FailedLook,
         }
-        let events = [
+        const EVENTS: [Event; 10] = [
             Event::Stop("a"),
             Event::Stop("b"),
             Event::Starting,
             Event::Running,
+            Event::Paused,
             Event::Note,
+            Event::TakenForLost,
             Event::Lost,
-            Event::Drain,
+            Event::Look,
+            Event::FailedLook,
         ];
-        let mut indices = [0usize; 6];
-        loop {
-            let mut board = Board::new();
-            // What the icon was last handed about a stop, as Windows
-            // would hold it: told and not taken back.
-            let mut on_icon: Option<String> = None;
-            let apply = |board: &mut Board, on_icon: &mut Option<String>| {
-                let steps = steps(board);
-                assert!(steps.len() <= 3, "{steps:?}");
-                for step in steps {
-                    match step {
-                        Step::Withdraw => *on_icon = None,
-                        Step::Tell(Notice::Stopped(why)) => *on_icon = Some(why),
-                        Step::Tell(Notice::Note(_)) => {}
-                    }
-                }
-            };
-            for index in indices {
-                match events[index] {
-                    Event::Stop(why) => board.set(Status::Stopped(why.to_owned())),
-                    Event::Starting => board.set(Status::Starting),
-                    Event::Running => board.set(Status::Running),
-                    Event::Note => board.note("a note".to_owned()),
-                    // The icon is taken for lost but is still there, with
-                    // what it holds: the harder of the two cases.
-                    Event::Lost => board.unsent(),
-                    Event::Drain => apply(&mut board, &mut on_icon),
-                }
-            }
-            apply(&mut board, &mut on_icon);
-            assert_eq!(steps(&mut board), [], "{indices:?}");
-            match board.status() {
-                // What the icon holds is the reason, or nothing if the
-                // reason was said and corelane is trying again.
-                Status::Stopped(why) => assert_eq!(on_icon.as_ref(), Some(why), "{indices:?}"),
-                Status::Running | Status::Paused => assert_eq!(on_icon, None, "{indices:?}"),
-                Status::Starting => {}
-            }
 
-            // The next sequence.
-            let mut place = 0;
-            loop {
-                indices[place] += 1;
-                if indices[place] < events.len() {
-                    break;
-                }
-                indices[place] = 0;
-                place += 1;
-                if place == indices.len() {
-                    return;
+        /// Does what the board asks, as Windows would: `on_icon` is the
+        /// stop notification the icon holds.
+        fn look(board: &mut Board, on_icon: &mut Option<String>) {
+            for step in steps(board) {
+                match step {
+                    Step::Withdraw => *on_icon = None,
+                    Step::Tell(Notice::Stopped(why)) => *on_icon = Some(why),
+                    Step::Tell(Notice::Note(_)) => {}
                 }
             }
         }
+
+        let mut sequence = [0usize; 5];
+        let mut sequences = 0;
+        loop {
+            sequences += 1;
+            let events = sequence.map(|index| EVENTS[index]);
+            let mut board = Board::new();
+            let mut on_icon: Option<String> = None;
+            for event in events {
+                match event {
+                    Event::Stop(why) => board.set(Status::Stopped(why.to_owned())),
+                    Event::Starting => board.set(Status::Starting),
+                    Event::Running => board.set(Status::Running),
+                    Event::Paused => board.set(Status::Paused),
+                    Event::Note => board.note("a note".to_owned()),
+                    Event::TakenForLost => board.unsent(),
+                    Event::Lost => {
+                        on_icon = None;
+                        board.unsent();
+                    }
+                    Event::Look => look(&mut board, &mut on_icon),
+                    Event::FailedLook => {
+                        if let Some(step) = board.step() {
+                            board.failed(&step);
+                            board.unsent();
+                        }
+                    }
+                }
+            }
+            look(&mut board, &mut on_icon);
+            assert_eq!(steps(&mut board), [], "{events:?}");
+            match board.status() {
+                Status::Stopped(why) => assert_eq!(on_icon.as_ref(), Some(why), "{events:?}"),
+                Status::Running | Status::Paused => assert_eq!(on_icon, None, "{events:?}"),
+                // It may hold the reason it stopped for before, or
+                // nothing.
+                Status::Starting => {}
+            }
+
+            // The next sequence, counting up from the right.
+            let Some(place) = sequence.iter().rposition(|index| index + 1 < EVENTS.len()) else {
+                break;
+            };
+            sequence[place] += 1;
+            sequence[place + 1..].fill(0);
+        }
+        assert_eq!(sequences, 100_000);
     }
 
     /// Hands out each key combination to one purpose at a time, as
