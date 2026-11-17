@@ -596,6 +596,51 @@ impl<P: Processes> Engine<P> {
         Ok(notices)
     }
 
+    /// Takes a new configuration in place of the one the engine has.
+    ///
+    /// Nothing is changed by this alone. The engine forgets what it knew
+    /// of the processes, but not what it gave them: that is in the journal.
+    /// The next [`Engine::sync`] then looks at every process with the new
+    /// configuration and touches only what differs: a value both
+    /// configurations ask for stays, one only the old one asked for is
+    /// taken back, and one that is to be another is replaced, with what
+    /// the process had before corelane still on record to go back to.
+    ///
+    /// A process that a game started before this is the game's afterwards
+    /// only if the game is still running.
+    pub fn reconfigure(&mut self, setup: Setup) {
+        self.setup = setup;
+        self.forget_everyone();
+    }
+
+    /// Undoes everything the engine changed and forgets every process, but
+    /// stays usable: this is how placing is paused. The next
+    /// [`Engine::sync`] places every process anew.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Engine::stop`]. What could not be put back stays in the
+    /// journal, and is put back by a later `sync` unless something asks
+    /// for it again.
+    pub fn release(&mut self) -> Result<Vec<Notice>, JournalError> {
+        let releases = self.applier.release_all()?;
+        let notices = releases
+            .into_iter()
+            .map(|release| self.released(release))
+            .collect();
+        self.forget_everyone();
+        Ok(notices)
+    }
+
+    /// Forgets what the engine knows of the processes, and nothing that is
+    /// in the journal.
+    fn forget_everyone(&mut self) {
+        self.known.clear();
+        self.by_pid.clear();
+        self.stuck.clear();
+        self.background_on = false;
+    }
+
     /// Undoes everything the engine changed.
     ///
     /// # Errors

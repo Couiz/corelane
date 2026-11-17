@@ -249,6 +249,9 @@ mod windows {
                  process again"
                     .to_owned(),
             ),
+            Report::Paused => Some("paused: everything is put back".to_owned()),
+            Report::Resumed => Some("going on: looking at every process".to_owned()),
+            Report::Reloaded => Some("the configuration was read again".to_owned()),
             Report::Notice(what) => notice(what, topology),
         }
     }
@@ -274,7 +277,7 @@ mod windows {
 
     fn serve_until_stopped(config: Config, topology: &Topology) -> Result<(), String> {
         let inbox = Inbox::new();
-        run::stop_on_break(inbox.stopper())
+        run::stop_on_break(inbox.remote())
             .map_err(|error| format!("could not listen for Ctrl+C: {error}"))?;
         let mut lines = Lines::to(std::io::stdout())
             .map_err(|error| format!("could not start writing output: {error}"))?;

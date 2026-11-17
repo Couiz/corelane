@@ -55,6 +55,12 @@ enum Input {
     Event(ProcessEvent),
     /// Someone asked for a stop; this only wakes the engine up to see it.
     Stop,
+    /// Placing is to stop for a while, and everything is to be put back.
+    Pause,
+    /// Placing is to go on.
+    Resume,
+    /// A new configuration is to take the place of the one in use.
+    Reload(Box<Config>),
 }
 
 /// Whether serving has ended, for those who wait for it.
@@ -85,11 +91,11 @@ impl Inbox {
         }
     }
 
-    /// The means to make whoever serves from this inbox stop.
+    /// The means to tell whoever serves from this inbox what to do.
     #[must_use]
-    pub fn stopper(&self) -> Stopper {
-        Stopper {
-            wake: self.sender.clone(),
+    pub fn remote(&self) -> Remote {
+        Remote {
+            inbox: self.sender.clone(),
             stop: Arc::clone(&self.stop),
             ended: Arc::clone(&self.ended),
         }
@@ -102,23 +108,52 @@ impl Default for Inbox {
     }
 }
 
-/// Asks the engine to stop serving. Any number of these can exist, on any
+/// Tells the engine what to do while it serves: to stop, to pause and go
+/// on, to take a new configuration. Any number of these can exist, on any
 /// thread.
+///
+/// Nothing here waits for the engine. A request to pause, to go on or to
+/// take a configuration is turned down, and can be made again, when the
+/// engine is too far behind with what it was told already; a request to
+/// stop is never lost.
 #[derive(Clone)]
-pub struct Stopper {
-    wake: SyncSender<Input>,
+pub struct Remote {
+    inbox: SyncSender<Input>,
     stop: Arc<AtomicBool>,
     ended: Arc<Ended>,
 }
 
-impl Stopper {
+impl Remote {
     /// Asks for a stop and returns at once. The engine puts everything
     /// back and [`serve`] returns.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
         // Only to wake it. If the queue is full it is awake already, and
         // if nobody serves there is nobody to wake.
-        let _ = self.wake.try_send(Input::Stop);
+        let _ = self.inbox.try_send(Input::Stop);
+    }
+
+    /// Asks for placing to pause: everything is put back, and nothing is
+    /// placed until [`Remote::resume`]. Returns whether the request was
+    /// taken.
+    #[must_use]
+    pub fn pause(&self) -> bool {
+        self.inbox.try_send(Input::Pause).is_ok()
+    }
+
+    /// Asks for placing to go on after a pause. Returns whether the
+    /// request was taken.
+    #[must_use]
+    pub fn resume(&self) -> bool {
+        self.inbox.try_send(Input::Resume).is_ok()
+    }
+
+    /// Asks for `config` to take the place of the configuration in use.
+    /// Only what differs between the two is changed on any process.
+    /// Returns whether the request was taken.
+    #[must_use]
+    pub fn reload(&self, config: Config) -> bool {
+        self.inbox.try_send(Input::Reload(Box::new(config))).is_ok()
     }
 
     /// Asks for a stop and waits until serving has ended, or until
@@ -165,6 +200,12 @@ pub enum Report {
     /// Reports of starts or exits were lost, so every process is looked at
     /// again.
     LostReports,
+    /// Placing is paused. What follows is everything being put back.
+    Paused,
+    /// Placing goes on. What follows is every process being placed again.
+    Resumed,
+    /// A new configuration is in use. What follows is what that changes.
+    Reloaded,
     /// The engine did something.
     Notice(Notice),
 }
@@ -232,7 +273,7 @@ from! {
     WatchError => Watch,
 }
 
-/// Places processes as `config` says until a [`Stopper`] of `inbox` asks
+/// Places processes as `config` says until a [`Remote`] of `inbox` asks
 /// for a stop, and then puts everything back.
 ///
 /// `report` is told what happens on the way. It is called on the thread
@@ -263,7 +304,9 @@ fn serve_in(
 ) -> Result<(), RunError> {
     let _ending = Ending(Arc::clone(&inbox.ended));
     let topology = topology::detect()?;
-    let setup = Setup::new(config, &topology, host()?)?;
+    let host = host()?;
+    let prepare = |config: Config| Setup::new(config, &topology, host.clone());
+    let setup = prepare(config)?;
     let (journal, damaged) = Journal::open(dir)?;
     if let Some(problem) = damaged {
         report(Report::DamagedJournal(problem));
@@ -283,6 +326,7 @@ fn serve_in(
         &Windows(&watcher),
         inbox,
         LOOK_AGAIN,
+        &prepare,
         &mut report,
     );
     // However serving ended, everything is put back, as far as it goes.
@@ -455,17 +499,24 @@ fn facts(details: Details, reported: Option<u32>) -> Facts {
 /// every `look_again`, counted from the last time and not from the last
 /// report: on a machine where something starts every few seconds, waiting
 /// for a quiet moment would mean never looking.
+///
+/// While placing is paused the engine knows no process and is told of
+/// none: nothing is placed, so nothing needs to be known. Going on starts
+/// with a look at every process, as serving does. `prepare` makes a
+/// configuration that comes in ready for this machine.
 fn pump<P: Processes>(
     engine: &mut Engine<P>,
     surroundings: &impl Surroundings,
     inbox: &Inbox,
     look_again: Duration,
+    prepare: &impl Fn(Config) -> Result<Setup, PatternError>,
     report: &mut impl FnMut(Report),
 ) -> Result<(), RunError> {
     go_over(engine, surroundings, report)?;
     report(Report::Ready {
         processes: engine.known(),
     });
+    let mut paused = false;
     let mut look_at = Instant::now() + look_again;
     loop {
         let wait = look_at.saturating_duration_since(Instant::now());
@@ -479,16 +530,23 @@ fn pump<P: Processes>(
         // Before anything else is believed: what was lost may be what the
         // next report builds on.
         let lost = surroundings.lost_reports();
-        if lost {
-            report(Report::LostReports);
+        let due = Instant::now() >= look_at;
+        if due {
+            // Moved on even while paused, when there is nothing to look
+            // at: a time that stays in the past would mean no waiting.
+            look_at = Instant::now() + look_again;
         }
-        if lost || Instant::now() >= look_at {
+        if !paused && (lost || due) {
+            if lost {
+                report(Report::LostReports);
+            }
             go_over(engine, surroundings, report)?;
             look_at = Instant::now() + look_again;
         }
         // A report taken out before that look is older than the look. It
         // is still told: the engine ignores what it knows already.
         let notices = match input {
+            Ok(Input::Event(_)) if paused => continue,
             Ok(Input::Event(ProcessEvent::Started { process, parent })) => {
                 match surroundings.facts_of(process, parent) {
                     Some(facts) => engine.started(facts)?,
@@ -498,7 +556,32 @@ fn pump<P: Processes>(
             Ok(Input::Event(ProcessEvent::Exited { process })) => {
                 engine.exited(process.pid, process.created)?
             }
-            Ok(Input::Stop) | Err(RecvTimeoutError::Timeout) => continue,
+            Ok(Input::Pause) if !paused => {
+                paused = true;
+                report(Report::Paused);
+                engine.release()?
+            }
+            Ok(Input::Resume) if paused => {
+                paused = false;
+                report(Report::Resumed);
+                go_over(engine, surroundings, report)?;
+                look_at = Instant::now() + look_again;
+                continue;
+            }
+            Ok(Input::Reload(config)) => {
+                engine.reconfigure(prepare(*config)?);
+                report(Report::Reloaded);
+                // While paused the new configuration waits, like the old.
+                if !paused {
+                    go_over(engine, surroundings, report)?;
+                    look_at = Instant::now() + look_again;
+                }
+                continue;
+            }
+            // A pause while paused, going on while going: nothing to do.
+            Ok(Input::Stop | Input::Pause | Input::Resume) | Err(RecvTimeoutError::Timeout) => {
+                continue;
+            }
             // Every sender is gone, the inbox's own included: nobody is
             // left to ask for a stop.
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
@@ -539,7 +622,7 @@ fn host() -> Result<Host, RunError> {
 }
 
 /// What Ctrl+C and its like ask to stop.
-static ON_BREAK: OnceLock<Stopper> = OnceLock::new();
+static ON_BREAK: OnceLock<Remote> = OnceLock::new();
 
 /// Makes Ctrl+C, Ctrl+Break, the closing of the console window, a logoff
 /// and a shutdown ask `stopper` for a stop. They then wait a few seconds
@@ -551,7 +634,7 @@ static ON_BREAK: OnceLock<Stopper> = OnceLock::new();
 /// # Errors
 ///
 /// Returns an error when Windows refuses to register the handler.
-pub fn stop_on_break(stopper: Stopper) -> io::Result<()> {
+pub fn stop_on_break(stopper: Remote) -> io::Result<()> {
     /// Called by Windows on a thread of its own.
     unsafe extern "system" fn on_break(_kind: u32) -> BOOL {
         match ON_BREAK.get() {
