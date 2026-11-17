@@ -89,6 +89,11 @@ A game counts as running until the last of those processes is gone. If one
 stays behind after you close the game, the background stays where it was
 moved until that process exits too.
 
+corelane only takes a process for a game's if the game is still running when
+it learns of the process, a fraction of a second after the process starts. A
+launcher that exits the moment it has started the real executable does not
+bring it along; give that executable a rule of its own.
+
 ### `mode`
 
 `"cpu-sets"` uses Windows CPU Sets: the scheduler keeps the program on the

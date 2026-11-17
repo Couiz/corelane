@@ -1242,50 +1242,6 @@ fn a_list_that_lacks_a_live_process_does_not_make_it_forgotten() {
 }
 
 #[test]
-fn a_parent_that_is_gone_is_the_parent_once_its_exit_is_reported() {
-    let machine = Machine::new("engine-quick-launcher");
-    let mut engine = machine.engine();
-    run(&machine, &mut engine, program(100, "browser.exe"));
-    // A launcher that starts the game and is gone before the engine hears
-    // of either.
-    run(&machine, &mut engine, program(200, "game.exe"));
-    machine.fake.exit(200);
-    let real = child_of(200, program(210, "game-win64.exe"));
-
-    // Whether the launcher started it cannot be told yet: something else
-    // may have had the id since. It is not the game's for now.
-    let notices = run(&machine, &mut engine, real.clone());
-    assert_eq!(
-        notices,
-        [placed(
-            &real,
-            Source::Background,
-            sets("freq"),
-            Ok(Applied::Changed)
-        )]
-    );
-
-    // The exit of the launcher is reported after the start of the game, so
-    // the launcher was alive when the game started.
-    let notices = engine.exited(200, Some(key(200).created)).unwrap();
-    let source = Source::Game { line: GAME_LINE };
-    assert_eq!(
-        notices,
-        [
-            placed(&real, source, sets("cache"), Ok(Applied::Changed)),
-            placed(&real, source, ABOVE, Ok(Applied::Changed)),
-        ]
-    );
-    // The game goes on without its launcher.
-    assert!(engine.background_applies());
-    assert_eq!(machine.cores(100), sets("freq"));
-
-    // And when it exits, nothing of the detour is left behind.
-    assert_eq!(end(&machine, &mut engine, 210)[0], Notice::BackgroundOff);
-    assert_eq!(machine.cores(100), anywhere());
-}
-
-#[test]
 fn an_id_that_passed_on_unseen_does_not_make_a_stranger_a_games_child() {
     let machine = Machine::new("engine-stale-parent");
     let mut engine = machine.engine();
@@ -1475,4 +1431,167 @@ fn a_program_put_back_and_found_gone_is_forgotten() {
     end(&machine, &mut engine, 200);
 
     assert_eq!(engine.known(), 0);
+}
+
+#[test]
+fn a_launcher_that_is_gone_before_its_child_is_reported_proves_nothing() {
+    let machine = Machine::new("engine-quick-launcher");
+    let mut engine = machine.engine();
+    run(&machine, &mut engine, program(100, "browser.exe"));
+    // A launcher that starts the game and is gone before the engine hears
+    // of the game.
+    run(&machine, &mut engine, program(200, "game.exe"));
+    machine.fake.exit(200);
+    let real = child_of(200, program(210, "game-win64.exe"));
+
+    // Something else may have had the id since, so the game is nobody's.
+    let notices = run(&machine, &mut engine, real.clone());
+    assert_eq!(
+        notices,
+        [placed(
+            &real,
+            Source::Background,
+            sets("freq"),
+            Ok(Applied::Changed)
+        )]
+    );
+
+    // Nor does the exit of the launcher change that.
+    let notices = end(&machine, &mut engine, 200);
+    assert_eq!(notices[0], Notice::BackgroundOff);
+    assert!(!engine.background_applies());
+    assert_eq!(machine.cores(210), anywhere());
+    assert_eq!(machine.priority(210), NORMAL);
+}
+
+#[test]
+fn a_game_gone_before_it_is_placed_leaves_no_trace_for_what_it_started() {
+    let machine = Machine::new("engine-gone-launcher");
+    let mut engine = machine.engine();
+    // Reported in the order they happened, after both were over: the game
+    // started, started a child, and exited.
+    let game = program(200, "game.exe");
+    let child = child_of(200, program(210, "game-win64.exe"));
+    machine.start(&child);
+
+    engine.started(game).unwrap();
+    assert_eq!(engine.known(), 0);
+    assert_eq!(engine.started(child).unwrap(), []);
+    assert_eq!(engine.exited(200, Some(key(200).created)).unwrap(), []);
+
+    assert_eq!(machine.cores(210), anywhere());
+    assert!(!engine.background_applies());
+}
+
+#[test]
+fn what_a_dead_run_left_and_could_not_be_put_back_is_put_back_later() {
+    let machine = Machine::new("engine-recover-later");
+    let browser = program(100, "browser.exe");
+    {
+        let mut engine = machine.engine();
+        run(&machine, &mut engine, browser.clone());
+        run(&machine, &mut engine, program(200, "game.exe"));
+        // Dropped without stopping, as a run that was killed.
+    }
+    machine.fake.exit(200);
+    machine.fake.refusing.borrow_mut().insert(100);
+
+    // The new engine cannot put the browser back yet.
+    let (mut engine, recovered) =
+        Engine::new(setup(CONFIG, &ryzen_9950x3d()), machine.applier()).unwrap();
+    assert_eq!(recovered.len(), 3, "{recovered:?}");
+    assert_eq!(machine.cores(100), sets("freq"));
+
+    // It tries when it first goes over everything, and fails again...
+    assert_eq!(
+        engine.sync(vec![browser.clone()]).unwrap(),
+        [not_released(
+            &browser,
+            Property::CpuSets,
+            ProcessError::Denied
+        )]
+    );
+    // ...and succeeds the next time, once the browser lets it.
+    machine.fake.refusing.borrow_mut().clear();
+    assert_eq!(
+        engine.sync(vec![browser.clone()]).unwrap(),
+        [released(&browser, Property::CpuSets, Released::Restored)]
+    );
+    assert_eq!(machine.cores(100), anywhere());
+    assert_eq!(engine.sync(vec![browser]).unwrap(), []);
+}
+
+#[test]
+fn what_a_dead_run_left_is_kept_when_the_new_one_wants_it_too() {
+    let machine = Machine::new("engine-recover-wanted");
+    let browser = program(100, "browser.exe");
+    let game = program(200, "game.exe");
+    {
+        let mut engine = machine.engine();
+        run(&machine, &mut engine, browser.clone());
+        run(&machine, &mut engine, game.clone());
+    }
+    // Neither lets the new engine put it back.
+    machine.fake.refusing.borrow_mut().extend([100, 200]);
+    let (mut engine, _) = Engine::new(setup(CONFIG, &ryzen_9950x3d()), machine.applier()).unwrap();
+
+    // Both are still running, and still have what they should have.
+    assert_eq!(
+        engine.sync(vec![browser.clone(), game.clone()]).unwrap(),
+        [Notice::BackgroundOn]
+    );
+    machine.fake.refusing.borrow_mut().clear();
+
+    // And all of it goes back to what it was before the first run.
+    engine.stop().unwrap();
+    assert_eq!(machine.cores(100), anywhere());
+    assert_eq!(machine.cores(200), anywhere());
+    assert_eq!(machine.priority(200), NORMAL);
+}
+
+#[test]
+fn a_value_that_was_to_be_replaced_and_could_not_be_is_taken_back() {
+    let machine = Machine::new("engine-refused-replacement");
+    let mut engine = machine.engine();
+    let game = program(200, "game.exe");
+    run(&machine, &mut engine, game.clone());
+    // Started by the game, and unreadable at first: placed as the game's.
+    let encoder = child_of(200, program(210, "encoder.exe"));
+    let unreadable = Facts {
+        image: None,
+        ..encoder.clone()
+    };
+    run(&machine, &mut engine, unreadable);
+    assert_eq!(machine.cores(210), sets("cache"));
+
+    // It has a rule of its own, for other cores and no priority, but lets
+    // nothing be changed.
+    machine.fake.refusing.borrow_mut().insert(210);
+    let denied = Err(ApplyError::Process(ProcessError::Denied));
+    assert_eq!(
+        engine.sync(vec![game.clone(), encoder.clone()]).unwrap(),
+        [
+            not_released(&encoder, Property::Priority, ProcessError::Denied),
+            placed(
+                &encoder,
+                Source::Rule { line: 8 },
+                sets("freq:no-smt"),
+                denied
+            ),
+        ]
+    );
+
+    // Once it does, the cores of the game are not left on it: it gets back
+    // what it had, and is not asked again for what it refused.
+    machine.fake.refusing.borrow_mut().clear();
+    assert_eq!(
+        engine.sync(vec![game.clone(), encoder.clone()]).unwrap(),
+        [
+            released(&encoder, Property::CpuSets, Released::Restored),
+            released(&encoder, Property::Priority, Released::Restored),
+        ]
+    );
+    assert_eq!(machine.cores(210), anywhere());
+    assert_eq!(machine.priority(210), NORMAL);
+    assert_eq!(engine.sync(vec![game, encoder]).unwrap(), []);
 }

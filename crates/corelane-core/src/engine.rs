@@ -21,11 +21,14 @@
 //! That is what lets every decision here be tested without a process in
 //! sight.
 //!
-//! Two things it cannot know limit the second promise. A process is taken
-//! for a game's because of who started it, so a game counts as running
-//! until the last process it started is gone, even one that stays behind
-//! after the game itself has closed. And when the engine starts, a process
-//! whose parent has already exited has nobody to be the child of.
+//! What it cannot know limits the second promise. A process is taken for a
+//! game's because of who started it, so a game counts as running until the
+//! last process it started is gone, even one that stays behind after the
+//! game itself has closed. And a process is only a game's if the game is
+//! still there when the engine hears of the process: one whose parent has
+//! exited by then, when the engine starts or because a launcher was gone
+//! within a moment of starting it, has nobody to be the child of, and
+//! needs a rule of its own.
 //!
 //! Reports of starts and exits can be late, incomplete or missing, and ids
 //! are handed on from one process to the next. The engine is built not to
@@ -297,20 +300,17 @@ enum Role {
     LeftAlone(Skip),
 }
 
-/// What the engine last did about one property of a process.
+/// What the engine last asked for one property of a process.
+///
+/// This is only what keeps it from asking twice. Whether a value of the
+/// engine's is in place is not kept here: the journal says that.
 #[derive(Debug, Default)]
 struct Asked {
-    /// The value it last asked for, until that is taken back.
+    /// The value it last asked for.
     value: Option<Value>,
     /// Whether the process would not take that value. It is not asked to
     /// take the same value again.
     refused: bool,
-    /// Whether a value of the engine's may be in place: the process took
-    /// one, and it has not been taken back.
-    held: bool,
-    /// Whether taking it back failed. It is tried again when the engine
-    /// goes over every process, not at every start and exit.
-    stuck: bool,
 }
 
 /// A process the engine knows to be running.
@@ -321,23 +321,8 @@ struct Tracked {
     session: Option<u32>,
     /// The id of the process that started it.
     parent: Option<u32>,
-    /// A game that had that id when the process started, but could not be
-    /// shown to be alive then. If its exit is reported, it was.
-    perhaps_of: Option<ProcessKey>,
     /// What was asked for its CPU Sets and for its priority.
     asked: [Asked; 2],
-}
-
-/// Whether a process was started by a game.
-enum Above {
-    /// It was not, or there is no telling.
-    Nobody,
-    /// It was, by a game that the rule at this position placed.
-    Game(usize),
-    /// A game had the id of its parent, and was older, but is gone by now:
-    /// the parent, if it exited after the process started, or a process
-    /// that had the id before the parent did.
-    Perhaps(ProcessKey),
 }
 
 /// A value a process is to get.
@@ -407,12 +392,16 @@ impl Setup {
 ///   only when an exit names it exactly, when its id turns up on a younger
 ///   process, or when the operating system says it is gone.
 /// - **A process is a game's** only if the game is shown to have been alive
-///   when the process started: because it is alive now, because it is in
-///   the same list of running processes, or because its exit is reported
-///   after the start of the process.
-/// - **A process is changed** only when what it should have differs from
-///   what the engine last asked for. Going over everything again never
-///   repeats a request, so a value the user changed is not fought over.
+///   when the process started: because it is alive now, or because it is
+///   in the same list of running processes. A game that is gone by the
+///   time the process is reported proves nothing, since the engine may know
+///   by an id a process that exited unreported; so a launcher that exits
+///   the moment it has started the game does not bring the game along.
+/// - **What is in place is what the journal says.** The engine keeps no
+///   account of its own of the values it gave. A process is changed when
+///   what it should have differs from what the journal holds for it, and a
+///   value is asked for once: going over everything again never repeats a
+///   request, so a value the user changed is not fought over.
 ///
 /// After an error the engine must not be used any further. Its journal
 /// holds everything that was changed, and the next engine starts by
@@ -428,12 +417,17 @@ pub struct Engine<P> {
     games: usize,
     /// Whether `[background]` applies at the moment.
     background_on: bool,
+    /// Values that could not be taken back. They are tried again when the
+    /// engine goes over every process, not at every start and exit.
+    stuck: BTreeSet<(ProcessKey, Property)>,
 }
 
 impl<P: Processes> Engine<P> {
     /// Starts with no process known. Whatever the journal of `applier`
     /// still lists was left by a run that did not get to stop, and is
-    /// undone first; the notices say what that came to.
+    /// undone first; the notices say what that came to. What cannot be
+    /// undone yet stays in the journal, and is undone once the process it
+    /// belongs to is known and nothing asks for it.
     ///
     /// # Errors
     ///
@@ -451,6 +445,7 @@ impl<P: Processes> Engine<P> {
             by_pid: BTreeMap::new(),
             games: 0,
             background_on: false,
+            stuck: BTreeSet::new(),
         };
         Ok((engine, recovered))
     }
@@ -497,13 +492,9 @@ impl<P: Processes> Engine<P> {
     pub fn exited(&mut self, pid: u32, created: Option<u64>) -> Result<Vec<Notice>, JournalError> {
         let mut notices = Vec::new();
         match (self.by_pid.get(&pid).copied(), created) {
-            (Some(known), Some(created)) if created == known.created => {
-                self.adopt_children_of(known);
-                self.forget(known);
-            }
-            // A younger process with the id, which it could only have had
-            // once the known one was gone.
-            (Some(known), Some(created)) if created > known.created => self.forget(known),
+            // The process itself, or a younger one with its id, which
+            // could only have had the id once this one was gone.
+            (Some(known), Some(created)) if created >= known.created => self.forget(known),
             (Some(known), None) if self.applier.has_exited(known) => self.forget(known),
             _ => {}
         }
@@ -525,8 +516,7 @@ impl<P: Processes> Engine<P> {
     ///   game started it stays, whether or not that game is still there.
     ///   What was read about a process once is kept when the list leaves
     ///   it out.
-    /// - A process that would not give back what the engine gave it is
-    ///   asked again.
+    /// - A value that could not be taken back is tried again.
     ///
     /// # Errors
     ///
@@ -593,12 +583,7 @@ impl<P: Processes> Engine<P> {
             // one exited without the engine being told.
             self.forget(holder);
         }
-        let above = self.above(process, facts.parent, listed);
-        let (game, perhaps_of) = match above {
-            Above::Nobody => (None, None),
-            Above::Game(rule) => (Some(rule), None),
-            Above::Perhaps(parent) => (None, Some(parent)),
-        };
+        let game = self.game_above(process, facts.parent, listed);
         let role = self.role_of(&facts, game);
         if self.setup.game_rule(role).is_some() {
             self.games += 1;
@@ -610,7 +595,6 @@ impl<P: Processes> Engine<P> {
                 image: facts.image.map(Arc::from),
                 session: facts.session,
                 parent: facts.parent,
-                perhaps_of,
                 asked: Default::default(),
             },
         );
@@ -635,10 +619,7 @@ impl<P: Processes> Engine<P> {
                 .or_else(|| tracked.image.as_deref().map(str::to_owned)),
             session: facts.session.or(tracked.session),
         };
-        let game = match self.above(process, facts.parent, Some(listed)) {
-            Above::Game(rule) => Some(rule),
-            Above::Nobody | Above::Perhaps(_) => None,
-        };
+        let game = self.game_above(process, facts.parent, Some(listed));
         let role = match (before, self.role_of(&facts, game)) {
             // Once a game's, always a game's: that the game is gone makes
             // it no less part of the game. Only a rule of its own takes it
@@ -655,38 +636,10 @@ impl<P: Processes> Engine<P> {
         tracked.image = facts.image.map(Arc::from);
         tracked.session = facts.session;
         tracked.parent = facts.parent;
-        // The list has settled who started it, one way or the other.
-        tracked.perhaps_of = None;
         match (was_game, is_game) {
             (true, false) => self.games = self.games.saturating_sub(1),
             (false, true) => self.games += 1,
             _ => {}
-        }
-    }
-
-    /// Makes the processes that may have been started by `game` the game's
-    /// for good, now that its exit is reported after their starts: it was
-    /// alive when they started, so the id of their parent was its own.
-    fn adopt_children_of(&mut self, game: ProcessKey) {
-        let rule = self
-            .known
-            .get(&game)
-            .and_then(|tracked| self.setup.game_rule(tracked.role));
-        let Some(rule) = rule else {
-            return;
-        };
-        for tracked in self.known.values_mut() {
-            if tracked.perhaps_of != Some(game) {
-                continue;
-            }
-            tracked.perhaps_of = None;
-            // A rule of its own still comes first, and the engine never
-            // places the process it runs in.
-            let own = tracked.role == Role::LeftAlone(Skip::Own);
-            if !own && matches!(tracked.role, Role::Background | Role::LeftAlone(_)) {
-                tracked.role = Role::GameChild(rule);
-                self.games += 1;
-            }
         }
     }
 
@@ -700,6 +653,9 @@ impl<P: Processes> Engine<P> {
         }
         if self.by_pid.get(&process.pid) == Some(&process) {
             self.by_pid.remove(&process.pid);
+        }
+        for property in Property::ALL {
+            self.stuck.remove(&(process, property));
         }
         self.applier.forget_exited(process);
     }
@@ -725,38 +681,28 @@ impl<P: Processes> Engine<P> {
         }
     }
 
-    /// Whether a process was started by a game.
+    /// The position of the rule that placed the game a process was started
+    /// by, if it is shown to have been started by one.
     ///
     /// The process that has the parent's id is the parent if it is the
     /// older of the two and was alive when the younger one started: an id
     /// passes on only when its holder is gone, and then to a process
     /// younger than everything the holder started. Being older is not
-    /// enough, because the engine may know by that id a process that has
+    /// enough, because the engine may know by that id a process that
     /// exited unreported. So the holder must be in the same list of running
-    /// processes, or alive now; otherwise the question stays open until its
-    /// exit is reported.
-    fn above(
+    /// processes, or be running now.
+    fn game_above(
         &self,
         process: ProcessKey,
         parent: Option<u32>,
         listed: Option<&BTreeMap<u32, ProcessKey>>,
-    ) -> Above {
-        let holders = listed.unwrap_or(&self.by_pid);
-        let Some(&holder) = parent.and_then(|parent| holders.get(&parent)) else {
-            return Above::Nobody;
-        };
+    ) -> Option<usize> {
+        let holder = *listed.unwrap_or(&self.by_pid).get(&parent?)?;
         if holder.created > process.created {
-            return Above::Nobody;
+            return None;
         }
-        let rule = self
-            .known
-            .get(&holder)
-            .and_then(|tracked| self.setup.game_rule(tracked.role));
-        match rule {
-            None => Above::Nobody,
-            Some(rule) if listed.is_some() || self.applier.is_running(holder) => Above::Game(rule),
-            Some(_) => Above::Perhaps(holder),
-        }
+        let rule = self.setup.game_rule(self.known.get(&holder)?.role)?;
+        (listed.is_some() || self.applier.is_running(holder)).then_some(rule)
     }
 
     /// Whether `[background]` should apply, going by the games that are
@@ -770,12 +716,15 @@ impl<P: Processes> Engine<P> {
     }
 
     /// Brings every process in line with what it should have. With
-    /// `retry`, processes that would not give a value back earlier are
-    /// asked again.
+    /// `retry`, values that could not be taken back earlier are tried
+    /// again.
     fn settle(&mut self, retry: bool, notices: &mut Vec<Notice>) -> Result<(), JournalError> {
+        if retry {
+            self.stuck.clear();
+        }
         // The programs rules are for go first: a game that turns out to be
         // gone must not count when the background is decided.
-        self.reconcile(false, retry, notices)?;
+        self.reconcile(false, notices)?;
         let wanted = self.background_wanted();
         if wanted != self.background_on {
             self.background_on = wanted;
@@ -785,20 +734,30 @@ impl<P: Processes> Engine<P> {
                 Notice::BackgroundOff
             });
         }
-        self.reconcile(true, retry, notices)
+        self.reconcile(true, notices)
     }
 
-    /// Compares what processes should have with what was last asked for
+    /// Compares what processes should have with what the journal holds for
     /// them, and makes up the difference: for the processes `[background]`
     /// is for, or for all others.
+    ///
+    /// For each property of each process:
+    ///
+    /// - the value it should have is the one in the journal: nothing to
+    ///   do, whatever the process has made of it since;
+    /// - it should have a value that was not asked for yet: it is asked
+    ///   for, once;
+    /// - the journal holds a value it should not have, or one that was to
+    ///   be replaced by a value the process would not take: it is taken
+    ///   back.
     fn reconcile(
         &mut self,
         background: bool,
-        retry: bool,
         notices: &mut Vec<Notice>,
     ) -> Result<(), JournalError> {
         let mut requests = Vec::new();
         let mut releases: [Vec<ProcessKey>; 2] = Default::default();
+        let journal = self.applier.journal();
         for (process, tracked) in &mut self.known {
             if (tracked.role == Role::Background) != background {
                 continue;
@@ -807,22 +766,39 @@ impl<P: Processes> Engine<P> {
                 let wanted = self
                     .setup
                     .wanted(tracked.role, property, self.background_on);
+                let in_place = journal.get(*process, property);
                 let asked = &mut tracked.asked[slot(property)];
-                match wanted {
-                    Some((value, _)) if asked.value.as_ref() == Some(value) => {
-                        // Asked for already, whatever came of it. If it
-                        // was to be taken back and was not, all the better.
-                        asked.stuck = false;
+                let take_back = match (wanted, in_place) {
+                    (Some((value, _)), Some(change)) if change.is_ours(value) => {
+                        // Where it should be; if it was to be taken back
+                        // and was not, all the better.
+                        self.stuck.remove(&(*process, property));
+                        false
                     }
-                    Some((value, source)) => requests.push(Request {
-                        process: *process,
-                        value: value.clone(),
-                        source,
-                    }),
-                    None if asked.held && (retry || !asked.stuck) => {
-                        releases[slot(property)].push(*process);
+                    (Some((value, source)), _) if asked.value.as_ref() != Some(value) => {
+                        requests.push(Request {
+                            process: *process,
+                            value: value.clone(),
+                            source,
+                        });
+                        false
                     }
-                    None => {}
+                    // The journal holds a value it should not have: none
+                    // is wanted, or the one that is wanted was asked for
+                    // and not taken, and an earlier one is still there.
+                    (_, Some(_)) => true,
+                    (Some(_), None) => false,
+                    (None, None) => {
+                        // What it took and gave back can be asked for
+                        // again; what it refused cannot.
+                        if !asked.refused {
+                            asked.value = None;
+                        }
+                        false
+                    }
+                };
+                if take_back && !self.stuck.contains(&(*process, property)) {
+                    releases[slot(property)].push(*process);
                 }
             }
         }
@@ -833,32 +809,15 @@ impl<P: Processes> Engine<P> {
             if processes.is_empty() {
                 continue;
             }
-            let outcomes = self.applier.release_property(processes, property)?;
-            let failed: BTreeSet<ProcessKey> = outcomes
-                .iter()
-                .filter(|release| release.outcome.is_err())
-                .map(|release| release.process)
-                .collect();
-            for process in processes {
-                let Some(tracked) = self.known.get_mut(process) else {
-                    continue;
-                };
-                let asked = &mut tracked.asked[slot(property)];
-                if failed.contains(process) {
-                    // The value is still in place and still the engine's.
-                    asked.stuck = true;
-                    continue;
-                }
-                asked.held = false;
-                asked.stuck = false;
-                // What it refused it is still not asked for again.
-                if !asked.refused {
-                    asked.value = None;
-                }
-            }
-            for release in outcomes {
-                if release.outcome == Ok(Released::Gone) {
-                    gone.insert(release.process);
+            for release in self.applier.release_property(processes, property)? {
+                match release.outcome {
+                    Ok(Released::Gone) => {
+                        gone.insert(release.process);
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        self.stuck.insert((release.process, property));
+                    }
                 }
                 notices.push(self.released(release));
             }
@@ -882,10 +841,6 @@ impl<P: Processes> Engine<P> {
                     let asked = &mut tracked.asked[slot(value.property())];
                     asked.value = Some(value.clone());
                     asked.refused = outcome.is_err();
-                    if outcome.is_ok() {
-                        asked.held = true;
-                        asked.stuck = false;
-                    }
                 }
                 notices.push(Notice::Placed {
                     process,
