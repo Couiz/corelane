@@ -2,20 +2,32 @@
 //!
 //! A real-time session is started, the kernel's process provider is enabled
 //! on it, and a thread sits in `ProcessTrace`, which calls back for every
-//! event until the session is stopped.
+//! event until the session is stopped or the trace is closed.
 //!
-//! Sessions belong to the system, not to the process that started them: one
-//! that is not stopped outlives corelane. That is why a session left by a
-//! run that died is stopped before a new one is started, and why
-//! [`Watcher`] stops its session when it is dropped.
+//! Sessions belong to the system, not to the process that started them, and
+//! they are found by name: one that is not stopped outlives corelane, and
+//! anyone may stop a session by naming it. Two things follow.
+//!
+//! - **One watcher per machine.** A watcher holds a lock file for as long
+//!   as it lives, so there is never a second one to fight over the name.
+//!   Windows releases the lock when a process dies, however it dies.
+//! - **A session left behind is reclaimed.** With the lock held, a session
+//!   that already has corelane's name can only be what a dead run left, so
+//!   it is stopped and replaced.
 
+use std::ffi::c_void;
+use std::fs::{File, TryLockError};
 use std::mem::{offset_of, size_of, zeroed};
-use std::ptr::{null, null_mut};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::path::Path;
+use std::ptr::null;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread::JoinHandle;
-use std::{fmt, slice};
+use std::{fmt, io, slice};
 
-use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_SUCCESS};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, GetLastError,
+};
 use windows_sys::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
     EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW,
@@ -27,9 +39,11 @@ use windows_sys::core::GUID;
 
 use super::{ProcessEvent, decode};
 
-/// Name of the session. There is one per machine, so a second corelane
-/// would take it over.
+/// Name of the session. There is one per machine.
 const SESSION: &str = "corelane-process-events";
+
+/// Name of the lock file, inside the directory given to [`Watcher::start`].
+const LOCK: &str = "watch.lock";
 
 /// Microsoft-Windows-Kernel-Process.
 static PROVIDER: GUID = GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
@@ -38,12 +52,16 @@ static PROVIDER: GUID = GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716);
 const KEYWORD_PROCESS: u64 = 0x10;
 
 /// `EVENT_TRACE_USE_MS_FLUSH_TIMER`: the flush timer is in milliseconds, not
-/// seconds. Not among the constants of `windows-sys`.
+/// seconds. The flag is in the Windows SDK's internal headers rather than
+/// its public ones, so a Windows that refuses it is provided for.
 const USE_MS_FLUSH_TIMER: u32 = 0x10;
 
 /// How long an event may wait in a buffer before it is handed over, in
-/// milliseconds. Without it Windows delivers once a second.
+/// milliseconds, where Windows takes milliseconds.
 const FLUSH_MS: u32 = 100;
+
+/// The same in seconds, the unit Windows documents: the shortest there is.
+const FLUSH_SECONDS: u32 = 1;
 
 /// Size of the session's buffers in KiB. Process events are small and rare.
 const BUFFER_KIB: u32 = 64;
@@ -57,6 +75,11 @@ const INVALID_TRACE: u64 = u64::MAX;
 /// Room for the session name, in UTF-16 units, terminator included.
 const NAME_UNITS: usize = 64;
 
+/// Most events that wait to be received. A machine starts and stops a few
+/// processes a second at its busiest; a receiver that falls this far behind
+/// is not reading.
+const QUEUE: usize = 4096;
+
 /// The session's settings, followed by the room Windows wants for the name.
 #[repr(C)]
 struct Properties {
@@ -65,11 +88,13 @@ struct Properties {
 }
 
 impl Properties {
+    /// Settings for a session whose flush timer is in milliseconds if
+    /// `fine`, in seconds otherwise.
     #[expect(
         clippy::cast_possible_truncation,
         reason = "the structure is a few hundred bytes"
     )]
-    fn new() -> Self {
+    fn new(fine: bool) -> Self {
         // SAFETY: both fields are plain data for which all zeroes is valid.
         let mut properties: Self = unsafe { zeroed() };
         let head = &mut properties.head;
@@ -78,13 +103,15 @@ impl Properties {
         // Timestamps from the performance counter.
         head.Wnode.ClientContext = 1;
         head.BufferSize = BUFFER_KIB;
-        // One buffer for all processors rather than one each, so that events
-        // arrive in the order they happened: an exit never before the start
-        // it belongs to, however briefly the process lived.
-        head.LogFileMode = EVENT_TRACE_REAL_TIME_MODE
-            | EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING
-            | USE_MS_FLUSH_TIMER;
-        head.FlushTimer = FLUSH_MS;
+        // Buffers shared by all processors rather than a set for each, so
+        // that events are handed over in the order they were written.
+        head.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING;
+        if fine {
+            head.LogFileMode |= USE_MS_FLUSH_TIMER;
+            head.FlushTimer = FLUSH_MS;
+        } else {
+            head.FlushTimer = FLUSH_SECONDS;
+        }
         head.LoggerNameOffset = offset_of!(Self, name) as u32;
         properties
     }
@@ -101,21 +128,40 @@ fn session_name() -> [u16; NAME_UNITS] {
 }
 
 /// Why process events cannot be received.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WatchError {
-    /// What was being done.
-    pub doing: &'static str,
-    /// The Windows error code.
-    pub code: u32,
+#[derive(Debug)]
+pub enum WatchError {
+    /// Another corelane on this machine is watching already.
+    InUse,
+    /// The lock file or the thread that receives events could not be set
+    /// up.
+    Io {
+        /// What was being done.
+        doing: &'static str,
+        /// What went wrong.
+        error: io::Error,
+    },
+    /// Windows refused a step of setting up the session.
+    Os {
+        /// What was being done.
+        doing: &'static str,
+        /// The Windows error code.
+        code: u32,
+    },
 }
 
 impl fmt::Display for WatchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} failed with Windows error {}", self.doing, self.code)?;
-        if self.code == ERROR_ACCESS_DENIED {
-            f.write_str("; receiving process events needs administrator rights")?;
+        match self {
+            Self::InUse => f.write_str("another corelane is already receiving process events"),
+            Self::Io { doing, error } => write!(f, "{doing} failed: {error}"),
+            Self::Os { doing, code } => {
+                write!(f, "{doing} failed with Windows error {code}")?;
+                if *code == ERROR_ACCESS_DENIED {
+                    f.write_str("; receiving process events needs administrator rights")?;
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 }
 
@@ -125,23 +171,155 @@ fn check(doing: &'static str, code: u32) -> Result<(), WatchError> {
     if code == ERROR_SUCCESS {
         Ok(())
     } else {
-        Err(WatchError { doing, code })
+        Err(WatchError::Os { doing, code })
     }
 }
 
-/// Stops the session with corelane's name, whoever started it.
-fn stop_session() -> u32 {
-    let name = session_name();
-    let mut properties = Properties::new();
-    // SAFETY: `name` is NUL-terminated and `properties` is a buffer of the
-    // size it declares; both outlive the call.
-    unsafe {
-        ControlTraceW(
-            CONTROLTRACE_HANDLE { Value: 0 },
-            name.as_ptr(),
-            &raw mut properties.head,
-            EVENT_TRACE_CONTROL_STOP,
-        )
+/// Takes the lock that makes this the only watcher on the machine.
+fn lock(dir: &Path) -> Result<File, WatchError> {
+    let io = |doing| move |error| WatchError::Io { doing, error };
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(LOCK))
+        .map_err(io("opening the watch lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(WatchError::InUse),
+        Err(TryLockError::Error(error)) => Err(io("taking the watch lock")(error)),
+    }
+}
+
+/// A session this process started. Stopped when dropped.
+struct Session(CONTROLTRACE_HANDLE);
+
+impl Session {
+    /// Starts the session, in place of one left behind by a run that died.
+    /// The caller holds the lock, so no live corelane owns such a session.
+    fn start(name: &[u16; NAME_UNITS]) -> Result<Self, WatchError> {
+        let mut fine = true;
+        let mut reclaimed = false;
+        loop {
+            let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
+            let mut properties = Properties::new(fine);
+            // SAFETY: `handle` is valid for a write, `name` is
+            // NUL-terminated, and `properties` is a buffer of the size it
+            // declares; all outlive the call.
+            let code =
+                unsafe { StartTraceW(&raw mut handle, name.as_ptr(), &raw mut properties.head) };
+            match code {
+                // A Windows that does not take the millisecond timer.
+                ERROR_INVALID_PARAMETER if fine => fine = false,
+                // Whether stopping it worked shows in the next attempt.
+                ERROR_ALREADY_EXISTS if !reclaimed => {
+                    Self::stop_named(name);
+                    reclaimed = true;
+                }
+                code => {
+                    check("starting the event session", code)?;
+                    return Ok(Self(handle));
+                }
+            }
+        }
+    }
+
+    /// Stops whatever session has corelane's name.
+    fn stop_named(name: &[u16; NAME_UNITS]) {
+        let mut properties = Properties::new(false);
+        // SAFETY: `name` is NUL-terminated and `properties` is a buffer of
+        // the size it declares; both outlive the call.
+        unsafe {
+            ControlTraceW(
+                CONTROLTRACE_HANDLE { Value: 0 },
+                name.as_ptr(),
+                &raw mut properties.head,
+                EVENT_TRACE_CONTROL_STOP,
+            );
+        }
+    }
+
+    /// Turns on the events of the kernel's process provider. Windows does
+    /// this in its own time: events of the first moments may be missing.
+    fn enable_process_events(&self) -> Result<(), WatchError> {
+        // SAFETY: the handle is this session's, and the provider id is a
+        // static that outlives the call.
+        let code = unsafe {
+            EnableTraceEx2(
+                self.0,
+                &raw const PROVIDER,
+                EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                LEVEL_INFORMATION,
+                KEYWORD_PROCESS,
+                0,
+                0,
+                null(),
+            )
+        };
+        check("enabling process events", code)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let mut properties = Properties::new(false);
+        // By handle, never by name: this stops the session this process
+        // started and no other. SAFETY: `properties` is a buffer of the
+        // size it declares and outlives the call.
+        unsafe {
+            ControlTraceW(
+                self.0,
+                null(),
+                &raw mut properties.head,
+                EVENT_TRACE_CONTROL_STOP,
+            );
+        }
+    }
+}
+
+/// What the callback needs, at an address that stays put.
+struct Shared {
+    sender: SyncSender<ProcessEvent>,
+    /// Set when an event had to be dropped because the queue was full.
+    missed: AtomicBool,
+}
+
+/// A consumer of the session. Closed when dropped, which also makes a
+/// `ProcessTrace` on it return.
+struct Trace(PROCESSTRACE_HANDLE);
+
+impl Trace {
+    /// Opens the session for reading. `shared` must stay where it is until
+    /// no `ProcessTrace` on this trace is running any more.
+    fn open(name: &mut [u16; NAME_UNITS], shared: &Shared) -> Result<Self, WatchError> {
+        // SAFETY: the structure is plain data for which all zeroes is valid.
+        let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { zeroed() };
+        logfile.LoggerName = name.as_mut_ptr();
+        logfile.Anonymous1.ProcessTraceMode =
+            PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+        logfile.Anonymous2.EventRecordCallback = Some(on_event);
+        logfile.Context = std::ptr::from_ref(shared).cast_mut().cast::<c_void>();
+        // SAFETY: `logfile` is fully initialised and `name` outlives the
+        // call; Windows copies what it needs.
+        let trace = unsafe { OpenTraceW(&raw mut logfile) };
+        if trace.Value == INVALID_TRACE {
+            // SAFETY: the function has no preconditions.
+            let code = unsafe { GetLastError() };
+            return Err(WatchError::Os {
+                doing: "opening the event session",
+                code,
+            });
+        }
+        Ok(Self(trace))
+    }
+}
+
+impl Drop for Trace {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from `OpenTraceW` and is closed once.
+        // Closing while `ProcessTrace` runs is how Windows wants a consumer
+        // cancelled; it then returns once the event in hand is dealt with.
+        unsafe { CloseTrace(self.0) };
     }
 }
 
@@ -168,168 +346,137 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
         unsafe { slice::from_raw_parts(record.UserData.cast(), usize::from(record.UserDataLength)) }
     };
     let descriptor = record.EventHeader.EventDescriptor;
-    if let Some(event) = decode(descriptor.Id, descriptor.Version, data) {
-        // SAFETY: `UserContext` is the sender `Watcher::start` handed to
-        // `OpenTraceW`. It is freed only after the thread that runs this
-        // callback has ended.
-        let sender = unsafe { &*record.UserContext.cast::<Sender<ProcessEvent>>() };
+    let Some(event) = decode(descriptor.Id, descriptor.Version, data) else {
+        return;
+    };
+    // SAFETY: `UserContext` is the `Shared` that `Trace::open` handed to
+    // Windows. The watcher keeps it boxed, and frees it only after the
+    // thread that runs this callback has ended.
+    let shared = unsafe { &*record.UserContext.cast::<Shared>() };
+    match shared.sender.try_send(event) {
         // The receiver being gone only means nobody listens any more.
-        let _ = sender.send(event);
+        Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+        Err(TrySendError::Full(_)) => shared.missed.store(true, Ordering::Relaxed),
     }
 }
 
 /// A running session. Process events arrive on the receiver that came with
 /// it until it is dropped.
 pub struct Watcher {
-    session: CONTROLTRACE_HANDLE,
-    trace: PROCESSTRACE_HANDLE,
-    thread: Option<JoinHandle<()>>,
-    /// The sender the callback writes to, as a raw pointer because Windows
-    /// holds on to it.
-    sender: *mut Sender<ProcessEvent>,
+    session: Option<Session>,
+    trace: Option<Trace>,
+    thread: Option<JoinHandle<u32>>,
+    /// Boxed so that the address Windows was given stays valid wherever the
+    /// watcher is moved. Freed after the thread has ended: see `Drop`.
+    shared: Box<Shared>,
+    /// Released last, so that no other watcher starts while this one still
+    /// has a session.
+    _lock: File,
 }
 
 impl Watcher {
     /// Starts listening for process starts and exits.
     ///
-    /// Events are delivered within about a tenth of a second. Under load
-    /// Windows may drop events instead of slowing the system down, so a
-    /// caller that must not miss a process should also look at all of them
-    /// now and then.
+    /// `dir` holds the lock that makes this the only watcher on the
+    /// machine, so every corelane must use the same directory, and it must
+    /// be one that only administrators can write to.
+    ///
+    /// Events are a hint, not a record. Windows hands them over about a
+    /// tenth of a second after the fact, in the order it wrote them as a
+    /// rule but without promising it, and drops them rather than slow the
+    /// system down. Those of the first moments after starting may be
+    /// missing too. A caller that must not miss a process has to look at
+    /// all processes when it starts, and again now and then.
     ///
     /// # Errors
     ///
-    /// Returns a [`WatchError`] when the session cannot be set up, which is
-    /// the case without administrator rights.
-    pub fn start() -> Result<(Self, Receiver<ProcessEvent>), WatchError> {
+    /// Returns [`WatchError::InUse`] when another watcher holds the lock,
+    /// and another [`WatchError`] when the session cannot be set up, which
+    /// is the case without administrator rights.
+    pub fn start(dir: &Path) -> Result<(Self, Receiver<ProcessEvent>), WatchError> {
+        let lock = lock(dir)?;
         let mut name = session_name();
-        let mut session = CONTROLTRACE_HANDLE { Value: 0 };
-        let mut start = || {
-            let mut properties = Properties::new();
-            // SAFETY: `session` is valid for a write, `name` is
-            // NUL-terminated, and `properties` is a buffer of the size it
-            // declares; all outlive the call.
-            unsafe { StartTraceW(&raw mut session, name.as_ptr(), &raw mut properties.head) }
-        };
-        let mut code = start();
-        if code == ERROR_ALREADY_EXISTS {
-            // Left behind by a run that did not get to stop it.
-            check("stopping an old event session", stop_session())?;
-            code = start();
-        }
-        check("starting the event session", code)?;
+        // Each of these is undone when dropped, so leaving early from here
+        // on leaks nothing.
+        let session = Session::start(&name)?;
+        session.enable_process_events()?;
 
-        // From here on the session exists and must not be leaked.
-        let enabled = check(
-            "enabling process events",
-            // SAFETY: `session` is the session just started, and the
-            // provider id outlives the call.
-            unsafe {
-                EnableTraceEx2(
-                    session,
-                    &raw const PROVIDER,
-                    EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-                    LEVEL_INFORMATION,
-                    KEYWORD_PROCESS,
-                    0,
-                    0,
-                    null(),
-                )
-            },
-        );
-        if let Err(error) = enabled {
-            stop_session();
-            return Err(error);
-        }
-
-        let (sender, receiver) = channel();
-        let sender = Box::into_raw(Box::new(sender));
-        // SAFETY: the structure is plain data for which all zeroes is valid.
-        let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { zeroed() };
-        logfile.LoggerName = name.as_mut_ptr();
-        logfile.Anonymous1.ProcessTraceMode =
-            PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
-        logfile.Anonymous2.EventRecordCallback = Some(on_event);
-        logfile.Context = sender.cast();
-        // SAFETY: `logfile` is fully initialised and `name` outlives the
-        // call; Windows copies what it needs.
-        let trace = unsafe { OpenTraceW(&raw mut logfile) };
-        if trace.Value == INVALID_TRACE {
-            // SAFETY: the function has no preconditions.
-            let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-            stop_session();
-            // SAFETY: the pointer came from `Box::into_raw` above and was
-            // handed to nobody, since `OpenTraceW` failed.
-            drop(unsafe { Box::from_raw(sender) });
-            return Err(WatchError {
-                doing: "opening the event session",
-                code,
-            });
-        }
-
-        let handle = trace.Value;
-        let thread = std::thread::spawn(move || {
-            let trace = PROCESSTRACE_HANDLE { Value: handle };
-            // Returns when the session is stopped. SAFETY: `trace` is one
-            // open handle, and null times mean "everything".
-            unsafe { ProcessTrace(&raw const trace, 1, null(), null()) };
-        });
-        let watcher = Self {
-            session,
-            trace,
-            thread: Some(thread),
+        let (sender, receiver) = sync_channel(QUEUE);
+        let shared = Box::new(Shared {
             sender,
+            missed: AtomicBool::new(false),
+        });
+        let trace = Trace::open(&mut name, &shared)?;
+
+        let handle = trace.0.Value;
+        let thread = std::thread::Builder::new()
+            .name("corelane-events".to_owned())
+            .spawn(move || {
+                let trace = PROCESSTRACE_HANDLE { Value: handle };
+                // Returns when the session is stopped or the trace closed.
+                // SAFETY: `trace` is one open handle, and null times mean
+                // "everything".
+                unsafe { ProcessTrace(&raw const trace, 1, null(), null()) }
+            })
+            .map_err(|error| WatchError::Io {
+                doing: "starting the thread that receives events",
+                error,
+            })?;
+
+        let watcher = Self {
+            session: Some(session),
+            trace: Some(trace),
+            thread: Some(thread),
+            shared,
+            _lock: lock,
         };
         Ok((watcher, receiver))
     }
 
-    /// Whether events have stopped coming for good: the session was stopped
-    /// from outside, by another corelane taking it over or by an
-    /// administrator, or Windows gave up on it. The receiver only falls
-    /// silent then, so a caller that waits on it should ask now and then.
+    /// Whether events have stopped coming for good, because the session was
+    /// stopped from outside or Windows gave up on it. The receiver only
+    /// falls silent then, so a caller that waits on it should ask now and
+    /// then, and start a new watcher in place of this one.
     #[must_use]
     pub fn has_stopped(&self) -> bool {
         self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Whether events were dropped since this was last asked because they
+    /// were not received fast enough. A caller that is told so has missed
+    /// starts or exits and should look at all processes again.
+    ///
+    /// Events that Windows itself dropped before they got this far are not
+    /// counted here.
+    pub fn take_missed(&self) -> bool {
+        self.shared.missed.swap(false, Ordering::Relaxed)
     }
 }
 
 impl Drop for Watcher {
     fn drop(&mut self) {
-        // A session that has stopped already is not ours to stop: the
-        // handle may by now stand for the session of whoever took over.
-        if !self.has_stopped() {
-            let mut properties = Properties::new();
-            // Stopping the session makes `ProcessTrace` return. SAFETY: the
-            // handle is the session this watcher started, and `properties`
-            // is a buffer of the size it declares.
-            unsafe {
-                ControlTraceW(
-                    self.session,
-                    null(),
-                    &raw mut properties.head,
-                    EVENT_TRACE_CONTROL_STOP,
-                );
-            }
-        }
+        // Stopping the session ends the events at their source.
+        drop(self.session.take());
+        // Closing the trace makes `ProcessTrace` return even if the session
+        // could not be stopped, so the wait below always ends.
+        drop(self.trace.take());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        // SAFETY: the handle came from `OpenTraceW` and is closed once.
-        unsafe { CloseTrace(self.trace) };
-        // SAFETY: the pointer came from `Box::into_raw`, and the only user
-        // of it, the callback, ran on the thread that has just ended.
-        drop(unsafe { Box::from_raw(self.sender) });
-        self.sender = null_mut();
+        // `shared` is freed after this, now that no callback can run, and
+        // the lock is released last of all.
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
     use super::*;
     use crate::process::{ProcessKey, System};
-    use crate::testing::Target;
+    use crate::testing::{Target, TempDir};
     use crate::watch::Subject;
 
     /// Waits for an event about `pid`, skipping everything else that
@@ -375,8 +522,29 @@ mod tests {
     }
 
     #[test]
+    fn the_settings_ask_for_milliseconds_only_where_they_are_understood() {
+        let fine = Properties::new(true);
+        assert_ne!(fine.head.LogFileMode & USE_MS_FLUSH_TIMER, 0);
+        assert_eq!(fine.head.FlushTimer, FLUSH_MS);
+
+        let coarse = Properties::new(false);
+        assert_eq!(coarse.head.LogFileMode & USE_MS_FLUSH_TIMER, 0);
+        assert_eq!(coarse.head.FlushTimer, FLUSH_SECONDS);
+
+        for properties in [fine, coarse] {
+            let head = properties.head;
+            assert_eq!(head.Wnode.BufferSize as usize, size_of::<Properties>());
+            assert_eq!(
+                head.LoggerNameOffset as usize,
+                size_of::<EVENT_TRACE_PROPERTIES>()
+            );
+            assert_ne!(head.LogFileMode & EVENT_TRACE_REAL_TIME_MODE, 0);
+        }
+    }
+
+    #[test]
     fn without_administrator_rights_the_reason_is_named() {
-        let error = WatchError {
+        let error = WatchError::Os {
             doing: "starting the event session",
             code: ERROR_ACCESS_DENIED,
         };
@@ -387,13 +555,50 @@ mod tests {
         );
     }
 
-    /// Needs administrator rights, so it is not run by default:
-    /// `cargo test -p corelane-core --lib -- --ignored elevated` from an
-    /// elevated prompt.
+    #[test]
+    fn a_second_watcher_is_refused_before_it_touches_any_session() {
+        let dir = TempDir::new("watch-lock");
+        // Held the way a running watcher holds it.
+        let held = lock(dir.path()).unwrap();
+        assert!(matches!(Watcher::start(dir.path()), Err(WatchError::InUse)));
+        assert!(matches!(lock(dir.path()), Err(WatchError::InUse)));
+        drop(held);
+        drop(lock(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn a_start_that_fails_leaves_the_lock_free() {
+        let dir = TempDir::new("watch-denied");
+        // Without administrator rights starting is refused by Windows; with
+        // them it works. Either way the lock must be free again afterwards.
+        match Watcher::start(dir.path()) {
+            Ok(watcher) => drop(watcher),
+            Err(WatchError::Os { code, .. }) => assert_eq!(code, ERROR_ACCESS_DENIED),
+            Err(other) => panic!("{other}"),
+        }
+        drop(lock(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn a_directory_that_does_not_exist_is_an_error() {
+        let dir = TempDir::new("watch-missing");
+        assert!(matches!(
+            Watcher::start(&dir.path().join("nowhere")),
+            Err(WatchError::Io { .. })
+        ));
+    }
+
+    // The tests below open the session with corelane's name, which needs
+    // administrator rights and a machine on which no corelane is running.
+    // They are not run by default. From an elevated prompt, one at a time:
+    //
+    //     cargo test -p corelane-core --lib -- --ignored elevated --test-threads=1
+
     #[test]
     #[ignore = "needs administrator rights"]
     fn elevated_starts_and_exits_are_reported_with_the_process_identity() {
-        let (watcher, events) = Watcher::start().unwrap();
+        let dir = TempDir::new("watch-identity");
+        let (watcher, events) = Watcher::start(dir.path()).unwrap();
 
         let mut target = Target::start();
         let subject = wait_for(&events, started, target.key.pid);
@@ -406,38 +611,110 @@ mod tests {
         let subject = wait_for(&events, exited, target.key.pid);
         assert_eq!(subject.key(), Some(target.key));
 
-        // A second watcher takes the session over, as a new run does from
-        // one that never stopped its own. The first one notices.
         assert!(!watcher.has_stopped());
-        let (second, events) = Watcher::start().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !watcher.has_stopped() {
-            assert!(Instant::now() < deadline, "the old session never ended");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        assert!(!watcher.take_missed());
+        assert!(matches!(Watcher::start(dir.path()), Err(WatchError::InUse)));
+    }
 
-        // Dropping the first must not stop the session that replaced it.
-        drop(watcher);
-        assert!(!second.has_stopped());
+    #[test]
+    #[ignore = "needs administrator rights"]
+    fn elevated_a_session_left_by_a_dead_run_is_reclaimed() {
+        let dir = TempDir::new("watch-reclaim");
+        let (mut first, _events) = Watcher::start(dir.path()).unwrap();
+        // What a run that died leaves: its session still going, its lock
+        // released. Dropping a watcher that cannot stop its session must
+        // still end; an event a moment later gives Windows the occasion to
+        // let go, should it need one.
+        std::mem::forget(first.session.take());
+        let nudge = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(Target::start());
+        });
+        let before = Instant::now();
+        drop(first);
+        println!(
+            "dropping a watcher whose session goes on took {:?}",
+            before.elapsed()
+        );
+        nudge.join().unwrap();
+
+        let (second, events) = Watcher::start(dir.path()).unwrap();
         let target = Target::start();
         assert_eq!(
             wait_for(&events, started, target.key.pid).key(),
             Some(target.key)
         );
+
+        // Someone stops the session from outside; the watcher notices.
+        Session::stop_named(&session_name());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !second.has_stopped() {
+            assert!(Instant::now() < deadline, "the session never ended");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Dropping it now must neither hang nor fail.
+        drop(second);
+        let (_third, _events) = Watcher::start(dir.path()).unwrap();
     }
 
-    /// Prints how long events take to arrive. Run it like the test above,
-    /// with `--nocapture`.
+    #[test]
+    #[ignore = "needs administrator rights"]
+    fn elevated_processes_that_exit_at_once_start_before_they_exit() {
+        let dir = TempDir::new("watch-order");
+        let (_watcher, events) = Watcher::start(dir.path()).unwrap();
+
+        // This test program again, asked to run a test that does not
+        // exist: it starts, finds nothing to do and exits.
+        let mut pids = Vec::new();
+        for _ in 0..30 {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "no-such-test"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            pids.push(child.id());
+            child.wait().unwrap();
+        }
+
+        // Ids repeat among processes this short-lived; id and creation
+        // time together do not.
+        let mut seen: BTreeMap<ProcessKey, Vec<&str>> = BTreeMap::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while seen.values().filter(|what| what.len() == 2).count() < pids.len() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let event = events.recv_timeout(left).expect("events are missing");
+            let (process, what) = match event {
+                ProcessEvent::Started { process, parent } => {
+                    if parent != Some(std::process::id()) {
+                        continue;
+                    }
+                    (process, "started")
+                }
+                ProcessEvent::Exited { process } => (process, "exited"),
+            };
+            let key = process.key().expect("a known event layout");
+            if what == "started" || seen.contains_key(&key) {
+                seen.entry(key).or_default().push(what);
+            }
+        }
+        for (key, what) in &seen {
+            assert_eq!(what, &["started", "exited"], "{key}");
+        }
+    }
+
+    /// Prints how long events take to arrive; run it with `--nocapture`.
     #[test]
     #[ignore = "needs administrator rights"]
     fn elevated_report_how_quickly_a_start_is_reported() {
-        let (_watcher, events) = Watcher::start().unwrap();
+        let dir = TempDir::new("watch-delay");
+        let (_watcher, events) = Watcher::start(dir.path()).unwrap();
         let mut delays = Vec::new();
         for _ in 0..40 {
             let before = Instant::now();
             let target = Target::start();
-            let key: ProcessKey = target.key;
-            wait_for(&events, started, key.pid);
+            wait_for(&events, started, target.key.pid);
             delays.push(before.elapsed());
             std::thread::sleep(Duration::from_millis(37));
         }

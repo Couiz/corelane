@@ -24,8 +24,9 @@ pub enum ProcessEvent {
         /// The new process.
         process: Subject,
         /// The id of the process that started it. Like every bare id, it
-        /// may have passed to another process since; `None` when the event
-        /// came in a layout this build does not know.
+        /// may have passed to another process since. `None` when the event
+        /// came in a layout this build does not know, or was too short to
+        /// hold it.
         parent: Option<u32>,
     },
     /// A process exited.
@@ -41,8 +42,9 @@ pub struct Subject {
     /// The process id.
     pub pid: u32,
     /// When the process was created, as in [`ProcessKey::created`]. `None`
-    /// when the event came in a layout this build does not know; the id is
-    /// still right, but it does not say which process that has had the id.
+    /// when the event came in a layout this build does not know, or was too
+    /// short to hold it; the id is still right, but it does not say which
+    /// process that has had the id.
     pub created: Option<u64>,
 }
 
@@ -189,30 +191,36 @@ mod tests {
     }
 
     #[test]
-    fn data_cut_short_is_handled() {
-        let full = data(true);
-        assert_eq!(decode(STARTED, 4, &[]), None);
-        assert_eq!(decode(STARTED, 4, &full[..3]), None);
-        // Enough for the id, not for the creation time.
-        for length in 4..20 {
-            assert_eq!(
-                decode(STARTED, 4, &full[..length]),
-                Some(started(None, None)),
-                "{length} bytes"
-            );
+    fn data_cut_short_gives_what_it_still_holds() {
+        // Every layout, cut at every length: the id needs four bytes, the
+        // creation time eight more after whatever precedes it, and the
+        // parent of a start event four after that.
+        for (id, version, with_sequence) in [
+            (STARTED, 0, false),
+            (STARTED, 2, false),
+            (STARTED, 3, true),
+            (STARTED, 4, true),
+            (EXITED, 0, false),
+            (EXITED, 1, false),
+            (EXITED, 2, true),
+        ] {
+            let full = data(with_sequence);
+            let created_at = if with_sequence { 12 } else { 4 };
+            for length in 0..=full.len() {
+                let created = (length >= created_at + 8).then_some(CREATED);
+                let parent = (length >= created_at + 12).then_some(PARENT);
+                let expected = match (length >= 4, id) {
+                    (false, _) => None,
+                    (true, STARTED) => Some(started(created, parent)),
+                    (true, _) => Some(exited(created)),
+                };
+                assert_eq!(
+                    decode(id, version, &full[..length]),
+                    expected,
+                    "event {id} version {version}, {length} bytes"
+                );
+            }
         }
-        // Enough for the creation time, not for the parent.
-        for length in 20..24 {
-            assert_eq!(
-                decode(STARTED, 4, &full[..length]),
-                Some(started(Some(CREATED), None)),
-                "{length} bytes"
-            );
-        }
-        assert_eq!(
-            decode(STARTED, 4, &full[..24]),
-            Some(started(Some(CREATED), Some(PARENT)))
-        );
     }
 
     #[test]
