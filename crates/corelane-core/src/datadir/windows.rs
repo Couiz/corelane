@@ -20,7 +20,7 @@ use std::mem::{offset_of, size_of, zeroed};
 use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
@@ -29,10 +29,10 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME, ERROR_INVALID_OWNER,
-    ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GetLastError, LocalFree, OBJ_CASE_INSENSITIVE,
-    RtlNtStatusToDosError, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OPLOCK_BREAK_IN_PROGRESS,
-    UNICODE_STRING,
+    ERROR_ALREADY_EXISTS, ERROR_BUSY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME,
+    ERROR_INVALID_OWNER, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GetLastError, LocalFree, NTSTATUS,
+    OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_NAME_TOO_LONG,
+    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OPLOCK_BREAK_IN_PROGRESS, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
@@ -51,7 +51,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
     FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx,
-    READ_CONTROL,
+    READ_CONTROL, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -197,26 +197,82 @@ const STANDARD_BYTES: u32 = size_of::<FILE_STANDARD_INFO>() as u32;
 /// reading; `None` if there is none. The path the directory was opened by
 /// plays no part, so it does not matter what is at that path by now.
 fn open_in(dir: &File, name: &str) -> io::Result<Option<File>> {
+    // A name in the directory, not a way out of it or to a stream.
+    let is_a_name =
+        !name.is_empty() && name != "." && name != ".." && !name.contains(['\\', '/', ':']);
+    if !is_a_name {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let mut name: Vec<u16> = name.encode_utf16().collect();
+    // A file and not a folder.
+    let file = match open_without_waiting(
+        Some(dir),
+        &mut name,
+        FILE_GENERIC_READ,
+        FILE_NON_DIRECTORY_FILE,
+    ) {
+        Ok(file) => file,
+        Err(STATUS_OBJECT_NAME_NOT_FOUND) => return Ok(None),
+        Err(status) => return Err(failure(status)),
+    };
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "it is a link, not a file",
+        ));
+    }
+    Ok(Some(file))
+}
+
+/// Opens what is at `path` to judge it, as [`look_at`] does, for someone
+/// who goes by a path that anyone may have put something at: whoever made
+/// what is there cannot keep the opening waiting.
+fn look_at_without_waiting(path: &Path) -> io::Result<File> {
+    // The path as Windows itself takes it, which it only does when
+    // nothing in it is left to be worked out.
+    let plain = path.components().enumerate().all(|(at, part)| match part {
+        Component::Prefix(prefix) => at == 0 && matches!(prefix.kind(), Prefix::Disk(_)),
+        Component::RootDir => at == 1,
+        Component::Normal(_) => at >= 2,
+        Component::CurDir | Component::ParentDir => false,
+    });
+    let given: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if !plain || given.len() < 3 || given.contains(&u16::from(b'/')) {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let mut name: Vec<u16> = r"\??\".encode_utf16().chain(given).collect();
+    open_without_waiting(None, &mut name, READ_CONTROL | FILE_READ_ATTRIBUTES, 0).map_err(failure)
+}
+
+/// Opens what has the name `name`, itself and not what it may link to,
+/// without getting in anyone's way and without waiting for anyone: in
+/// `root` if that is given, and otherwise by the whole path, as Windows
+/// itself takes it. The failure is the status Windows gave.
+///
+/// Whoever can open a file can ask to be told before anyone else opens
+/// it, and may take as long as they like to answer. Such a file is not
+/// waited for: it fails with [`STATUS_OPLOCK_BREAK_IN_PROGRESS`].
+fn open_without_waiting(
+    root: Option<&File>,
+    name: &mut [u16],
+    access: u32,
+    options: u32,
+) -> Result<File, NTSTATUS> {
     #[expect(clippy::cast_possible_truncation, reason = "a few bytes")]
     const ATTRIBUTES_BYTES: u32 = size_of::<OBJECT_ATTRIBUTES>() as u32;
     #[expect(clippy::cast_possible_truncation, reason = "a few bytes")]
     const QUALITY_BYTES: u32 = size_of::<SECURITY_QUALITY_OF_SERVICE>() as u32;
 
-    // A name in the directory, not a way out of it or to a stream.
-    let is_a_name =
-        !name.is_empty() && name != "." && name != ".." && !name.contains(['\\', '/', ':']);
-    let mut wide: Vec<u16> = name.encode_utf16().collect();
-    let bytes = u16::try_from(wide.len() * 2).ok().filter(|_| is_a_name);
-    let Some(bytes) = bytes else {
-        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    let Ok(bytes) = u16::try_from(name.len() * 2) else {
+        return Err(STATUS_NAME_TOO_LONG);
     };
     let name = UNICODE_STRING {
         Length: bytes,
         MaximumLength: bytes,
-        Buffer: wide.as_mut_ptr(),
+        Buffer: name.as_mut_ptr(),
     };
     // Whatever answers the opening may learn who asked, and may not act
-    // as them. Nothing but a file of the directory is expected to answer.
+    // as them. Nothing but a file or a folder is expected to answer.
     let quality = SECURITY_QUALITY_OF_SERVICE {
         Length: QUALITY_BYTES,
         ImpersonationLevel: SecurityIdentification,
@@ -225,7 +281,7 @@ fn open_in(dir: &File, name: &str) -> io::Result<Option<File>> {
     };
     let attributes = OBJECT_ATTRIBUTES {
         Length: ATTRIBUTES_BYTES,
-        RootDirectory: dir.as_raw_handle(),
+        RootDirectory: root.map_or(null_mut(), File::as_raw_handle),
         ObjectName: &raw const name,
         Attributes: OBJ_CASE_INSENSITIVE,
         SecurityDescriptor: null(),
@@ -239,18 +295,16 @@ fn open_in(dir: &File, name: &str) -> io::Result<Option<File>> {
     let status = unsafe {
         NtCreateFile(
             &raw mut handle,
-            FILE_GENERIC_READ,
+            access | SYNCHRONIZE,
             &raw const attributes,
             &raw mut outcome,
             null(),
             0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             FILE_OPEN,
-            // A file and not a folder, read in the ordinary way, and
-            // itself: not what it may link to. And without waiting for
-            // whoever has asked to be told before the file is opened:
-            // they may take as long as they like to answer.
-            FILE_NON_DIRECTORY_FILE
+            // Used in the ordinary way, itself and not what it may link
+            // to, and without waiting for anyone's answer.
+            options
                 | FILE_SYNCHRONOUS_IO_NONALERT
                 | FILE_OPEN_REPARSE_POINT
                 | FILE_COMPLETE_IF_OPLOCKED,
@@ -258,32 +312,30 @@ fn open_in(dir: &File, name: &str) -> io::Result<Option<File>> {
             0,
         )
     };
-    if status == STATUS_OBJECT_NAME_NOT_FOUND {
-        return Ok(None);
-    }
     if status < 0 {
-        // SAFETY: the function only translates a number.
-        let code = unsafe { RtlNtStatusToDosError(status) };
-        return Err(io::Error::from_raw_os_error(code.cast_signed()));
+        return Err(status);
     }
     // SAFETY: the call succeeded, so the handle is open and nobody else
     // owns it.
-    let file = unsafe { File::from_raw_handle(handle) };
+    let opened = unsafe { File::from_raw_handle(handle) };
     if status == STATUS_OPLOCK_BREAK_IN_PROGRESS {
-        // Opened, but whatever is done with it next waits for their
-        // answer. It is closed instead.
-        return Err(io::Error::new(
-            io::ErrorKind::ResourceBusy,
-            "another program has asked to be left alone with it",
-        ));
+        // Opened, but whatever is done with it next waits for the answer.
+        // It is closed instead.
+        return Err(status);
     }
-    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "it is a link, not a file",
-        ));
-    }
-    Ok(Some(file))
+    Ok(opened)
+}
+
+/// The error for a status Windows gave for an opening.
+fn failure(status: NTSTATUS) -> io::Error {
+    let code = if status == STATUS_OPLOCK_BREAK_IN_PROGRESS {
+        // Someone has asked to be left alone with it.
+        ERROR_BUSY
+    } else {
+        // SAFETY: the function only translates a number.
+        unsafe { RtlNtStatusToDosError(status) }
+    };
+    io::Error::from_raw_os_error(code.cast_signed())
 }
 
 impl DataDir {
@@ -345,9 +397,10 @@ impl DataDir {
     }
 
     fn locate_at(path: &Path) -> Result<Option<Located>, DataDirError> {
-        // The path is not gone by again: what it leads to may be another
-        // directory by now.
-        Ok(Self::judged(path, look_at)?.map(|judged| Located { judged }))
+        // Anyone may have put something at the path, so it is opened
+        // without waiting for them. And the path is not gone by again:
+        // what it leads to may be another directory by now.
+        Ok(Self::judged(path, look_at_without_waiting)?.map(|judged| Located { judged }))
     }
 
     fn find_at(path: &Path) -> Result<Option<Self>, DataDirError> {
@@ -999,8 +1052,10 @@ mod tests {
         drop(held);
     }
 
-    #[test]
-    fn a_file_someone_asks_to_be_left_alone_with_does_not_keep_the_reader_waiting() {
+    /// Opens the file at `path` and asks to be told before anyone else
+    /// opens it, never to answer: until what is returned is dropped,
+    /// whoever opens the file and waits for the answer waits for good.
+    fn left_alone_with(path: &Path) -> File {
         use std::time::Duration;
 
         use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
@@ -1008,27 +1063,20 @@ mod tests {
         use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
         use windows_sys::Win32::System::Threading::CreateEventW;
 
-        /// Asks to be told before anyone else opens the file, with as
-        /// long as one likes to answer.
+        /// Asks for a level 1 oplock.
         const FSCTL_REQUEST_OPLOCK_LEVEL_1: u32 = 0x0009_0000;
-
-        let dir = TempDir::new("datadir-oplock");
-        let path = dir.path().join("journal");
-        fs::write(&path, "kept").unwrap();
-        let judged = look_at(dir.path()).unwrap();
 
         // It is only granted to the one program that has the file open, so
         // whatever looks at new files on this machine has to be done first.
-        let mut holder = None;
         for _ in 0..100 {
             let file = File::options()
                 .read(true)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
                 .custom_flags(FILE_FLAG_OVERLAPPED)
-                .open(&path)
+                .open(path)
                 .unwrap();
             // What Windows writes to when the request is answered, which
-            // is after this loop at the earliest: it is never freed.
+            // is after this returns at the earliest: it is never freed.
             let pending: &'static mut OVERLAPPED = Box::leak(Box::default());
             // SAFETY: no name and no protection are given.
             pending.hEvent = unsafe { CreateEventW(null(), 1, 0, null()) };
@@ -1049,13 +1097,21 @@ mod tests {
             };
             // SAFETY: the function only reads this thread's last error.
             if asked == 0 && unsafe { GetLastError() } == ERROR_IO_PENDING {
-                holder = Some(file);
-                break;
+                return file;
             }
             drop(file);
             std::thread::sleep(Duration::from_millis(50));
         }
-        let holder = holder.expect("nobody was let alone with the file");
+        panic!("nobody was let alone with {}", path.display());
+    }
+
+    #[test]
+    fn a_file_someone_asks_to_be_left_alone_with_does_not_keep_the_reader_waiting() {
+        let dir = TempDir::new("datadir-oplock");
+        let path = dir.path().join("journal");
+        fs::write(&path, "kept").unwrap();
+        let judged = look_at(dir.path()).unwrap();
+        let holder = left_alone_with(&path);
 
         // The holder never answers. The file is not opened, and that is
         // found out at once.
@@ -1064,6 +1120,69 @@ mod tests {
 
         drop(holder);
         assert!(open_in(&judged, "journal").unwrap().is_some());
+    }
+
+    #[test]
+    fn what_anyone_put_in_the_place_of_the_directory_does_not_keep_the_looking_waiting() {
+        let temp = TempDir::new("datadir-squatted");
+        let path = temp.path().join("data");
+        assert_eq!(
+            DataDir::locate_at(&path).map(|found| found.is_some()),
+            Ok(false)
+        );
+        // Nor is there one where the folder it would be in is missing.
+        assert_eq!(
+            DataDir::locate_at(&path.join("deeper")).map(|found| found.is_some()),
+            Ok(false)
+        );
+
+        // A file by the directory's name, which any user of the machine
+        // can make where the data directory goes, and be left alone with.
+        fs::write(&path, "").unwrap();
+        let holder = left_alone_with(&path);
+        assert_eq!(
+            DataDir::locate_at(&path).err(),
+            Some(DataDirError::Os {
+                doing: OPENING,
+                code: ERROR_BUSY
+            })
+        );
+        // Let go, it is looked at and refused for what it is.
+        drop(holder);
+        assert_eq!(refused_to_locate(&path), Unprotected::NotADirectory);
+        fs::remove_file(&path).unwrap();
+
+        // A link is opened itself, and refused.
+        link(&path, temp.path());
+        assert_eq!(refused_to_locate(&path), Unprotected::Link);
+        fs::remove_dir(&path).unwrap();
+
+        // Only a path with nothing left to work out is gone by.
+        for odd in [
+            PathBuf::from(r"data"),
+            temp.path().join(r"data\..\data"),
+            PathBuf::from(r"\\server\share\data"),
+            PathBuf::from(temp.path().to_string_lossy().replace('\\', "/")),
+        ] {
+            assert!(look_at_without_waiting(&odd).is_err(), "{}", odd.display());
+        }
+        // What it opens is what the ordinary way opens.
+        assert_eq!(
+            attributes_of(&look_at_without_waiting(temp.path()).unwrap()),
+            attributes_of(&look_at(temp.path()).unwrap())
+        );
+    }
+
+    /// Why what is at `path` was refused when it was looked for without
+    /// being kept in place.
+    fn refused_to_locate(path: &Path) -> Unprotected {
+        match DataDir::locate_at(path) {
+            Err(DataDirError::Unprotected { path: named, why }) => {
+                assert_eq!(named, path);
+                why
+            }
+            other => panic!("expected {} to be refused, got {other:?}", path.display()),
+        }
     }
 
     #[test]
