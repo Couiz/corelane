@@ -478,46 +478,56 @@ impl Journal {
         Ok((journal, Some(problem)))
     }
 
-    /// What the journal kept in `dir` lists just now, for someone who only
-    /// wants to know. Nothing is held and nothing is changed, so this does
-    /// not get in the way of the corelane the journal belongs to, which
-    /// replaces the file whole whenever it saves.
+    /// What the journal lists just now, for someone who only wants to
+    /// know. `open` is given the name of the journal in its directory and
+    /// opens it for reading, or says that there is no such file. Nothing
+    /// is held and nothing is changed, so this does not get in the way of
+    /// the corelane the journal belongs to, which replaces the file whole
+    /// whenever it saves.
     ///
     /// # Errors
     ///
     /// Returns an error when the journal is there and cannot be read, and
     /// the inner error when it does not make sense.
-    pub fn peek(dir: &Path) -> io::Result<Result<Listed, FormatError>> {
-        Ok(match Self::read(&dir.join(JOURNAL))? {
-            None => Ok(Vec::new()),
-            Some(Ok(changes)) => Ok(changes
+    pub fn peek(
+        open: impl FnOnce(&str) -> io::Result<Option<File>>,
+    ) -> io::Result<Result<Listed, FormatError>> {
+        let Some(file) = open(JOURNAL)? else {
+            return Ok(Ok(Vec::new()));
+        };
+        Ok(Self::read_from(file)?.map(|changes| {
+            changes
                 .into_iter()
                 .map(|((process, property), change)| (process, property, change))
-                .collect()),
-            Some(Err(problem)) => Err(problem),
-        })
+                .collect()
+        }))
     }
 
     /// Reads the journal file: `None` when there is none, otherwise the
     /// changes it lists or what is wrong with it.
     fn read(path: &Path) -> io::Result<Option<Result<Changes, FormatError>>> {
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
+        match File::open(path) {
+            Ok(file) => Self::read_from(file).map(Some),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Reads a journal that is open: the changes it lists, or what is
+    /// wrong with it.
+    fn read_from(file: File) -> io::Result<Result<Changes, FormatError>> {
         let mut bytes = Vec::new();
         file.take(MAX_JOURNAL_BYTES + 1).read_to_end(&mut bytes)?;
         let text = match String::from_utf8(bytes) {
             Ok(text) if text.len() as u64 <= MAX_JOURNAL_BYTES => text,
             _ => {
-                return Ok(Some(Err(FormatError {
+                return Ok(Err(FormatError {
                     line: 0,
                     kind: FormatErrorKind::Unreadable,
-                })));
+                }));
             }
         };
-        Ok(Some(from_text(&text)))
+        Ok(from_text(&text))
     }
 
     /// How many changes the journal holds.
@@ -776,16 +786,25 @@ corelane-journal 1
     #[test]
     fn a_journal_can_be_looked_at_while_it_is_in_use() {
         let dir = TempDir::new("journal-peek");
-        assert_eq!(Journal::peek(dir.path()).unwrap(), Ok(vec![]));
+        // The way someone who only looks opens a file of the directory.
+        let peek = || {
+            Journal::peek(|name| match File::open(dir.path().join(name)) {
+                Ok(file) => Ok(Some(file)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            })
+            .unwrap()
+        };
+        assert_eq!(peek(), Ok(vec![]));
 
         let mut journal = open(&dir);
         for (process, change) in example() {
             journal.record(process, change).unwrap();
         }
         // Not saved yet: what is on disk is what counts.
-        assert_eq!(Journal::peek(dir.path()).unwrap(), Ok(vec![]));
+        assert_eq!(peek(), Ok(vec![]));
         journal.save().unwrap();
-        let seen = Journal::peek(dir.path()).unwrap().unwrap();
+        let seen = peek().unwrap();
         let listed: Vec<_> = seen
             .iter()
             .map(|(process, _, change)| (*process, change.clone()))
@@ -802,7 +821,9 @@ corelane-journal 1
 
         // One that makes no sense is said to, and left where it is.
         fs::write(dir.path().join(JOURNAL), "what is this\n").unwrap();
-        assert!(Journal::peek(dir.path()).unwrap().is_err());
+        assert!(peek().is_err());
+        // What cannot be opened is an error, not an empty record.
+        assert!(Journal::peek(|_| Err(io::Error::from(io::ErrorKind::PermissionDenied))).is_err());
         assert!(dir.path().join(JOURNAL).exists());
         assert!(!dir.path().join(DAMAGED).exists());
     }

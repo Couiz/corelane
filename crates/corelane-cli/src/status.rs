@@ -211,8 +211,6 @@ pub(crate) use windows::look;
 
 #[cfg(windows)]
 mod windows {
-    use std::path::Path;
-
     use corelane_core::config::{self, Config, ReadError};
     use corelane_core::datadir::{DataDir, Located, is_administrator};
     use corelane_core::journal::Journal;
@@ -323,18 +321,20 @@ mod windows {
     ///
     /// The directory is not kept in place while it is read, so that
     /// whoever removes corelane meanwhile can remove it; and once it is
-    /// removed, anyone can make another by its name. So what was read is
-    /// only given once the directory that was judged is seen to be where
-    /// it was.
+    /// removed, anyone can make another by its name. So each file is
+    /// opened in the directory that was judged and not by a path, and is
+    /// read from there or not at all.
     fn records(data: &Located) -> (Option<Result<Vec<String>, String>>, Lately) {
-        let on_record = on_record(data.path());
-        let lately = logfile::tail(data.path(), LATELY).map_err(|error| error.to_string());
-        if data.is_still_there() {
-            (Some(on_record), lately)
-        } else {
+        let on_record = on_record(data);
+        let lately =
+            logfile::tail_with(|name| data.open(name), LATELY).map_err(|error| error.to_string());
+        // What Windows says of a file in a directory that is gone is not
+        // what went wrong.
+        if (on_record.is_err() || lately.is_err()) && data.is_removed() {
             let removed = "corelane's files were removed while they were being read";
-            (Some(Err(removed.to_owned())), Ok(Vec::new()))
+            return (Some(Err(removed.to_owned())), Ok(Vec::new()));
         }
+        (Some(on_record), lately)
     }
 
     /// The last lines of the log, or why they could not be read.
@@ -344,8 +344,8 @@ mod windows {
     /// changed, or had begun to change, and has not put back. That is what
     /// corelane works from; it is not looked up on the programs
     /// themselves.
-    fn on_record(data: &Path) -> Result<Vec<String>, String> {
-        let changes = Journal::peek(data)
+    fn on_record(data: &Located) -> Result<Vec<String>, String> {
+        let changes = Journal::peek(|name| data.open(name))
             .map_err(|error| error.to_string())?
             .map_err(|problem| format!("the record makes no sense ({problem})"))?;
         if changes.is_empty() {

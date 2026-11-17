@@ -21,11 +21,17 @@ use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+    NtCreateFile,
+};
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME, ERROR_INVALID_OWNER,
-    ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GetLastError, LocalFree,
+    ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GetLastError, LocalFree, OBJ_CASE_INSENSITIVE,
+    RtlNtStatusToDosError, STATUS_OBJECT_NAME_NOT_FOUND, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
@@ -35,15 +41,18 @@ use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
     CheckTokenMembership, CreateWellKnownSid, DACL_SECURITY_INFORMATION, GetAce, GetAclInformation,
     GetTokenInformation, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, TOKEN_OWNER, TOKEN_QUERY, TokenOwner,
-    WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SECURITY_QUALITY_OF_SERVICE,
+    SecurityIdentification, TOKEN_OWNER, TOKEN_QUERY, TokenOwner, WinBuiltinAdministratorsSid,
+    WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    CreateDirectoryW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
     FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, GetFileInformationByHandle, READ_CONTROL,
+    FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx,
+    READ_CONTROL,
 };
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::Shell::FOLDERID_ProgramData;
 
@@ -111,53 +120,134 @@ pub struct DataDir {
 
 /// The data directory, judged and not kept in place.
 ///
-/// Whoever holds this may read what is in the directory by its path, but
-/// the directory may be removed meanwhile, and then anyone can make
-/// another by its name: the folder around it lets every user of the
-/// machine make folders. So what was read is only to be believed once
-/// [`Located::is_still_there`] says the path still leads to the directory
-/// that was judged. One that was judged cannot be moved away and back by
-/// anyone but an administrator, so what the path led to in between was
-/// that directory too.
+/// The directory may be removed while this is held, and then anyone can
+/// make another by its name: the folder around it lets every user of the
+/// machine make folders. So nothing is read by the directory's path. A
+/// file is opened by its name in the directory that was judged, through
+/// the handle it was judged by, and is found there or not at all.
 #[derive(Debug)]
 pub struct Located {
-    path: PathBuf,
     /// Open on the directory that was judged, without keeping anyone from
     /// removing it.
     judged: File,
 }
 
 impl Located {
-    /// Where the directory is, or was.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// Opens a file of the directory for reading, without keeping anyone
+    /// from writing to it, replacing it or removing it; `None` if the
+    /// directory has no file by that name. `name` is a name and not a
+    /// path, and a link by the name is not followed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `name` is not the name of a file, when what
+    /// has the name is not a file, and when Windows would not open it,
+    /// which it will not once the directory has been removed.
+    pub fn open(&self, name: &str) -> io::Result<Option<File>> {
+        open_in(&self.judged, name)
     }
 
-    /// Whether the path still leads to the directory that was judged.
+    /// Whether the directory has been removed since it was judged. `false`
+    /// also when Windows would not say.
     #[must_use]
-    pub fn is_still_there(&self) -> bool {
-        let Ok(now) = look_at(&self.path) else {
-            return false;
+    pub fn is_removed(&self) -> bool {
+        let mut standard = FILE_STANDARD_INFO::default();
+        // SAFETY: the handle is open, and `standard` is valid for a write
+        // of the size given.
+        let read = unsafe {
+            GetFileInformationByHandleEx(
+                self.judged.as_raw_handle(),
+                FileStandardInfo,
+                (&raw mut standard).cast(),
+                STANDARD_BYTES,
+            )
         };
-        match (identity(&self.judged), identity(&now)) {
-            (Some(judged), Some(now)) => judged == now,
-            _ => false,
-        }
+        read != 0 && standard.DeletePending
     }
 }
 
-/// What tells one file or directory of this machine from every other: the
-/// volume it is on and its number there.
-fn identity(opened: &File) -> Option<(u32, u32, u32)> {
-    let mut information = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the handle is open, and `information` is valid for a write.
-    let read = unsafe { GetFileInformationByHandle(opened.as_raw_handle(), &raw mut information) };
-    (read != 0).then_some((
-        information.dwVolumeSerialNumber,
-        information.nFileIndexHigh,
-        information.nFileIndexLow,
-    ))
+/// The size of what Windows says about a file's standing, in bytes.
+#[expect(clippy::cast_possible_truncation, reason = "a few bytes")]
+const STANDARD_BYTES: u32 = size_of::<FILE_STANDARD_INFO>() as u32;
+
+/// Opens the file called `name` in the directory `dir` is open on, for
+/// reading; `None` if there is none. The path the directory was opened by
+/// plays no part, so it does not matter what is at that path by now.
+fn open_in(dir: &File, name: &str) -> io::Result<Option<File>> {
+    #[expect(clippy::cast_possible_truncation, reason = "a few bytes")]
+    const ATTRIBUTES_BYTES: u32 = size_of::<OBJECT_ATTRIBUTES>() as u32;
+    #[expect(clippy::cast_possible_truncation, reason = "a few bytes")]
+    const QUALITY_BYTES: u32 = size_of::<SECURITY_QUALITY_OF_SERVICE>() as u32;
+
+    // A name in the directory, not a way out of it or to a stream.
+    let is_a_name =
+        !name.is_empty() && name != "." && name != ".." && !name.contains(['\\', '/', ':']);
+    let mut wide: Vec<u16> = name.encode_utf16().collect();
+    let bytes = u16::try_from(wide.len() * 2).ok().filter(|_| is_a_name);
+    let Some(bytes) = bytes else {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    };
+    let name = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: wide.as_mut_ptr(),
+    };
+    // Whatever answers the opening may learn who asked, and may not act
+    // as them. Nothing but a file of the directory is expected to answer.
+    let quality = SECURITY_QUALITY_OF_SERVICE {
+        Length: QUALITY_BYTES,
+        ImpersonationLevel: SecurityIdentification,
+        ContextTrackingMode: 0,
+        EffectiveOnly: true,
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: ATTRIBUTES_BYTES,
+        RootDirectory: dir.as_raw_handle(),
+        ObjectName: &raw const name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: null(),
+        SecurityQualityOfService: &raw const quality,
+    };
+    let mut handle = null_mut();
+    let mut outcome = IO_STATUS_BLOCK::default();
+    // SAFETY: every pointer is to something that lives until the call
+    // returns, the name is as long as it says, and the two that are
+    // written to are valid for a write. There are no extended attributes.
+    let status = unsafe {
+        NtCreateFile(
+            &raw mut handle,
+            FILE_GENERIC_READ,
+            &raw const attributes,
+            &raw mut outcome,
+            null(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            // A file and not a folder, read in the ordinary way, and
+            // itself: not what it may link to.
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+            null(),
+            0,
+        )
+    };
+    if status == STATUS_OBJECT_NAME_NOT_FOUND {
+        return Ok(None);
+    }
+    if status < 0 {
+        // SAFETY: the function only translates a number.
+        let code = unsafe { RtlNtStatusToDosError(status) };
+        return Err(io::Error::from_raw_os_error(code.cast_signed()));
+    }
+    // SAFETY: the call succeeded, so the handle is open and nobody else
+    // owns it.
+    let file = unsafe { File::from_raw_handle(handle) };
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "it is a link, not a file",
+        ));
+    }
+    Ok(Some(file))
 }
 
 impl DataDir {
@@ -215,7 +305,7 @@ impl DataDir {
     pub fn locate() -> Result<Option<Located>, DataDirError> {
         require_fit_process()?;
         let path = location()?;
-        Ok(Self::judged(&path, look_at)?.map(|judged| Located { path, judged }))
+        Ok(Self::judged(&path, look_at)?.map(|judged| Located { judged }))
     }
 
     fn find_at(path: &Path) -> Result<Option<Self>, DataDirError> {
@@ -795,23 +885,60 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_is_told_from_another_by_the_same_name() {
-        let dir = TempDir::new("datadir-identity");
+    fn files_are_opened_in_the_directory_that_was_judged_and_nowhere_else() {
+        use std::io::Read as _;
+
+        let dir = TempDir::new("datadir-located");
         let path = dir.path().join("data");
         fs::create_dir(&path).unwrap();
+        fs::write(path.join("journal"), "kept").unwrap();
         let located = Located {
             judged: look_at(&path).unwrap(),
-            path: path.clone(),
         };
-        assert!(located.is_still_there());
-        assert_eq!(located.path(), path);
+        assert!(!located.is_removed());
 
-        // Holding it does not keep it from being removed, and what is
-        // made by its name afterwards is another directory.
+        let mut held = located.open("journal").unwrap().unwrap();
+        let mut text = String::new();
+        held.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "kept");
+        assert!(located.open("missing").unwrap().is_none());
+
+        // A name is all that is taken: not a way out of the directory, to
+        // another, or to a stream of a file.
+        fs::write(dir.path().join("outside"), "").unwrap();
+        for name in [
+            "",
+            ".",
+            "..",
+            r"..\outside",
+            "../outside",
+            "journal::$DATA",
+            r"C:\Windows\win.ini",
+        ] {
+            assert!(located.open(name).is_err(), "{name:?}");
+        }
+        // Neither a folder nor a link by a name is a file.
+        fs::create_dir(path.join("folder")).unwrap();
+        assert!(located.open("folder").is_err());
+        link(&path.join("link"), dir.path());
+        assert!(located.open("link").is_err());
+        assert!(located.open(r"link\outside").is_err());
+        fs::remove_dir(path.join("link")).unwrap();
+        fs::remove_dir(path.join("folder")).unwrap();
+
+        // Neither the directory nor a file that is open stands in the way
+        // of a removal.
+        fs::remove_file(path.join("journal")).unwrap();
         fs::remove_dir(&path).unwrap();
-        assert!(!located.is_still_there());
+        assert!(located.is_removed());
+
+        // What someone then puts in a directory by the same name is not
+        // the file of the directory that was judged, and is not opened.
         fs::create_dir(&path).unwrap();
-        assert!(!located.is_still_there());
+        fs::write(path.join("journal"), "planted").unwrap();
+        assert!(!matches!(located.open("journal"), Ok(Some(_))));
+        assert!(located.is_removed());
+        drop(held);
     }
 
     /// How grants to the users of the machine read back when they are the
