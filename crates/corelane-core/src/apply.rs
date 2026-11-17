@@ -15,10 +15,20 @@
 //!    before, what gets put back in the end is still the value from before
 //!    corelane's first change.
 //!
-//! The second rule holds as far as Windows lets it. Whether a value is
-//! still corelane's is looked at immediately before it is changed, but
-//! Windows cannot compare and change in one step: a change another program
-//! makes in the instant between the look and the change is overwritten.
+//! The second rule has two limits, both of which come from having nothing
+//! to go by but the value itself:
+//!
+//! - **A value is taken for corelane's when it equals one corelane set or
+//!   was setting.** If another program gives a process the very value
+//!   corelane gave it, corelane cannot tell and will undo it. The same goes
+//!   for a value corelane was in the middle of setting when it was cut
+//!   short: the journal names it as possibly in place, and a program that
+//!   set exactly that value at that moment has it undone by the next run,
+//!   even though corelane itself never got to write it.
+//! - **Looking and changing are two steps.** Whether a value is still
+//!   corelane's is looked at immediately before it is changed, but Windows
+//!   cannot compare and change at once: a change another program makes in
+//!   the instant between the two is overwritten.
 
 use std::collections::BTreeSet;
 
@@ -356,7 +366,7 @@ impl<P: Processes> Applier<P> {
     /// looking for the process. The journal on disk follows with the next
     /// change.
     pub fn forget_exited(&mut self, process: ProcessKey) {
-        for property in [Property::CpuSets, Property::Affinity, Property::Priority] {
+        for property in Property::ALL {
             self.journal.forget(process, property);
         }
     }

@@ -32,7 +32,7 @@ impl Drop for TempDir {
 }
 
 #[cfg(windows)]
-pub(crate) use child::{CHILD, Target, another_priority, some_processors};
+pub(crate) use child::{CHILD, Target, another_priority, some_cpu_sets};
 
 /// A process of our own for tests to read and change.
 #[cfg(windows)]
@@ -95,20 +95,11 @@ mod child {
         }
     }
 
-    /// The CPU Sets of two processors of this machine and the affinity mask
-    /// of one: values that a process does not have by default on any
-    /// machine with more than one processor.
-    pub(crate) fn some_processors() -> (Value, Value) {
+    /// The CPU Sets of up to two processors of this machine: a value no
+    /// process has unless it was given it.
+    pub(crate) fn some_cpu_sets() -> Value {
         let topology = topology::detect().unwrap();
-        let processors: Vec<_> = topology
-            .processors()
-            .iter()
-            .filter(|p| p.group == 0)
-            .take(2)
-            .collect();
-        let sets = Value::cpu_sets(processors.iter().map(|p| p.id.0));
-        let mask = Value::affinity(1u64 << processors[0].index).unwrap();
-        (sets, mask)
+        Value::cpu_sets(topology.processors().iter().take(2).map(|p| p.id.0))
     }
 
     /// A priority class other than the one a process has. What a new

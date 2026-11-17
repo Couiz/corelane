@@ -20,8 +20,21 @@ type Requests = Vec<(ProcessKey, Value)>;
 /// what every process has.
 #[derive(Clone)]
 struct Moment {
-    journal: String,
+    /// `None` when no journal has been written yet.
+    journal: Option<String>,
     values: Values,
+}
+
+impl Moment {
+    /// The changes the journal listed, one line each.
+    fn changes(&self) -> Vec<&str> {
+        self.journal
+            .as_deref()
+            .unwrap_or_default()
+            .lines()
+            .skip(2)
+            .collect()
+    }
 }
 
 /// Processes that exist only in memory, with ways to make them fail.
@@ -43,7 +56,8 @@ struct Fake {
     journal: RefCell<Option<PathBuf>>,
     /// The machine right before and right after every write.
     moments: RefCell<Vec<Moment>>,
-    /// Makes every save after the next write fail, by putting a folder
+    /// Makes every save after the next write, or the next meddling, fail by
+    /// putting a folder
     /// where the journal's scratch file belongs.
     break_saves: Cell<bool>,
 }
@@ -56,20 +70,15 @@ fn sets(ids: &[u32]) -> Value {
     Value::cpu_sets(ids.iter().copied())
 }
 
-fn mask(bits: u64) -> Value {
-    Value::affinity(bits).unwrap()
-}
-
 const NORMAL: Value = Value::Priority(PriorityClass::Normal);
 const ABOVE: Value = Value::Priority(PriorityClass::AboveNormal);
 const BELOW: Value = Value::Priority(PriorityClass::BelowNormal);
 const HIGH: Value = Value::Priority(PriorityClass::High);
 
 impl Fake {
-    /// A process as Windows starts it: no CPU Sets, every processor, normal
-    /// priority.
+    /// A process as Windows starts it: no CPU Sets, normal priority.
     fn start(&self, pid: u32) -> ProcessKey {
-        for value in [sets(&[]), mask(0xffff), NORMAL] {
+        for value in [sets(&[]), NORMAL] {
             self.set(pid, value);
         }
         key(pid)
@@ -100,6 +109,16 @@ impl Fake {
         self.refused.borrow_mut().remove(&(key(pid), property));
     }
 
+    /// Puts a folder where the journal's scratch file belongs, if the test
+    /// asked for saves to start failing.
+    fn maybe_break_saves(&self) {
+        if self.break_saves.get()
+            && let Some(path) = self.journal_file()
+        {
+            let _ = fs::create_dir(path.with_file_name("journal.new"));
+        }
+    }
+
     fn journal_file(&self) -> Option<PathBuf> {
         self.journal.borrow().clone()
     }
@@ -115,8 +134,7 @@ impl Fake {
     fn moment(&self) -> Moment {
         let journal = self
             .journal_file()
-            .and_then(|path| fs::read_to_string(path).ok())
-            .unwrap_or_default();
+            .and_then(|path| fs::read_to_string(path).ok());
         Moment {
             journal,
             values: self.values.borrow().clone(),
@@ -134,6 +152,7 @@ impl Processes for Fake {
             .is_some_and(|(at, _, _)| *at == self.reads.get());
         if due && let Some((_, pid, value)) = self.meddling.take() {
             self.set(pid, value);
+            self.maybe_break_saves();
         }
         if self.unreadable.borrow().contains(&(process, property)) {
             return Err(ProcessError::Denied);
@@ -148,11 +167,7 @@ impl Processes for Fake {
     fn write(&self, process: ProcessKey, value: &Value) -> Result<(), ProcessError> {
         self.writes.borrow_mut().push((process.pid, value.clone()));
         self.remember();
-        if self.break_saves.get()
-            && let Some(path) = self.journal_file()
-        {
-            let _ = fs::create_dir(path.with_file_name("journal.new"));
-        }
+        self.maybe_break_saves();
         let key = (process, value.property());
         let result = if self.refused.borrow().contains(&key) {
             Err(ProcessError::Denied)
@@ -198,7 +213,9 @@ fn released(report: &[Release]) -> Vec<(u32, Property, Result<Released, ProcessE
 /// journal, undoes what it can, and leaves the processes like this.
 fn recover(moment: &Moment) -> Values {
     let dir = TempDir::new("apply-recover");
-    fs::write(dir.path().join("journal"), &moment.journal).unwrap();
+    if let Some(journal) = &moment.journal {
+        fs::write(dir.path().join("journal"), journal).unwrap();
+    }
     let fake = Fake::default();
     fake.values.borrow_mut().clone_from(&moment.values);
     let mut applier = applier(&fake, dir.path());
@@ -258,7 +275,7 @@ fn the_journal_is_on_disk_before_the_process_is_touched() {
     // written down, and neither had been made.
     let moments = fake.moments.borrow();
     assert_eq!(
-        moments[0].journal.lines().skip(2).collect::<Vec<_>>(),
+        moments[0].changes(),
         ["1 77 cpu-sets - 256", "2 77 cpu-sets - 257"]
     );
     assert_eq!(moments[0].values[&(first, Property::CpuSets)], sets(&[]));
@@ -318,7 +335,7 @@ fn a_second_change_still_goes_back_to_the_original() {
     // While the second change was being made the journal named both
     // values; now that it is settled, only the one in place.
     assert_eq!(
-        fake.moments.borrow()[2].journal.lines().nth(2),
+        fake.moments.borrow()[2].changes().first().copied(),
         Some("1 77 cpu-sets 300 256 257")
     );
     assert_eq!(on_disk(dir.path()), ["1 77 cpu-sets 300 257"]);
@@ -592,7 +609,7 @@ fn a_run_that_died_between_writing_down_and_changing_undoes_nothing() {
 
     let before_write = fake.moments.borrow()[0].clone();
     assert_eq!(
-        before_write.journal.lines().nth(2),
+        before_write.changes().first().copied(),
         Some("1 77 cpu-sets - 256")
     );
     assert_eq!(
@@ -618,7 +635,7 @@ fn a_run_that_died_while_replacing_a_change_still_goes_back_to_the_original() {
     assert_eq!(after.values[&(game, Property::Priority)], ABOVE);
     for moment in [before, after] {
         assert_eq!(
-            moment.journal.lines().nth(2),
+            moment.changes().first().copied(),
             Some("1 77 priority normal below-normal above-normal")
         );
         assert_eq!(recover(moment)[&(game, Property::Priority)], NORMAL);
@@ -664,14 +681,18 @@ fn a_replacement_whose_last_save_failed_is_still_undone() {
     }
 }
 
-/// The guarantee the journal exists for, checked wholesale: a run of
-/// changes, replacements, returns to the original and refusals is cut short
-/// at every write, on either side of it, and after every call. Whatever the
-/// next run finds, it puts every property back to what it was before
-/// corelane.
+/// A run of changes, replacements, returns to the original and refusals,
+/// cut short at every write, on either side of it, and after every call.
+/// Whatever the next run finds among those moments, it puts every property
+/// back to what it was before corelane.
+///
+/// This is about the moments of this run and no others. It says nothing of
+/// other programs changing values meanwhile, of the run that recovers being
+/// cut short itself, or of a disk that loses a journal it claimed to have
+/// written.
 #[test]
-fn the_original_comes_back_from_wherever_a_run_dies() {
-    let dir = TempDir::new("apply-everywhere");
+fn the_original_comes_back_from_every_moment_of_a_scripted_run() {
+    let dir = TempDir::new("apply-scripted");
     let fake = Fake::default();
     let (game, other) = (fake.start(1), fake.start(2));
     let original = fake.values.borrow().clone();
@@ -683,7 +704,7 @@ fn the_original_comes_back_from_wherever_a_run_dies() {
             None,
         ),
         (
-            vec![(game, sets(&[257])), (game, BELOW), (other, mask(0xf))],
+            vec![(game, sets(&[257])), (game, BELOW), (other, HIGH)],
             None,
         ),
         // The game refuses to have its CPU Sets replaced.
@@ -692,12 +713,12 @@ fn the_original_comes_back_from_wherever_a_run_dies() {
             Some(Property::CpuSets),
         ),
         (
-            vec![(game, sets(&[])), (game, NORMAL), (other, mask(0xff))],
+            vec![(game, sets(&[])), (game, NORMAL), (other, BELOW)],
             None,
         ),
         // The game refuses a first change.
         (
-            vec![(game, ABOVE), (other, BELOW)],
+            vec![(game, ABOVE), (other, NORMAL)],
             Some(Property::Priority),
         ),
         (vec![(game, sets(&[259])), (other, sets(&[]))], None),
@@ -721,10 +742,152 @@ fn the_original_comes_back_from_wherever_a_run_dies() {
         assert_eq!(
             recover(moment),
             original,
-            "moment {at}:\n{}",
-            moment.journal
+            "moment {at}: {:?}",
+            moment.changes()
         );
     }
+}
+
+/// Numbers that look random and are the same every time.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from(self.0 % limit as u64).unwrap()
+    }
+
+    fn one_in(&mut self, chances: usize) -> bool {
+        self.below(chances) == 0
+    }
+}
+
+/// The same for runs nobody wrote by hand: two processes, both properties,
+/// a handful of values, with writes refused at random and saves failing at
+/// random, before anything was changed or only after. The limits of the
+/// scripted test apply here too.
+#[test]
+fn the_original_comes_back_from_every_moment_of_made_up_runs() {
+    const SETS: [&[u32]; 4] = [&[], &[256], &[256, 257], &[272]];
+    const PRIORITIES: [Value; 4] = [NORMAL, ABOVE, BELOW, HIGH];
+
+    let mut total = 0;
+    for seed in 1..=16 {
+        let dir = TempDir::new("apply-made-up");
+        let blocker = dir.path().join("journal.new");
+        let fake = Fake::default();
+        let processes = [fake.start(1), fake.start(2)];
+        let original = fake.values.borrow().clone();
+        let mut applier = applier(&fake, dir.path());
+        let mut random = Random(seed);
+
+        let mut moments = Vec::new();
+        for _ in 0..8 {
+            let mut wanted: Requests = Vec::new();
+            for process in processes {
+                if random.one_in(2) {
+                    wanted.push((process, sets(SETS[random.below(SETS.len())])));
+                }
+                if random.one_in(2) {
+                    let priority = PRIORITIES[random.below(PRIORITIES.len())].clone();
+                    wanted.push((process, priority));
+                }
+            }
+            let refused = random.one_in(3).then(|| {
+                let pid = if random.one_in(2) { 1 } else { 2 };
+                (pid, Property::ALL[random.below(Property::ALL.len())])
+            });
+            if let Some((pid, property)) = refused {
+                fake.refuse(pid, property);
+            }
+            // A save may fail before anything is changed, or only after.
+            match random.below(6) {
+                0 => fs::create_dir(&blocker).unwrap(),
+                1 => fake.break_saves.set(true),
+                _ => {}
+            }
+
+            let _ = applier.apply(&wanted);
+
+            if let Some((pid, property)) = refused {
+                fake.allow(pid, property);
+            }
+            fake.break_saves.set(false);
+            let _ = fs::remove_dir(&blocker);
+            moments.push(fake.moment());
+        }
+        moments.extend(fake.moments.borrow().iter().cloned());
+        total += moments.len();
+
+        for (at, moment) in moments.iter().enumerate() {
+            assert_eq!(
+                recover(moment),
+                original,
+                "seed {seed}, moment {at}: {:?}",
+                moment.changes()
+            );
+        }
+    }
+    // Guards against a generator that asks for nothing.
+    assert!(total > 300, "{total} moments");
+}
+
+/// What "still ours" cannot tell apart, kept as tests so that these limits
+/// are known ones.
+#[test]
+fn the_very_value_corelane_set_is_taken_for_corelanes_whoever_set_it_last() {
+    let dir = TempDir::new("apply-same-value");
+    let fake = Fake::default();
+    let game = fake.start(1);
+    let mut applier = applier(&fake, dir.path());
+    applier.apply(&[(game, BELOW)]).unwrap();
+
+    // Someone else moves the priority away and back to what corelane set.
+    fake.set(1, HIGH);
+    fake.set(1, BELOW);
+    assert_eq!(
+        released(&applier.release_all().unwrap()),
+        [(1, Property::Priority, Ok(Released::Restored))]
+    );
+    assert_eq!(fake.get(1, Property::Priority), NORMAL);
+}
+
+#[test]
+fn a_value_corelane_was_about_to_set_is_undone_by_the_next_run_whoever_set_it() {
+    let dir = TempDir::new("apply-pending-foreign");
+    let fake = Fake::default();
+    let game = fake.start(1);
+    let mut applier = applier(&fake, dir.path());
+    applier.apply(&[(game, BELOW)]).unwrap();
+
+    // corelane is about to raise the priority, and has written that down,
+    // when someone else raises it to the very same value. The run sees that
+    // and backs off, but does not get to say so on disk.
+    *fake.meddling.borrow_mut() = Some((fake.reads.get() + 2, 1, ABOVE));
+    fake.break_saves.set(true);
+    assert_eq!(
+        applier.apply(&[(game, ABOVE)]).unwrap(),
+        [Err(ApplyError::Interfered)]
+    );
+    assert_eq!(
+        on_disk(dir.path()),
+        ["1 77 priority normal below-normal above-normal"]
+    );
+
+    // The next run has only the journal, which names the value as one
+    // corelane may have set, and undoes it.
+    assert_eq!(recover(&fake.moment())[&(game, Property::Priority)], NORMAL);
+
+    // This run knows better and leaves it.
+    fake.break_saves.set(false);
+    fs::remove_dir(dir.path().join("journal.new")).unwrap();
+    assert_eq!(
+        released(&applier.release_all().unwrap()),
+        [(1, Property::Priority, Ok(Released::Foreign))]
+    );
+    assert_eq!(fake.get(1, Property::Priority), ABOVE);
 }
 
 #[test]
@@ -972,38 +1135,39 @@ fn nothing_is_changed_when_the_journal_cannot_be_written() {
 #[test]
 fn a_real_process_is_changed_and_put_back_by_a_later_run() {
     use crate::process::System;
-    use crate::testing::{Target, another_priority, some_processors};
+    use crate::testing::{Target, another_priority, some_cpu_sets};
 
     let dir = TempDir::new("apply-real");
     let target = Target::start();
-    let (some_sets, narrow) = some_processors();
-    let before = [Property::CpuSets, Property::Affinity, Property::Priority]
-        .map(|property| System.read(target.key, property).unwrap());
+    let before = Property::ALL.map(|property| System.read(target.key, property).unwrap());
+    // A new process has no CPU Sets, and the priority asked for is chosen
+    // to differ from the one it has, so both requests change something on
+    // any machine.
     let wanted = [
-        (target.key, some_sets),
-        (target.key, narrow),
-        (target.key, another_priority(&before[2])),
+        (target.key, some_cpu_sets()),
+        (target.key, another_priority(&before[1])),
     ];
+    assert_eq!(before[0], Value::cpu_sets([]));
 
     let (journal, problem) = Journal::open(dir.path()).unwrap();
     assert_eq!(problem, None);
     let mut first = Applier::new(System, journal);
-    assert_eq!(first.apply(&wanted).unwrap(), [Ok(Applied::Changed); 3]);
+    assert_eq!(first.apply(&wanted).unwrap(), [Ok(Applied::Changed); 2]);
     for (_, value) in &wanted {
         assert_eq!(
             System.read(target.key, value.property()).as_ref(),
             Ok(value)
         );
     }
-    assert_eq!(first.apply(&wanted).unwrap(), [Ok(Applied::Kept); 3]);
+    assert_eq!(first.apply(&wanted).unwrap(), [Ok(Applied::Kept); 2]);
     drop(first);
 
     let (journal, problem) = Journal::open(dir.path()).unwrap();
     assert_eq!(problem, None);
-    assert_eq!(journal.len(), 3);
+    assert_eq!(journal.len(), 2);
     let mut second = Applier::new(System, journal);
     let report = second.release_all().unwrap();
-    assert_eq!(report.len(), 3);
+    assert_eq!(report.len(), 2);
     assert!(report.iter().all(|r| r.outcome == Ok(Released::Restored)));
     for value in &before {
         assert_eq!(

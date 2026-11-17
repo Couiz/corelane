@@ -1,12 +1,16 @@
 //! What corelane reads from a process and what it may change on one.
 //!
-//! Three things, and nothing else: the default CPU Sets, the hard affinity
-//! mask and the priority class. [`Processes`] is the operating system as far
-//! as the rest of the crate is concerned, so the code that decides what to
-//! change, and how to undo it, can be tested against a stand-in.
+//! Two things, and nothing else: the default CPU Sets and the priority
+//! class. [`Processes`] is the operating system as far as the rest of the
+//! crate is concerned, so the code that decides what to change, and how to
+//! undo it, can be tested against a stand-in.
+//!
+//! The hard affinity mask is deliberately not among them. Setting it on a
+//! process also resets the affinity of every thread in it, and a program
+//! that had pinned its own threads cannot be given that back: there is no
+//! way to undo the change, and undoing is what this crate promises.
 
 use std::fmt;
-use std::num::NonZeroU64;
 
 #[cfg(windows)]
 mod windows;
@@ -39,10 +43,13 @@ impl fmt::Display for ProcessKey {
 pub enum Property {
     /// The default CPU Sets: where the scheduler prefers to run the process.
     CpuSets,
-    /// The hard affinity mask: where the process is able to run at all.
-    Affinity,
     /// The priority class.
     Priority,
+}
+
+impl Property {
+    /// Every property.
+    pub const ALL: [Self; 2] = [Self::CpuSets, Self::Priority];
 }
 
 /// CPU Set identifiers in ascending order without repeats, so that two
@@ -76,9 +83,6 @@ impl CpuSetIds {
 pub enum Value {
     /// Default CPU Sets.
     CpuSets(CpuSetIds),
-    /// One bit per logical processor of the machine's only processor group.
-    /// Never zero: a process cannot be barred from every processor.
-    Affinity(NonZeroU64),
     /// The priority class.
     Priority(PriorityClass),
 }
@@ -90,18 +94,11 @@ impl Value {
         Self::CpuSets(CpuSetIds::new(ids))
     }
 
-    /// An affinity mask, unless it names no processor.
-    #[must_use]
-    pub fn affinity(mask: u64) -> Option<Self> {
-        NonZeroU64::new(mask).map(Self::Affinity)
-    }
-
     /// Which property this is a value of.
     #[must_use]
     pub fn property(&self) -> Property {
         match self {
             Self::CpuSets(_) => Property::CpuSets,
-            Self::Affinity(_) => Property::Affinity,
             Self::Priority(_) => Property::Priority,
         }
     }
@@ -177,10 +174,9 @@ pub enum ProcessError {
     /// Windows refused: the process is protected, or guarded by something
     /// such as an anti-cheat driver, or corelane lacks the rights.
     Denied,
-    /// The value has no meaning on this machine: a hard affinity mask on a
-    /// machine with more than one processor group, where one mask cannot
-    /// say where a process runs, or one that names processors the machine
-    /// does not have.
+    /// The process has a value corelane has no name for, such as a priority
+    /// class that is not one of the six, or was asked to take one Windows
+    /// has no room for.
     Unsupported,
     /// Anything else, with the Windows error code.
     Os(u32),
@@ -191,7 +187,7 @@ impl fmt::Display for ProcessError {
         match self {
             Self::Gone => f.write_str("the process is gone"),
             Self::Denied => f.write_str("Windows denied access to the process"),
-            Self::Unsupported => f.write_str("the value cannot be used on this machine"),
+            Self::Unsupported => f.write_str("the value is not one corelane can handle"),
             Self::Os(code) => write!(f, "Windows error {code}"),
         }
     }
@@ -292,16 +288,8 @@ mod tests {
     }
 
     #[test]
-    fn an_affinity_mask_must_name_a_processor() {
-        assert_eq!(Value::affinity(0), None);
-        let mask = Value::affinity(0b101).unwrap();
-        assert_eq!(mask, Value::Affinity(NonZeroU64::new(5).unwrap()));
-    }
-
-    #[test]
     fn every_value_knows_its_property() {
         assert_eq!(Value::cpu_sets([1]).property(), Property::CpuSets);
-        assert_eq!(Value::affinity(1).unwrap().property(), Property::Affinity);
         assert_eq!(
             Value::Priority(PriorityClass::Normal).property(),
             Property::Priority

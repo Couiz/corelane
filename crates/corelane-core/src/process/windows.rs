@@ -5,11 +5,14 @@
 //! from being reused, so between the check and the change the id cannot move
 //! to another process.
 //!
-//! The access rights asked for are the narrowest that do the job. Reading
-//! and CPU Sets need only the "limited" rights, which software guarding a
-//! process (an anti-cheat driver, for example) is least likely to object to.
+//! The access rights asked for are the narrowest that do the job: the
+//! "limited" rights to read and to set CPU Sets, which software guarding a
+//! process (an anti-cheat driver, for example) is least likely to object
+//! to, and the fuller right to set information only for a priority change.
+//! The right to wait on the process is asked for as well, because it is the
+//! one sure way to tell that a process has exited; where it is refused, the
+//! process is opened without it and its exit code has to do.
 
-use std::num::NonZeroU64;
 use std::ptr::null;
 
 use windows_sys::Win32::Foundation::{
@@ -17,12 +20,11 @@ use windows_sys::Win32::Foundation::{
     GetLastError, HANDLE, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Threading::{
-    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetActiveProcessorGroupCount,
-    GetExitCodeProcess, GetPriorityClass, GetProcessAffinityMask, GetProcessDefaultCpuSets,
-    GetProcessTimes, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, REALTIME_PRIORITY_CLASS, SetPriorityClass, SetProcessAffinityMask,
-    SetProcessDefaultCpuSets, WaitForSingleObject,
+    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetExitCodeProcess, GetPriorityClass,
+    GetProcessDefaultCpuSets, GetProcessTimes, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
+    NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
+    PROCESS_SET_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, REALTIME_PRIORITY_CLASS,
+    SetPriorityClass, SetProcessDefaultCpuSets, WaitForSingleObject,
 };
 
 use super::{PriorityClass, ProcessError, ProcessKey, Processes, Property, Replaced, Value};
@@ -78,20 +80,7 @@ impl Processes for System {
 fn right_to_set(property: Property) -> u32 {
     match property {
         Property::CpuSets => PROCESS_SET_LIMITED_INFORMATION,
-        Property::Affinity | Property::Priority => PROCESS_SET_INFORMATION,
-    }
-}
-
-/// A hard affinity mask says where a process runs only on a machine with a
-/// single processor group. With several, Windows reports and takes the mask
-/// of one group while the process may run in all of them, so a mask that
-/// was read cannot be trusted to put things back.
-fn affinity_is_meaningful() -> Result<(), ProcessError> {
-    // SAFETY: the function has no preconditions.
-    if unsafe { GetActiveProcessorGroupCount() } == 1 {
-        Ok(())
-    } else {
-        Err(ProcessError::Unsupported)
+        Property::Priority => PROCESS_SET_INFORMATION,
     }
 }
 
@@ -157,7 +146,12 @@ impl Handle {
     /// Opens `process`, and only that process: not one that has exited, and
     /// not a later one with the same id.
     fn of(process: ProcessKey, access: u32) -> Result<Self, ProcessError> {
-        let handle = Self::open(process.pid, access | PROCESS_SYNCHRONIZE)?;
+        // With the right to wait where it is granted. A process may refuse
+        // that one right and still grant the rest.
+        let handle = match Self::open(process.pid, access | PROCESS_SYNCHRONIZE) {
+            Err(ProcessError::Denied) => Self::open(process.pid, access)?,
+            opened => opened?,
+        };
         if handle.created()? != process.created || !handle.is_running()? {
             return Err(ProcessError::Gone);
         }
@@ -167,7 +161,6 @@ impl Handle {
     fn read(&self, property: Property) -> Result<Value, ProcessError> {
         match property {
             Property::CpuSets => self.cpu_sets().map(Value::cpu_sets),
-            Property::Affinity => self.affinity().map(Value::Affinity),
             Property::Priority => self.priority().map(Value::Priority),
         }
     }
@@ -175,7 +168,6 @@ impl Handle {
     fn write(&self, value: &Value) -> Result<(), ProcessError> {
         match value {
             Value::CpuSets(ids) => self.set_cpu_sets(ids.ids()),
-            Value::Affinity(mask) => self.set_affinity(*mask),
             Value::Priority(class) => self.set_priority(*class),
         }
     }
@@ -213,9 +205,10 @@ impl Handle {
             WAIT_OBJECT_0 => return Ok(false),
             _ => {}
         }
-        // The right to wait was withheld. The exit code is the next best
-        // thing; it is only wrong for a process that exited with the very
-        // code Windows uses to say "still running".
+        // The handle came without the right to wait. The exit code is the
+        // next best thing: it is wrong only for a process that exited with
+        // the very code Windows uses to say "still running", which is then
+        // taken to be running.
         let mut code = 0u32;
         // SAFETY: the handle is open with the right to query, and `code` is
         // valid for a write.
@@ -264,34 +257,6 @@ impl Handle {
         Ok(())
     }
 
-    fn affinity(&self) -> Result<NonZeroU64, ProcessError> {
-        affinity_is_meaningful()?;
-        let (mut process, mut system) = (0usize, 0usize);
-        // SAFETY: the handle is open with the right to query, and both
-        // pointers are valid for writes.
-        if unsafe { GetProcessAffinityMask(self.0, &raw mut process, &raw mut system) } == 0 {
-            return Err(last_error());
-        }
-        u64::try_from(process)
-            .ok()
-            .and_then(NonZeroU64::new)
-            .ok_or(ProcessError::Unsupported)
-    }
-
-    fn set_affinity(&self, mask: NonZeroU64) -> Result<(), ProcessError> {
-        affinity_is_meaningful()?;
-        let mask = usize::try_from(mask.get()).map_err(|_| ProcessError::Unsupported)?;
-        // SAFETY: the call takes no pointers.
-        if unsafe { SetProcessAffinityMask(self.0, mask) } != 0 {
-            return Ok(());
-        }
-        Err(match last_error() {
-            // A mask that is empty or names processors the machine lacks.
-            ProcessError::Os(ERROR_INVALID_PARAMETER) => ProcessError::Unsupported,
-            error => error,
-        })
-    }
-
     fn priority(&self) -> Result<PriorityClass, ProcessError> {
         // SAFETY: the call takes no pointers.
         match unsafe { GetPriorityClass(self.0) } {
@@ -314,7 +279,7 @@ mod tests {
     use std::io::Read as _;
 
     use super::*;
-    use crate::testing::{CHILD, Target, another_priority, some_processors};
+    use crate::testing::{CHILD, Target, another_priority, some_cpu_sets};
 
     /// Not a test of anything: when started by [`Target`], this is the
     /// process the other tests read and change. It waits until its standard
@@ -338,7 +303,7 @@ mod tests {
     #[test]
     fn a_new_process_has_no_cpu_sets_and_takes_and_returns_them() {
         let target = Target::start();
-        let (some, _) = some_processors();
+        let some = some_cpu_sets();
         let none = Value::cpu_sets([]);
 
         assert_eq!(System.read(target.key, Property::CpuSets), Ok(none.clone()));
@@ -346,37 +311,6 @@ mod tests {
         assert_eq!(System.read(target.key, Property::CpuSets), Ok(some));
         assert_eq!(System.write(target.key, &none), Ok(()));
         assert_eq!(System.read(target.key, Property::CpuSets), Ok(none));
-    }
-
-    #[test]
-    fn affinity_can_be_narrowed_and_widened_again() {
-        let target = Target::start();
-        let (_, narrow) = some_processors();
-        let before = System.read(target.key, Property::Affinity).unwrap();
-
-        assert_eq!(System.write(target.key, &narrow), Ok(()));
-        assert_eq!(System.read(target.key, Property::Affinity), Ok(narrow));
-        assert_eq!(System.write(target.key, &before), Ok(()));
-        assert_eq!(System.read(target.key, Property::Affinity), Ok(before));
-    }
-
-    #[test]
-    fn an_affinity_mask_of_processors_the_machine_lacks_is_unsupported() {
-        let target = Target::start();
-        let Value::Affinity(all) = System.read(target.key, Property::Affinity).unwrap() else {
-            panic!("an affinity mask was asked for");
-        };
-        // The last bit of the mask stands for a sixty-fourth processor. A
-        // machine that has one has nothing to test here.
-        let last = 1u64 << 63;
-        if all.get() & last != 0 {
-            return;
-        }
-        let beyond = Value::affinity(last).unwrap();
-        assert_eq!(
-            System.write(target.key, &beyond),
-            Err(ProcessError::Unsupported)
-        );
     }
 
     #[test]
@@ -491,13 +425,5 @@ mod tests {
             assert_eq!(class_of(value_of(class)), Some(class));
         }
         assert_eq!(class_of(0), None);
-    }
-
-    #[test]
-    fn this_machine_has_one_processor_group_so_affinity_means_something() {
-        // On a machine with several groups the affinity tests above cannot
-        // pass, by design; this says so plainly instead of leaving a
-        // puzzle.
-        assert_eq!(affinity_is_meaningful(), Ok(()));
     }
 }

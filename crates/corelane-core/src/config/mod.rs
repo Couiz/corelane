@@ -137,7 +137,9 @@ pub enum Mode {
     #[default]
     CpuSets,
     /// `affinity`: a hard affinity mask. The program cannot run anywhere
-    /// else, and the processes it starts inherit the mask.
+    /// else, and the processes it starts inherit the mask. Unlike a CPU Set
+    /// it cannot be undone in full, because setting it also resets the
+    /// affinity of each thread of the program.
     Affinity,
 }
 

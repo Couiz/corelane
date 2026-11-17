@@ -9,7 +9,6 @@
 //! # <pid> <created> <property> <before> <applied> [<pending>]
 //! 4242 133760000000000000 cpu-sets - 256,257
 //! 4242 133760000000000000 priority normal below-normal above-normal
-//! 5150 133760000012345678 affinity ffff ff
 //! ```
 //!
 //! Knowing both is what lets a later run tell its own changes from someone
@@ -182,7 +181,6 @@ impl std::error::Error for FormatError {}
 fn property_word(property: Property) -> &'static str {
     match property {
         Property::CpuSets => "cpu-sets",
-        Property::Affinity => "affinity",
         Property::Priority => "priority",
     }
 }
@@ -195,9 +193,6 @@ fn write_value(out: &mut String, value: &Value) {
                 let comma = if at == 0 { "" } else { "," };
                 let _ = write!(out, "{comma}{id}");
             }
-        }
-        Value::Affinity(mask) => {
-            let _ = write!(out, "{mask:x}");
         }
         Value::Priority(class) => out.push_str(class.as_str()),
     }
@@ -217,7 +212,6 @@ fn read_value(property: Property, text: &str) -> Option<Value> {
                 .collect::<Option<Vec<u32>>>()?;
             Value::cpu_sets(ids)
         }
-        Property::Affinity => Value::affinity(u64::from_str_radix(text, 16).ok()?)?,
         Property::Priority => Value::Priority(PriorityClass::from_word(text)?),
     };
     let mut canonical = String::new();
@@ -312,7 +306,6 @@ fn from_text(text: &str) -> Result<Changes, FormatError> {
         };
         let property = match property {
             "cpu-sets" => Property::CpuSets,
-            "affinity" => Property::Affinity,
             "priority" => Property::Priority,
             other => return fail(line, FormatErrorKind::UnknownProperty(other.to_owned())),
         };
@@ -548,10 +541,6 @@ mod tests {
         Change::new(Value::Priority(before), Value::Priority(applied))
     }
 
-    fn mask(bits: u64) -> Value {
-        Value::affinity(bits).unwrap()
-    }
-
     fn open(dir: &TempDir) -> Journal {
         let (journal, problem) = Journal::open(dir.path()).unwrap();
         assert_eq!(problem, None);
@@ -562,7 +551,6 @@ mod tests {
 corelane-journal 1
 # <pid> <created> <property> <before> <applied> [<pending>]
 1 1000 cpu-sets - 256,257
-1 1000 affinity ffff ff
 1 1000 priority normal below-normal above-normal
 2 2000 cpu-sets 256,257,258 -
 ";
@@ -570,7 +558,6 @@ corelane-journal 1
     fn example() -> Vec<(ProcessKey, Change)> {
         vec![
             (key(1), sets(&[], &[256, 257])),
-            (key(1), Change::new(mask(0xffff), mask(0xff))),
             (
                 key(1),
                 Change {
@@ -794,7 +781,7 @@ corelane-journal 1
     fn a_change_cannot_mix_properties() {
         let dir = TempDir::new("journal-mixed");
         let mut journal = open(&dir);
-        let mixed = Change::new(Value::cpu_sets([]), mask(1));
+        let mixed = Change::new(Value::cpu_sets([]), Value::Priority(PriorityClass::Normal));
         let _ = journal.record(key(1), mixed);
     }
 
@@ -804,7 +791,7 @@ corelane-journal 1
         let dir = TempDir::new("journal-mixed-pending");
         let mut journal = open(&dir);
         let mixed = Change {
-            pending: Some(mask(1)),
+            pending: Some(Value::Priority(PriorityClass::Normal)),
             ..sets(&[], &[256])
         };
         let _ = journal.record(key(1), mixed);
@@ -818,7 +805,7 @@ corelane-journal 1
     #[test]
     fn text_round_trips() {
         let changes = from_text(EXAMPLE).unwrap();
-        assert_eq!(changes.len(), 4);
+        assert_eq!(changes.len(), 3);
         assert_eq!(to_text(&changes), EXAMPLE);
         assert_eq!(
             to_text(&from_text("corelane-journal 1\n").unwrap())
@@ -920,7 +907,6 @@ corelane-journal 1
         let value = |property: &str, text: &str| {
             let good = match property {
                 "cpu-sets" => "-",
-                "affinity" => "1",
                 _ => "normal",
             };
             problem(&format!(
@@ -936,12 +922,6 @@ corelane-journal 1
             ("cpu-sets", "+256"),
             ("cpu-sets", "4294967296"),
             ("cpu-sets", "none"),
-            ("affinity", "0"),
-            ("affinity", "00ff"),
-            ("affinity", "FF"),
-            ("affinity", "0xff"),
-            ("affinity", "10000000000000000"),
-            ("affinity", "-"),
             ("priority", "Normal"),
             ("priority", "32"),
             ("priority", "-"),
