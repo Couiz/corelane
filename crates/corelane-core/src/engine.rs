@@ -321,7 +321,8 @@ struct Asked {
     refused: bool,
 }
 
-/// A process the engine knows to be running.
+/// A process the engine has on record: one it takes to be running, or one
+/// that it cannot show to be gone.
 #[derive(Debug)]
 struct Tracked {
     role: Role,
@@ -472,7 +473,9 @@ impl<P: Processes> Engine<P> {
         Ok((engine, recovered))
     }
 
-    /// How many processes the engine knows to be running.
+    /// How many processes the engine has on record: the ones it takes to
+    /// be running, and the ones that were missing from the last list of
+    /// running processes while their exit could not be confirmed.
     #[must_use]
     pub fn known(&self) -> usize {
         self.known.len()
