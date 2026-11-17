@@ -1,0 +1,192 @@
+# Configuration
+
+A corelane configuration is one [TOML](https://toml.io) file that says which
+programs run on which cores. It names cores by role instead of by number, so
+the same file works on a different processor and can be shared.
+
+> [!NOTE]
+> corelane can check a configuration (`corelane validate`) but cannot apply
+> one yet. This page describes what each setting means.
+
+## An example
+
+```toml
+# The game gets the cache cores.
+[[rule]]
+name = "game.exe"
+cores = "cache"
+game = true
+
+# Everything else moves to the other cores while the game is running.
+[background]
+cores = "freq"
+```
+
+A longer one is in [`examples/corelane.toml`](../examples/corelane.toml).
+
+## Rules
+
+Each `[[rule]]` table places the programs it matches. Rules are tried from top
+to bottom, and the first one that matches a program decides where it runs.
+
+| Key        | Value | Meaning |
+| ---------- | ----- | ------- |
+| `name`     | text  | The file name of the executable, such as `"game.exe"`. |
+| `path`     | text  | The full path of the executable, such as `"**/steamapps/common/**"`. |
+| `cores`    | text or a list of text | The [core group](#cores) to run on. Required. |
+| `game`     | `true` or `false` | Whether the program is a game. Default `false`. |
+| `mode`     | `"cpu-sets"` or `"affinity"` | How the cores are imposed. Default `"cpu-sets"`. |
+| `priority` | `"below-normal"`, `"normal"` or `"above-normal"` | The priority class to give the program. Left alone unless set. |
+
+A rule has either `name` or `path`, never both.
+
+### `name`
+
+`name` is compared with the file name of the executable, whatever folder it is
+in. Case does not matter. `?` stands for one character and `*` for any number
+of characters, so `"shooter*.exe"` matches `shooter-win64.exe`.
+
+### `path`
+
+`path` is compared with the full path of the executable. Case does not matter,
+and `/` and `\` mean the same.
+
+- `?` stands for one character and `*` for any number of characters within
+  one folder or file name.
+- `**` between separators stands for any number of folders, including none.
+
+A path must be complete (`C:/Games/**`, `//server/share/**`) or begin with
+`**/` to match in any folder. `?:/Games/**` matches the folder on any drive.
+To cover everything in a folder, end the path with `**`.
+
+In TOML, a backslash inside double quotes starts an escape sequence. Write
+Windows paths in single quotes or with forward slashes:
+
+```toml
+path = 'C:\Games\**'
+path = "C:/Games/**"
+```
+
+### `game`
+
+Rules with `game = true` are what [`[background]`](#background) waits for. A
+game rule also covers the processes the game starts, such as a launcher that
+starts the real executable.
+
+### `mode`
+
+`"cpu-sets"` uses Windows CPU Sets: the scheduler keeps the program on the
+chosen cores but may still use others when it has to. `"affinity"` sets a hard
+affinity mask instead: the program cannot run anywhere else, and every process
+it starts inherits the mask. Some programs refuse an affinity change or behave
+badly under one, so prefer the default unless you know you need the hard limit.
+
+### `priority`
+
+Off unless set. Priorities above `above-normal` are not offered: a program
+that never yields could starve the rest of the system from there.
+
+## Background
+
+The optional `[background]` table places every program that no rule matched.
+
+| Key     | Value | Meaning |
+| ------- | ----- | ------- |
+| `cores` | text or a list of text | The [core group](#cores) to run on. Required. |
+| `when`  | `"game-running"` or `"always"` | When programs are moved. Default `"game-running"`. |
+
+With `when = "game-running"`, background programs are only moved while a
+program matched by a `game = true` rule is running, and get the whole
+processor back afterwards. A configuration that asks for this but marks no
+rule as a game is rejected, because the table would never do anything.
+
+Background placement always uses CPU Sets, and it leaves alone the programs
+Windows itself depends on. To keep one particular program out of it, give the
+program a rule of its own with `cores = "all"`.
+
+## Cores
+
+`cores` names a core group: `all`, `cache`, `freq`, `ccdN`, `p-cores` or
+`e-cores`. The [README](../README.md#core-groups) explains what each one
+means, and `corelane topology` shows what they are on your processor.
+
+Two modifiers can follow a group, in any order:
+
+| Modifier    | Meaning |
+| ----------- | ------- |
+| `:no-smt`   | One logical processor per physical core. |
+| `:no-core0` | Without the first physical core of the machine. |
+
+For example, `cache:no-core0` on a Ryzen 9 9950X3D is logical processors 2 to
+15. A lot of system work tends to land on the first core, which is why some
+people keep demanding programs off it. `:no-core0` only removes that one core:
+`freq:no-core0` is the same as `freq` on a processor whose first core is a
+cache core.
+
+A group only exists on a processor where it means something: a processor with
+a single core complex has no `cache` and no `freq`. A list gives alternatives,
+tried in order:
+
+```toml
+cores = ["cache", "p-cores"]
+```
+
+If none of the groups exists, the rule does nothing on that processor.
+corelane never substitutes other cores for a group it cannot find.
+
+`cores = "all"` is no restriction. It is useful for a program that must be
+left alone, because a program with a rule of its own is not background.
+
+## Checking a file
+
+`corelane validate` reads a configuration without changing anything, and shows
+what each rule comes to on the processor it runs on:
+
+```console
+> corelane validate examples/corelane.toml
+examples/corelane.toml is valid: 4 rules and a background rule.
+
+On AMD Ryzen 9 9950X3D 16-Core Processor:
+
+  line  program                 cores           runs on     notes
+  12    game.exe                cache           CPUs 0-15   game
+  20    **/steamapps/common/**  cache:no-core0  CPUs 2-15   game
+  26    encoder.exe             freq            CPUs 16-31  priority below-normal
+  33    voicechat.exe           all             CPUs 0-31
+  38    everything else         freq            CPUs 16-31  while a game is running
+```
+
+Problems are listed with their position, all at once:
+
+```console
+> corelane validate broken.toml
+broken.toml: line 3, column 9: unknown core group 'vcache' (expected all, cache, freq, ccdN, p-cores or e-cores)
+broken.toml: line 4, column 12: 'priority' cannot be 'high'; expected below-normal, normal or above-normal
+2 problems found; nothing in this file would be applied
+```
+
+The exit code is 0 for a valid file and 1 otherwise.
+
+## Sharing a configuration
+
+A configuration is meant to be passed around. To keep one portable:
+
+- Match games by `name`, or by a `path` that begins with `**/`. A path that
+  starts at a drive only works for people who installed to the same place,
+  and a path into your user folder also gives away your account name.
+- Give alternatives for groups that not every processor has, such as
+  `["cache", "p-cores"]`.
+- Run `corelane validate` on a file you received before using it. corelane
+  treats every configuration as untrusted: nothing in it is executed or
+  expanded, and it can do nothing but place programs on cores and set the
+  priorities listed above.
+
+## Strictness and limits
+
+- A key corelane does not know is an error, not something to skip. A typo
+  never silently turns a setting off.
+- A file with any problem is rejected as a whole.
+- `schema = 1` at the top states which version of this format the file is
+  written in. It is optional; a file without it is read as schema 1.
+- The file must be UTF-8 and at most 1024 KiB, with at most 1024 rules. A
+  pattern is at most 1024 characters, and a `cores` list at most 8 groups.

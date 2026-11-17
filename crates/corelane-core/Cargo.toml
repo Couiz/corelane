@@ -11,6 +11,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[dependencies]
+toml.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
   "Win32_Foundation",

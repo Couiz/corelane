@@ -1,0 +1,39 @@
+# An example corelane configuration: which programs run on which cores.
+#
+# Check a file with:  corelane validate corelane.toml
+# Reference:          docs/configuration.md
+
+schema = 1
+
+# Rules are tried from top to bottom. The first one that matches a program
+# decides where it runs.
+
+# A game, by the name of its executable.
+[[rule]]
+name = "game.exe"
+cores = "cache"
+game = true
+
+# Every game in a Steam library, on any drive. Core groups are tried in
+# order: the cache cores without the first core on a processor that has
+# cache cores, otherwise the performance cores of a hybrid processor.
+[[rule]]
+path = "**/steamapps/common/**"
+cores = ["cache:no-core0", "p-cores"]
+game = true
+
+# A program that stays off the game's cores even when no game is running.
+[[rule]]
+name = "encoder.exe"
+cores = ["freq", "e-cores"]
+priority = "below-normal"
+
+# A program that must be left alone: `all` is no restriction at all, and a
+# program with a rule of its own is never treated as background.
+[[rule]]
+name = "voicechat.exe"
+cores = "all"
+
+# Every other program moves aside while a game is running.
+[background]
+cores = ["freq", "e-cores"]

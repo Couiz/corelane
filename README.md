@@ -5,8 +5,9 @@ CPU cores.
 
 > [!WARNING]
 > corelane is in early development. It can describe a processor
-> (`corelane topology`) but does not assign cores yet; the rest of this page
-> describes what is being built, not what exists.
+> (`corelane topology`) and check a configuration (`corelane validate`), but
+> it does not assign cores yet; the rest of this page describes what is being
+> built, not what exists.
 
 ## The problem
 
@@ -42,6 +43,28 @@ available as an explicit per-rule opt-in.
 
 [CPU Sets]: https://learn.microsoft.com/windows/win32/procthread/cpu-sets
 
+## Configuration
+
+One TOML file says which programs run where:
+
+```toml
+# The game gets the cache cores.
+[[rule]]
+name = "game.exe"
+cores = "cache"
+game = true
+
+# Everything else moves to the other cores while the game is running.
+[background]
+cores = "freq"
+```
+
+Rules match programs by executable name or by path, and are tried from top to
+bottom. [docs/configuration.md](docs/configuration.md) describes every
+setting, and [examples/corelane.toml](examples/corelane.toml) is a longer
+example. `corelane validate <file>` checks a configuration and shows which
+cores each rule comes to on your processor, without changing anything.
+
 ## Core groups
 
 A configuration names cores by role, and corelane works out which cores those
@@ -57,7 +80,8 @@ are on the machine it runs on.
 | `e-cores` | Every core that is not in `p-cores`. |
 
 Append `:no-smt` to use one logical processor per physical core, for example
-`cache:no-smt`.
+`cache:no-smt`, and `:no-core0` to leave out the first physical core of the
+machine, for example `cache:no-core0`. Both can be combined.
 
 A group only exists where it means something: `cache` and `freq` need cores
 that differ in L3 size, `p-cores` and `e-cores` need more than one efficiency
@@ -96,6 +120,9 @@ Core groups
 
 Append :no-smt to a group for one logical processor per core,
 for example cache:no-smt is 0,2,4,6,8,10,12,14.
+
+Append :no-core0 to a group to leave out the first core,
+for example cache:no-core0 is 2-15.
 ```
 
 ## Building

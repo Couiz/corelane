@@ -1,0 +1,949 @@
+//! Turns the text of a configuration file into a [`Config`].
+//!
+//! The TOML parser produces a tree with the position of every key and value.
+//! Walking that tree by hand, instead of deserialising into the model, keeps
+//! positions for every message and lets one pass report all problems.
+
+use toml::Spanned;
+use toml::de::{DeTable, DeValue};
+
+use super::error::{ConfigError, ConfigErrorKind as Kind, Section};
+use super::pattern::{Matcher, PatternError};
+use super::{
+    Background, Config, MAX_CONFIG_BYTES, MAX_FALLBACKS, MAX_RULES, Mode, Priority, Rule, SCHEMA,
+    When,
+};
+use crate::topology::GroupExpr;
+
+type Value<'i> = Spanned<DeValue<'i>>;
+
+/// A setting that is one of a few words.
+trait Word: Copy + 'static {
+    const ALL: &'static [Self];
+    const WORDS: &'static [&'static str];
+}
+
+impl Word for Mode {
+    const ALL: &'static [Self] = &[Self::CpuSets, Self::Affinity];
+    const WORDS: &'static [&'static str] = Self::WORDS;
+}
+
+impl Word for Priority {
+    const ALL: &'static [Self] = &[Self::BelowNormal, Self::Normal, Self::AboveNormal];
+    const WORDS: &'static [&'static str] = Self::WORDS;
+}
+
+impl Word for When {
+    const ALL: &'static [Self] = &[Self::GameRunning, Self::Always];
+    const WORDS: &'static [&'static str] = Self::WORDS;
+}
+
+const TEXT: &str = "text in quotes";
+const CORES: &str = "a core group in quotes, or a list of them";
+
+pub(super) fn parse(text: &str) -> Result<Config, Vec<ConfigError>> {
+    // Editors on Windows may put a byte order mark in front of the text.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut walker = Walker {
+        text,
+        errors: Vec::new(),
+    };
+    if text.len() > MAX_CONFIG_BYTES {
+        walker.error(0, Kind::TooLarge);
+        return Err(walker.errors);
+    }
+    let root = match DeTable::parse(text) {
+        Ok(root) => root,
+        Err(error) => {
+            let at = error.span().map_or(0, |span| span.start);
+            walker.error(at, Kind::Syntax(error.message().to_owned()));
+            return Err(walker.errors);
+        }
+    };
+    let config = walker.root(root.get_ref());
+    if walker.errors.is_empty() {
+        Ok(config)
+    } else {
+        walker
+            .errors
+            .sort_by_key(|error| (error.line, error.column));
+        Err(walker.errors)
+    }
+}
+
+/// Line and column, both counted from 1, of a byte offset.
+fn position(text: &str, offset: usize) -> (usize, usize) {
+    let mut offset = offset.min(text.len());
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let before = &text[..offset];
+    let line = before.bytes().filter(|&byte| byte == b'\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .count()
+        + 1;
+    (line, column)
+}
+
+/// The TOML type of a value, as a phrase.
+fn found(value: &DeValue<'_>) -> &'static str {
+    match value {
+        DeValue::String(_) => "text",
+        DeValue::Integer(_) => "a whole number",
+        DeValue::Float(_) => "a decimal number",
+        DeValue::Boolean(_) => "true or false",
+        DeValue::Datetime(_) => "a date",
+        DeValue::Array(_) => "a list",
+        DeValue::Table(_) => "a table",
+    }
+}
+
+struct Walker<'t> {
+    text: &'t str,
+    errors: Vec<ConfigError>,
+}
+
+impl Walker<'_> {
+    fn error(&mut self, offset: usize, kind: Kind) {
+        let (line, column) = position(self.text, offset);
+        self.errors.push(ConfigError { line, column, kind });
+    }
+
+    fn wrong_type(&mut self, value: &Value<'_>, key: &'static str, expected: &'static str) {
+        let kind = Kind::WrongType {
+            key,
+            expected,
+            found: found(value.get_ref()),
+        };
+        self.error(value.span().start, kind);
+    }
+
+    /// The values of the keys a section understands, in the order of
+    /// [`Section::keys`]. Any other key is reported.
+    ///
+    /// `N` is how many keys the caller takes apart. A key the section lists
+    /// beyond that is reported as unknown rather than dropped, so the two
+    /// cannot drift apart unnoticed.
+    fn fields<'v, 'i, const N: usize>(
+        &mut self,
+        table: &'v DeTable<'i>,
+        section: Section,
+    ) -> [Option<&'v Value<'i>>; N] {
+        let keys = section.keys();
+        let mut values = [None; N];
+        for (key, value) in table {
+            let name: &str = key.get_ref();
+            let slot = keys
+                .iter()
+                .position(|known| *known == name)
+                .and_then(|at| values.get_mut(at));
+            if let Some(slot) = slot {
+                *slot = Some(value);
+            } else {
+                let kind = Kind::UnknownKey {
+                    key: name.to_owned(),
+                    section,
+                };
+                self.error(key.span().start, kind);
+            }
+        }
+        values
+    }
+
+    fn string<'v>(
+        &mut self,
+        value: &'v Value<'_>,
+        key: &'static str,
+        expected: &'static str,
+    ) -> Option<&'v str> {
+        if let DeValue::String(text) = value.get_ref() {
+            Some(text)
+        } else {
+            self.wrong_type(value, key, expected);
+            None
+        }
+    }
+
+    fn boolean(&mut self, value: &Value<'_>, key: &'static str) -> Option<bool> {
+        if let DeValue::Boolean(flag) = value.get_ref() {
+            Some(*flag)
+        } else {
+            self.wrong_type(value, key, "true or false");
+            None
+        }
+    }
+
+    fn word<T: Word>(&mut self, value: &Value<'_>, key: &'static str) -> Option<T> {
+        let text = self.string(value, key, TEXT)?;
+        let known = T::WORDS.iter().position(|word| *word == text);
+        if let Some(at) = known {
+            return T::ALL.get(at).copied();
+        }
+        let kind = Kind::UnknownValue {
+            key,
+            value: text.to_owned(),
+            expected: T::WORDS,
+        };
+        self.error(value.span().start, kind);
+        None
+    }
+
+    fn pattern(
+        &mut self,
+        value: &Value<'_>,
+        key: &'static str,
+        build: fn(&str) -> Result<Matcher, PatternError>,
+    ) -> Option<Matcher> {
+        let text = self.string(value, key, TEXT)?;
+        match build(text) {
+            Ok(matcher) => Some(matcher),
+            Err(error) => {
+                self.error(value.span().start, Kind::Pattern { key, error });
+                None
+            }
+        }
+    }
+
+    fn cores(&mut self, value: &Value<'_>) -> Option<Vec<GroupExpr>> {
+        let errors_before = self.errors.len();
+        let items: Vec<&Value<'_>> = match value.get_ref() {
+            DeValue::String(_) => vec![value],
+            DeValue::Array(items) => items.iter().collect(),
+            _ => {
+                self.wrong_type(value, "cores", CORES);
+                return None;
+            }
+        };
+        if items.is_empty() {
+            self.error(value.span().start, Kind::NoCores);
+            return None;
+        }
+        if let Some(extra) = items.get(MAX_FALLBACKS) {
+            self.error(extra.span().start, Kind::TooManyFallbacks);
+            return None;
+        }
+        let mut groups = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(text) = self.string(item, "cores", CORES) else {
+                continue;
+            };
+            match text.parse::<GroupExpr>() {
+                Ok(group) if groups.contains(&group) => {
+                    self.error(item.span().start, Kind::RepeatedGroup(group.to_string()));
+                }
+                Ok(group) => groups.push(group),
+                Err(error) => self.error(item.span().start, Kind::Group(error)),
+            }
+        }
+        (self.errors.len() == errors_before).then_some(groups)
+    }
+
+    fn schema(&mut self, value: &Value<'_>) {
+        let DeValue::Integer(number) = value.get_ref() else {
+            self.wrong_type(value, "schema", "a whole number");
+            return;
+        };
+        if i64::from_str_radix(number.as_str(), number.radix()) != Ok(SCHEMA) {
+            let kind = Kind::UnsupportedSchema(number.as_str().to_owned());
+            self.error(value.span().start, kind);
+        }
+    }
+
+    fn rules(&mut self, value: &Value<'_>) -> Vec<Rule> {
+        const EXPECTED: &str = "a list of tables, each starting with [[rule]]";
+        let DeValue::Array(items) = value.get_ref() else {
+            self.wrong_type(value, "rule", EXPECTED);
+            return Vec::new();
+        };
+        if let Some(extra) = items.get(MAX_RULES) {
+            self.error(extra.span().start, Kind::TooManyRules);
+        }
+        let mut rules = Vec::with_capacity(items.len().min(MAX_RULES));
+        for item in items.iter().take(MAX_RULES) {
+            if let DeValue::Table(table) = item.get_ref() {
+                rules.extend(self.rule(table, item.span().start));
+            } else {
+                self.wrong_type(item, "rule", EXPECTED);
+            }
+        }
+        rules
+    }
+
+    fn rule(&mut self, table: &DeTable<'_>, at: usize) -> Option<Rule> {
+        let errors_before = self.errors.len();
+        let [name, path, cores, mode, priority, game] = self.fields(table, Section::Rule);
+        let matcher = match (name, path) {
+            (Some(name), None) => self.pattern(name, "name", Matcher::name),
+            (None, Some(path)) => self.pattern(path, "path", Matcher::path),
+            (Some(_), Some(_)) => {
+                self.error(at, Kind::TwoMatchers);
+                None
+            }
+            (None, None) => {
+                self.error(at, Kind::NoMatcher);
+                None
+            }
+        };
+        let cores = if let Some(cores) = cores {
+            self.cores(cores)
+        } else {
+            let kind = Kind::MissingKey {
+                section: Section::Rule,
+                key: "cores",
+            };
+            self.error(at, kind);
+            None
+        };
+        let mode = match mode {
+            Some(mode) => self.word(mode, "mode"),
+            None => Some(Mode::default()),
+        };
+        let priority = priority.and_then(|priority| self.word(priority, "priority"));
+        let game = game.and_then(|game| self.boolean(game, "game"));
+        if self.errors.len() != errors_before {
+            return None;
+        }
+        Some(Rule {
+            matcher: matcher?,
+            cores: cores?,
+            mode: mode?,
+            priority,
+            game: game.unwrap_or(false),
+            line: position(self.text, at).0,
+        })
+    }
+
+    fn background(&mut self, value: &Value<'_>) -> Option<Background> {
+        let at = value.span().start;
+        let errors_before = self.errors.len();
+        let DeValue::Table(table) = value.get_ref() else {
+            self.wrong_type(value, "background", "one table, written [background]");
+            return None;
+        };
+        let [cores, when] = self.fields(table, Section::Background);
+        let cores = if let Some(cores) = cores {
+            self.cores(cores)
+        } else {
+            let kind = Kind::MissingKey {
+                section: Section::Background,
+                key: "cores",
+            };
+            self.error(at, kind);
+            None
+        };
+        let when = match when {
+            Some(when) => self.word(when, "when"),
+            None => Some(When::default()),
+        };
+        if self.errors.len() != errors_before {
+            return None;
+        }
+        Some(Background {
+            cores: cores?,
+            when: when?,
+            line: position(self.text, at).0,
+        })
+    }
+
+    fn root(&mut self, table: &DeTable<'_>) -> Config {
+        let [schema, rule, background] = self.fields(table, Section::Top);
+        let mut config = Config {
+            rules: Vec::new(),
+            background: None,
+        };
+        if let Some(schema) = schema {
+            self.schema(schema);
+        }
+        if let Some(rule) = rule {
+            config.rules = self.rules(rule);
+        }
+        if let Some(background) = background {
+            config.background = self.background(background);
+            // Only worth saying about a file that is otherwise sound: a rule
+            // that failed to parse may be the game that is missing here.
+            let waits_for_game = config
+                .background
+                .as_ref()
+                .is_some_and(|background| background.when == When::GameRunning);
+            if waits_for_game && self.errors.is_empty() && !config.rules.iter().any(|r| r.game) {
+                self.error(background.span().start, Kind::BackgroundWithoutGame);
+            }
+        }
+        config
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::topology::{Group, ParseGroupError};
+
+    fn group(text: &str) -> GroupExpr {
+        text.parse().unwrap()
+    }
+
+    /// The problems in `text` as `(line, column, kind)`.
+    fn problems(text: &str) -> Vec<(usize, usize, Kind)> {
+        Config::parse(text)
+            .unwrap_err()
+            .into_iter()
+            .map(|error| (error.line, error.column, error.kind))
+            .collect()
+    }
+
+    /// The only problem in `text`.
+    fn problem(text: &str) -> (usize, usize, Kind) {
+        let mut all = problems(text);
+        assert_eq!(all.len(), 1, "{all:?}");
+        all.remove(0)
+    }
+
+    #[test]
+    fn reads_every_key() {
+        let config = Config::parse(
+            r#"
+schema = 1
+
+[[rule]]
+name = "game.exe"
+cores = "cache"
+game = true
+
+[[rule]]
+path = '**\steamapps\common\**'
+cores = ["cache:no-core0", "p-cores"]
+mode = "affinity"
+priority = "above-normal"
+
+[background]
+cores = "freq"
+when = "always"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.rules(),
+            [
+                Rule {
+                    matcher: Matcher::name("game.exe").unwrap(),
+                    cores: vec![group("cache")],
+                    mode: Mode::CpuSets,
+                    priority: None,
+                    game: true,
+                    line: 4,
+                },
+                Rule {
+                    matcher: Matcher::path(r"**\steamapps\common\**").unwrap(),
+                    cores: vec![group("cache:no-core0"), group("p-cores")],
+                    mode: Mode::Affinity,
+                    priority: Some(Priority::AboveNormal),
+                    game: false,
+                    line: 9,
+                },
+            ]
+        );
+        assert_eq!(
+            config.background(),
+            Some(&Background {
+                cores: vec![group("freq")],
+                when: When::Always,
+                line: 15,
+            })
+        );
+    }
+
+    #[test]
+    fn every_listed_key_is_one_the_parser_takes_apart() {
+        // `fields` reports a listed key it has no slot for as unknown, which
+        // would make a documented key unusable; these counts are the slots.
+        assert_eq!(Section::Top.keys().len(), 3);
+        assert_eq!(Section::Rule.keys().len(), 6);
+        assert_eq!(Section::Background.keys().len(), 2);
+    }
+
+    #[test]
+    fn an_empty_file_is_a_configuration_that_does_nothing() {
+        for text in ["", "\n# nothing yet\n", "schema = 1\n"] {
+            let config = Config::parse(text).unwrap();
+            assert_eq!(config.rules(), []);
+            assert_eq!(config.background(), None);
+        }
+    }
+
+    #[test]
+    fn background_waits_for_a_game_unless_told_otherwise() {
+        let config = Config::parse(
+            "[[rule]]\nname = 'g.exe'\ncores = 'cache'\ngame = true\n[background]\ncores = 'freq'\n",
+        )
+        .unwrap();
+        assert_eq!(config.background().unwrap().when, When::GameRunning);
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_ignored() {
+        let config = Config::parse("\u{feff}[[rule]]\nname = 'a.exe'\ncores = 'all'\n").unwrap();
+        assert_eq!(config.rules().len(), 1);
+        assert_eq!(config.rules()[0].line, 1);
+        // Columns do not count the mark either.
+        assert_eq!(
+            problem("\u{feff}nope = 1\n"),
+            (
+                1,
+                1,
+                Kind::UnknownKey {
+                    key: "nope".to_owned(),
+                    section: Section::Top
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn inline_tables_are_tables_too() {
+        let config = Config::parse(
+            "rule = [{ name = 'a.exe', cores = 'all' }]\nbackground = { cores = 'all', when = 'always' }\n",
+        )
+        .unwrap();
+        assert_eq!(config.rules().len(), 1);
+        assert!(config.background().is_some());
+    }
+
+    #[test]
+    fn words_round_trip() {
+        fn check<T: Word + PartialEq + std::fmt::Debug>(as_str: fn(T) -> &'static str) {
+            assert_eq!(T::ALL.len(), T::WORDS.len());
+            for (value, word) in T::ALL.iter().zip(T::WORDS) {
+                assert_eq!(as_str(*value), *word);
+            }
+        }
+        check(Mode::as_str);
+        check(Priority::as_str);
+        check(When::as_str);
+    }
+
+    #[test]
+    fn invalid_toml_is_reported_where_the_parser_found_it() {
+        let (line, column, kind) = problem("[[rule]]\nname = game.exe\n");
+        assert_eq!((line, column), (2, 8));
+        assert!(matches!(kind, Kind::Syntax(_)), "{kind:?}");
+
+        let (line, _, kind) = problem("[[rule]]\nname = 'a'\nname = 'b'\n");
+        assert_eq!(line, 3);
+        assert_eq!(kind, Kind::Syntax("duplicate key".to_owned()));
+    }
+
+    #[test]
+    fn a_windows_path_in_double_quotes_gets_a_hint() {
+        let errors =
+            Config::parse("[[rule]]\npath = \"C:\\Games\\game.exe\"\ncores = 'all'\n").unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].line, 2);
+        let message = errors[0].to_string();
+        assert!(message.contains("single quotes"), "{message}");
+
+        // Escapes that happen to be valid turn into control characters.
+        assert_eq!(
+            problem("[[rule]]\npath = \"C:\\bin\\tool.exe\"\ncores = 'all'\n"),
+            (
+                2,
+                8,
+                Kind::Pattern {
+                    key: "path",
+                    error: PatternError::ControlCharacter
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn unknown_keys_are_errors_everywhere() {
+        assert_eq!(
+            problems(
+                "rules = 1\n[[rule]]\nname = 'a.exe'\ncores = 'all'\ncore = 'x'\n[background]\ncores = 'all'\nwhen = 'always'\npriority = 'normal'\n"
+            ),
+            [
+                (
+                    1,
+                    1,
+                    Kind::UnknownKey {
+                        key: "rules".to_owned(),
+                        section: Section::Top
+                    }
+                ),
+                (
+                    5,
+                    1,
+                    Kind::UnknownKey {
+                        key: "core".to_owned(),
+                        section: Section::Rule
+                    }
+                ),
+                (
+                    9,
+                    1,
+                    Kind::UnknownKey {
+                        key: "priority".to_owned(),
+                        section: Section::Background
+                    }
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn schema_must_be_the_one_this_build_reads() {
+        assert_eq!(
+            problem("schema = 2\n"),
+            (1, 10, Kind::UnsupportedSchema("2".to_owned()))
+        );
+        assert_eq!(
+            problem("schema = 99999999999999999999\n").2,
+            Kind::UnsupportedSchema("99999999999999999999".to_owned())
+        );
+        assert_eq!(
+            problem("schema = '1'\n"),
+            (
+                1,
+                10,
+                Kind::WrongType {
+                    key: "schema",
+                    expected: "a whole number",
+                    found: "text"
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn a_rule_needs_exactly_one_matcher() {
+        assert_eq!(
+            problem("\n[[rule]]\ncores = 'all'\n"),
+            (2, 1, Kind::NoMatcher)
+        );
+        assert_eq!(
+            problem("[[rule]]\nname = 'a.exe'\npath = 'C:/a.exe'\ncores = 'all'\n"),
+            (1, 1, Kind::TwoMatchers)
+        );
+    }
+
+    #[test]
+    fn a_rule_needs_cores() {
+        assert_eq!(
+            problem("[[rule]]\nname = 'a.exe'\n"),
+            (
+                1,
+                1,
+                Kind::MissingKey {
+                    section: Section::Rule,
+                    key: "cores"
+                }
+            )
+        );
+        assert_eq!(
+            problem("[background]\nwhen = 'always'\n"),
+            (
+                1,
+                1,
+                Kind::MissingKey {
+                    section: Section::Background,
+                    key: "cores"
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn patterns_are_validated() {
+        assert_eq!(
+            problem("[[rule]]\nname = 'Games/a.exe'\ncores = 'all'\n"),
+            (
+                2,
+                8,
+                Kind::Pattern {
+                    key: "name",
+                    error: PatternError::NameIsPath
+                }
+            )
+        );
+        assert_eq!(
+            problem("[[rule]]\npath = 'steamapps/**'\ncores = 'all'\n"),
+            (
+                2,
+                8,
+                Kind::Pattern {
+                    key: "path",
+                    error: PatternError::PathNotAnchored
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn cores_must_name_known_groups() {
+        assert_eq!(
+            problem("[[rule]]\nname = 'a.exe'\ncores = 'vcache'\n"),
+            (
+                3,
+                9,
+                Kind::Group(ParseGroupError::UnknownGroup("vcache".to_owned()))
+            )
+        );
+        assert_eq!(
+            problem("[[rule]]\nname = 'a.exe'\ncores = ['cache', 'cache:smt']\n"),
+            (
+                3,
+                19,
+                Kind::Group(ParseGroupError::UnknownModifier("smt".to_owned()))
+            )
+        );
+        assert_eq!(
+            problem("[[rule]]\nname = 'a.exe'\ncores = []\n"),
+            (3, 9, Kind::NoCores)
+        );
+        assert_eq!(
+            problem("[[rule]]\nname = 'a.exe'\ncores = ['cache', 'freq', 'cache']\n"),
+            (3, 27, Kind::RepeatedGroup("cache".to_owned()))
+        );
+        assert_eq!(
+            problem("[[rule]]\nname = 'a.exe'\ncores = 3\n"),
+            (
+                3,
+                9,
+                Kind::WrongType {
+                    key: "cores",
+                    expected: CORES,
+                    found: "a whole number"
+                }
+            )
+        );
+        assert_eq!(
+            problem("[[rule]]\nname = 'a.exe'\ncores = ['cache', true]\n"),
+            (
+                3,
+                19,
+                Kind::WrongType {
+                    key: "cores",
+                    expected: CORES,
+                    found: "true or false"
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn a_cores_list_has_a_length_limit() {
+        let groups: Vec<String> = (0..=MAX_FALLBACKS).map(|n| format!("'ccd{n}'")).collect();
+        let ok = format!(
+            "[[rule]]\nname = 'a.exe'\ncores = [{}]\n",
+            groups[..MAX_FALLBACKS].join(", ")
+        );
+        assert_eq!(
+            Config::parse(&ok).unwrap().rules()[0].cores.len(),
+            MAX_FALLBACKS
+        );
+        assert_eq!(
+            Config::parse(&ok).unwrap().rules()[0].cores[1],
+            Group::Ccd(1).into()
+        );
+        let too_many = format!(
+            "[[rule]]\nname = 'a.exe'\ncores = [{}]\n",
+            groups.join(", ")
+        );
+        assert_eq!(problem(&too_many).2, Kind::TooManyFallbacks);
+    }
+
+    #[test]
+    fn words_must_be_known() {
+        assert_eq!(
+            problem("[[rule]]\nname = 'a.exe'\ncores = 'all'\nmode = 'hard'\n"),
+            (
+                4,
+                8,
+                Kind::UnknownValue {
+                    key: "mode",
+                    value: "hard".to_owned(),
+                    expected: Mode::WORDS
+                }
+            )
+        );
+        assert_eq!(
+            problem("[[rule]]\nname = 'a.exe'\ncores = 'all'\npriority = 'high'\n").2,
+            Kind::UnknownValue {
+                key: "priority",
+                value: "high".to_owned(),
+                expected: Priority::WORDS
+            }
+        );
+        assert_eq!(
+            problem("[background]\ncores = 'all'\nwhen = 'gaming'\n").2,
+            Kind::UnknownValue {
+                key: "when",
+                value: "gaming".to_owned(),
+                expected: When::WORDS
+            }
+        );
+        assert_eq!(
+            problem("[[rule]]\nname = 'a.exe'\ncores = 'all'\ngame = 'yes'\n"),
+            (
+                4,
+                8,
+                Kind::WrongType {
+                    key: "game",
+                    expected: "true or false",
+                    found: "text"
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn sections_must_have_the_right_shape() {
+        assert_eq!(
+            problem("[rule]\nname = 'a.exe'\ncores = 'all'\n").2,
+            Kind::WrongType {
+                key: "rule",
+                expected: "a list of tables, each starting with [[rule]]",
+                found: "a table"
+            }
+        );
+        assert_eq!(
+            problem("rule = ['a.exe']\n").2,
+            Kind::WrongType {
+                key: "rule",
+                expected: "a list of tables, each starting with [[rule]]",
+                found: "text"
+            }
+        );
+        assert_eq!(
+            problem("[[background]]\ncores = 'all'\n").2,
+            Kind::WrongType {
+                key: "background",
+                expected: "one table, written [background]",
+                found: "a list"
+            }
+        );
+    }
+
+    #[test]
+    fn background_that_waits_for_a_game_needs_a_game() {
+        assert_eq!(
+            problem("[[rule]]\nname = 'a.exe'\ncores = 'all'\n\n[background]\ncores = 'freq'\n"),
+            (5, 1, Kind::BackgroundWithoutGame)
+        );
+        // Not reported on top of other problems: the broken rule may be the game.
+        assert_eq!(
+            problems(
+                "[[rule]]\nname = 'a.exe'\ncores = 'nope'\ngame = true\n[background]\ncores = 'freq'\n"
+            )
+            .len(),
+            1
+        );
+        assert!(Config::parse("[background]\ncores = 'freq'\nwhen = 'always'\n").is_ok());
+    }
+
+    #[test]
+    fn every_problem_is_reported_in_file_order() {
+        let found = problems(
+            "schema = 3\n[[rule]]\nname = ''\ncores = 'nope'\nmode = 1\n[[rule]]\n[background]\ncores = []\nwhen = 'never'\n",
+        );
+        let lines: Vec<usize> = found.iter().map(|(line, _, _)| *line).collect();
+        assert_eq!(lines, [1, 3, 4, 5, 6, 6, 8, 9]);
+    }
+
+    #[test]
+    fn a_rule_with_a_problem_is_dropped_whole() {
+        // Both problems of the first rule are reported, none for the second.
+        let found = problems(
+            "[[rule]]\nname = 'a.exe'\ncores = 'nope'\nextra = 1\n[[rule]]\nname = 'b.exe'\ncores = 'all'\n",
+        );
+        assert_eq!(found.len(), 2);
+    }
+
+    #[test]
+    fn the_number_of_rules_is_limited() {
+        let rule = "[[rule]]\nname = 'a.exe'\ncores = 'all'\n";
+        let config = Config::parse(&rule.repeat(MAX_RULES)).unwrap();
+        assert_eq!(config.rules().len(), MAX_RULES);
+        assert_eq!(
+            problem(&rule.repeat(MAX_RULES + 1)),
+            (MAX_RULES * 3 + 1, 1, Kind::TooManyRules)
+        );
+    }
+
+    #[test]
+    fn the_size_of_the_file_is_limited() {
+        let padding = "#".repeat(MAX_CONFIG_BYTES + 1);
+        assert_eq!(problem(&padding), (1, 1, Kind::TooLarge));
+        assert!(Config::parse(&padding[1..]).is_ok());
+    }
+
+    #[test]
+    fn deeply_nested_values_are_refused_not_followed() {
+        let text = format!("x = {}{}\n", "[".repeat(5000), "]".repeat(5000));
+        assert!(matches!(problem(&text).2, Kind::Syntax(_)));
+    }
+
+    #[test]
+    fn positions_count_characters_not_bytes() {
+        assert_eq!(position("żółw = 1", 8), (1, 6));
+        assert_eq!(position("a\r\nb = 1", 5), (2, 3));
+        assert_eq!(position("ż", 1), (1, 1));
+        assert_eq!(position("ab", 99), (1, 3));
+    }
+
+    #[test]
+    fn messages_are_safe_to_print() {
+        let errors = Config::parse("\"bad\\u0007key\\u001b[31m\" = 1\n").unwrap_err();
+        let message = errors[0].to_string();
+        assert!(!message.chars().any(char::is_control), "{message:?}");
+        assert!(message.starts_with("line 1, column 1: unknown key"));
+
+        let long = format!("{} = 1\n", "k".repeat(5000));
+        let message = Config::parse(&long).unwrap_err()[0].to_string();
+        assert!(message.chars().count() < 500, "{}", message.len());
+    }
+
+    #[test]
+    fn messages_read_well() {
+        let text = |source: &str| -> Vec<String> {
+            Config::parse(source)
+                .unwrap_err()
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(
+            text("[[rule]]\nname = 'a.exe'\ncores = 'all'\ncore = 1\n"),
+            [
+                "line 4, column 1: unknown key 'core' in [[rule]]; expected name, path, cores, \
+              mode, priority or game"
+            ]
+        );
+        assert_eq!(
+            text("[[rule]]\nname = 'a.exe'\ncores = 'all'\npriority = 'high'\n"),
+            [
+                "line 4, column 12: 'priority' cannot be 'high'; expected below-normal, normal \
+              or above-normal"
+            ]
+        );
+        assert_eq!(
+            text("[[rule]]\nname = 'a.exe'\ncores = 7\n"),
+            [
+                "line 3, column 9: 'cores' must be a core group in quotes, or a list of them, \
+              not a whole number"
+            ]
+        );
+        assert_eq!(
+            text("schema = 2\n"),
+            [
+                "line 1, column 10: schema 2 is not supported; this version of corelane reads \
+              schema 1"
+            ]
+        );
+    }
+}

@@ -12,6 +12,9 @@ publish = false
 
 [workspace.dependencies]
 corelane-core = { path = "crates/corelane-core", version = "0.0.0" }
+# Only the parser: corelane walks the parsed document itself, so it needs no
+# serialisation framework.
+toml = { version = "1.2.1", default-features = false, features = ["parse"] }
 windows-sys = "0.61.2"
 
 [workspace.lints.rust]
