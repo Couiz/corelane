@@ -20,7 +20,7 @@ use std::mem::{offset_of, size_of, zeroed};
 use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
-use std::path::{Component, Path, PathBuf, Prefix};
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
@@ -229,15 +229,25 @@ fn open_in(dir: &File, name: &str) -> io::Result<Option<File>> {
 /// what is there cannot keep the opening waiting.
 fn look_at_without_waiting(path: &Path) -> io::Result<File> {
     // The path as Windows itself takes it, which it only does when
-    // nothing in it is left to be worked out.
-    let plain = path.components().enumerate().all(|(at, part)| match part {
-        Component::Prefix(prefix) => at == 0 && matches!(prefix.kind(), Prefix::Disk(_)),
-        Component::RootDir => at == 1,
-        Component::Normal(_) => at >= 2,
-        Component::CurDir | Component::ParentDir => false,
-    });
+    // nothing in it is left to be worked out. It is taken as it is
+    // spelled: a drive, and then names with one `\` before each.
     let given: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if !plain || given.len() < 3 || given.contains(&u16::from(b'/')) {
+    let is = |unit: u16, character: u8| unit == u16::from(character);
+    let is_a_name = |name: &[u16]| {
+        // Not empty, not `.` or `..`, and not a way to a stream.
+        !name.iter().all(|&unit| is(unit, b'.'))
+            && !name.iter().any(|&unit| is(unit, b'/') || is(unit, b':'))
+    };
+    let plain = match given.as_slice() {
+        [drive, colon, names @ ..] => {
+            u8::try_from(*drive).is_ok_and(|drive| drive.is_ascii_alphabetic())
+                && is(*colon, b':')
+                && names.first().is_some_and(|&unit| is(unit, b'\\'))
+                && names[1..].split(|&unit| is(unit, b'\\')).all(is_a_name)
+        }
+        _ => false,
+    };
+    if !plain {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
     let mut name: Vec<u16> = r"\??\".encode_utf16().chain(given).collect();
@@ -1111,15 +1121,36 @@ mod tests {
         let path = dir.path().join("journal");
         fs::write(&path, "kept").unwrap();
         let judged = look_at(dir.path()).unwrap();
-        let holder = left_alone_with(&path);
+        let mut holder = Some(left_alone_with(&path));
 
         // The holder never answers. The file is not opened, and that is
         // found out at once.
-        let refused = open_in(&judged, "journal").unwrap_err();
+        let again = judged.try_clone().unwrap();
+        let refused = promptly(&mut holder, move || open_in(&again, "journal")).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::ResourceBusy, "{refused}");
 
         drop(holder);
         assert!(open_in(&judged, "journal").unwrap().is_some());
+    }
+
+    /// What `look` returns, which it is to do without waiting for whoever
+    /// `holder` is left alone with a file. If it does wait, the holder
+    /// lets go, so that it comes back and the test fails instead of
+    /// standing still.
+    fn promptly<T: Send + 'static>(
+        holder: &mut Option<File>,
+        look: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (done, wait) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = done.send(look());
+        });
+        let returned = wait.recv_timeout(std::time::Duration::from_secs(30));
+        if returned.is_err() {
+            holder.take();
+        }
+        worker.join().unwrap();
+        returned.expect("it waited for whoever was left alone with the file")
     }
 
     #[test]
@@ -1139,9 +1170,11 @@ mod tests {
         // A file by the directory's name, which any user of the machine
         // can make where the data directory goes, and be left alone with.
         fs::write(&path, "").unwrap();
-        let holder = left_alone_with(&path);
+        let mut holder = Some(left_alone_with(&path));
+        let place = path.clone();
+        let found = promptly(&mut holder, move || DataDir::locate_at(&place));
         assert_eq!(
-            DataDir::locate_at(&path).err(),
+            found.err(),
             Some(DataDirError::Os {
                 doing: OPENING,
                 code: ERROR_BUSY
@@ -1158,13 +1191,32 @@ mod tests {
         fs::remove_dir(&path).unwrap();
 
         // Only a path with nothing left to work out is gone by.
+        // It is told by how the path is spelled, since that is what
+        // Windows is given.
+        let spelled = |end: &str| PathBuf::from(format!("{}{end}", temp.path().display()));
         for odd in [
             PathBuf::from(r"data"),
-            temp.path().join(r"data\..\data"),
+            PathBuf::from(r"C:data"),
+            PathBuf::from(r"C:"),
+            PathBuf::from(r"\data"),
             PathBuf::from(r"\\server\share\data"),
+            PathBuf::from(format!(r"\\?\{}", temp.path().display())),
             PathBuf::from(temp.path().to_string_lossy().replace('\\', "/")),
+            spelled(r"\data\..\data"),
+            spelled(r"\.\data"),
+            spelled(r"\data\."),
+            spelled(r"\\data"),
+            spelled(r"\"),
+            spelled(r"\data/data"),
+            spelled(r"\data:stream"),
         ] {
-            assert!(look_at_without_waiting(&odd).is_err(), "{}", odd.display());
+            let refused = look_at_without_waiting(&odd).unwrap_err();
+            assert_eq!(
+                refused.kind(),
+                io::ErrorKind::InvalidInput,
+                "{}",
+                odd.display()
+            );
         }
         // What it opens is what the ordinary way opens.
         assert_eq!(
