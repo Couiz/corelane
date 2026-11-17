@@ -598,7 +598,9 @@ fn take_log(data: &DataDir) -> Result<LogFile, InstallError> {
     let class: Vec<u16> = TRAY_WINDOW_CLASS.encode_utf16().chain([0]).collect();
     let title: Vec<u16> = TRAY_WINDOW_TITLE.encode_utf16().chain([0]).collect();
     let deadline = Instant::now() + LEAVING;
-    let mut asked = false;
+    // The windows that were asked already. One that is starting has the
+    // log before it has a window, so they are looked for again each time.
+    let mut asked = Vec::new();
     loop {
         match LogFile::open(data.path()) {
             Ok(log) => return Ok(log),
@@ -610,16 +612,15 @@ fn take_log(data: &DataDir) -> Result<LogFile, InstallError> {
         if Instant::now() >= deadline {
             return Err(InstallError::StillRunning);
         }
-        if !asked {
-            asked = true;
-            let mut window = null_mut();
-            loop {
-                // SAFETY: both texts end with a zero and outlive the call.
-                window =
-                    unsafe { FindWindowExW(null_mut(), window, class.as_ptr(), title.as_ptr()) };
-                if window.is_null() {
-                    break;
-                }
+        let mut window = null_mut();
+        loop {
+            // SAFETY: both texts end with a zero and outlive the call.
+            window = unsafe { FindWindowExW(null_mut(), window, class.as_ptr(), title.as_ptr()) };
+            if window.is_null() {
+                break;
+            }
+            if !asked.contains(&window) {
+                asked.push(window);
                 // SAFETY: posting takes no pointers.
                 unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
             }
