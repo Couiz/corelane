@@ -9,6 +9,7 @@ use corelane_core::config::{Config, ReadError};
 use corelane_core::text;
 use corelane_core::topology::Topology;
 
+mod doctor;
 mod init;
 mod install;
 mod reset;
@@ -28,6 +29,7 @@ Commands:
   validate  Check a configuration and show what it does on this processor
   run       Place programs as a configuration says, until stopped
   status    Show whether corelane is running, and what is known of it
+  doctor    Look for what keeps corelane from doing its work
   reset     Put back everything corelane changed on running programs
   install   Install corelane and start it whenever you sign in
   uninstall Remove what install put in place
@@ -116,6 +118,27 @@ Options:
   -h, --help  Print this help
 ";
 
+const DOCTOR_USAGE: &str = "\
+Look for what keeps corelane from doing its work.
+
+Looks at the processor, your configuration, whether a corelane is running
+and what `corelane install` put in place, at Game Mode and what else on this
+machine parks cores, and at other programs that may set cores. From an
+elevated terminal it also looks at what corelane has on record as changed
+and not put back.
+
+Then it lists what needs putting right and what is worth knowing, each with
+what to do about it. It only looks: nothing is changed, and it gives no
+advice about what it could not find out.
+
+The exit code is 1 when something needs putting right.
+
+Usage: corelane doctor
+
+Options:
+  -h, --help  Print this help
+";
+
 const INSTALL_USAGE: &str = "\
 Install corelane and start it whenever you sign in.
 
@@ -174,6 +197,8 @@ enum Command {
     Run { file: Option<PathBuf> },
     StatusHelp,
     Status,
+    DoctorHelp,
+    Doctor,
     ResetHelp,
     Reset,
     InstallHelp,
@@ -218,6 +243,9 @@ where
             }
             Some("status") if command == Command::Help => {
                 return parse_bare(args, Command::Status, Command::StatusHelp);
+            }
+            Some("doctor") if command == Command::Help => {
+                return parse_bare(args, Command::Doctor, Command::DoctorHelp);
             }
             Some("install") if command == Command::Help => {
                 return parse_bare(args, Command::Install, Command::InstallHelp);
@@ -522,6 +550,22 @@ fn status() -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// Looks for what keeps corelane from doing its work.
+#[cfg(windows)]
+fn doctor() -> ExitCode {
+    let report = doctor::report(&doctor::look());
+    match print(&report.text) {
+        ExitCode::SUCCESS if report.problems > 0 => ExitCode::FAILURE,
+        code => code,
+    }
+}
+
+#[cfg(not(windows))]
+fn doctor() -> ExitCode {
+    eprintln!("error: doctor is only supported on Windows");
+    ExitCode::FAILURE
+}
+
 /// Installs corelane and has Windows start it at sign-in.
 #[cfg(windows)]
 fn install() -> ExitCode {
@@ -619,6 +663,8 @@ fn main() -> ExitCode {
         Ok(Command::Run { file }) => run(file),
         Ok(Command::StatusHelp) => print(STATUS_USAGE),
         Ok(Command::Status) => status(),
+        Ok(Command::DoctorHelp) => print(DOCTOR_USAGE),
+        Ok(Command::Doctor) => doctor(),
         Ok(Command::ResetHelp) => print(RESET_USAGE),
         Ok(Command::Reset) => reset(),
         Ok(Command::InstallHelp) => print(INSTALL_USAGE),
@@ -773,6 +819,9 @@ mod tests {
         assert_eq!(parse_strs(&["status"]), Ok(Command::Status));
         assert_eq!(parse_strs(&["status", "--help"]), Ok(Command::StatusHelp));
         assert_eq!(parse_strs(&["status", "now"]), unknown_argument("now"));
+        assert_eq!(parse_strs(&["doctor"]), Ok(Command::Doctor));
+        assert_eq!(parse_strs(&["doctor", "--help"]), Ok(Command::DoctorHelp));
+        assert_eq!(parse_strs(&["doctor", "all"]), unknown_argument("all"));
         assert_eq!(parse_strs(&["install"]), Ok(Command::Install));
         assert_eq!(parse_strs(&["install", "-h"]), Ok(Command::InstallHelp));
         assert_eq!(parse_strs(&["install", "now"]), unknown_argument("now"));

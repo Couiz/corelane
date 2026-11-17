@@ -155,6 +155,35 @@ as CPU Set Setter or Process Lasso, is running as well: two of them working
 on the same programs undo each other's work. It only looks, and says that it
 could not tell where it could not.
 
+## Finding what is in its way
+
+`corelane doctor` looks at the same things, and at what else on the machine
+decides where programs run: Game Mode, the service AMD installs for
+processors with 3D V-Cache, and the cores Windows has parked. Then it says
+what to do about what it found:
+
+```console
+> corelane doctor
+Processor: AMD Ryzen 9 9950X3D 16-Core Processor. `cache` is CPUs 0-15, `freq` is CPUs 16-31.
+Configuration: C:\Users\you\AppData\Roaming\corelane\config.toml is valid: 4 rules and a background rule.
+corelane-tray.exe, which puts corelane in the notification area, is running (C:\Program Files\corelane\corelane-tray.exe).
+Its programs are in C:\Program Files\corelane. Windows has an entry for a task named corelane.
+Game Mode is on for the account this runs as.
+AMD 3D V-Cache Performance Optimizer is running.
+No CPUs were parked when Windows was asked.
+What corelane has on record as changed and not put back can only be told from an elevated terminal.
+
+Worth knowing:
+
+  - Game Mode is on and AMD 3D V-Cache Performance Optimizer is running. Together they are made to park the cores with less cache while a game runs, which is what corelane does away with: what corelane places on those cores may not get to run there. Game Mode is switched off in Settings, under Gaming.
+```
+
+What keeps corelane from working comes under "To put right" and makes the
+exit code 1: a configuration it cannot start with, a record of its changes
+that makes no sense, or changes left on record with no corelane running to
+put them back. Like `status`, it only looks, and
+gives no advice about what it could not find out.
+
 ## Undoing what corelane changed
 
 Before corelane changes a program, it writes down what the program had.

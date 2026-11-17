@@ -16,6 +16,8 @@ pub mod engine;
 pub mod install;
 pub mod journal;
 pub mod logfile;
+#[cfg(windows)]
+pub mod machine;
 pub mod output;
 #[cfg(windows)]
 pub mod paths;

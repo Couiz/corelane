@@ -8,6 +8,49 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
+use corelane_core::config::Config;
+
+use crate::validate;
+
+/// What was found of the account's configuration.
+#[derive(Debug)]
+pub(crate) enum Configured {
+    /// Windows would not say where the account's settings are, with the
+    /// code it gave.
+    Nowhere(u32),
+    /// There is no file where the configuration goes, which is named.
+    Missing(String),
+    /// There is a file, and it could not be read: why, as a sentence
+    /// without its full stop.
+    Unreadable(String),
+    /// The file, which is named, has problems.
+    Invalid(String),
+    /// The file, which is named, is valid.
+    Valid(String, Config),
+}
+
+impl Configured {
+    /// What there is to say about it, in a sentence.
+    pub(crate) fn sentence(&self) -> String {
+        match self {
+            Self::Nowhere(code) => format!(
+                "Windows would not say where your application settings are (error {code:#010x})."
+            ),
+            Self::Missing(name) => {
+                format!("there is none yet. `corelane init` creates one, as {name}.")
+            }
+            Self::Unreadable(why) => format!("{why}."),
+            // What a corelane that runs is using is not known here: only
+            // what the file is like now.
+            Self::Invalid(name) => format!(
+                "{name} has problems, which `corelane validate` lists. A corelane that is \
+                 running keeps the configuration it has."
+            ),
+            Self::Valid(name, config) => validate::summary(name, config),
+        }
+    }
+}
+
 /// How much of corelane's programs is where they are installed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Programs {
@@ -15,6 +58,42 @@ pub(crate) enum Programs {
     /// Some and not others.
     Part,
     Missing,
+}
+
+/// Why what corelane has on record could not be given.
+#[derive(Debug)]
+pub(crate) enum Unread {
+    /// The data directory is one corelane refuses to use; why.
+    Refused(String),
+    /// The record is there and makes no sense; how.
+    Damaged(String),
+    /// It could not be read, which says nothing about what is in it; why.
+    Unknown(String),
+}
+
+impl Unread {
+    /// Why a file of the data directory could not be read. One that was
+    /// looked at and is not out of the reach of others is refused, as the
+    /// whole directory is by a corelane that starts; anything else says
+    /// nothing about the file.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn of(error: &std::io::Error) -> Self {
+        let why = error.to_string();
+        if let Some(inner) = error.get_ref()
+            && inner.is::<corelane_core::datadir::Exposed>()
+        {
+            Self::Refused(why)
+        } else {
+            Self::Unknown(why)
+        }
+    }
+
+    /// Why, in words.
+    pub(crate) fn why(&self) -> &str {
+        match self {
+            Self::Refused(why) | Self::Damaged(why) | Self::Unknown(why) => why,
+        }
+    }
 }
 
 /// What was found out about corelane on this machine.
@@ -41,15 +120,15 @@ pub(crate) struct Seen {
     /// Whether Windows keeps a task by corelane's name; `None` when that
     /// could not be told. It is not known what such a task starts.
     pub(crate) task: Option<bool>,
-    /// What there is to say about the configuration, in a sentence.
-    pub(crate) configuration: String,
+    /// What was found of the configuration.
+    pub(crate) configuration: Configured,
     /// What corelane has on record as changed and not put back, a line
     /// for each setting, or why that could not be read; `None` when only
     /// an administrator can tell.
-    pub(crate) on_record: Option<Result<Vec<String>, String>>,
+    pub(crate) on_record: Option<Result<Vec<String>, Unread>>,
     /// The last lines of the log, oldest first, or why they could not be
     /// read.
-    pub(crate) lately: Result<Vec<String>, String>,
+    pub(crate) lately: Result<Vec<String>, Unread>,
 }
 
 impl Default for Seen {
@@ -63,7 +142,7 @@ impl Default for Seen {
             folder: None,
             programs: None,
             task: None,
-            configuration: String::new(),
+            configuration: Configured::Missing(String::new()),
             on_record: None,
             lately: Ok(Vec::new()),
         }
@@ -71,7 +150,7 @@ impl Default for Seen {
 }
 
 /// `a`, `a and b`, or `a, b and c`.
-fn listed(names: &[&str]) -> String {
+pub(crate) fn listed(names: &[&str]) -> String {
     match names {
         [] => String::new(),
         [only] => (*only).to_owned(),
@@ -82,7 +161,7 @@ fn listed(names: &[&str]) -> String {
 /// What is said about the installation: what is where `corelane install`
 /// puts it, and no more. Whether anything starts corelane at sign-in is
 /// not something this can tell.
-fn installation(seen: &Seen) -> String {
+pub(crate) fn installation(seen: &Seen) -> String {
     let Some(folder) = &seen.folder else {
         return "Whether it is installed could not be told: Windows would not say where \
                 programs are installed."
@@ -114,8 +193,8 @@ fn installation(seen: &Seen) -> String {
     line
 }
 
-/// Says what was found, for a person.
-pub(crate) fn report(seen: &Seen) -> String {
+/// What is said about which corelane runs, a line for each thing seen.
+pub(crate) fn running(seen: &Seen) -> String {
     let mut out = String::new();
     if let Some(why) = &seen.unlisted {
         let _ = writeln!(out, "Whether corelane is running could not be told: {why}.");
@@ -135,8 +214,41 @@ pub(crate) fn report(seen: &Seen) -> String {
             "Another corelane.exe is running (process {process}). It may be `corelane run`."
         );
     }
+    out
+}
+
+/// What is said when other programs that may set cores are running as
+/// well; nothing when none was seen.
+pub(crate) fn rivals(seen: &Seen) -> Option<String> {
+    let (verb, it) = match seen.rivals.len() {
+        0 => return None,
+        1 => ("is", "it sets"),
+        _ => ("are", "they set"),
+    };
+    Some(format!(
+        "{} {verb} running as well. If {it} cores on the same programs, corelane and such a \
+         program undo each other's work: use one at a time.",
+        listed(&seen.rivals)
+    ))
+}
+
+/// Text that is safe to write to a terminal. Names of programs and lines
+/// of the log are not corelane's own words.
+pub(crate) fn plain(text: &str) -> String {
+    text.chars()
+        .map(|character| match character {
+            '\n' => '\n',
+            other if other.is_control() => '\u{fffd}',
+            other => other,
+        })
+        .collect()
+}
+
+/// Says what was found, for a person.
+pub(crate) fn report(seen: &Seen) -> String {
+    let mut out = running(seen);
     let _ = writeln!(out, "{}", installation(seen));
-    let _ = writeln!(out, "Configuration: {}", seen.configuration);
+    let _ = writeln!(out, "Configuration: {}", seen.configuration.sentence());
 
     out.push('\n');
     match &seen.on_record {
@@ -144,10 +256,11 @@ pub(crate) fn report(seen: &Seen) -> String {
             "What corelane has changed and not put back can only be told from an elevated \
              terminal.\n",
         ),
-        Some(Err(why)) => {
+        Some(Err(unread)) => {
             let _ = writeln!(
                 out,
-                "What corelane has changed and not put back could not be read: {why}"
+                "What corelane has changed and not put back could not be read: {}",
+                unread.why()
             );
         }
         Some(Ok(lines)) if lines.is_empty() => {
@@ -168,31 +281,14 @@ pub(crate) fn report(seen: &Seen) -> String {
                 let _ = writeln!(out, "  {line}");
             }
         }
-        Err(why) => {
-            let _ = writeln!(out, "\nIts log could not be read: {why}");
+        Err(unread) => {
+            let _ = writeln!(out, "\nIts log could not be read: {}", unread.why());
         }
     }
-    if !seen.rivals.is_empty() {
-        let (verb, it) = match seen.rivals.len() {
-            1 => ("is", "it sets"),
-            _ => ("are", "they set"),
-        };
-        let _ = writeln!(
-            out,
-            "\n{} {verb} running as well. If {it} cores on the same programs, corelane and \
-             such a program undo each other's work: use one at a time.",
-            listed(&seen.rivals)
-        );
+    if let Some(rivals) = rivals(seen) {
+        let _ = writeln!(out, "\n{rivals}");
     }
-    // Names of programs and lines of the log are not corelane's own words,
-    // and go to a terminal.
-    out.chars()
-        .map(|character| match character {
-            '\n' => '\n',
-            other if other.is_control() => '\u{fffd}',
-            other => other,
-        })
-        .collect()
+    plain(&out)
 }
 
 /// The program people know a running executable by, if it is one that
@@ -212,14 +308,13 @@ pub(crate) use windows::look;
 #[cfg(windows)]
 mod windows {
     use corelane_core::config::{self, Config, ReadError};
-    use corelane_core::datadir::{DataDir, Located, is_administrator};
+    use corelane_core::datadir::{DataDir, DataDirError, Located, is_administrator};
     use corelane_core::journal::Journal;
     use corelane_core::process::System;
     use corelane_core::text::Sighting;
     use corelane_core::{install, logfile, paths, text, topology};
 
-    use super::{Programs, Seen, rival};
-    use crate::validate;
+    use super::{Configured, Programs, Seen, Unread, rival};
 
     /// How many lines of the log are shown.
     const LATELY: usize = 5;
@@ -252,7 +347,13 @@ mod windows {
                 Ok(Some(data)) => (seen.on_record, seen.lately) = records(&data),
                 // corelane has not run here, or has been removed.
                 Ok(None) => seen.on_record = Some(Ok(Vec::new())),
-                Err(error) => seen.on_record = Some(Err(error.to_string())),
+                Err(error) => {
+                    let why = error.to_string();
+                    seen.on_record = Some(Err(match error {
+                        DataDirError::Unprotected { .. } => Unread::Refused(why),
+                        _ => Unread::Unknown(why),
+                    }));
+                }
             }
         }
         seen
@@ -287,31 +388,19 @@ mod windows {
         }
     }
 
-    /// What there is to say about the account's configuration.
-    fn configuration() -> String {
+    /// What is found of the account's configuration.
+    fn configuration() -> Configured {
         let file = match paths::config_file() {
             Ok(file) => file,
-            Err(code) => {
-                return format!(
-                    "Windows would not say where your application settings are (error \
-                     {code:#010x})."
-                );
-            }
+            Err(code) => return Configured::Nowhere(code),
         };
         let name = file.display().to_string();
         match config::read_own(&file) {
-            Err(ReadError::NotFound) => {
-                format!("there is none yet. `corelane init` creates one, as {name}.")
-            }
-            Err(error) => format!("{}.", text::unreadable(&file, &error)),
+            Err(ReadError::NotFound) => Configured::Missing(name),
+            Err(error) => Configured::Unreadable(text::unreadable(&file, &error)),
             Ok(text) => match Config::parse(&text) {
-                Ok(config) => validate::summary(&name, &config),
-                // What a corelane that runs is using is not known here:
-                // only what the file is like now.
-                Err(_) => format!(
-                    "{name} has problems, which `corelane validate` lists. A corelane that \
-                     is running keeps the configuration it has."
-                ),
+                Ok(config) => Configured::Valid(name, config),
+                Err(_) => Configured::Invalid(name),
             },
         }
     }
@@ -324,35 +413,39 @@ mod windows {
     /// removed, anyone can make another by its name. So each file is
     /// opened in the directory that was judged and not by a path, and is
     /// read from there or not at all.
-    fn records(data: &Located) -> (Option<Result<Vec<String>, String>>, Lately) {
+    fn records(data: &Located) -> (Option<Result<Vec<String>, Unread>>, Lately) {
         let on_record = on_record(data);
         let lately =
-            logfile::tail_with(|name| data.open(name), LATELY).map_err(|error| error.to_string());
+            logfile::tail_with(|name| data.open(name), LATELY).map_err(|error| Unread::of(&error));
         // What Windows says of a file in a directory that is gone is not
         // what went wrong.
         if (on_record.is_err() || lately.is_err()) && data.is_removed() {
             let removed = "corelane's files were removed while they were being read";
-            return (Some(Err(removed.to_owned())), Ok(Vec::new()));
+            return (
+                Some(Err(Unread::Unknown(removed.to_owned()))),
+                Ok(Vec::new()),
+            );
         }
         (Some(on_record), lately)
     }
 
     /// The last lines of the log, or why they could not be read.
-    type Lately = Result<Vec<String>, String>;
+    type Lately = Result<Vec<String>, Unread>;
 
     /// What the journal lists, a line for each setting: what corelane
     /// changed, or had begun to change, and has not put back. That is what
     /// corelane works from; it is not looked up on the programs
     /// themselves.
-    fn on_record(data: &Located) -> Result<Vec<String>, String> {
+    fn on_record(data: &Located) -> Result<Vec<String>, Unread> {
         let changes = Journal::peek(|name| data.open(name))
-            .map_err(|error| error.to_string())?
-            .map_err(|problem| format!("the record makes no sense ({problem})"))?;
+            .map_err(|error| Unread::of(&error))?
+            .map_err(|problem| Unread::Damaged(format!("the record makes no sense ({problem})")))?;
         if changes.is_empty() {
             return Ok(Vec::new());
         }
-        let topology = topology::detect()
-            .map_err(|error| format!("the processor could not be read: {error}"))?;
+        let topology = topology::detect().map_err(|error| {
+            Unread::Unknown(format!("the processor could not be read: {error}"))
+        })?;
         Ok(changes
             .iter()
             .map(|(process, _, change)| {
@@ -381,12 +474,93 @@ mod tests {
     }
 
     fn seen() -> Seen {
+        let two_rules = "[[rule]]\nname = \"a.exe\"\ncores = \"all\"\n\n\
+                         [[rule]]\nname = \"b.exe\"\ncores = \"all\"\n";
         Seen {
             folder: Some(folder()),
             programs: Some(Programs::Missing),
-            configuration: "config.toml is valid: 2 rules.".to_owned(),
+            configuration: Configured::Valid(
+                "config.toml".to_owned(),
+                Config::parse(two_rules).unwrap(),
+            ),
             ..Seen::default()
         }
+    }
+
+    #[test]
+    fn a_file_that_was_looked_at_and_refused_is_told_from_one_that_was_not_read() {
+        use std::io;
+
+        use corelane_core::datadir::{Exposed, Unprotected};
+
+        // What `Located::open` gives for a file others can change, which
+        // a corelane that starts refuses the whole directory for.
+        let exposed = io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            Exposed {
+                name: "journal".to_owned(),
+                why: Unprotected::AccessList,
+            },
+        );
+        let Unread::Refused(why) = Unread::of(&exposed) else {
+            panic!("a file that was refused was taken for one that was not read");
+        };
+        assert!(
+            why.starts_with("journal is not out of the reach of others: "),
+            "{why}"
+        );
+
+        // Windows not letting the file be opened is of the same kind, and
+        // says nothing about the file.
+        let denied = io::Error::from_raw_os_error(5);
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        for unread in [
+            denied,
+            io::Error::from(io::ErrorKind::ResourceBusy),
+            io::Error::new(io::ErrorKind::PermissionDenied, "something else"),
+        ] {
+            assert!(
+                matches!(Unread::of(&unread), Unread::Unknown(_)),
+                "{unread}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_was_found_of_the_configuration_is_a_sentence() {
+        let line = |configuration| {
+            let found = Seen {
+                configuration,
+                ..seen()
+            };
+            let text = report(&found);
+            text.lines()
+                .find(|line| line.starts_with("Configuration: "))
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(
+            line(Configured::Nowhere(0x8007_0005)),
+            "Configuration: Windows would not say where your application settings are (error \
+             0x80070005)."
+        );
+        assert_eq!(
+            line(Configured::Missing("config.toml".to_owned())),
+            "Configuration: there is none yet. `corelane init` creates one, as config.toml."
+        );
+        assert_eq!(
+            line(Configured::Unreadable(
+                "config.toml could not be read".to_owned()
+            )),
+            "Configuration: config.toml could not be read."
+        );
+        // What the file is like now, and not what a corelane that runs
+        // is using.
+        assert_eq!(
+            line(Configured::Invalid("config.toml".to_owned())),
+            "Configuration: config.toml has problems, which `corelane validate` lists. A \
+             corelane that is running keeps the configuration it has."
+        );
     }
 
     #[test]
@@ -481,8 +655,8 @@ mod tests {
         ));
 
         let unread = Seen {
-            on_record: Some(Err("it is in use".to_owned())),
-            lately: Err("access is denied".to_owned()),
+            on_record: Some(Err(Unread::Unknown("it is in use".to_owned()))),
+            lately: Err(Unread::Unknown("access is denied".to_owned())),
             ..seen()
         };
         let text = report(&unread);
