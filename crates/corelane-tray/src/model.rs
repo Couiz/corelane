@@ -14,6 +14,61 @@ pub enum Status {
     Stopped(String),
 }
 
+/// The status, and what is still to be told about it.
+///
+/// Whoever shows the status may look late, and then sees only where things
+/// ended up: a start that failed at once looks like nothing happened. What
+/// must not be missed that way, that corelane stopped and why, is kept
+/// here until someone takes it.
+#[derive(Debug)]
+pub struct Board {
+    status: Status,
+    news: Option<String>,
+}
+
+impl Board {
+    /// A board that says corelane is starting.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            status: Status::Starting,
+            news: None,
+        }
+    }
+
+    /// What corelane is doing.
+    #[must_use]
+    pub fn status(&self) -> &Status {
+        &self.status
+    }
+
+    /// Changes the status. That it stopped is news each time it happens,
+    /// and the latest takes the place of one that nobody took.
+    pub fn set(&mut self, status: Status) {
+        if let Status::Stopped(why) = &status {
+            self.news = Some(why.clone());
+        }
+        self.status = status;
+    }
+
+    /// Why corelane stopped, if that was not told yet. It is told once.
+    pub fn take_news(&mut self) -> Option<String> {
+        self.news.take()
+    }
+
+    /// Puts back news that could not be told after all, unless there is
+    /// newer.
+    pub fn keep_news(&mut self, news: String) {
+        self.news.get_or_insert(news);
+    }
+}
+
+impl Default for Board {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// What can be chosen from the menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -224,6 +279,50 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn that_it_stopped_is_told_once_each_time() {
+        let mut board = Board::new();
+        assert_eq!(board.status(), &Status::Starting);
+        assert_eq!(board.take_news(), None);
+
+        board.set(Status::Running);
+        board.set(Status::Paused);
+        assert_eq!(board.take_news(), None);
+
+        board.set(stopped());
+        assert_eq!(board.status(), &stopped());
+        assert_eq!(board.take_news().as_deref(), Some("something went wrong"));
+        assert_eq!(board.take_news(), None);
+        // Still stopped, and nothing new about it.
+        assert_eq!(board.status(), &stopped());
+    }
+
+    #[test]
+    fn a_start_that_fails_at_once_is_not_missed() {
+        let mut board = Board::new();
+        board.set(stopped());
+        let _ = board.take_news();
+
+        // Nobody looked in between: all there is to see is "stopped", as
+        // before.
+        board.set(Status::Starting);
+        board.set(Status::Stopped("it went wrong again".to_owned()));
+        assert_eq!(board.take_news().as_deref(), Some("it went wrong again"));
+    }
+
+    #[test]
+    fn news_that_could_not_be_told_is_kept_unless_there_is_newer() {
+        let mut board = Board::new();
+        board.set(stopped());
+        let news = board.take_news().unwrap();
+        board.keep_news(news);
+        assert_eq!(board.take_news().as_deref(), Some("something went wrong"));
+
+        board.set(Status::Stopped("newer".to_owned()));
+        board.keep_news("older".to_owned());
+        assert_eq!(board.take_news().as_deref(), Some("newer"));
     }
 
     #[test]

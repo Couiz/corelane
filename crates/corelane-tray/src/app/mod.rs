@@ -5,23 +5,32 @@
 //! does in the log and what state it is in to the first thread, and never
 //! waits for either.
 //!
+//! The window's thread is the one that hears a request to leave, from the
+//! menu or from Windows when the person signs out, and leaving is what
+//! puts everything back. So it never waits for anything that may not come:
+//! the configuration is in the person's folders, which may be on another
+//! machine, and is read on a thread of its own that hands back what it
+//! found.
+//!
 //! The process runs with administrator rights on a desktop where programs
 //! without them run too, so what it takes from that desktop is kept small.
-//! Windows keeps those programs from sending this window anything, with
-//! two exceptions the notification area needs: the icon's own message,
-//! which the taskbar sends, and the news that a taskbar was made. Neither
-//! is trusted with anything. The first can at most open the menu, whose
-//! answer is a return value and comes from the person's own keyboard and
-//! mouse; the second has the icon put in place again. And nothing a person
-//! opens from here runs with corelane's rights.
+//! Windows keeps most messages of those programs from this window. Of the
+//! messages the window acts on, two get through, which the notification
+//! area needs: the icon's own message, which the taskbar sends, and the
+//! news that a taskbar was made. Neither is trusted with anything. The
+//! first can at most open the menu, whose answer is a return value and
+//! comes from the person's own keyboard and mouse; the second has the icon
+//! put in place again. And nothing a person opens from here runs with
+//! corelane's rights.
 
 mod unelevated;
 
 use std::cell::{Cell, RefCell};
-use std::io;
+use std::io::{self, Write};
 use std::process::ExitCode;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -53,7 +62,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::icon;
-use crate::model::{self, Action, Entry, Glyph, Status};
+use crate::model::{self, Action, Board, Entry, Glyph, Status};
 use crate::wide::{field, wide};
 
 /// Name of the window's class. Another program with administrator rights
@@ -68,6 +77,9 @@ const CALLBACK: u32 = WM_APP + 1;
 /// What the serving thread sends when the status has changed. It carries
 /// nothing: the status is read from where it is kept.
 const CHANGED: u32 = WM_APP + 2;
+/// What a thread that was sent on an errand sends when it is back. It
+/// carries nothing either: what was found is handed over another way.
+const BACK: u32 = WM_APP + 3;
 
 /// The icon's number among the icons of the window.
 const ICON: u32 = 1;
@@ -119,35 +131,62 @@ fn message(kind: Kind, text: &str) {
     };
 }
 
-/// What the two threads share.
+/// The log, together with the directory it is in.
+///
+/// The thread that writes the log may still be writing when everything
+/// else has given up waiting for it. It keeps the directory in hand
+/// itself, so that the log is never written to a directory that someone
+/// could have put another in the place of: see [`corelane_core::logfile`].
+struct HeldLog {
+    log: LogFile,
+    /// Let go of after the log is closed.
+    _data: Arc<DataDir>,
+}
+
+impl Write for HeldLog {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.log.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.log.flush()
+    }
+}
+
+/// What the threads share.
 struct Shared {
-    status: Mutex<Status>,
+    board: Mutex<Board>,
     /// The log, until the last line was said.
     log: Mutex<Option<Lines>>,
-    /// The window to wake when the status changes; null before there is
-    /// one.
+    /// The window to wake when something changes; null before there is
+    /// one, and after it stopped listening.
     window: AtomicPtr<core::ffi::c_void>,
-    /// Kept in hand for as long as the log is written: see
-    /// [`corelane_core::logfile`].
-    data: DataDir,
+    data: Arc<DataDir>,
 }
 
 impl Shared {
+    fn board(&self) -> std::sync::MutexGuard<'_, Board> {
+        self.board.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn status(&self) -> Status {
-        self.status
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.board().status().clone()
     }
 
     /// Changes the status and tells the window, without waiting for it.
     fn set(&self, status: Status) {
-        *self.status.lock().unwrap_or_else(PoisonError::into_inner) = status;
+        self.board().set(status);
+        self.wake(CHANGED);
+    }
+
+    /// Sends the window a message that carries nothing, without waiting
+    /// for it.
+    fn wake(&self, message: u32) {
         let window = self.window.load(Ordering::Relaxed);
         if !window.is_null() {
             // SAFETY: posting takes no pointers. If the window is gone,
             // the call fails and nothing is lost.
-            unsafe { PostMessageW(window, CHANGED, 0, 0) };
+            unsafe { PostMessageW(window, message, 0, 0) };
         }
     }
 
@@ -164,7 +203,9 @@ impl Shared {
     }
 
     /// Waits for the log to be written, but not for long. Nothing can be
-    /// said after this.
+    /// said after this. What is not written by then is written all the
+    /// same, if the program lives long enough: the thread that writes
+    /// keeps what it needs.
     fn finish(&self) {
         let log = self
             .log
@@ -177,11 +218,19 @@ impl Shared {
     }
 }
 
-/// Reads the person's configuration, or says why it cannot be used.
-fn load() -> Result<Config, String> {
-    let path = paths::config_file().map_err(|code| {
+/// Where the person's configuration is, or why that cannot be told.
+fn config_file() -> Result<std::path::PathBuf, String> {
+    paths::config_file().map_err(|code| {
         format!("Windows would not say where your application settings are (error {code:#010x})")
-    })?;
+    })
+}
+
+/// Reads the person's configuration, or says why it cannot be used.
+///
+/// This reads a file from the person's folders, and takes as long as that
+/// takes: it is not for the window's thread.
+fn load() -> Result<Config, String> {
+    let path = config_file()?;
     let text = match config::read_own(&path) {
         Ok(text) => text,
         Err(ReadError::NotFound) => {
@@ -194,6 +243,70 @@ fn load() -> Result<Config, String> {
         Err(error) => return Err(text::unreadable(&path, &error)),
     };
     Config::parse(&text).map_err(|problems| text::problems(&path.display().to_string(), &problems))
+}
+
+/// What a thread is sent away to do, so that the window's thread does not
+/// wait for it.
+#[derive(Clone, Copy)]
+enum Errand {
+    /// Read the configuration and the processor, to start serving.
+    Start,
+    /// Read the configuration, to hand it to whoever serves.
+    Reload,
+    /// Open the configuration in the person's editor.
+    Edit,
+}
+
+/// What came of an errand.
+enum Back {
+    Start(Result<(Config, Topology), String>),
+    Reload(Result<Config, String>),
+    /// What to tell the person, if anything.
+    Edit(Option<(Kind, String)>),
+}
+
+impl Errand {
+    fn run(self) -> Back {
+        match self {
+            Self::Start => Back::Start(load().and_then(|config| {
+                let topology = topology::detect()
+                    .map_err(|error| format!("could not read the processor topology: {error}"))?;
+                Ok((config, topology))
+            })),
+            Self::Reload => Back::Reload(load()),
+            Self::Edit => Back::Edit(edit()),
+        }
+    }
+}
+
+/// Opens the configuration in the person's editor. Returns what to tell
+/// the person when that cannot be done.
+fn edit() -> Option<(Kind, String)> {
+    let path = match config_file() {
+        Ok(path) => path,
+        Err(why) => return Some((Kind::Warning, format!("{why}."))),
+    };
+    // Windows Explorer opens a folder of its own choosing when it is given
+    // a file that is not there.
+    if matches!(config::read_own(&path), Err(ReadError::NotFound)) {
+        return Some((
+            Kind::Information,
+            format!(
+                "There is no configuration yet. Run `corelane init` in a terminal that is not \
+                 elevated to create one. It will be {}",
+                path.display()
+            ),
+        ));
+    }
+    unelevated::open(&path).err().map(|error| {
+        (
+            Kind::Warning,
+            format!(
+                "The configuration could not be opened: {error}.\n\nIt is {}",
+                path.display()
+            ),
+        )
+    })
 }
 
 /// Serves until told to stop or until it cannot go on, and leaves the
@@ -353,6 +466,13 @@ struct App {
     /// one.
     remote: RefCell<Option<Remote>>,
     serving: RefCell<Option<JoinHandle<()>>>,
+    /// Where a thread on an errand leaves what it found, and where that is
+    /// picked up.
+    errands: (Sender<Back>, Receiver<Back>),
+    /// Whether a thread is away on an errand. One goes at a time: they all
+    /// read the same file, and one that does not come back is not followed
+    /// by more.
+    away: Cell<bool>,
     /// Whether the icon is in the notification area.
     placed: Cell<bool>,
     /// The status the icon shows.
@@ -380,12 +500,11 @@ impl App {
     }
 
     /// Makes the icon show the status as it is now, putting the icon in
-    /// place first if it is not there.
+    /// place first if it is not there, and says so if corelane stopped.
     fn show(&self) {
         let status = self.shared.status();
         let mut notice = self.notice(&status);
-        let placed_now = !self.placed.get();
-        if placed_now {
+        if !self.placed.get() {
             // SAFETY: `notice` is valid for the call.
             if unsafe { Shell_NotifyIconW(NIM_ADD, &raw const notice) } == 0 {
                 // There may be no taskbar yet, or it is busy. Windows says
@@ -401,29 +520,28 @@ impl App {
             // SAFETY: `notice` is valid for the call.
             unsafe { Shell_NotifyIconW(NIM_SETVERSION, &raw const notice) };
             self.placed.set(true);
+            *self.shown.borrow_mut() = Some(status.clone());
         }
+        // That it stopped is said when it happens: nobody looks at an icon
+        // to find out. It is taken only now that there is an icon to say
+        // it with.
+        let news = self.shared.board().take_news();
         let before = self.shown.replace(Some(status.clone()));
-        if before.as_ref() == Some(&status) {
+        if news.is_none() && before.as_ref() == Some(&status) {
             return;
         }
-        // That it stopped is said once, when it happens: nobody looks at
-        // an icon to find out.
-        let stopped = match (&status, &before) {
-            (Status::Stopped(_), Some(Status::Stopped(_))) => None,
-            (Status::Stopped(why), _) => Some(why),
-            _ => None,
-        };
-        if let Some(why) = stopped {
+        if let Some(why) = &news {
             notice.uFlags |= NIF_INFO;
             notice.szInfoTitle = field("corelane is not running");
             notice.szInfo = field(why);
             notice.dwInfoFlags = NIIF_WARNING;
-        } else if placed_now {
-            return;
         }
         // SAFETY: `notice` is valid for the call.
         if unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const notice) } == 0 {
             // The taskbar is gone, and the icon with it.
+            if let Some(why) = news {
+                self.shared.board().keep_news(why);
+            }
             self.lost();
         }
     }
@@ -471,14 +589,14 @@ impl App {
             Action::Pause => self.ask(Remote::pause),
             Action::Resume => self.ask(Remote::resume),
             Action::Start => self.start(),
-            Action::Reload => self.reload(),
+            Action::Reload => self.send(Errand::Reload),
             Action::Why => {
                 if let Status::Stopped(why) = status {
                     let why = model::brief(why, MOST_LINES);
                     self.tell(Kind::Warning, &format!("corelane is not running: {why}"));
                 }
             }
-            Action::Edit => self.edit(),
+            Action::Edit => self.send(Errand::Edit),
             Action::Activity => self.activity(),
             Action::Exit => self.exit(),
         }
@@ -497,27 +615,80 @@ impl App {
         }
     }
 
+    /// Sends a thread on an errand. What it finds comes back in a message,
+    /// to [`App::back`].
+    fn send(&self, errand: Errand) {
+        if self.away.replace(true) {
+            self.tell(
+                Kind::Warning,
+                "corelane is still reading the configuration. Try again in a moment.",
+            );
+            return;
+        }
+        let found = self.errands.0.clone();
+        let shared = Arc::clone(&self.shared);
+        let sent = thread::Builder::new()
+            .name("corelane-errand".to_owned())
+            .spawn(move || {
+                // If nobody waits for it any more, there is nobody to tell.
+                let _ = found.send(errand.run());
+                shared.wake(BACK);
+            });
+        if let Err(error) = sent {
+            self.away.set(false);
+            let why = format!("could not start a thread: {error}");
+            match errand {
+                Errand::Start => self.not_started(why),
+                Errand::Reload | Errand::Edit => self.tell(Kind::Warning, &format!("{why}.")),
+            }
+        }
+    }
+
+    /// Takes what the threads that were away have found.
+    fn back(&self) {
+        while let Ok(found) = self.errands.1.try_recv() {
+            self.away.set(false);
+            match found {
+                Back::Start(Ok((config, topology))) => self.serve(config, topology),
+                Back::Start(Err(why)) => self.not_started(why),
+                Back::Reload(Ok(config)) => self.ask(|remote| remote.reload(config)),
+                Back::Reload(Err(why)) => {
+                    self.shared
+                        .say(&format!("the configuration was not read again: {why}"));
+                    self.tell(
+                        Kind::Warning,
+                        &format!(
+                            "The configuration was not read again, and the one in use stays in \
+                             use.\n\n{}",
+                            model::brief(&why, MOST_LINES)
+                        ),
+                    );
+                }
+                Back::Edit(Some((kind, text))) => self.tell(kind, &text),
+                Back::Edit(None) => {}
+            }
+        }
+    }
+
     /// Starts serving with the configuration as it is now.
     fn start(&self) {
+        self.shared.set(Status::Starting);
+        self.send(Errand::Start);
+    }
+
+    fn not_started(&self, why: String) {
+        self.shared.say(&format!("not started: {why}"));
+        self.shared.set(Status::Stopped(why));
+    }
+
+    /// Starts the thread that serves.
+    fn serve(&self, config: Config, topology: Topology) {
         // Whoever served before has ended, or is about to: it says that it
-        // stopped as the last thing it does.
+        // stopped as the last thing it does, and Start is only offered
+        // once it has.
         if let Some(thread) = self.serving.borrow_mut().take() {
             let _ = thread.join();
         }
-        self.shared.set(Status::Starting);
-        let prepared = load().and_then(|config| {
-            let topology = topology::detect()
-                .map_err(|error| format!("could not read the processor topology: {error}"))?;
-            Ok((config, topology))
-        });
-        let (config, topology) = match prepared {
-            Ok(prepared) => prepared,
-            Err(why) => {
-                self.shared.say(&format!("not started: {why}"));
-                self.shared.set(Status::Stopped(why));
-                return;
-            }
-        };
         let inbox = Inbox::new();
         let remote = inbox.remote();
         let shared = Arc::clone(&self.shared);
@@ -529,69 +700,7 @@ impl App {
                 *self.remote.borrow_mut() = Some(remote);
                 *self.serving.borrow_mut() = Some(thread);
             }
-            Err(error) => {
-                let why = format!("could not start a thread: {error}");
-                self.shared.say(&format!("not started: {why}"));
-                self.shared.set(Status::Stopped(why));
-            }
-        }
-    }
-
-    /// Reads the configuration again and hands it to the serving thread.
-    fn reload(&self) {
-        match load() {
-            Ok(config) => self.ask(|remote| remote.reload(config)),
-            Err(why) => {
-                self.shared
-                    .say(&format!("the configuration was not read again: {why}"));
-                self.tell(
-                    Kind::Warning,
-                    &format!(
-                        "The configuration was not read again, and the one in use stays in \
-                         use.\n\n{}",
-                        model::brief(&why, MOST_LINES)
-                    ),
-                );
-            }
-        }
-    }
-
-    /// Opens the configuration in the person's editor.
-    fn edit(&self) {
-        let path = match paths::config_file() {
-            Ok(path) => path,
-            Err(code) => {
-                self.tell(
-                    Kind::Warning,
-                    &format!(
-                        "Windows would not say where your application settings are (error \
-                         {code:#010x})."
-                    ),
-                );
-                return;
-            }
-        };
-        // Windows Explorer opens a folder of its own choosing when it is
-        // given a file that is not there.
-        if matches!(config::read_own(&path), Err(ReadError::NotFound)) {
-            self.tell(
-                Kind::Information,
-                &format!(
-                    "There is no configuration yet. Run `corelane init` in a terminal that is \
-                     not elevated to create one. It will be {}",
-                    path.display()
-                ),
-            );
-            return;
-        }
-        if let Err(error) = unelevated::open(&path) {
-            self.tell(
-                Kind::Warning,
-                &format!(
-                    "The configuration could not be opened: {error}.\n\nIt is {}",
-                    path.display()
-                ),
-            );
+            Err(error) => self.not_started(format!("could not start a thread: {error}")),
         }
     }
 
@@ -677,6 +786,10 @@ impl App {
             }
             CHANGED => {
                 self.show();
+                Some(0)
+            }
+            BACK => {
+                self.back();
                 Some(0)
             }
             WM_TIMER if wparam == RETRY => {
@@ -780,8 +893,9 @@ fn window() -> Option<HWND> {
 
 /// Opens the log in the data directory. `Err` is what to tell the person
 /// instead of starting.
-fn open_log() -> Result<(DataDir, Lines), String> {
+fn open_log() -> Result<(Arc<DataDir>, Lines), String> {
     let data = DataDir::open().map_err(|error| format!("corelane cannot start: {error}"))?;
+    let data = Arc::new(data);
     let log = LogFile::open(data.path()).map_err(|error| {
         if error.kind() == io::ErrorKind::ResourceBusy {
             "corelane is already in the notification area, perhaps for someone else who is \
@@ -791,7 +905,11 @@ fn open_log() -> Result<(DataDir, Lines), String> {
             format!("corelane cannot start: its log could not be opened: {error}")
         }
     })?;
-    let lines = Lines::to(log).map_err(|error| {
+    let held = HeldLog {
+        log,
+        _data: Arc::clone(&data),
+    };
+    let lines = Lines::to(held).map_err(|error| {
         format!("corelane cannot start: a thread could not be started: {error}")
     })?;
     Ok((data, lines))
@@ -809,7 +927,7 @@ pub fn run() -> ExitCode {
         }
     };
     let shared = Arc::new(Shared {
-        status: Mutex::new(Status::Starting),
+        board: Mutex::new(Board::new()),
         log: Mutex::new(Some(log)),
         window: AtomicPtr::new(null_mut()),
         data,
@@ -843,6 +961,8 @@ pub fn run() -> ExitCode {
         taskbar_created,
         remote: RefCell::new(None),
         serving: RefCell::new(None),
+        errands: channel(),
+        away: Cell::new(false),
         placed: Cell::new(false),
         shown: RefCell::new(None),
         busy: Cell::new(false),

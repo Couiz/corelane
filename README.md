@@ -86,7 +86,8 @@ The menu opens with either mouse button:
   problem is not taken: the configuration in use stays in use, and the
   problems are shown.
 - **Edit configuration** opens the file in your editor. The editor runs
-  without administrator rights, although corelane has them.
+  without administrator rights, although corelane has them; where that
+  cannot be had, the file is not opened and corelane says where it is.
 - **Show recent activity** shows the last lines of the log.
 - **Exit** puts everything back and leaves.
 
