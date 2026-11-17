@@ -25,13 +25,14 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
-    NtCreateFile,
+    FILE_COMPLETE_IF_OPLOCKED, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+    FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME, ERROR_INVALID_OWNER,
     ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GetLastError, LocalFree, OBJ_CASE_INSENSITIVE,
-    RtlNtStatusToDosError, STATUS_OBJECT_NAME_NOT_FOUND, UNICODE_STRING,
+    RtlNtStatusToDosError, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OPLOCK_BREAK_IN_PROGRESS,
+    UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
@@ -122,9 +123,14 @@ pub struct DataDir {
 ///
 /// The directory may be removed while this is held, and then anyone can
 /// make another by its name: the folder around it lets every user of the
-/// machine make folders. So nothing is read by the directory's path. A
-/// file is opened by its name in the directory that was judged, through
-/// the handle it was judged by, and is found there or not at all.
+/// machine make folders. So nothing is done by the directory's path once
+/// it has been judged. A file is opened by its name in the directory that
+/// was judged, through the handle it was judged by, and is found there or
+/// not at all.
+///
+/// What is in the directory is not judged when the directory is, as it is
+/// for a [`DataDir`]: that would be going by the path again. Each file is
+/// judged when it is opened, and one that others can change is not given.
 #[derive(Debug)]
 pub struct Located {
     /// Open on the directory that was judged, without keeping anyone from
@@ -141,10 +147,27 @@ impl Located {
     /// # Errors
     ///
     /// Returns an error when `name` is not the name of a file, when what
-    /// has the name is not a file, and when Windows would not open it,
-    /// which it will not once the directory has been removed.
+    /// has the name is not a file, when it is one that others than
+    /// administrators can change or that another program is asking to be
+    /// left alone, and when Windows would not open it, which it will not
+    /// once the directory has been removed.
     pub fn open(&self, name: &str) -> io::Result<Option<File>> {
-        open_in(&self.judged, name)
+        let Some(file) = open_in(&self.judged, name)? else {
+            return Ok(None);
+        };
+        // Before anything is read from it. A file has a protection of its
+        // own, and keeps it when it is moved here.
+        let protection = protection_of(&file).map_err(|error| match error {
+            DataDirError::Os { code, .. } => io::Error::from_raw_os_error(code.cast_signed()),
+            other => io::Error::other(other.to_string()),
+        })?;
+        match judge(&protection) {
+            Ok(()) => Ok(Some(file)),
+            Err(why) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{name} is not out of the reach of others: {why}"),
+            )),
+        }
     }
 
     /// Whether the directory has been removed since it was judged. `false`
@@ -224,8 +247,13 @@ fn open_in(dir: &File, name: &str) -> io::Result<Option<File>> {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             FILE_OPEN,
             // A file and not a folder, read in the ordinary way, and
-            // itself: not what it may link to.
-            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+            // itself: not what it may link to. And without waiting for
+            // whoever has asked to be told before the file is opened:
+            // they may take as long as they like to answer.
+            FILE_NON_DIRECTORY_FILE
+                | FILE_SYNCHRONOUS_IO_NONALERT
+                | FILE_OPEN_REPARSE_POINT
+                | FILE_COMPLETE_IF_OPLOCKED,
             null(),
             0,
         )
@@ -241,6 +269,14 @@ fn open_in(dir: &File, name: &str) -> io::Result<Option<File>> {
     // SAFETY: the call succeeded, so the handle is open and nobody else
     // owns it.
     let file = unsafe { File::from_raw_handle(handle) };
+    if status == STATUS_OPLOCK_BREAK_IN_PROGRESS {
+        // Opened, but whatever is done with it next waits for their
+        // answer. It is closed instead.
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "another program has asked to be left alone with it",
+        ));
+    }
     if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -297,19 +333,31 @@ impl DataDir {
     /// Finds the data directory, if there is one that can be trusted,
     /// without keeping it in place: for someone who only wants to read
     /// what is in it, and must not stand in the way of its being removed.
-    /// It is judged as [`DataDir::find`] judges it.
+    /// The directory is judged as [`DataDir::find`] judges it; what is in
+    /// it is judged as it is opened, see [`Located`].
     ///
     /// # Errors
     ///
     /// As for [`DataDir::open`].
     pub fn locate() -> Result<Option<Located>, DataDirError> {
         require_fit_process()?;
-        let path = location()?;
-        Ok(Self::judged(&path, look_at)?.map(|judged| Located { judged }))
+        Self::locate_at(&location()?)
+    }
+
+    fn locate_at(path: &Path) -> Result<Option<Located>, DataDirError> {
+        // The path is not gone by again: what it leads to may be another
+        // directory by now.
+        Ok(Self::judged(path, look_at)?.map(|judged| Located { judged }))
     }
 
     fn find_at(path: &Path) -> Result<Option<Self>, DataDirError> {
-        Ok(Self::judged(path, hold)?.map(|held| Self {
+        let Some(held) = Self::judged(path, hold)? else {
+            return Ok(None);
+        };
+        // Only now, when it is known that nobody else can add to it, and
+        // while it is kept where it is: the path leads to what was judged.
+        check_contents(path)?;
+        Ok(Some(Self {
             path: path.to_owned(),
             _held: held,
         }))
@@ -317,7 +365,7 @@ impl DataDir {
 
     /// Opens what is at `path` the way `open` does, and returns it if it
     /// is a data directory that can be trusted; `None` if nothing is
-    /// there.
+    /// there. What is in it is not looked at.
     fn judged(
         path: &Path,
         open: fn(&Path) -> io::Result<File>,
@@ -348,8 +396,6 @@ impl DataDir {
             return Err(unprotected(Unprotected::NotADirectory));
         }
         judge_directory(&protection_of(&held)?).map_err(unprotected)?;
-        // Only now, when it is known that nobody else can add to it.
-        check_contents(path)?;
         Ok(Some(held))
     }
 }
@@ -897,11 +943,22 @@ mod tests {
         };
         assert!(!located.is_removed());
 
-        let mut held = located.open("journal").unwrap().unwrap();
+        let opened = |name: &str| open_in(&located.judged, name);
+        let mut held = opened("journal").unwrap().unwrap();
         let mut text = String::new();
         held.read_to_string(&mut text).unwrap();
         assert_eq!(text, "kept");
         assert!(located.open("missing").unwrap().is_none());
+        // It is a file anyone could have made, whoever runs this: it is
+        // opened, and then not given.
+        let refused = located.open("journal").unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            refused
+                .to_string()
+                .starts_with("journal is not out of the reach of others: "),
+            "{refused}"
+        );
 
         // A name is all that is taken: not a way out of the directory, to
         // another, or to a stream of a file.
@@ -936,9 +993,138 @@ mod tests {
         // the file of the directory that was judged, and is not opened.
         fs::create_dir(&path).unwrap();
         fs::write(path.join("journal"), "planted").unwrap();
+        assert!(!matches!(opened("journal"), Ok(Some(_))));
         assert!(!matches!(located.open("journal"), Ok(Some(_))));
         assert!(located.is_removed());
         drop(held);
+    }
+
+    #[test]
+    fn a_file_someone_asks_to_be_left_alone_with_does_not_keep_the_reader_waiting() {
+        use std::time::Duration;
+
+        use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+        use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
+        use windows_sys::Win32::System::Threading::CreateEventW;
+
+        /// Asks to be told before anyone else opens the file, with as
+        /// long as one likes to answer.
+        const FSCTL_REQUEST_OPLOCK_LEVEL_1: u32 = 0x0009_0000;
+
+        let dir = TempDir::new("datadir-oplock");
+        let path = dir.path().join("journal");
+        fs::write(&path, "kept").unwrap();
+        let judged = look_at(dir.path()).unwrap();
+
+        // It is only granted to the one program that has the file open, so
+        // whatever looks at new files on this machine has to be done first.
+        let mut holder = None;
+        for _ in 0..100 {
+            let file = File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_OVERLAPPED)
+                .open(&path)
+                .unwrap();
+            // What Windows writes to when the request is answered, which
+            // is after this loop at the earliest: it is never freed.
+            let pending: &'static mut OVERLAPPED = Box::leak(Box::default());
+            // SAFETY: no name and no protection are given.
+            pending.hEvent = unsafe { CreateEventW(null(), 1, 0, null()) };
+            assert!(!pending.hEvent.is_null());
+            // SAFETY: the handle is open, the request takes and gives no
+            // data, and `pending` lives as long as the process.
+            let asked = unsafe {
+                DeviceIoControl(
+                    file.as_raw_handle(),
+                    FSCTL_REQUEST_OPLOCK_LEVEL_1,
+                    null(),
+                    0,
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    pending,
+                )
+            };
+            // SAFETY: the function only reads this thread's last error.
+            if asked == 0 && unsafe { GetLastError() } == ERROR_IO_PENDING {
+                holder = Some(file);
+                break;
+            }
+            drop(file);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let holder = holder.expect("nobody was let alone with the file");
+
+        // The holder never answers. The file is not opened, and that is
+        // found out at once.
+        let refused = open_in(&judged, "journal").unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::ResourceBusy, "{refused}");
+
+        drop(holder);
+        assert!(open_in(&judged, "journal").unwrap().is_some());
+    }
+
+    #[test]
+    #[ignore = "needs administrator rights"]
+    fn elevated_reads_only_what_is_in_the_directory_that_was_judged() {
+        use std::io::Read as _;
+
+        admitted();
+        let temp = TempDir::new("datadir-locate");
+        let path = temp.path().join("data");
+        assert!(DataDir::locate_at(&path).unwrap().is_none());
+
+        // One that lets others in is refused, as it is for use.
+        let shared = temp.path().join("shared");
+        create(&shared, &format!("O:BA{LETS_USERS_IN}")).unwrap();
+        assert!(matches!(
+            DataDir::locate_at(&shared),
+            Err(DataDirError::Unprotected {
+                why: Unprotected::AccessList,
+                ..
+            })
+        ));
+
+        drop(DataDir::open_at(&path).unwrap());
+        fs::write(path.join("journal"), "kept").unwrap();
+        fs::write(path.join("log.txt"), "a line\n").unwrap();
+        let located = DataDir::locate_at(&path).unwrap().unwrap();
+        let read = |name: &str| {
+            let mut text = String::new();
+            let mut file = located.open(name)?.expect("there is such a file");
+            file.read_to_string(&mut text)?;
+            Ok::<_, io::Error>(text)
+        };
+        assert_eq!(read("journal").unwrap(), "kept");
+        assert_eq!(read("log.txt").unwrap(), "a line\n");
+
+        // A file ordinary users may write to, as one moved in from
+        // elsewhere could be, is not read. The others still are.
+        let granted = Command::new("icacls")
+            .arg(path.join("log.txt"))
+            .args(["/grant", "*S-1-5-32-545:(F)"])
+            .output()
+            .unwrap();
+        assert!(granted.status.success(), "{granted:?}");
+        let refused = read("log.txt").unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(read("journal").unwrap(), "kept");
+
+        // It is not kept in place. Once it is removed, what is put in
+        // another directory by its name is not read, although nothing is
+        // wrong with that one's protection.
+        fs::remove_file(path.join("journal")).unwrap();
+        fs::remove_file(path.join("log.txt")).unwrap();
+        fs::remove_dir(&path).unwrap();
+        assert!(located.is_removed());
+        drop(DataDir::open_at(&path).unwrap());
+        fs::write(path.join("journal"), "planted").unwrap();
+        assert!(!matches!(located.open("journal"), Ok(Some(_))));
+        // Looked for again, it is the one that is there now.
+        let again = DataDir::locate_at(&path).unwrap().unwrap();
+        assert!(again.open("journal").unwrap().is_some());
     }
 
     /// How grants to the users of the machine read back when they are the
