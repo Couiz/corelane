@@ -32,6 +32,9 @@ pub struct Board {
     news: Option<String>,
     /// The same, handed on and not known to have been shown.
     sent: Option<String>,
+    /// Whether what was handed on is to be taken back: it is no longer
+    /// so, and may not have been shown yet.
+    withdrawn: bool,
 }
 
 impl Board {
@@ -42,6 +45,7 @@ impl Board {
             status: Status::Starting,
             news: None,
             sent: None,
+            withdrawn: false,
         }
     }
 
@@ -53,7 +57,8 @@ impl Board {
 
     /// Changes the status. That it stopped is news each time it happens,
     /// and the latest takes the place of what was not shown yet. Once
-    /// corelane is at work again, there is nothing left to tell.
+    /// corelane is at work again, there is nothing left to tell, and what
+    /// is on its way to being shown is to be taken back.
     pub fn set(&mut self, status: Status) {
         match &status {
             Status::Stopped(why) => {
@@ -62,7 +67,9 @@ impl Board {
             }
             Status::Running | Status::Paused => {
                 self.news = None;
-                self.sent = None;
+                if self.sent.take().is_some() {
+                    self.withdrawn = true;
+                }
             }
             // It may yet fail, and what was to be told stays true till
             // then.
@@ -76,7 +83,14 @@ impl Board {
     pub fn take_news(&mut self) -> Option<String> {
         let news = self.news.take()?;
         self.sent = Some(news.clone());
+        // Handing this on puts it in the place of whatever went before.
+        self.withdrawn = false;
         Some(news)
+    }
+
+    /// Whether what was handed on is to be taken back. Asked once.
+    pub fn take_withdrawn(&mut self) -> bool {
+        std::mem::take(&mut self.withdrawn)
     }
 
     /// What was handed on has been shown.
@@ -395,6 +409,42 @@ mod tests {
         board.set(Status::Starting);
         board.set(Status::Running);
         assert_eq!(board.take_news(), None);
+    }
+
+    #[test]
+    fn what_is_on_its_way_when_corelane_gets_going_is_taken_back() {
+        let mut board = Board::new();
+        board.set(stopped());
+        assert!(!board.take_withdrawn());
+        let _ = board.take_news();
+        board.set(Status::Starting);
+        assert!(!board.take_withdrawn());
+        board.set(Status::Running);
+        assert!(board.take_withdrawn());
+        assert!(!board.take_withdrawn());
+
+        // Nothing is taken back that was shown, or never handed on.
+        let mut board = Board::new();
+        board.set(stopped());
+        let _ = board.take_news();
+        board.shown();
+        board.set(Status::Running);
+        assert!(!board.take_withdrawn());
+
+        let mut board = Board::new();
+        board.set(stopped());
+        board.set(Status::Running);
+        assert!(!board.take_withdrawn());
+
+        // A stop that follows is told in place of what was to be taken
+        // back.
+        let mut board = Board::new();
+        board.set(stopped());
+        let _ = board.take_news();
+        board.set(Status::Running);
+        board.set(Status::Stopped("again".to_owned()));
+        assert_eq!(board.take_news().as_deref(), Some("again"));
+        assert!(!board.take_withdrawn());
     }
 
     #[test]

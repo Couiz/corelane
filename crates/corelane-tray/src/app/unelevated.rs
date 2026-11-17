@@ -491,6 +491,10 @@ mod tests {
             // SAFETY: the handle is open. Ending a process that has ended
             // already fails and does no harm.
             unsafe { TerminateProcess(self.0.as_raw_handle(), 1) };
+            // Ending takes a moment, and what the test made is removed
+            // after this.
+            // SAFETY: the handle is open.
+            unsafe { WaitForSingleObject(self.0.as_raw_handle(), 5_000) };
         }
     }
 
@@ -661,12 +665,11 @@ mod tests {
     fn this_process_stands_as_windows_says() {
         let standing = Standing::of(this_process()).unwrap();
         assert!(standing.same_account);
-        // With administrator rights comes more trust, and the other way
-        // round.
-        assert_eq!(standing.elevated, standing.trust > ORDINARY_TRUST);
-        if !standing.elevated {
-            assert_eq!(standing.fit_as_parent(), Ok(()));
-        }
+        // Whatever this process runs with, it is fit exactly when it has
+        // neither the rights nor the trust; the two are not the same
+        // thing, and are not taken to go together.
+        let ordinary = !standing.elevated && standing.trust <= ORDINARY_TRUST;
+        assert_eq!(standing.fit_as_parent().is_ok(), ordinary, "{standing:?}");
     }
 
     #[test]

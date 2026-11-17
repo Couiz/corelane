@@ -46,9 +46,8 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONHIDE, NIN_BALLOONSHOW, NIN_BALLOONTIMEOUT,
-    NIN_BALLOONUSERCLICK, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
+    NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONSHOW, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreateIconFromResourceEx, CreatePopupMenu,
@@ -71,9 +70,11 @@ use crate::wide::{field, wide};
 /// to leave.
 const CLASS: &str = "corelane-tray";
 
-/// What the notification area sends when something is done to the icon.
-/// Windows lets it through from programs without administrator rights,
-/// because the taskbar is one; so it may come from any of them.
+/// What the notification area sends when something is done to the icon,
+/// or when it has shown what it was handed. Windows lets it through from
+/// programs without administrator rights, because the taskbar is one; so
+/// it may come from any of them. The most a made-up one does is to open
+/// the menu, or to keep a notification from being shown a second time.
 const CALLBACK: u32 = WM_APP + 1;
 /// What the serving thread sends when the status has changed. It carries
 /// nothing: the status is read from where it is kept.
@@ -512,10 +513,12 @@ impl App {
         if !added && unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const *notice) } == 0 {
             return false;
         }
+        // Until this is agreed, the taskbar reports clicks in an older
+        // way that the window does not act on: an icon that is there and
+        // does nothing. So an icon is only in place once it is.
         notice.Anonymous.uVersion = NOTIFYICON_VERSION_4;
         // SAFETY: `notice` is valid for the call.
-        unsafe { Shell_NotifyIconW(NIM_SETVERSION, &raw const *notice) };
-        true
+        unsafe { Shell_NotifyIconW(NIM_SETVERSION, &raw const *notice) != 0 }
     }
 
     /// Makes the icon show the status as it is now, putting the icon in
@@ -540,9 +543,12 @@ impl App {
         // That it stopped is said when it happens: nobody looks at an icon
         // to find out. It is taken only now that there is an icon to say
         // it with.
-        let news = self.shared.board().take_news();
+        let (news, withdrawn) = {
+            let mut board = self.shared.board();
+            (board.take_news(), board.take_withdrawn())
+        };
         let before = self.shown.replace(Some(status.clone()));
-        if news.is_none() && before.as_ref() == Some(&status) {
+        if news.is_none() && !withdrawn && before.as_ref() == Some(&status) {
             return;
         }
         if let Some(why) = &news {
@@ -550,6 +556,10 @@ impl App {
             notice.szInfoTitle = field("corelane is not running");
             notice.szInfo = field(why);
             notice.dwInfoFlags = NIIF_WARNING;
+        } else if withdrawn {
+            // A notification with nothing in it takes back the one that
+            // waits to be shown: corelane is at work again.
+            notice.uFlags |= NIF_INFO;
         }
         // SAFETY: `notice` is valid for the call.
         if unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const notice) } == 0 {
@@ -795,11 +805,10 @@ impl App {
                     let x = i32::from(i16::from_le_bytes([x0, x1]));
                     let y = i32::from(i16::from_le_bytes([y0, y1]));
                     self.menu(x, y);
-                } else if matches!(
-                    event,
-                    NIN_BALLOONSHOW | NIN_BALLOONHIDE | NIN_BALLOONTIMEOUT | NIN_BALLOONUSERCLICK
-                ) {
+                } else if event == NIN_BALLOONSHOW {
                     // Windows got as far as showing what it was handed.
+                    // Only this is taken for it: what follows when a
+                    // notification goes away may be about an earlier one.
                     self.shared.board().shown();
                 }
                 Some(0)
