@@ -1,0 +1,404 @@
+//! The one directory corelane keeps its own files in.
+//!
+//! The journal says which values to put back on which processes, and
+//! corelane acts on it with administrator rights. Whoever can write that
+//! file can therefore make corelane change processes on their behalf, so it
+//! must live where only administrators can write.
+//!
+//! The usual place for such data, `%ProgramData%`, lets any user create a
+//! folder in it. A folder with corelane's name may thus have been put there
+//! by someone else, with rights of their choosing. So the directory is not
+//! trusted for being where it should be. It is used only if
+//!
+//! - it belongs to Administrators or SYSTEM and grants access to nobody
+//!   else, which is how corelane creates it and how nobody without
+//!   administrator rights can make it;
+//! - it passes that protection on to the files created in it, and corelane
+//!   itself creates files that belong to Administrators or SYSTEM, so that
+//!   what it writes there is protected without further ado;
+//! - everything already in it is protected the same way, because a file
+//!   keeps its own protection wherever it is, and one that others can write
+//!   to stays writable in the best protected directory.
+//!
+//! A directory that fails any of this is refused, never repaired. Whoever
+//! could write to it may have left anything in it, and may still hold a
+//! file in it open: a handle goes on working after the rights that allowed
+//! it are taken away, and nothing shows that it exists. That is also the
+//! limit of these checks. They tell that nobody but an administrator can
+//! write to the directory now; they cannot tell that an administrator who
+//! found it open made it look right instead of deleting it.
+//!
+//! What makes a directory acceptable is decided here, where no operating
+//! system is needed; reading that from a real directory is in `windows`.
+
+use std::fmt;
+use std::path::PathBuf;
+
+#[cfg(windows)]
+mod windows;
+
+#[cfg(windows)]
+pub use windows::DataDir;
+
+/// Who the ownership of a file or directory, or an entry of its access
+/// list, is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Trustee {
+    /// The operating system itself.
+    System,
+    /// The local Administrators group.
+    Administrators,
+    /// Anyone and anything else.
+    Other,
+}
+
+impl Trustee {
+    fn is_trusted(self) -> bool {
+        matches!(self, Self::System | Self::Administrators)
+    }
+}
+
+/// One entry of an access list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Entry {
+    pub(crate) trustee: Trustee,
+    /// Whether this is a plain grant of access. Anything else, a denial for
+    /// example, is a sign that someone arranged the list by hand.
+    pub(crate) grants: bool,
+    /// Whether a file created in the directory gets this entry too. Says
+    /// nothing on the entry of a file.
+    pub(crate) passed_on: bool,
+}
+
+/// What stands between a file or directory and the users of the machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Protection {
+    pub(crate) owner: Trustee,
+    /// The access list; `None` when there is none at all, which Windows
+    /// takes to mean that everyone may do everything.
+    pub(crate) entries: Option<Vec<Entry>>,
+}
+
+/// Why a directory, or something in it, cannot be trusted with corelane's
+/// files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unprotected {
+    /// It is a link to somewhere else.
+    Link,
+    /// It is a file where the directory belongs.
+    NotADirectory,
+    /// It belongs to someone other than Administrators or SYSTEM, who could
+    /// change who has access whenever they like.
+    Owner,
+    /// It has no access list, so everyone may do everything with it.
+    NoAccessList,
+    /// Its access list names someone other than Administrators and SYSTEM,
+    /// or holds something other than plain grants.
+    AccessList,
+    /// It is a directory whose access list stays with it: a file created in
+    /// it would be protected by whatever its creator happens to default to.
+    NotPassedOn,
+}
+
+impl fmt::Display for Unprotected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Link => "it is a link to somewhere else",
+            Self::NotADirectory => "it is not a directory",
+            Self::Owner => "it belongs to someone other than Administrators or SYSTEM",
+            Self::NoAccessList => "it has no access list, so everyone may write to it",
+            Self::AccessList => {
+                "its access list is not limited to plain grants for Administrators and SYSTEM"
+            }
+            Self::NotPassedOn => "its access list is not passed on to the files created in it",
+        })
+    }
+}
+
+/// Decides whether something protected like this is out of the reach of
+/// everyone but administrators: owned by Administrators or SYSTEM, and
+/// granting access to no one else.
+pub(crate) fn judge(protection: &Protection) -> Result<(), Unprotected> {
+    if !protection.owner.is_trusted() {
+        return Err(Unprotected::Owner);
+    }
+    let Some(entries) = &protection.entries else {
+        return Err(Unprotected::NoAccessList);
+    };
+    if entries
+        .iter()
+        .all(|entry| entry.grants && entry.trustee.is_trusted())
+    {
+        Ok(())
+    } else {
+        Err(Unprotected::AccessList)
+    }
+}
+
+/// Decides whether a directory protected like this may hold corelane's
+/// files: out of the reach of everyone but administrators, as [`judge`]
+/// has it, and handing that on to the files created in it.
+///
+/// A file gets the entries that are passed on and nothing else, and every
+/// entry here is a grant to Administrators or SYSTEM, so one that is passed
+/// on is enough. With none, Windows falls back on the defaults of whoever
+/// creates the file, which are not corelane's to vouch for.
+pub(crate) fn judge_directory(protection: &Protection) -> Result<(), Unprotected> {
+    judge(protection)?;
+    let passed_on = protection
+        .entries
+        .iter()
+        .flatten()
+        .any(|entry| entry.passed_on);
+    if passed_on {
+        Ok(())
+    } else {
+        Err(Unprotected::NotPassedOn)
+    }
+}
+
+/// Decides whether a process may use the data directory: only one with
+/// administrator rights, whose files belong to Administrators or SYSTEM.
+///
+/// A directory hands its access list on to a new file, but not its owner.
+/// That is whoever the creating process names as the owner of what it
+/// makes, and the owner of a file may give anyone access to it. A process
+/// that makes files in someone else's name would leave files that corelane
+/// refuses the next time it looks.
+pub(crate) fn admit(administrator: bool, creates_as: Trustee) -> Result<(), DataDirError> {
+    if !administrator {
+        Err(DataDirError::NeedsAdministrator)
+    } else if !creates_as.is_trusted() {
+        Err(DataDirError::CreatesAsOther)
+    } else {
+        Ok(())
+    }
+}
+
+/// Why the data directory cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DataDirError {
+    /// The directory, or something in it, is not protected the way corelane
+    /// leaves it, so nothing in the directory can be trusted.
+    Unprotected {
+        /// The directory, or the file or folder in it that is at fault.
+        path: PathBuf,
+        /// What is wrong with it.
+        why: Unprotected,
+    },
+    /// Creating or opening the directory takes administrator rights, which
+    /// this process does not have.
+    NeedsAdministrator,
+    /// This process has administrator rights, but the files it creates
+    /// belong to someone other than Administrators or SYSTEM, so what it
+    /// wrote to the directory could not be trusted afterwards.
+    CreatesAsOther,
+    /// Windows refused a step, with its error code.
+    Os {
+        /// What was being done.
+        doing: &'static str,
+        /// The Windows error code.
+        code: u32,
+    },
+}
+
+impl fmt::Display for DataDirError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unprotected { path, why } => write!(
+                f,
+                "{} cannot be trusted: {why}. corelane does not leave things like this, and \
+                 does not repair them. Delete it from an elevated prompt and try again",
+                path.display()
+            ),
+            Self::NeedsAdministrator => {
+                f.write_str("corelane's data directory takes administrator rights to use")
+            }
+            Self::CreatesAsOther => f.write_str(
+                "this process creates files that belong to someone other than Administrators \
+                 or SYSTEM, so corelane could not trust what it writes to its data directory",
+            ),
+            Self::Os { doing, code } => write!(f, "{doing} failed with Windows error {code}"),
+        }
+    }
+}
+
+impl std::error::Error for DataDirError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A grant that files created in a directory get too.
+    fn grant(trustee: Trustee) -> Entry {
+        Entry {
+            trustee,
+            grants: true,
+            passed_on: true,
+        }
+    }
+
+    /// A grant that stays with the directory it is on.
+    fn kept(trustee: Trustee) -> Entry {
+        Entry {
+            passed_on: false,
+            ..grant(trustee)
+        }
+    }
+
+    fn protection(owner: Trustee, entries: &[Entry]) -> Protection {
+        Protection {
+            owner,
+            entries: Some(entries.to_vec()),
+        }
+    }
+
+    /// What both a file and a directory are refused for.
+    fn refused(protection: &Protection, why: Unprotected) {
+        assert_eq!(judge(protection), Err(why));
+        assert_eq!(judge_directory(protection), Err(why));
+    }
+
+    #[test]
+    fn what_corelane_creates_is_accepted() {
+        let created = protection(
+            Trustee::Administrators,
+            &[grant(Trustee::System), grant(Trustee::Administrators)],
+        );
+        assert_eq!(judge_directory(&created), Ok(()));
+        // SYSTEM as the owner is as good, and the order does not matter.
+        let by_system = protection(
+            Trustee::System,
+            &[grant(Trustee::Administrators), grant(Trustee::System)],
+        );
+        assert_eq!(judge_directory(&by_system), Ok(()));
+    }
+
+    #[test]
+    fn something_someone_else_owns_is_refused_whatever_its_list_says() {
+        // What a user leaves who creates the folder first and then copies
+        // the access list corelane would have set.
+        let squatted = protection(
+            Trustee::Other,
+            &[grant(Trustee::System), grant(Trustee::Administrators)],
+        );
+        refused(&squatted, Unprotected::Owner);
+    }
+
+    #[test]
+    fn a_grant_to_anyone_else_is_refused() {
+        // What a folder made in Explorer inherits from `%ProgramData%`.
+        let inherited = protection(
+            Trustee::Administrators,
+            &[
+                grant(Trustee::System),
+                grant(Trustee::Administrators),
+                grant(Trustee::Other),
+            ],
+        );
+        refused(&inherited, Unprotected::AccessList);
+        // It need not reach the files to be one too many.
+        let on_the_directory = protection(
+            Trustee::Administrators,
+            &[grant(Trustee::Administrators), kept(Trustee::Other)],
+        );
+        refused(&on_the_directory, Unprotected::AccessList);
+    }
+
+    #[test]
+    fn anything_but_a_plain_grant_is_refused() {
+        let denial = Entry {
+            grants: false,
+            ..grant(Trustee::Administrators)
+        };
+        let arranged = protection(Trustee::Administrators, &[grant(Trustee::System), denial]);
+        refused(&arranged, Unprotected::AccessList);
+    }
+
+    #[test]
+    fn no_access_list_leaves_it_open_to_everyone() {
+        let open = Protection {
+            owner: Trustee::Administrators,
+            entries: None,
+        };
+        refused(&open, Unprotected::NoAccessList);
+    }
+
+    #[test]
+    fn the_owner_is_looked_at_first() {
+        let open = Protection {
+            owner: Trustee::Other,
+            entries: None,
+        };
+        refused(&open, Unprotected::Owner);
+    }
+
+    #[test]
+    fn a_directory_must_pass_its_protection_on() {
+        // Enough for a file, which has nothing to pass on.
+        let kept_to_itself = protection(
+            Trustee::Administrators,
+            &[kept(Trustee::System), kept(Trustee::Administrators)],
+        );
+        assert_eq!(judge(&kept_to_itself), Ok(()));
+        assert_eq!(
+            judge_directory(&kept_to_itself),
+            Err(Unprotected::NotPassedOn)
+        );
+
+        // One entry that is passed on protects the files, and every entry
+        // is a grant to someone trusted.
+        let one_passed_on = protection(
+            Trustee::Administrators,
+            &[kept(Trustee::System), grant(Trustee::Administrators)],
+        );
+        assert_eq!(judge_directory(&one_passed_on), Ok(()));
+    }
+
+    #[test]
+    fn an_empty_list_lets_nobody_in_but_protects_no_new_file() {
+        let empty = protection(Trustee::Administrators, &[]);
+        assert_eq!(judge(&empty), Ok(()));
+        assert_eq!(judge_directory(&empty), Err(Unprotected::NotPassedOn));
+    }
+
+    #[test]
+    fn only_an_administrator_whose_files_are_administrators_is_admitted() {
+        assert_eq!(admit(true, Trustee::Administrators), Ok(()));
+        assert_eq!(admit(true, Trustee::System), Ok(()));
+        // Elevated, but making files in the name of the account itself.
+        assert_eq!(
+            admit(true, Trustee::Other),
+            Err(DataDirError::CreatesAsOther)
+        );
+        // Without the rights, whose the files would be does not come up.
+        for creates_as in [Trustee::Other, Trustee::Administrators, Trustee::System] {
+            assert_eq!(
+                admit(false, creates_as),
+                Err(DataDirError::NeedsAdministrator)
+            );
+        }
+    }
+
+    #[test]
+    fn errors_say_what_to_do() {
+        let error = DataDirError::Unprotected {
+            path: PathBuf::from(r"C:\ProgramData\corelane"),
+            why: Unprotected::Owner,
+        };
+        assert_eq!(
+            error.to_string(),
+            "C:\\ProgramData\\corelane cannot be trusted: it belongs to someone other than \
+             Administrators or SYSTEM. corelane does not leave things like this, and does not \
+             repair them. Delete it from an elevated prompt and try again"
+        );
+        assert_eq!(
+            DataDirError::Os {
+                doing: "opening the data directory",
+                code: 32
+            }
+            .to_string(),
+            "opening the data directory failed with Windows error 32"
+        );
+    }
+}

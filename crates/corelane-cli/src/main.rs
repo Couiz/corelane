@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use corelane_core::config::Config;
 use corelane_core::topology::Topology;
 
+mod reset;
 mod topology;
 mod validate;
 
@@ -19,6 +20,7 @@ Usage: corelane <COMMAND>
 Commands:
   topology  Show this processor's layout and the core groups it provides
   validate  Check a configuration file and show what it does on this processor
+  reset     Put back everything corelane changed on running programs
 
 Options:
   -h, --help     Print this help
@@ -31,6 +33,21 @@ Check a configuration file and show what it does on this processor.
 Nothing is changed: the file is only read.
 
 Usage: corelane validate <FILE>
+
+Options:
+  -h, --help  Print this help
+";
+
+const RESET_USAGE: &str = "\
+Put back everything corelane changed on running programs.
+
+Each program gets back the CPU Sets and the priority it had before corelane
+changed them, unless something else has changed them since. This is the way
+out when corelane was stopped without getting to clean up after itself.
+
+Needs an elevated terminal, and corelane itself must not be running.
+
+Usage: corelane reset
 
 Options:
   -h, --help  Print this help
@@ -55,6 +72,8 @@ enum Command {
     Topology { dump: bool },
     ValidateHelp,
     Validate { file: PathBuf },
+    ResetHelp,
+    Reset,
 }
 
 /// A command line that could not be understood.
@@ -80,6 +99,7 @@ where
             // came before it would be silently dropped.
             Some("topology") if command == Command::Help => return parse_topology(args),
             Some("validate") if command == Command::Help => return parse_validate(args),
+            Some("reset") if command == Command::Help => return parse_reset(args),
             _ => return Err(unknown(&arg)),
         }
     }
@@ -102,6 +122,20 @@ where
     }
     file.map(|file| Command::Validate { file })
         .ok_or(UsageError::MissingFile)
+}
+
+/// Parses the arguments that follow `reset`, which takes none of its own.
+fn parse_reset<I>(args: I) -> Result<Command, UsageError>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    match args.into_iter().next() {
+        None => Ok(Command::Reset),
+        Some(arg) => match arg.to_str() {
+            Some("-h" | "--help") => Ok(Command::ResetHelp),
+            _ => Err(unknown(&arg)),
+        },
+    }
 }
 
 /// Parses the arguments that follow `topology`.
@@ -171,6 +205,33 @@ fn validate(file: &Path) -> ExitCode {
     }
 }
 
+/// Puts back everything corelane changed. The result goes to standard
+/// output, and the exit code says whether anything is left to retry.
+#[cfg(windows)]
+fn reset() -> ExitCode {
+    match reset::run() {
+        Ok(outcome) => {
+            let printed = print(&outcome.text);
+            if outcome.complete {
+                printed
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Puts back everything corelane changed.
+#[cfg(not(windows))]
+fn reset() -> ExitCode {
+    eprintln!("error: reset is only supported on Windows");
+    ExitCode::FAILURE
+}
+
 /// Writes to standard output. A reader that went away, as in
 /// `corelane topology | more` closed early, is not an error worth reporting.
 fn print(text: &str) -> ExitCode {
@@ -194,6 +255,8 @@ fn main() -> ExitCode {
         },
         Ok(Command::ValidateHelp) => print(VALIDATE_USAGE),
         Ok(Command::Validate { file }) => validate(&file),
+        Ok(Command::ResetHelp) => print(RESET_USAGE),
+        Ok(Command::Reset) => reset(),
         Err(UsageError::UnknownArgument(arg)) => {
             eprintln!("error: unknown argument '{arg}'\n\n{USAGE}");
             ExitCode::from(2)
@@ -291,6 +354,15 @@ mod tests {
             parse_strs(&["validate", "--strict", "a.toml"]),
             unknown_argument("--strict")
         );
+    }
+
+    #[test]
+    fn reset_takes_nothing_but_a_request_for_help() {
+        assert_eq!(parse_strs(&["reset"]), Ok(Command::Reset));
+        assert_eq!(parse_strs(&["reset", "--help"]), Ok(Command::ResetHelp));
+        assert_eq!(parse_strs(&["reset", "-h"]), Ok(Command::ResetHelp));
+        assert_eq!(parse_strs(&["reset", "--all"]), unknown_argument("--all"));
+        assert_eq!(parse_strs(&["reset", "4242"]), unknown_argument("4242"));
     }
 
     #[test]
