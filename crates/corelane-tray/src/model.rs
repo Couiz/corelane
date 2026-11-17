@@ -1,8 +1,6 @@
 //! What the notification area shows, worked out from what corelane is
 //! doing. Nothing here touches Windows, so all of it can be tested.
 
-use std::collections::VecDeque;
-
 use corelane_core::config::{Hotkey, Hotkeys};
 
 /// What corelane is doing, as far as its icon tells.
@@ -28,35 +26,41 @@ pub enum Notice {
     Note(String),
 }
 
-/// Most notifications that are remembered as handed on and not shown.
-const MOST_SENT: usize = 16;
+/// One thing to do with the icon's notifications.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// Take back what waits to be shown: it is no longer so.
+    Withdraw,
+    /// Hand on something to show.
+    Tell(Notice),
+}
 
 /// The status, and what is still to be told about it.
 ///
 /// Whoever shows the status may look late, and then sees only where things
 /// ended up: a start that failed at once looks like nothing happened. What
 /// must not be missed that way, that corelane stopped and why, is kept
-/// here until it is known to have been shown.
+/// here until it is handed on.
 ///
-/// Showing it is not one step. It is handed to Windows, which may show it
-/// later or, if the taskbar goes first, never. So what was handed on is
-/// remembered, in the order it was handed on, until Windows says it showed
-/// something: Windows does not say what, and shows things in the order it
-/// got them. If the icon they were handed to is lost first, the reason
-/// corelane stopped is told again while it is still true.
+/// Handing it on is not showing it. Windows may show a notification
+/// later, or never, and does not say which of the things it was handed it
+/// has shown. So nothing here depends on being told. Instead the reason
+/// corelane stopped stays with the icon it was handed to: if that icon is
+/// lost while it is still the reason, it is handed to the next one, at
+/// the price of being seen twice by someone who had seen it; and when
+/// corelane is at work again, it is taken back.
 #[derive(Debug)]
 pub struct Board {
     status: Status,
     /// Why corelane stopped, not handed on yet.
     news: Option<String>,
+    /// The same, once it is handed on, for as long as it is still why
+    /// corelane is not running.
+    handed: Option<String>,
     /// Something else to say, not handed on yet. It gives way to `news`.
     note: Option<String>,
-    /// What was handed on and not known to have been shown, oldest first:
-    /// the reason corelane stopped, or `None` for a note.
-    sent: VecDeque<Option<String>>,
-    /// Whether what was handed on is to be taken back: it is no longer
-    /// so, and may not have been shown yet.
-    withdrawn: bool,
+    /// Whether what was handed on is to be taken back.
+    withdraw: bool,
 }
 
 impl Board {
@@ -66,9 +70,9 @@ impl Board {
         Self {
             status: Status::Starting,
             news: None,
+            handed: None,
             note: None,
-            sent: VecDeque::new(),
-            withdrawn: false,
+            withdraw: false,
         }
     }
 
@@ -79,18 +83,19 @@ impl Board {
     }
 
     /// Changes the status. That it stopped is news each time it happens,
-    /// and the latest takes the place of what was not handed on yet. Once
-    /// corelane is at work again, there is nothing left to tell, and what
-    /// is on its way to being shown is to be taken back.
+    /// and the latest takes the place of an earlier one. Once corelane is
+    /// at work again there is nothing left to tell, and what was handed
+    /// on is to be taken back.
     pub fn set(&mut self, status: Status) {
         match &status {
-            Status::Stopped(why) => self.news = Some(why.clone()),
+            Status::Stopped(why) => {
+                self.news = Some(why.clone());
+                self.handed = None;
+            }
             Status::Running | Status::Paused => {
                 self.news = None;
-                if self.sent.iter().any(Option::is_some) {
-                    self.withdrawn = true;
-                    // What is taken back will not be reported as shown.
-                    self.sent.clear();
+                if self.handed.take().is_some() {
+                    self.withdraw = true;
                 }
             }
             // It may yet fail, and what was to be told stays true till
@@ -106,49 +111,37 @@ impl Board {
         self.note = Some(text);
     }
 
-    /// What is to be said next, to hand it on now. That corelane stopped
-    /// comes first, and a note that waited behind it is dropped: there is
-    /// room for one thing at a time, and the note is in the log.
-    pub fn take_notice(&mut self) -> Option<Notice> {
-        let notice = match (self.news.take(), self.note.take()) {
-            (Some(why), _) => Notice::Stopped(why),
-            (None, Some(text)) => Notice::Note(text),
-            (None, None) => return None,
-        };
-        if self.sent.len() == MOST_SENT {
-            self.sent.pop_front();
+    /// The next thing to do with the icon's notifications, until there is
+    /// none. Taking back comes before anything new, which would otherwise
+    /// wait behind what is no longer so. That corelane stopped comes
+    /// before a note, and a note that waited behind it is dropped: the
+    /// note is in the log.
+    pub fn step(&mut self) -> Option<Step> {
+        if std::mem::take(&mut self.withdraw) {
+            return Some(Step::Withdraw);
         }
-        self.sent.push_back(match &notice {
-            Notice::Stopped(why) => Some(why.clone()),
-            Notice::Note(_) => None,
-        });
-        // Handing this on puts it in the place of whatever went before.
-        self.withdrawn = false;
-        Some(notice)
+        match (self.news.take(), self.note.take()) {
+            (Some(why), _) => {
+                self.handed = Some(why.clone());
+                Some(Step::Tell(Notice::Stopped(why)))
+            }
+            (None, Some(text)) => Some(Step::Tell(Notice::Note(text))),
+            (None, None) => None,
+        }
     }
 
-    /// Whether what was handed on is to be taken back. Asked once.
-    pub fn take_withdrawn(&mut self) -> bool {
-        std::mem::take(&mut self.withdrawn)
-    }
-
-    /// Windows has shown something: the oldest of what it was handed.
-    pub fn shown(&mut self) {
-        self.sent.pop_front();
-    }
-
-    /// What was handed on may never be shown: the icon it went to is
-    /// gone, or would not take it. Why corelane stopped is told again,
-    /// unless there is newer or it is no longer why corelane is not
-    /// running. Notes are not: they are in the log.
+    /// The icon is gone, and with it whatever it was handed and had not
+    /// shown. Why corelane stopped is told again, unless there is newer
+    /// or corelane is no longer stopped. Notes are not: they are in the
+    /// log. And there is nothing left to take back.
     pub fn unsent(&mut self) {
-        let latest = self.sent.drain(..).rev().flatten().next();
-        let Some(sent) = latest else {
+        self.withdraw = false;
+        let Some(handed) = self.handed.take() else {
             return;
         };
-        let still_true = matches!(&self.status, Status::Stopped(why) if *why == sent);
+        let still_true = matches!(&self.status, Status::Stopped(why) if *why == handed);
         if self.news.is_none() && still_true {
-            self.news = Some(sent);
+            self.news = Some(handed);
         }
     }
 }
@@ -477,31 +470,33 @@ mod tests {
             .collect()
     }
 
-    /// What the board hands on next, if it is that corelane stopped.
-    fn news(board: &mut Board) -> Option<String> {
-        match board.take_notice() {
-            Some(Notice::Stopped(why)) => Some(why),
-            Some(Notice::Note(text)) => panic!("a note: {text}"),
-            None => None,
-        }
+    /// Everything the board has to do with notifications just now.
+    fn steps(board: &mut Board) -> Vec<Step> {
+        std::iter::from_fn(|| board.step()).collect()
+    }
+
+    fn tell_stopped(why: &str) -> Step {
+        Step::Tell(Notice::Stopped(why.to_owned()))
+    }
+
+    fn tell_note(text: &str) -> Step {
+        Step::Tell(Notice::Note(text.to_owned()))
     }
 
     #[test]
     fn that_it_stopped_is_told_once_each_time() {
         let mut board = Board::new();
         assert_eq!(board.status(), &Status::Starting);
-        assert_eq!(news(&mut board), None);
+        assert_eq!(steps(&mut board), []);
 
         board.set(Status::Running);
         board.set(Status::Paused);
-        assert_eq!(news(&mut board), None);
+        assert_eq!(steps(&mut board), []);
 
         board.set(stopped());
         assert_eq!(board.status(), &stopped());
-        assert_eq!(news(&mut board).as_deref(), Some("something went wrong"));
-        assert_eq!(news(&mut board), None);
-        board.shown();
-        assert_eq!(news(&mut board), None);
+        assert_eq!(steps(&mut board), [tell_stopped("something went wrong")]);
+        assert_eq!(steps(&mut board), []);
         // Still stopped, and nothing new about it.
         assert_eq!(board.status(), &stopped());
     }
@@ -510,105 +505,127 @@ mod tests {
     fn a_start_that_fails_at_once_is_not_missed() {
         let mut board = Board::new();
         board.set(stopped());
-        let _ = board.take_notice();
-        board.shown();
+        let _ = steps(&mut board);
 
         // Nobody looked in between: all there is to see is "stopped", as
         // before.
         board.set(Status::Starting);
         board.set(Status::Stopped("it went wrong again".to_owned()));
-        assert_eq!(news(&mut board).as_deref(), Some("it went wrong again"));
+        assert_eq!(steps(&mut board), [tell_stopped("it went wrong again")]);
     }
 
     #[test]
-    fn what_was_handed_on_and_not_shown_is_told_again() {
+    fn what_a_lost_icon_was_handed_is_told_to_the_next() {
         let mut board = Board::new();
         board.set(stopped());
-        assert!(board.take_notice().is_some());
-        // The icon went before Windows said it had shown anything.
+        assert_eq!(steps(&mut board).len(), 1);
         board.unsent();
-        assert_eq!(news(&mut board).as_deref(), Some("something went wrong"));
+        assert_eq!(steps(&mut board), [tell_stopped("something went wrong")]);
 
-        // And again, for as long as it is not shown.
+        // And again, for as long as it is why corelane is not running.
         board.unsent();
-        assert_eq!(news(&mut board).as_deref(), Some("something went wrong"));
+        assert_eq!(steps(&mut board), [tell_stopped("something went wrong")]);
 
-        // Once it was shown, losing the icon tells nothing again.
-        board.shown();
+        // Before there was an icon to hand it to, nothing was handed on,
+        // and losing one changes nothing.
+        let mut board = Board::new();
+        board.set(stopped());
         board.unsent();
-        assert_eq!(news(&mut board), None);
+        assert_eq!(steps(&mut board), [tell_stopped("something went wrong")]);
     }
 
     #[test]
     fn nothing_is_told_again_that_is_no_longer_so() {
-        // Newer news takes the place of what was on its way.
+        // Newer news takes the place of what was handed on.
         let mut board = Board::new();
         board.set(stopped());
-        let _ = board.take_notice();
+        let _ = steps(&mut board);
         board.set(Status::Stopped("newer".to_owned()));
         board.unsent();
-        assert_eq!(news(&mut board).as_deref(), Some("newer"));
-        assert_eq!(news(&mut board), None);
+        assert_eq!(steps(&mut board), [tell_stopped("newer")]);
+        assert_eq!(steps(&mut board), []);
 
-        // What was on its way when corelane got going again is dropped.
+        // What was handed on before corelane got going again is not told
+        // to the next icon.
         let mut board = Board::new();
         board.set(stopped());
-        let _ = board.take_notice();
+        let _ = steps(&mut board);
         board.set(Status::Starting);
         board.set(Status::Running);
         board.unsent();
-        assert_eq!(news(&mut board), None);
+        assert_eq!(steps(&mut board), []);
 
-        // So is what nobody had taken yet.
+        // Nor while corelane is trying again.
+        let mut board = Board::new();
+        board.set(stopped());
+        let _ = steps(&mut board);
+        board.set(Status::Starting);
+        board.unsent();
+        assert_eq!(steps(&mut board), []);
+
+        // What nobody had taken yet when corelane got going is dropped.
         let mut board = Board::new();
         board.set(stopped());
         board.set(Status::Starting);
         board.set(Status::Running);
-        assert_eq!(news(&mut board), None);
+        assert_eq!(steps(&mut board), []);
     }
 
     #[test]
-    fn what_is_on_its_way_when_corelane_gets_going_is_taken_back() {
+    fn what_was_handed_on_is_taken_back_when_corelane_gets_going() {
         let mut board = Board::new();
         board.set(stopped());
-        assert!(!board.take_withdrawn());
-        let _ = board.take_notice();
+        let _ = steps(&mut board);
         board.set(Status::Starting);
-        assert!(!board.take_withdrawn());
+        assert_eq!(steps(&mut board), []);
         board.set(Status::Running);
-        assert!(board.take_withdrawn());
-        assert!(!board.take_withdrawn());
+        assert_eq!(steps(&mut board), [Step::Withdraw]);
+        assert_eq!(steps(&mut board), []);
 
-        // Nothing is taken back that was shown, or never handed on.
-        let mut board = Board::new();
-        board.set(stopped());
-        let _ = board.take_notice();
-        board.shown();
-        board.set(Status::Running);
-        assert!(!board.take_withdrawn());
-
+        // Nothing is taken back that was never handed on.
         let mut board = Board::new();
         board.set(stopped());
         board.set(Status::Running);
-        assert!(!board.take_withdrawn());
+        assert_eq!(steps(&mut board), []);
 
-        // A note on its way is not what is taken back.
+        // A note that was handed on is not what is taken back.
         let mut board = Board::new();
         board.set(Status::Running);
         board.note("a note".to_owned());
-        let _ = board.take_notice();
+        let _ = steps(&mut board);
         board.set(Status::Paused);
-        assert!(!board.take_withdrawn());
+        assert_eq!(steps(&mut board), []);
 
-        // A stop that follows is told in place of what was to be taken
-        // back.
+        // An icon that is gone has nothing to take back.
         let mut board = Board::new();
         board.set(stopped());
-        let _ = board.take_notice();
+        let _ = steps(&mut board);
+        board.set(Status::Running);
+        board.unsent();
+        assert_eq!(steps(&mut board), []);
+    }
+
+    #[test]
+    fn taking_back_comes_before_anything_new() {
+        // A note right after corelane got going again.
+        let mut board = Board::new();
+        board.set(stopped());
+        let _ = steps(&mut board);
+        board.set(Status::Running);
+        board.note("a note".to_owned());
+        assert_eq!(steps(&mut board), [Step::Withdraw, tell_note("a note")]);
+
+        // A stop that follows: the old one is taken back, the new one
+        // told.
+        let mut board = Board::new();
+        board.set(stopped());
+        let _ = steps(&mut board);
         board.set(Status::Running);
         board.set(Status::Stopped("again".to_owned()));
-        assert_eq!(news(&mut board).as_deref(), Some("again"));
-        assert!(!board.take_withdrawn());
+        assert_eq!(steps(&mut board), [Step::Withdraw, tell_stopped("again")]);
+        // And the new one is what the next icon would be told.
+        board.unsent();
+        assert_eq!(steps(&mut board), [tell_stopped("again")]);
     }
 
     #[test]
@@ -617,7 +634,7 @@ mod tests {
         board.set(stopped());
         // Start was chosen before there was an icon to say it with.
         board.set(Status::Starting);
-        assert_eq!(news(&mut board).as_deref(), Some("something went wrong"));
+        assert_eq!(steps(&mut board), [tell_stopped("something went wrong")]);
     }
 
     #[test]
@@ -626,59 +643,40 @@ mod tests {
         board.set(Status::Running);
         board.note("first".to_owned());
         board.note("second".to_owned());
-        assert_eq!(board.take_notice(), Some(Notice::Note("second".to_owned())));
-        assert_eq!(board.take_notice(), None);
+        assert_eq!(steps(&mut board), [tell_note("second")]);
+        assert_eq!(steps(&mut board), []);
 
         // That corelane stopped is said, and the note that waited is not.
         board.note("a note".to_owned());
         board.set(stopped());
-        assert_eq!(
-            board.take_notice(),
-            Some(Notice::Stopped("something went wrong".to_owned()))
-        );
-        assert_eq!(board.take_notice(), None);
+        assert_eq!(steps(&mut board), [tell_stopped("something went wrong")]);
+        assert_eq!(steps(&mut board), []);
 
         // A note is not told again when the icon is lost.
         let mut board = Board::new();
         board.set(Status::Running);
         board.note("a note".to_owned());
-        let _ = board.take_notice();
+        let _ = steps(&mut board);
         board.unsent();
-        assert_eq!(board.take_notice(), None);
+        assert_eq!(steps(&mut board), []);
     }
 
     #[test]
-    fn a_note_that_is_shown_does_not_stand_for_the_stop_behind_it() {
+    fn notes_do_not_stand_for_the_stop_behind_them() {
         let mut board = Board::new();
         board.set(Status::Running);
-        // A hotkey could not do what it is for; then corelane stopped.
-        board.note("a note".to_owned());
-        let _ = board.take_notice();
-        board.set(stopped());
-        assert_eq!(news(&mut board).as_deref(), Some("something went wrong"));
-
-        // Windows shows the note. The stop is still on its way, and the
-        // taskbar goes before it is shown.
-        board.shown();
-        board.unsent();
-        assert_eq!(news(&mut board).as_deref(), Some("something went wrong"));
-
-        // The other way round, once both were shown nothing is left.
-        board.shown();
-        board.shown();
-        board.unsent();
-        assert_eq!(news(&mut board), None);
-    }
-
-    #[test]
-    fn what_is_remembered_as_handed_on_is_bounded() {
-        let mut board = Board::new();
-        board.set(Status::Running);
-        for number in 0..MOST_SENT * 3 {
+        // Many hotkeys could not do what they are for; then corelane
+        // stopped, and the taskbar went before anything was shown.
+        for number in 0..100 {
             board.note(format!("note {number}"));
-            let _ = board.take_notice();
+            let _ = steps(&mut board);
         }
-        assert_eq!(board.sent.len(), MOST_SENT);
+        board.set(stopped());
+        assert_eq!(steps(&mut board), [tell_stopped("something went wrong")]);
+        board.note("one more".to_owned());
+        let _ = steps(&mut board);
+        board.unsent();
+        assert_eq!(steps(&mut board), [tell_stopped("something went wrong")]);
     }
 
     /// Hands out each key combination to one purpose at a time, as

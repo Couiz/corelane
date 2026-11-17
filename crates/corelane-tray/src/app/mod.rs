@@ -49,8 +49,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONSHOW, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4,
-    NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreateIconFromResourceEx, CreatePopupMenu,
@@ -66,7 +66,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::icon;
-use crate::model::{self, Action, Board, Entry, Glyph, Notice, Press, Registrar, Status};
+use crate::model::{self, Action, Board, Entry, Glyph, Notice, Press, Registrar, Status, Step};
 use crate::wide::{field, wide};
 
 /// Name of the window's class. Another program with administrator rights
@@ -74,11 +74,10 @@ use crate::wide::{field, wide};
 /// to leave.
 const CLASS: &str = "corelane-tray";
 
-/// What the notification area sends when something is done to the icon,
-/// or when it has shown what it was handed. Windows lets it through from
-/// programs without administrator rights, because the taskbar is one; so
-/// it may come from any of them. The most a made-up one does is to open
-/// the menu, or to keep a notification from being shown a second time.
+/// What the notification area sends when something is done to the icon.
+/// Windows lets it through from programs without administrator rights,
+/// because the taskbar is one; so it may come from any of them. The most
+/// a made-up one does is to open the menu.
 const CALLBACK: u32 = WM_APP + 1;
 /// What the serving thread sends when the status has changed. It carries
 /// nothing: the status is read from where it is kept.
@@ -589,35 +588,43 @@ impl App {
             *self.shown.borrow_mut() = Some(status.clone());
         }
         // That it stopped is said when it happens: nobody looks at an icon
-        // to find out. It is taken only now that there is an icon to say
-        // it with.
-        let (news, withdrawn) = {
-            let mut board = self.shared.board();
-            (board.take_notice(), board.take_withdrawn())
-        };
-        let before = self.shown.replace(Some(status.clone()));
-        if news.is_none() && !withdrawn && before.as_ref() == Some(&status) {
-            return;
-        }
-        if let Some(news) = &news {
-            let (title, text) = match news {
-                Notice::Stopped(why) => ("corelane is not running", why),
-                Notice::Note(text) => ("corelane", text),
-            };
-            notice.uFlags |= NIF_INFO;
-            notice.szInfoTitle = field(title);
-            notice.szInfo = field(text);
-            notice.dwInfoFlags = NIIF_WARNING;
-        } else if withdrawn {
-            // A notification with nothing in it takes back the one that
-            // waits to be shown: corelane is at work again.
-            notice.uFlags |= NIF_INFO;
-        }
-        // SAFETY: `notice` is valid for the call.
-        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const notice) } == 0 {
-            // The taskbar is gone and the icon with it, or the taskbar is
-            // too busy to answer.
-            self.lost();
+        // to find out. What there is to say is taken only now that there
+        // is an icon to say it with.
+        let mut changed = self.shown.replace(Some(status.clone())).as_ref() != Some(&status);
+        loop {
+            let step = self.shared.board().step();
+            if step.is_none() && !changed {
+                return;
+            }
+            let mut notice = self.notice(&status);
+            match &step {
+                // A notification with nothing in it takes back the one
+                // that waits to be shown.
+                Some(Step::Withdraw) => notice.uFlags |= NIF_INFO,
+                Some(Step::Tell(news)) => {
+                    let (title, text) = match news {
+                        Notice::Stopped(why) => ("corelane is not running", why),
+                        Notice::Note(text) => ("corelane", text),
+                    };
+                    notice.uFlags |= NIF_INFO;
+                    notice.szInfoTitle = field(title);
+                    notice.szInfo = field(text);
+                    notice.dwInfoFlags = NIIF_WARNING;
+                }
+                None => {}
+            }
+            // SAFETY: `notice` is valid for the call.
+            if unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const notice) } == 0 {
+                // The taskbar is gone and the icon with it, or the taskbar
+                // is too busy to answer.
+                self.lost();
+                return;
+            }
+            // The icon and its tip went along with whatever was said.
+            changed = false;
+            if step.is_none() {
+                return;
+            }
         }
     }
 
@@ -927,11 +934,6 @@ impl App {
                     let x = i32::from(i16::from_le_bytes([x0, x1]));
                     let y = i32::from(i16::from_le_bytes([y0, y1]));
                     self.menu(x, y);
-                } else if event == NIN_BALLOONSHOW {
-                    // Windows got as far as showing what it was handed.
-                    // Only this is taken for it: what follows when a
-                    // notification goes away may be about an earlier one.
-                    self.shared.board().shown();
                 }
                 Some(0)
             }

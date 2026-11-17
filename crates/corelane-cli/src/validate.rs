@@ -13,7 +13,7 @@ use crate::topology::table;
 pub(crate) fn report(name: &str, config: &Config, topology: Result<&Topology, &str>) -> String {
     let rules = config.rules().len();
     let mut out = match (rules, config.background().is_some()) {
-        (0, false) => format!("{name} is valid, but it has no rules, so it does nothing.\n"),
+        (0, false) => format!("{name} is valid, but it has no rules, so it places no programs.\n"),
         (0, true) => format!("{name} is valid: a background rule.\n"),
         (1, false) => format!("{name} is valid: 1 rule.\n"),
         (1, true) => format!("{name} is valid: 1 rule and a background rule.\n"),
@@ -215,7 +215,7 @@ On Model: four identical cores:
         };
         assert_eq!(
             first_line(""),
-            "corelane.toml is valid, but it has no rules, so it does nothing."
+            "corelane.toml is valid, but it has no rules, so it places no programs."
         );
         assert_eq!(
             first_line("[[rule]]\nname = 'a.exe'\ncores = 'all'\n"),
@@ -255,7 +255,7 @@ On Model: four identical cores:
         let config = Config::parse("[hotkeys]\nreload = 'F13'\n").unwrap();
         assert_eq!(
             report("corelane.toml", &config, Ok(&topology)),
-            "corelane.toml is valid, but it has no rules, so it does nothing.\n\n\
+            "corelane.toml is valid, but it has no rules, so it places no programs.\n\n\
              While corelane is in the notification area:\n\n  F13 reads the configuration again\n"
         );
     }
