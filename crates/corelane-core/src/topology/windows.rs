@@ -9,7 +9,8 @@ use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError};
 use windows_sys::Win32::System::SystemInformation::{
     CACHE_RELATIONSHIP, CacheData, CacheUnified, CpuSetInformation, GROUP_AFFINITY,
     GetLogicalProcessorInformationEx, GetSystemCpuSetInformation, RelationCache,
-    SYSTEM_CPU_SET_INFORMATION, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    SYSTEM_CPU_SET_INFORMATION, SYSTEM_CPU_SET_INFORMATION_PARKED,
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
 
 use super::{CpuSetId, GROUP_SIZE, L3Cache, LogicalProcessor, Topology, TopologyError};
@@ -232,10 +233,25 @@ impl RecordBuffer {
 const CPU_SETS: &str = "CPU Set information";
 const CACHES: &str = "cache information";
 
-/// Reads one [`LogicalProcessor`] per CPU Set, without cache information.
-fn read_cpu_sets() -> Result<Vec<LogicalProcessor>, DetectError> {
+/// The CPU Sets of the logical processors that Windows has parked: it
+/// keeps work off them for as long as it can do with the others. Which
+/// those are changes from one moment to the next; this is how it was when
+/// Windows was asked.
+///
+/// # Errors
+///
+/// Returns an error when Windows would not say, or said something that
+/// makes no sense.
+pub fn parked() -> Result<Vec<CpuSetId>, DetectError> {
+    let buffer = cpu_set_buffer()?;
+    let size_offset = offset_of!(SYSTEM_CPU_SET_INFORMATION, Size);
+    parse_parked(&buffer.records(CPU_SETS, size_offset)?)
+}
+
+/// Reads what Windows says about its CPU Sets.
+fn cpu_set_buffer() -> Result<RecordBuffer, DetectError> {
     let call = "GetSystemCpuSetInformation";
-    let buffer = RecordBuffer::fill(call, |buffer, capacity, needed| {
+    RecordBuffer::fill(call, |buffer, capacity, needed| {
         // SAFETY: `buffer` is null with `capacity` zero, or points to
         // `capacity` writable bytes aligned for the record type; `needed`
         // is a valid place for the returned length. A null process handle
@@ -244,9 +260,39 @@ fn read_cpu_sets() -> Result<Vec<LogicalProcessor>, DetectError> {
             GetSystemCpuSetInformation(buffer.cast(), capacity, needed, ptr::null_mut(), 0)
         };
         ok != 0
-    })?;
+    })
+}
+
+/// Reads one [`LogicalProcessor`] per CPU Set, without cache information.
+fn read_cpu_sets() -> Result<Vec<LogicalProcessor>, DetectError> {
+    let buffer = cpu_set_buffer()?;
     let size_offset = offset_of!(SYSTEM_CPU_SET_INFORMATION, Size);
     parse_cpu_sets(&buffer.records(CPU_SETS, size_offset)?)
+}
+
+/// Picks the CPU Sets that are parked out of CPU Set records.
+fn parse_parked(records: &[&[u8]]) -> Result<Vec<CpuSetId>, DetectError> {
+    let malformed = || DetectError::Malformed(CPU_SETS);
+    let type_offset = offset_of!(SYSTEM_CPU_SET_INFORMATION, Type);
+
+    let mut parked = Vec::new();
+    for record in records {
+        // As in `parse_cpu_sets`: the type first.
+        let kind: i32 = read_at(record, type_offset).ok_or_else(malformed)?;
+        if kind != CpuSetInformation {
+            continue;
+        }
+        let info: SYSTEM_CPU_SET_INFORMATION = read_at(record, 0).ok_or_else(malformed)?;
+        // SAFETY: `Type` says the union holds the `CpuSet` variant, which is
+        // plain data that is valid for any bit pattern.
+        let set = unsafe { info.Anonymous.CpuSet };
+        // SAFETY: both variants of this union are one byte of flags.
+        let flags = unsafe { set.Anonymous1.AllFlags };
+        if u32::from(flags) & SYSTEM_CPU_SET_INFORMATION_PARKED != 0 {
+            parked.push(CpuSetId(set.Id));
+        }
+    }
+    Ok(parked)
 }
 
 /// Turns CPU Set records into logical processors.
@@ -514,6 +560,37 @@ mod tests {
                 testing::lp(257, 0, 1, 0, 1, None)
             ])
         );
+    }
+
+    #[test]
+    fn picks_the_cpu_sets_that_are_parked() {
+        let flags = offset_of!(SYSTEM_CPU_SET_INFORMATION, Anonymous)
+            + offset_of!(SYSTEM_CPU_SET_INFORMATION_0_0, Anonymous1);
+        let mut records = [
+            cpu_set_record(KNOWN, CpuSetInformation, 256, 0, 0),
+            cpu_set_record(KNOWN, CpuSetInformation, 257, 1, 0),
+            cpu_set_record(KNOWN, CpuSetInformation, 258, 2, 1),
+            // Of a type that is not known: skipped, whatever it holds.
+            cpu_set_record(KNOWN, 7, 259, 3, 1),
+        ];
+        assert_eq!(parse_parked(&slices(&records)), Ok(vec![]));
+
+        // Parked, and parked along with flags that say other things.
+        records[1][flags] = 0b0001;
+        records[2][flags] = 0b1011;
+        // Not parked, with every other flag set.
+        records[0][flags] = 0b1111_1110;
+        records[3][flags] = 0b0001;
+        assert_eq!(
+            parse_parked(&slices(&records)),
+            Ok(vec![CpuSetId(257), CpuSetId(258)])
+        );
+
+        // Asking this machine works, and names CPU Sets it has.
+        let topology = detect().unwrap();
+        for id in parked().unwrap() {
+            assert!(topology.processors().iter().any(|p| p.id == id), "{id:?}");
+        }
     }
 
     #[test]

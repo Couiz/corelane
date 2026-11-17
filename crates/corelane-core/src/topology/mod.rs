@@ -22,7 +22,7 @@ mod windows;
 pub use dump::{DumpError, DumpErrorKind};
 pub use group::{Group, GroupExpr, ParseGroupError, Selection, Unavailable};
 #[cfg(windows)]
-pub use windows::{DetectError, detect};
+pub use windows::{DetectError, detect, parked};
 
 /// Number of logical processors a Windows processor group can hold.
 const GROUP_SIZE: u8 = 64;

@@ -8,6 +8,49 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
+use corelane_core::config::Config;
+
+use crate::validate;
+
+/// What was found of the account's configuration.
+#[derive(Debug)]
+pub(crate) enum Configured {
+    /// Windows would not say where the account's settings are, with the
+    /// code it gave.
+    Nowhere(u32),
+    /// There is no file where the configuration goes, which is named.
+    Missing(String),
+    /// There is a file, and it could not be read: why, as a sentence
+    /// without its full stop.
+    Unreadable(String),
+    /// The file, which is named, has problems.
+    Invalid(String),
+    /// The file, which is named, is valid.
+    Valid(String, Config),
+}
+
+impl Configured {
+    /// What there is to say about it, in a sentence.
+    pub(crate) fn sentence(&self) -> String {
+        match self {
+            Self::Nowhere(code) => format!(
+                "Windows would not say where your application settings are (error {code:#010x})."
+            ),
+            Self::Missing(name) => {
+                format!("there is none yet. `corelane init` creates one, as {name}.")
+            }
+            Self::Unreadable(why) => format!("{why}."),
+            // What a corelane that runs is using is not known here: only
+            // what the file is like now.
+            Self::Invalid(name) => format!(
+                "{name} has problems, which `corelane validate` lists. A corelane that is \
+                 running keeps the configuration it has."
+            ),
+            Self::Valid(name, config) => validate::summary(name, config),
+        }
+    }
+}
+
 /// How much of corelane's programs is where they are installed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Programs {
@@ -41,8 +84,8 @@ pub(crate) struct Seen {
     /// Whether Windows keeps a task by corelane's name; `None` when that
     /// could not be told. It is not known what such a task starts.
     pub(crate) task: Option<bool>,
-    /// What there is to say about the configuration, in a sentence.
-    pub(crate) configuration: String,
+    /// What was found of the configuration.
+    pub(crate) configuration: Configured,
     /// What corelane has on record as changed and not put back, a line
     /// for each setting, or why that could not be read; `None` when only
     /// an administrator can tell.
@@ -63,7 +106,7 @@ impl Default for Seen {
             folder: None,
             programs: None,
             task: None,
-            configuration: String::new(),
+            configuration: Configured::Missing(String::new()),
             on_record: None,
             lately: Ok(Vec::new()),
         }
@@ -71,7 +114,7 @@ impl Default for Seen {
 }
 
 /// `a`, `a and b`, or `a, b and c`.
-fn listed(names: &[&str]) -> String {
+pub(crate) fn listed(names: &[&str]) -> String {
     match names {
         [] => String::new(),
         [only] => (*only).to_owned(),
@@ -82,7 +125,7 @@ fn listed(names: &[&str]) -> String {
 /// What is said about the installation: what is where `corelane install`
 /// puts it, and no more. Whether anything starts corelane at sign-in is
 /// not something this can tell.
-fn installation(seen: &Seen) -> String {
+pub(crate) fn installation(seen: &Seen) -> String {
     let Some(folder) = &seen.folder else {
         return "Whether it is installed could not be told: Windows would not say where \
                 programs are installed."
@@ -114,8 +157,8 @@ fn installation(seen: &Seen) -> String {
     line
 }
 
-/// Says what was found, for a person.
-pub(crate) fn report(seen: &Seen) -> String {
+/// What is said about which corelane runs, a line for each thing seen.
+pub(crate) fn running(seen: &Seen) -> String {
     let mut out = String::new();
     if let Some(why) = &seen.unlisted {
         let _ = writeln!(out, "Whether corelane is running could not be told: {why}.");
@@ -135,8 +178,41 @@ pub(crate) fn report(seen: &Seen) -> String {
             "Another corelane.exe is running (process {process}). It may be `corelane run`."
         );
     }
+    out
+}
+
+/// What is said when other programs that may set cores are running as
+/// well; nothing when none was seen.
+pub(crate) fn rivals(seen: &Seen) -> Option<String> {
+    let (verb, it) = match seen.rivals.len() {
+        0 => return None,
+        1 => ("is", "it sets"),
+        _ => ("are", "they set"),
+    };
+    Some(format!(
+        "{} {verb} running as well. If {it} cores on the same programs, corelane and such a \
+         program undo each other's work: use one at a time.",
+        listed(&seen.rivals)
+    ))
+}
+
+/// Text that is safe to write to a terminal. Names of programs and lines
+/// of the log are not corelane's own words.
+pub(crate) fn plain(text: &str) -> String {
+    text.chars()
+        .map(|character| match character {
+            '\n' => '\n',
+            other if other.is_control() => '\u{fffd}',
+            other => other,
+        })
+        .collect()
+}
+
+/// Says what was found, for a person.
+pub(crate) fn report(seen: &Seen) -> String {
+    let mut out = running(seen);
     let _ = writeln!(out, "{}", installation(seen));
-    let _ = writeln!(out, "Configuration: {}", seen.configuration);
+    let _ = writeln!(out, "Configuration: {}", seen.configuration.sentence());
 
     out.push('\n');
     match &seen.on_record {
@@ -172,27 +248,10 @@ pub(crate) fn report(seen: &Seen) -> String {
             let _ = writeln!(out, "\nIts log could not be read: {why}");
         }
     }
-    if !seen.rivals.is_empty() {
-        let (verb, it) = match seen.rivals.len() {
-            1 => ("is", "it sets"),
-            _ => ("are", "they set"),
-        };
-        let _ = writeln!(
-            out,
-            "\n{} {verb} running as well. If {it} cores on the same programs, corelane and \
-             such a program undo each other's work: use one at a time.",
-            listed(&seen.rivals)
-        );
+    if let Some(rivals) = rivals(seen) {
+        let _ = writeln!(out, "\n{rivals}");
     }
-    // Names of programs and lines of the log are not corelane's own words,
-    // and go to a terminal.
-    out.chars()
-        .map(|character| match character {
-            '\n' => '\n',
-            other if other.is_control() => '\u{fffd}',
-            other => other,
-        })
-        .collect()
+    plain(&out)
 }
 
 /// The program people know a running executable by, if it is one that
@@ -218,8 +277,7 @@ mod windows {
     use corelane_core::text::Sighting;
     use corelane_core::{install, logfile, paths, text, topology};
 
-    use super::{Programs, Seen, rival};
-    use crate::validate;
+    use super::{Configured, Programs, Seen, rival};
 
     /// How many lines of the log are shown.
     const LATELY: usize = 5;
@@ -287,31 +345,19 @@ mod windows {
         }
     }
 
-    /// What there is to say about the account's configuration.
-    fn configuration() -> String {
+    /// What is found of the account's configuration.
+    fn configuration() -> Configured {
         let file = match paths::config_file() {
             Ok(file) => file,
-            Err(code) => {
-                return format!(
-                    "Windows would not say where your application settings are (error \
-                     {code:#010x})."
-                );
-            }
+            Err(code) => return Configured::Nowhere(code),
         };
         let name = file.display().to_string();
         match config::read_own(&file) {
-            Err(ReadError::NotFound) => {
-                format!("there is none yet. `corelane init` creates one, as {name}.")
-            }
-            Err(error) => format!("{}.", text::unreadable(&file, &error)),
+            Err(ReadError::NotFound) => Configured::Missing(name),
+            Err(error) => Configured::Unreadable(text::unreadable(&file, &error)),
             Ok(text) => match Config::parse(&text) {
-                Ok(config) => validate::summary(&name, &config),
-                // What a corelane that runs is using is not known here:
-                // only what the file is like now.
-                Err(_) => format!(
-                    "{name} has problems, which `corelane validate` lists. A corelane that \
-                     is running keeps the configuration it has."
-                ),
+                Ok(config) => Configured::Valid(name, config),
+                Err(_) => Configured::Invalid(name),
             },
         }
     }
@@ -381,12 +427,54 @@ mod tests {
     }
 
     fn seen() -> Seen {
+        let two_rules = "[[rule]]\nname = \"a.exe\"\ncores = \"all\"\n\n\
+                         [[rule]]\nname = \"b.exe\"\ncores = \"all\"\n";
         Seen {
             folder: Some(folder()),
             programs: Some(Programs::Missing),
-            configuration: "config.toml is valid: 2 rules.".to_owned(),
+            configuration: Configured::Valid(
+                "config.toml".to_owned(),
+                Config::parse(two_rules).unwrap(),
+            ),
             ..Seen::default()
         }
+    }
+
+    #[test]
+    fn what_was_found_of_the_configuration_is_a_sentence() {
+        let line = |configuration| {
+            let found = Seen {
+                configuration,
+                ..seen()
+            };
+            let text = report(&found);
+            text.lines()
+                .find(|line| line.starts_with("Configuration: "))
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(
+            line(Configured::Nowhere(0x8007_0005)),
+            "Configuration: Windows would not say where your application settings are (error \
+             0x80070005)."
+        );
+        assert_eq!(
+            line(Configured::Missing("config.toml".to_owned())),
+            "Configuration: there is none yet. `corelane init` creates one, as config.toml."
+        );
+        assert_eq!(
+            line(Configured::Unreadable(
+                "config.toml could not be read".to_owned()
+            )),
+            "Configuration: config.toml could not be read."
+        );
+        // What the file is like now, and not what a corelane that runs
+        // is using.
+        assert_eq!(
+            line(Configured::Invalid("config.toml".to_owned())),
+            "Configuration: config.toml has problems, which `corelane validate` lists. A \
+             corelane that is running keeps the configuration it has."
+        );
     }
 
     #[test]
