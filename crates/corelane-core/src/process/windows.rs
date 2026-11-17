@@ -13,9 +13,11 @@
 //! one sure way to tell that a process has exited; where it is refused, the
 //! process is opened without it and its exit code has to do.
 
+use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 
+use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
     ERROR_NO_MORE_FILES, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE,
@@ -45,6 +47,10 @@ const LONGEST_PATH: usize = 32_768;
 pub struct Details {
     /// The process.
     pub process: ProcessKey,
+    /// The id of the process that started it, as Windows has it on record
+    /// for this very process; `None` when Windows would not say. Like
+    /// every bare id, it may have passed to another process since.
+    pub parent: Option<u32>,
     /// The full path of its executable, such as `C:\Games\game.exe`; `None`
     /// when Windows would not say.
     pub image: Option<String>,
@@ -98,19 +104,22 @@ impl System {
         }
         Ok(Details {
             process: ProcessKey { pid, created },
+            parent: handle.parent(),
             image: handle.image(),
             session: session_of(pid),
         })
     }
 
-    /// The id of every process there is, with the id of the process that
-    /// started it. Both are bare ids: by the time they are looked at, a
-    /// process may have exited and its id passed on.
+    /// The id of every process there is. They are bare ids: by the time
+    /// one is looked at, its process may have exited and the id passed on,
+    /// so nothing else the list knows about a process is handed out. What
+    /// a process is has to be asked of the process itself, with
+    /// [`System::details`].
     ///
     /// # Errors
     ///
     /// Returns a [`ProcessError`] when Windows will not list its processes.
-    pub fn list(self) -> Result<Vec<(u32, u32)>, ProcessError> {
+    pub fn list(self) -> Result<Vec<u32>, ProcessError> {
         // SAFETY: the call takes no pointers; a failure is handled.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE {
@@ -126,7 +135,7 @@ impl System {
         // says how large it is.
         let mut more = unsafe { Process32FirstW(snapshot.0, &raw mut entry) };
         while more != 0 {
-            listed.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            listed.push(entry.th32ProcessID);
             // SAFETY: as above.
             more = unsafe { Process32NextW(snapshot.0, &raw mut entry) };
         }
@@ -289,6 +298,53 @@ impl Handle {
             return Err(last_error());
         }
         Ok(u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
+    }
+
+    /// The id of the process that started this one, as Windows keeps it
+    /// with the process; `None` when it will not say.
+    fn parent(&self) -> Option<u32> {
+        /// `PROCESS_BASIC_INFORMATION`, of which only the last field is
+        /// looked at.
+        #[repr(C)]
+        struct Basic {
+            exit_status: i32,
+            environment: *mut c_void,
+            affinity: usize,
+            base_priority: i32,
+            id: usize,
+            parent: usize,
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the structure is a few dozen bytes"
+        )]
+        const BASIC_BYTES: u32 = size_of::<Basic>() as u32;
+
+        let mut basic = Basic {
+            exit_status: 0,
+            environment: null_mut(),
+            affinity: 0,
+            base_priority: 0,
+            id: 0,
+            parent: 0,
+        };
+        // SAFETY: the handle is open with the right to query, and `basic`
+        // is valid for a write of the size it is said to have, which is the
+        // size of the structure Windows fills in for this class.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                self.0,
+                ProcessBasicInformation,
+                (&raw mut basic).cast(),
+                BASIC_BYTES,
+                null_mut(),
+            )
+        };
+        // A negative status is a failure.
+        if status < 0 {
+            return None;
+        }
+        u32::try_from(basic.parent).ok()
     }
 
     /// The full path of the executable, in the form paths usually have
@@ -555,6 +611,7 @@ mod tests {
         assert_eq!(details.process, target.key);
         // The child is this test program run again, in the same session.
         let own = std::env::current_exe().unwrap();
+        assert_eq!(details.parent, Some(std::process::id()));
         let image = std::path::PathBuf::from(details.image.unwrap());
         assert!(image.is_absolute(), "{}", image.display());
         assert_eq!(image.file_name(), own.file_name());
@@ -573,14 +630,13 @@ mod tests {
     }
 
     #[test]
-    fn the_list_of_processes_says_who_started_whom() {
+    fn the_list_of_processes_has_every_running_process() {
         let target = Target::start();
 
         let listed = System.list().unwrap();
 
-        let own = std::process::id();
-        assert!(listed.iter().any(|&(pid, _)| pid == own));
-        assert!(listed.contains(&(target.key.pid, own)), "{listed:?}");
+        assert!(listed.contains(&std::process::id()));
+        assert!(listed.contains(&target.key.pid), "{listed:?}");
     }
 
     #[test]

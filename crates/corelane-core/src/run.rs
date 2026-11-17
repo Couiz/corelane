@@ -10,13 +10,14 @@
 //! Reports of starts and exits are a hint, not a record: Windows may drop
 //! them. So the engine is not left to them alone. Every process is gone
 //! over when serving starts, whenever reports are known to have been lost,
-//! and now and then regardless.
+//! and at a fixed interval regardless of how busy the machine is.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use std::{fmt, io, thread};
 
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
@@ -28,17 +29,21 @@ use crate::config::{Config, PatternError};
 use crate::datadir::{DataDir, DataDirError};
 use crate::engine::{Engine, Facts, Host, Notice, Setup};
 use crate::journal::{FormatError, Journal, JournalError};
-use crate::process::{ProcessError, System, session_of};
+use crate::process::{Details, ProcessError, Processes, System, session_of};
 use crate::topology::{self, DetectError};
 use crate::watch::{ProcessEvent, Subject, WatchError, Watcher};
 
-/// How long the engine goes without looking at every process when nothing
-/// suggests it should. Reports that Windows itself dropped leave no trace,
-/// and this is what bounds how long one stays missed.
+/// How often the engine goes over every process when nothing suggests it
+/// should. Reports that Windows itself dropped leave no trace, and this is
+/// what bounds how long one stays missed.
 const LOOK_AGAIN: Duration = Duration::from_secs(30);
 
 /// Most reports and requests that wait to be dealt with.
 const QUEUE: usize = 4096;
+
+/// How long the forwarding of reports waits before it tries a full inbox
+/// again.
+const FULL_INBOX: Duration = Duration::from_millis(5);
 
 /// How long the closing of the console waits for everything to be put
 /// back. Windows ends the process a few seconds after it asks.
@@ -228,8 +233,11 @@ from! {
 }
 
 /// Places processes as `config` says until a [`Stopper`] of `inbox` asks
-/// for a stop, and then puts everything back. `report` is told what
-/// happens on the way.
+/// for a stop, and then puts everything back.
+///
+/// `report` is told what happens on the way. It is called on the thread
+/// that serves, between one process and the next, so it must not wait for
+/// anything: while it does, nothing is placed, and a stop is not heard.
 ///
 /// # Errors
 ///
@@ -268,11 +276,21 @@ fn serve_in(
     };
     let (mut engine, recovered) = Engine::new(setup, Applier::new(System, journal))?;
     tell(&mut report, recovered);
-    forward(events, inbox.sender.clone())?;
+    let forwarding = Forwarding::start(events, inbox.sender.clone())?;
 
-    let served = pump(&mut engine, &watcher, inbox, &mut report);
+    let served = pump(
+        &mut engine,
+        &Windows(&watcher),
+        inbox,
+        LOOK_AGAIN,
+        &mut report,
+    );
     // However serving ended, everything is put back, as far as it goes.
     let stopped = engine.stop().map(|notices| tell(&mut report, notices));
+    // The session first, which ends the reports at their source; then the
+    // thread that hands them on has nothing left to wait for.
+    drop(watcher);
+    forwarding.end();
     served.and(stopped.map_err(RunError::from))
 }
 
@@ -282,101 +300,120 @@ fn tell(report: &mut impl FnMut(Report), notices: Vec<Notice>) {
     }
 }
 
-/// Hands the watcher's reports to the inbox, on a thread of its own, until
-/// the watcher or the inbox is gone. When the inbox is full it waits, which
-/// makes the watcher's own queue fill up and say that reports were lost.
-fn forward(events: Receiver<ProcessEvent>, inbox: SyncSender<Input>) -> Result<(), RunError> {
-    thread::Builder::new()
-        .name("corelane-reports".to_owned())
-        .spawn(move || {
-            for event in events {
-                if inbox.send(Input::Event(event)).is_err() {
-                    break;
-                }
-            }
-        })
-        .map(drop)
-        .map_err(RunError::Thread)
+/// The thread that hands the watcher's reports to the inbox.
+///
+/// When the inbox is full it waits, which makes the watcher's own queue
+/// fill up and say that reports were lost: a slow engine shows as lost
+/// reports, not as memory that grows.
+struct Forwarding {
+    cancelled: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
 }
 
-/// Feeds the engine until it is asked to stop.
-fn pump(
-    engine: &mut Engine<System>,
-    watcher: &Watcher,
-    inbox: &Inbox,
-    report: &mut impl FnMut(Report),
-) -> Result<(), RunError> {
-    go_over(engine, report)?;
-    report(Report::Ready {
-        processes: engine.known(),
-    });
-    loop {
-        let input = inbox.receiver.recv_timeout(LOOK_AGAIN);
-        if inbox.stop.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        if watcher.has_stopped() {
-            return Err(RunError::WatchEnded);
-        }
-        // Before anything else is believed: what was lost may be what the
-        // next report builds on.
-        if watcher.take_missed() {
-            report(Report::LostReports);
-            go_over(engine, report)?;
-        }
-        let notices = match input {
-            Ok(Input::Event(ProcessEvent::Started { process, parent })) => {
-                match facts_of(process, parent) {
-                    Some(facts) => engine.started(facts)?,
-                    None => continue,
-                }
-            }
-            Ok(Input::Event(ProcessEvent::Exited { process })) => {
-                engine.exited(process.pid, process.created)?
-            }
-            Ok(Input::Stop) => continue,
-            Err(RecvTimeoutError::Timeout) => {
-                go_over(engine, report)?;
-                continue;
-            }
-            // Every sender is gone, the inbox's own included: nobody is
-            // left to ask for a stop.
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
-        };
-        tell(report, notices);
+impl Forwarding {
+    fn start(events: Receiver<ProcessEvent>, inbox: SyncSender<Input>) -> Result<Self, RunError> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let thread = thread::Builder::new()
+            .name("corelane-reports".to_owned())
+            .spawn({
+                let cancelled = Arc::clone(&cancelled);
+                move || forward(&events, &inbox, &cancelled)
+            })
+            .map_err(RunError::Thread)?;
+        Ok(Self { cancelled, thread })
+    }
+
+    /// Ends the thread and waits for it. The watcher must be gone by now:
+    /// that is what ends a wait for its next report.
+    fn end(self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        // It does nothing that could panic; if it did, there is nothing to
+        // be done about it here.
+        let _ = self.thread.join();
     }
 }
 
-/// Has the engine look at every process there is.
-fn go_over(engine: &mut Engine<System>, report: &mut impl FnMut(Report)) -> Result<(), RunError> {
-    let running = running().map_err(RunError::Processes)?;
-    tell(report, engine.sync(running)?);
-    Ok(())
+/// Hands reports on until the watcher is gone, the inbox is gone, or it is
+/// told to stop. It never waits on a full inbox for longer than a moment
+/// without looking whether it should stop.
+fn forward(events: &Receiver<ProcessEvent>, inbox: &SyncSender<Input>, cancelled: &AtomicBool) {
+    for event in events {
+        let mut input = Input::Event(event);
+        loop {
+            if cancelled.load(Ordering::Relaxed) {
+                return;
+            }
+            match inbox.try_send(input) {
+                Ok(()) => break,
+                Err(TrySendError::Disconnected(_)) => return,
+                Err(TrySendError::Full(back)) => {
+                    input = back;
+                    thread::sleep(FULL_INBOX);
+                }
+            }
+        }
+    }
 }
 
-/// What Windows says about every process that is running. Processes it
-/// will not let be opened are left out: there is no telling which process
-/// such a one is, and nothing about it could be changed.
+/// What the engine is fed from. The machine itself when serving; something
+/// made up in tests.
+trait Surroundings {
+    /// What is known about every process that is running. It must be
+    /// looked up when asked, not before.
+    fn running(&self) -> Result<Vec<Facts>, ProcessError>;
+
+    /// What is known about a process that was reported to have started.
+    /// `None` when it is gone already, or cannot be told from another
+    /// process that has had its id.
+    fn facts_of(&self, subject: Subject, parent: Option<u32>) -> Option<Facts>;
+
+    /// Whether reports were dropped since this was last asked.
+    fn lost_reports(&self) -> bool;
+
+    /// Whether reports have stopped coming for good.
+    fn reports_ended(&self) -> bool;
+}
+
+/// This machine, and the watcher that reports from it.
+struct Windows<'a>(&'a Watcher);
+
+impl Surroundings for Windows<'_> {
+    fn running(&self) -> Result<Vec<Facts>, ProcessError> {
+        running()
+    }
+
+    fn facts_of(&self, subject: Subject, parent: Option<u32>) -> Option<Facts> {
+        facts_of(subject, parent)
+    }
+
+    fn lost_reports(&self) -> bool {
+        self.0.take_missed()
+    }
+
+    fn reports_ended(&self) -> bool {
+        self.0.has_stopped()
+    }
+}
+
+/// What Windows says about every process that is running.
+///
+/// The list only gives ids. Everything else is asked of each process
+/// through one handle, its parent included, so that what is said about a
+/// process is about that process even if its id belonged to another one
+/// when the list was made. Processes Windows will not let be opened are
+/// left out: there is no telling which process such a one is, and nothing
+/// about it could be changed.
 fn running() -> Result<Vec<Facts>, ProcessError> {
     let facts = System
         .list()?
         .into_iter()
-        .filter_map(|(pid, parent)| {
-            let details = System.details(pid).ok()?;
-            Some(Facts {
-                process: details.process,
-                parent: Some(parent),
-                image: details.image,
-                session: details.session,
-            })
-        })
+        .filter_map(|pid| System.details(pid).ok())
+        .map(|details| facts(details, None))
         .collect();
     Ok(facts)
 }
 
 /// What Windows says about a process that was reported to have started.
-/// `None` when it is gone already, or cannot be told from another process
-/// that has had its id.
 fn facts_of(subject: Subject, parent: Option<u32>) -> Option<Facts> {
     match System.details(subject.pid) {
         Ok(details) => {
@@ -385,12 +422,7 @@ fn facts_of(subject: Subject, parent: Option<u32>) -> Option<Facts> {
             let reported = subject
                 .created
                 .is_none_or(|created| created == details.process.created);
-            reported.then_some(Facts {
-                process: details.process,
-                parent,
-                image: details.image,
-                session: details.session,
-            })
+            reported.then(|| facts(details, parent))
         }
         Err(ProcessError::Gone) => None,
         // It cannot be opened. What the report says is all there is.
@@ -401,6 +433,87 @@ fn facts_of(subject: Subject, parent: Option<u32>) -> Option<Facts> {
             session: session_of(subject.pid),
         }),
     }
+}
+
+/// What the engine is told about a process Windows described. The parent
+/// is the one Windows has on record for that very process; `reported` is
+/// what a report said, for when Windows will not say.
+fn facts(details: Details, reported: Option<u32>) -> Facts {
+    Facts {
+        process: details.process,
+        parent: details.parent.or(reported),
+        image: details.image,
+        session: details.session,
+    }
+}
+
+/// Feeds the engine until it is asked to stop.
+///
+/// Every process is gone over at the start, when reports were lost, and
+/// every `look_again`, counted from the last time and not from the last
+/// report: on a machine where something starts every few seconds, waiting
+/// for a quiet moment would mean never looking.
+fn pump<P: Processes>(
+    engine: &mut Engine<P>,
+    surroundings: &impl Surroundings,
+    inbox: &Inbox,
+    look_again: Duration,
+    report: &mut impl FnMut(Report),
+) -> Result<(), RunError> {
+    go_over(engine, surroundings, report)?;
+    report(Report::Ready {
+        processes: engine.known(),
+    });
+    let mut look_at = Instant::now() + look_again;
+    loop {
+        let wait = look_at.saturating_duration_since(Instant::now());
+        let input = inbox.receiver.recv_timeout(wait);
+        if inbox.stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if surroundings.reports_ended() {
+            return Err(RunError::WatchEnded);
+        }
+        // Before anything else is believed: what was lost may be what the
+        // next report builds on.
+        let lost = surroundings.lost_reports();
+        if lost {
+            report(Report::LostReports);
+        }
+        if lost || Instant::now() >= look_at {
+            go_over(engine, surroundings, report)?;
+            look_at = Instant::now() + look_again;
+        }
+        // A report taken out before that look is older than the look. It
+        // is still told: the engine ignores what it knows already.
+        let notices = match input {
+            Ok(Input::Event(ProcessEvent::Started { process, parent })) => {
+                match surroundings.facts_of(process, parent) {
+                    Some(facts) => engine.started(facts)?,
+                    None => continue,
+                }
+            }
+            Ok(Input::Event(ProcessEvent::Exited { process })) => {
+                engine.exited(process.pid, process.created)?
+            }
+            Ok(Input::Stop) | Err(RecvTimeoutError::Timeout) => continue,
+            // Every sender is gone, the inbox's own included: nobody is
+            // left to ask for a stop.
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        };
+        tell(report, notices);
+    }
+}
+
+/// Has the engine look at every process there is.
+fn go_over<P: Processes>(
+    engine: &mut Engine<P>,
+    surroundings: &impl Surroundings,
+    report: &mut impl FnMut(Report),
+) -> Result<(), RunError> {
+    let running = surroundings.running().map_err(RunError::Processes)?;
+    tell(report, engine.sync(running)?);
+    Ok(())
 }
 
 /// Where this process runs.

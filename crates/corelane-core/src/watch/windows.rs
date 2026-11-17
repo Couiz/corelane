@@ -474,7 +474,7 @@ impl Watcher {
 
     /// [`Watcher::stop_leftover`] for a session name of the caller's
     /// choosing.
-    fn stop_leftover_named(dir: &Path, session: &str) -> Result<bool, WatchError> {
+    pub(crate) fn stop_leftover_named(dir: &Path, session: &str) -> Result<bool, WatchError> {
         // With the lock held, no live watcher has a session of that name.
         let _lock = lock(dir)?;
         match Session::stop_named(&wide(session)) {
