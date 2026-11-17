@@ -13,6 +13,7 @@ mod init;
 mod install;
 mod reset;
 mod run;
+mod status;
 mod topology;
 mod validate;
 
@@ -26,6 +27,7 @@ Commands:
   init      Create a configuration to start from
   validate  Check a configuration and show what it does on this processor
   run       Place programs as a configuration says, until stopped
+  status    Show whether corelane is running and what it has in place
   reset     Put back everything corelane changed on running programs
   install   Install corelane and start it whenever you sign in
   uninstall Remove what install put in place
@@ -95,6 +97,24 @@ Options:
   -h, --help  Print this help
 ";
 
+const STATUS_USAGE: &str = "\
+Show whether corelane is running and what it has in place.
+
+Says whether corelane is in the notification area, whether it is installed
+and starts when you sign in, whether your configuration is valid, and whether
+another program that sets cores is running as well.
+
+From an elevated terminal it also lists what corelane has in place on which
+programs just now, and the last lines of its log.
+
+Nothing is changed.
+
+Usage: corelane status
+
+Options:
+  -h, --help  Print this help
+";
+
 const INSTALL_USAGE: &str = "\
 Install corelane and start it whenever you sign in.
 
@@ -151,6 +171,8 @@ enum Command {
     Validate { file: Option<PathBuf> },
     RunHelp,
     Run { file: Option<PathBuf> },
+    StatusHelp,
+    Status,
     ResetHelp,
     Reset,
     InstallHelp,
@@ -192,6 +214,9 @@ where
             Some("run") if command == Command::Help => return parse_file(args, FileCommand::Run),
             Some("reset") if command == Command::Help => {
                 return parse_bare(args, Command::Reset, Command::ResetHelp);
+            }
+            Some("status") if command == Command::Help => {
+                return parse_bare(args, Command::Status, Command::StatusHelp);
             }
             Some("install") if command == Command::Help => {
                 return parse_bare(args, Command::Install, Command::InstallHelp);
@@ -484,6 +509,18 @@ fn reset() -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// Says how corelane is doing on this machine.
+#[cfg(windows)]
+fn status() -> ExitCode {
+    print(&status::report(&status::look()))
+}
+
+#[cfg(not(windows))]
+fn status() -> ExitCode {
+    eprintln!("error: status is only supported on Windows");
+    ExitCode::FAILURE
+}
+
 /// Installs corelane and has Windows start it at sign-in.
 #[cfg(windows)]
 fn install() -> ExitCode {
@@ -579,6 +616,8 @@ fn main() -> ExitCode {
         Ok(Command::Validate { file }) => validate(file),
         Ok(Command::RunHelp) => print(RUN_USAGE),
         Ok(Command::Run { file }) => run(file),
+        Ok(Command::StatusHelp) => print(STATUS_USAGE),
+        Ok(Command::Status) => status(),
         Ok(Command::ResetHelp) => print(RESET_USAGE),
         Ok(Command::Reset) => reset(),
         Ok(Command::InstallHelp) => print(INSTALL_USAGE),
@@ -730,6 +769,9 @@ mod tests {
         assert_eq!(parse_strs(&["reset", "-h"]), Ok(Command::ResetHelp));
         assert_eq!(parse_strs(&["reset", "--all"]), unknown_argument("--all"));
         assert_eq!(parse_strs(&["reset", "4242"]), unknown_argument("4242"));
+        assert_eq!(parse_strs(&["status"]), Ok(Command::Status));
+        assert_eq!(parse_strs(&["status", "--help"]), Ok(Command::StatusHelp));
+        assert_eq!(parse_strs(&["status", "now"]), unknown_argument("now"));
         assert_eq!(parse_strs(&["install"]), Ok(Command::Install));
         assert_eq!(parse_strs(&["install", "-h"]), Ok(Command::InstallHelp));
         assert_eq!(parse_strs(&["install", "now"]), unknown_argument("now"));

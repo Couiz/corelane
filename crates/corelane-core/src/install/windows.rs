@@ -90,6 +90,30 @@ pub struct Removed {
     pub data_kept: Option<(PathBuf, Kept)>,
 }
 
+/// What is there of an installation, as far as this process can tell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installation {
+    /// The folder of the programs, if it is there.
+    pub folder: Option<PathBuf>,
+    /// Whether Windows is set to start corelane at sign-in; `None` when
+    /// that cannot be told, which it cannot without administrator rights.
+    pub task: Option<bool>,
+}
+
+/// Looks for an installation without changing or holding anything.
+#[must_use]
+pub fn installation() -> Installation {
+    let place = Place::usual().ok();
+    let folder = place
+        .as_ref()
+        .filter(|place| matches!(is_there(&place.folder), Ok(true)))
+        .map(|place| place.folder.clone());
+    let task = place
+        .and_then(|place| task_file(&place.task).ok())
+        .and_then(|file| is_there(&file).ok());
+    Installation { folder, task }
+}
+
 /// Where corelane is installed, and under which name Windows starts it.
 struct Place {
     folder: PathBuf,
@@ -765,6 +789,20 @@ mod tests {
             folder: known_folder(&FOLDERID_ProgramFiles).unwrap().join(&name),
             task: name,
             live: false,
+        }
+    }
+
+    #[test]
+    fn an_installation_is_looked_for_without_administrator_rights() {
+        // Whatever is found, looking is not an error; and a folder that
+        // is said to be there is.
+        let found = installation();
+        if let Some(folder) = &found.folder {
+            assert!(folder.is_dir());
+            assert!(folder.ends_with("corelane"));
+        }
+        if is_elevated() {
+            assert!(found.task.is_some());
         }
     }
 

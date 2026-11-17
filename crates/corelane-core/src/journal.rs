@@ -331,6 +331,10 @@ fn from_text(text: &str) -> Result<Changes, FormatError> {
     Ok(changes)
 }
 
+/// The changes a journal lists, each with the process and the property it
+/// is about.
+pub type Listed = Vec<(ProcessKey, Property, Change)>;
+
 /// Takes the lock that keeps other corelane processes away from the
 /// journal in `dir`.
 fn lock(dir: &Path) -> Result<File, JournalError> {
@@ -472,6 +476,26 @@ impl Journal {
         fs::rename(dir.join(JOURNAL), dir.join(DAMAGED))
             .map_err(io("moving a damaged journal aside"))?;
         Ok((journal, Some(problem)))
+    }
+
+    /// What the journal kept in `dir` lists just now, for someone who only
+    /// wants to know. Nothing is held and nothing is changed, so this does
+    /// not get in the way of the corelane the journal belongs to, which
+    /// replaces the file whole whenever it saves.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the journal is there and cannot be read, and
+    /// the inner error when it does not make sense.
+    pub fn peek(dir: &Path) -> io::Result<Result<Listed, FormatError>> {
+        Ok(match Self::read(&dir.join(JOURNAL))? {
+            None => Ok(Vec::new()),
+            Some(Ok(changes)) => Ok(changes
+                .into_iter()
+                .map(|((process, property), change)| (process, property, change))
+                .collect()),
+            Some(Err(problem)) => Err(problem),
+        })
     }
 
     /// Reads the journal file: `None` when there is none, otherwise the
@@ -747,6 +771,40 @@ corelane-journal 1
         ));
         drop(first);
         let _second = open(&dir);
+    }
+
+    #[test]
+    fn a_journal_can_be_looked_at_while_it_is_in_use() {
+        let dir = TempDir::new("journal-peek");
+        assert_eq!(Journal::peek(dir.path()).unwrap(), Ok(vec![]));
+
+        let mut journal = open(&dir);
+        for (process, change) in example() {
+            journal.record(process, change).unwrap();
+        }
+        // Not saved yet: what is on disk is what counts.
+        assert_eq!(Journal::peek(dir.path()).unwrap(), Ok(vec![]));
+        journal.save().unwrap();
+        let seen = Journal::peek(dir.path()).unwrap().unwrap();
+        let listed: Vec<_> = seen
+            .iter()
+            .map(|(process, _, change)| (*process, change.clone()))
+            .collect();
+        assert_eq!(listed, example());
+        assert_eq!(seen[0].1, Property::CpuSets);
+        assert_eq!(seen[1].1, Property::Priority);
+        // The journal is still the one that has it.
+        assert!(matches!(
+            Journal::open(dir.path()),
+            Err(JournalError::InUse)
+        ));
+        drop(journal);
+
+        // One that makes no sense is said to, and left where it is.
+        fs::write(dir.path().join(JOURNAL), "what is this\n").unwrap();
+        assert!(Journal::peek(dir.path()).unwrap().is_err());
+        assert!(dir.path().join(JOURNAL).exists());
+        assert!(!dir.path().join(DAMAGED).exists());
     }
 
     #[test]

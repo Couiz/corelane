@@ -94,6 +94,18 @@ fn value(value: &Value, topology: &Topology) -> String {
     }
 }
 
+/// What a process has from corelane, as a line: the program, and the
+/// cores or the priority it was given.
+#[must_use]
+pub fn holds(
+    process: ProcessKey,
+    image: Option<&str>,
+    given: &Value,
+    topology: &Topology,
+) -> String {
+    format!("{}: {}", program(process, image), value(given, topology))
+}
+
 fn source(source: Source) -> String {
     match source {
         Source::Rule { line } => format!("rule on line {line}"),
@@ -530,6 +542,29 @@ mod tests {
             "{not_a_file}"
         );
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn what_a_process_has_is_a_line_of_its_own() {
+        let topology = topology();
+        assert_eq!(
+            holds(
+                process(1234),
+                Some(r"C:\Games\game.exe"),
+                &cpus(&topology, 2, 15),
+                &topology
+            ),
+            "game.exe (1234): CPUs 2-15"
+        );
+        assert_eq!(
+            holds(
+                process(1234),
+                None,
+                &Value::Priority(PriorityClass::AboveNormal),
+                &topology
+            ),
+            format!("{}: priority above-normal", process(1234))
+        );
     }
 
     #[test]
