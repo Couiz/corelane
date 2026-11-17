@@ -6,7 +6,7 @@ use std::io::Read as _;
 use std::path::Path;
 
 use corelane_core::config::{
-    Config, ConfigError, MAX_CONFIG_BYTES, Mode, Placement, Priority, When,
+    Config, ConfigError, ConfigErrorKind, MAX_CONFIG_BYTES, Mode, Placement, Priority, When,
 };
 use corelane_core::topology::Topology;
 
@@ -43,12 +43,24 @@ pub(crate) fn problems(name: &str, errors: &[ConfigError]) -> String {
     let _ = writeln!(
         out,
         "{} found; nothing in this file would be applied",
-        match errors.len() {
+        match total(errors) {
             1 => "1 problem".to_owned(),
             count => format!("{count} problems"),
         }
     );
     out
+}
+
+/// How many problems a file has, counting the ones that were left out of the
+/// list because there were too many.
+fn total(errors: &[ConfigError]) -> usize {
+    errors
+        .iter()
+        .map(|error| match error.kind {
+            ConfigErrorKind::More(left_out) => left_out,
+            _ => 1,
+        })
+        .sum()
 }
 
 /// Describes a valid configuration and what it does on a processor, or why
@@ -270,6 +282,19 @@ On Model: four identical cores:
              2 problems found; nothing in this file would be applied\n"
         );
         assert!(problems("my.toml", &errors[..1]).contains("1 problem found"));
+    }
+
+    #[test]
+    fn counts_the_problems_that_were_too_many_to_list() {
+        let mut text = String::new();
+        for n in 0..250 {
+            let _ = writeln!(text, "x{n} = 0");
+        }
+        let errors = Config::parse(&text).unwrap_err();
+        let listed = problems("my.toml", &errors);
+        assert_eq!(listed.lines().count(), 102);
+        assert!(listed.contains("my.toml: line 101, column 1: 150 more problems are not listed\n"));
+        assert!(listed.ends_with("250 problems found; nothing in this file would be applied\n"));
     }
 
     #[test]

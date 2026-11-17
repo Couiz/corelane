@@ -1,14 +1,15 @@
 //! Matching programs by executable name or by path.
 //!
-//! Matching ignores case and treats `/` and `\` alike, as Windows does.
-//! `?` stands for one character and `*` for any run of characters inside a
-//! path component; a component that is exactly `**` stands for any number of
-//! components, including none. Windows forbids `*` and `?` in file names, so
-//! a pattern never needs to escape them.
+//! Matching treats `/` and `\` alike and ignores case the way Windows does
+//! for file names: character by character, never turning one character into
+//! two. `?` stands for one character and `*` for any run of characters
+//! inside a path component; a component that is exactly `**` stands for any
+//! number of components, including none. Windows forbids `*` and `?` in file
+//! names, so a pattern never needs to escape them.
 
 use std::fmt;
 
-use super::MAX_PATTERN_CHARS;
+use super::{MAX_PATTERN_CHARS, case};
 
 /// Which programs a rule is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,17 +115,19 @@ impl Matcher {
         let components: Vec<&[char]> = folded.split(|&c| c == '\\').collect();
 
         // A network path starts with two separators, which split into two
-        // empty components. Anything else must start at a drive or at `**`.
+        // empty components, and goes on with a server and a share. Anything
+        // else must start at a drive or at `**`.
         let (network, rest) = match components.as_slice() {
             [[], [], rest @ ..] => (true, rest),
             rest => (false, rest),
         };
-        let anchored = network
-            || match rest {
-                [[drive, ':'], _, ..] => drive.is_alphabetic() || *drive == '?',
-                [['*', '*'], ..] => true,
-                _ => false,
-            };
+        let anchored = match rest {
+            [_server, _share, ..] if network => true,
+            _ if network => false,
+            [[drive, ':'], _, ..] => drive.is_ascii_alphabetic() || *drive == '?',
+            [['*', '*'], ..] => true,
+            _ => false,
+        };
         if !anchored {
             return Err(PatternError::PathNotAnchored);
         }
@@ -193,12 +196,13 @@ fn check_text(text: &str) -> Result<(), PatternError> {
     Ok(())
 }
 
-/// Lower-cases character by character and turns `/` into `\`, so that a
-/// pattern and a path that Windows considers equal compare equal.
+/// Turns `/` into `\` and every character into the one that stands for it
+/// when case is ignored, so that a pattern and a path that are the same file
+/// to Windows compare equal. One character in, one character out: a `?`
+/// must not see two where the name has one.
 pub(super) fn fold(text: &str) -> Vec<char> {
     text.chars()
-        .map(|c| if c == '/' { '\\' } else { c })
-        .flat_map(char::to_lowercase)
+        .map(|c| if c == '/' { '\\' } else { case::upper(c) })
         .collect()
 }
 
@@ -306,6 +310,22 @@ mod tests {
     #[test]
     fn case_folding_is_not_limited_to_ascii() {
         assert!(name("ŻÓŁW.exe").matches(r"C:\Gry\żółw.EXE"));
+        assert!(path("C:/GRY/**").matches(r"c:\gry\Żółw.exe"));
+    }
+
+    #[test]
+    fn case_is_ignored_the_way_windows_ignores_it() {
+        // One character of a name is one character under `?`, even where
+        // Unicode would lower-case it to two.
+        assert!(name("?.exe").matches("İ.exe"));
+        assert!(!name("??.exe").matches("İ.exe"));
+        // Names that are different files to Windows do not match each other.
+        assert!(!name("K.exe").matches("\u{212A}.exe"));
+        assert!(!name("k.exe").matches("\u{212A}.exe"));
+        assert!(name("\u{212A}.exe").matches("\u{212A}.exe"));
+        assert!(!name("STRASSE.exe").matches("straße.exe"));
+        assert!(name("STRAßE.exe").matches("straße.exe"));
+        assert!(!name("I.exe").matches("ı.exe"));
     }
 
     #[test]
@@ -408,7 +428,12 @@ mod tests {
             "C:",
             "CC:/Games/**",
             "1:/Games/**",
+            "é:/Games/**",
             "C:Games/game.exe",
+            // A network path needs a server and a share.
+            r"\\",
+            "//server",
+            "//",
         ] {
             assert_eq!(
                 Matcher::path(text),
@@ -424,8 +449,10 @@ mod tests {
             "C:/Games/",
             "C:/Games//x.exe",
             "**/",
-            r"\\",
             r"\\\server\x",
+            "//server/",
+            "//server/share/",
+            "//server//game.exe",
             "C:/",
         ] {
             assert_eq!(

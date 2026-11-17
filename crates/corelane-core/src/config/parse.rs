@@ -10,8 +10,8 @@ use toml::de::{DeTable, DeValue};
 use super::error::{ConfigError, ConfigErrorKind as Kind, Section};
 use super::pattern::{Matcher, PatternError};
 use super::{
-    Background, Config, MAX_CONFIG_BYTES, MAX_FALLBACKS, MAX_RULES, Mode, Priority, Rule, SCHEMA,
-    When,
+    Background, Config, MAX_CONFIG_BYTES, MAX_FALLBACKS, MAX_PROBLEMS, MAX_RULES, Mode, Priority,
+    Rule, SCHEMA, When,
 };
 use crate::topology::GroupExpr;
 
@@ -42,51 +42,99 @@ const TEXT: &str = "text in quotes";
 const CORES: &str = "a core group in quotes, or a list of them";
 
 pub(super) fn parse(text: &str) -> Result<Config, Vec<ConfigError>> {
+    // The limit is on the file as it is stored, byte order mark included.
+    let too_large = text.len() > MAX_CONFIG_BYTES;
     // Editors on Windows may put a byte order mark in front of the text.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut walker = Walker {
-        text,
+        lines: Locator::new(text),
         errors: Vec::new(),
     };
-    if text.len() > MAX_CONFIG_BYTES {
+    if too_large {
         walker.error(0, Kind::TooLarge);
-        return Err(walker.errors);
-    }
-    let root = match DeTable::parse(text) {
-        Ok(root) => root,
-        Err(error) => {
-            let at = error.span().map_or(0, |span| span.start);
-            walker.error(at, Kind::Syntax(error.message().to_owned()));
-            return Err(walker.errors);
-        }
-    };
-    let config = walker.root(root.get_ref());
-    if walker.errors.is_empty() {
-        Ok(config)
     } else {
-        walker
-            .errors
-            .sort_by_key(|error| (error.line, error.column));
-        Err(walker.errors)
+        match DeTable::parse(text) {
+            Ok(root) => {
+                let config = walker.root(root.get_ref());
+                if walker.errors.is_empty() {
+                    return Ok(config);
+                }
+            }
+            Err(error) => {
+                let at = error.span().map_or(0, |span| span.start);
+                walker.error(at, Kind::Syntax(error.message().to_owned()));
+            }
+        }
     }
+    Err(located(text, walker.errors))
 }
 
-/// Line and column, both counted from 1, of a byte offset.
-fn position(text: &str, offset: usize) -> (usize, usize) {
-    let mut offset = offset.min(text.len());
-    while !text.is_char_boundary(offset) {
-        offset -= 1;
+/// Gives every problem its line and column, in the order of the file, and
+/// keeps the list to [`MAX_PROBLEMS`] entries plus a count of the rest.
+fn located(text: &str, mut problems: Vec<(usize, Kind)>) -> Vec<ConfigError> {
+    // A stable sort: problems at one position stay in the order they were
+    // found.
+    problems.sort_by_key(|(offset, _)| *offset);
+    let left_out = problems.len().saturating_sub(MAX_PROBLEMS);
+    if left_out > 0 {
+        // The first problem that is left out lends its position to the count.
+        problems.truncate(MAX_PROBLEMS + 1);
+        if let Some((_, kind)) = problems.last_mut() {
+            *kind = Kind::More(left_out);
+        }
     }
-    let before = &text[..offset];
-    let line = before.bytes().filter(|&byte| byte == b'\n').count() + 1;
-    let column = before
-        .rsplit('\n')
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .count()
-        + 1;
-    (line, column)
+    let mut locator = Locator::new(text);
+    problems
+        .into_iter()
+        .map(|(offset, kind)| {
+            let (line, column) = locator.locate(offset);
+            ConfigError { line, column, kind }
+        })
+        .collect()
+}
+
+/// Turns byte offsets into lines and columns, both counted from 1.
+///
+/// It reads on from the last offset it was asked about, so offsets that
+/// never go backwards cost one pass over the text in total, however many
+/// there are. A hostile file can hold a great many problems; looking each
+/// one up from the start of the text would make rejecting it slow.
+struct Locator<'t> {
+    text: &'t str,
+    offset: usize,
+    line: usize,
+    column: usize,
+}
+
+impl<'t> Locator<'t> {
+    fn new(text: &'t str) -> Self {
+        Self {
+            text,
+            offset: 0,
+            line: 1,
+            column: 1,
+        }
+    }
+
+    fn locate(&mut self, offset: usize) -> (usize, usize) {
+        let mut offset = offset.min(self.text.len());
+        while !self.text.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        if offset < self.offset {
+            *self = Self::new(self.text);
+        }
+        for c in self.text[self.offset..offset].chars() {
+            if c == '\n' {
+                self.line += 1;
+                self.column = 1;
+            } else {
+                self.column += 1;
+            }
+        }
+        self.offset = offset;
+        (self.line, self.column)
+    }
 }
 
 /// The TOML type of a value, as a phrase.
@@ -103,14 +151,15 @@ fn found(value: &DeValue<'_>) -> &'static str {
 }
 
 struct Walker<'t> {
-    text: &'t str,
-    errors: Vec<ConfigError>,
+    /// Finds the lines rules start on. Rules are visited in file order.
+    lines: Locator<'t>,
+    /// Problems with the byte offset they were found at.
+    errors: Vec<(usize, Kind)>,
 }
 
 impl Walker<'_> {
     fn error(&mut self, offset: usize, kind: Kind) {
-        let (line, column) = position(self.text, offset);
-        self.errors.push(ConfigError { line, column, kind });
+        self.errors.push((offset, kind));
     }
 
     fn wrong_type(&mut self, value: &Value<'_>, key: &'static str, expected: &'static str) {
@@ -313,7 +362,7 @@ impl Walker<'_> {
             mode: mode?,
             priority,
             game: game.unwrap_or(false),
-            line: position(self.text, at).0,
+            line: self.lines.locate(at).0,
         })
     }
 
@@ -345,7 +394,7 @@ impl Walker<'_> {
         Some(Background {
             cores: cores?,
             when: when?,
-            line: position(self.text, at).0,
+            line: self.lines.locate(at).0,
         })
     }
 
@@ -379,6 +428,8 @@ impl Walker<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
     use crate::topology::{Group, ParseGroupError};
 
@@ -393,6 +444,15 @@ mod tests {
             .into_iter()
             .map(|error| (error.line, error.column, error.kind))
             .collect()
+    }
+
+    /// A file of `count` lines, each setting a key the format does not have.
+    fn unknown_keys(count: usize) -> String {
+        let mut text = String::new();
+        for n in 0..count {
+            let _ = writeln!(text, "x{n}=0");
+        }
+        text
     }
 
     /// The only problem in `text`.
@@ -880,6 +940,13 @@ when = "always"
         let padding = "#".repeat(MAX_CONFIG_BYTES + 1);
         assert_eq!(problem(&padding), (1, 1, Kind::TooLarge));
         assert!(Config::parse(&padding[1..]).is_ok());
+
+        // A byte order mark is part of the file, so it counts.
+        let marked = format!("\u{feff}{}", &padding[1..]);
+        assert_eq!(problem(&marked), (1, 1, Kind::TooLarge));
+        let marked = format!("\u{feff}{}", &padding[4..]);
+        assert_eq!(marked.len(), MAX_CONFIG_BYTES);
+        assert!(Config::parse(&marked).is_ok());
     }
 
     #[test]
@@ -890,10 +957,94 @@ when = "always"
 
     #[test]
     fn positions_count_characters_not_bytes() {
+        let position = |text, offset| Locator::new(text).locate(offset);
         assert_eq!(position("żółw = 1", 8), (1, 6));
         assert_eq!(position("a\r\nb = 1", 5), (2, 3));
         assert_eq!(position("ż", 1), (1, 1));
         assert_eq!(position("ab", 99), (1, 3));
+    }
+
+    #[test]
+    fn a_locator_reads_on_and_starts_over_when_asked_to_go_back() {
+        let mut locator = Locator::new("ab\ncd\nef");
+        assert_eq!(locator.locate(4), (2, 2));
+        assert_eq!(locator.locate(4), (2, 2));
+        assert_eq!(locator.locate(7), (3, 2));
+        assert_eq!(locator.locate(0), (1, 1));
+        assert_eq!(locator.locate(3), (2, 1));
+    }
+
+    #[test]
+    fn a_flood_of_problems_is_located_in_one_pass_and_cut_short() {
+        // Looking every problem up from the start of the file would take
+        // minutes here; this is the cheapest hostile file there is.
+        const KEYS: usize = 100_000;
+        let text = unknown_keys(KEYS);
+        assert!(text.len() < MAX_CONFIG_BYTES);
+
+        let found = problems(&text);
+        assert_eq!(found.len(), MAX_PROBLEMS + 1);
+        for (at, (line, column, kind)) in found[..MAX_PROBLEMS].iter().enumerate() {
+            assert_eq!((*line, *column), (at + 1, 1));
+            assert_eq!(
+                *kind,
+                Kind::UnknownKey {
+                    key: format!("x{at}"),
+                    section: Section::Top
+                }
+            );
+        }
+        assert_eq!(
+            found[MAX_PROBLEMS],
+            (MAX_PROBLEMS + 1, 1, Kind::More(KEYS - MAX_PROBLEMS))
+        );
+    }
+
+    #[test]
+    fn many_problems_on_one_line_keep_their_columns() {
+        const KEYS: usize = 20_000;
+        let mut text = String::from("rule = [{ ");
+        let mut columns = Vec::new();
+        for n in 0..KEYS {
+            columns.push(text.len() + 1);
+            let _ = write!(text, "k{n} = 0, ");
+        }
+        text.push_str("cores = 'all' }]\n");
+
+        let found = problems(&text);
+        assert_eq!(found.len(), MAX_PROBLEMS + 1);
+        // The rule itself has no matcher; that is found at its opening brace.
+        assert_eq!(found[0], (1, 9, Kind::NoMatcher));
+        for (at, (line, column, kind)) in found[1..MAX_PROBLEMS].iter().enumerate() {
+            assert_eq!((*line, *column), (1, columns[at]));
+            assert_eq!(
+                *kind,
+                Kind::UnknownKey {
+                    key: format!("k{at}"),
+                    section: Section::Rule
+                }
+            );
+        }
+        assert_eq!(
+            found[MAX_PROBLEMS],
+            (
+                1,
+                columns[MAX_PROBLEMS - 1],
+                Kind::More(KEYS + 1 - MAX_PROBLEMS)
+            )
+        );
+    }
+
+    #[test]
+    fn exactly_the_most_problems_are_all_listed() {
+        let text = unknown_keys(MAX_PROBLEMS);
+        let found = problems(&text);
+        assert_eq!(found.len(), MAX_PROBLEMS);
+        assert!(
+            found
+                .iter()
+                .all(|(_, _, kind)| !matches!(kind, Kind::More(_)))
+        );
     }
 
     #[test]

@@ -23,6 +23,7 @@
 //! understood is an error rather than something to skip, and nothing in it
 //! is expanded or executed.
 
+mod case;
 mod error;
 mod parse;
 mod pattern;
@@ -49,6 +50,10 @@ pub const MAX_FALLBACKS: usize = 8;
 /// Longest `name` or `path` pattern, in characters.
 pub const MAX_PATTERN_CHARS: usize = 1024;
 
+/// Most problems one reading of a file lists. A file with more gets a count
+/// of the rest instead of a message for each.
+pub const MAX_PROBLEMS: usize = 100;
+
 /// A configuration that passed validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -61,7 +66,8 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// Returns every problem found, ordered by position. A file that is not
+    /// Returns the problems found, ordered by position: up to
+    /// [`MAX_PROBLEMS`] of them, then a count of the rest. A file that is not
     /// valid TOML yields the one problem the TOML parser reports.
     pub fn parse(text: &str) -> Result<Self, Vec<ConfigError>> {
         parse::parse(text)

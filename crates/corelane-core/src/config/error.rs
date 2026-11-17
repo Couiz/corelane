@@ -114,6 +114,10 @@ pub enum ConfigErrorKind {
     TooManyRules,
     /// `[background]` waits for a game, but no rule is marked as one.
     BackgroundWithoutGame,
+    /// The file has this many problems beyond the
+    /// [`MAX_PROBLEMS`](super::MAX_PROBLEMS) that are listed. Always the last
+    /// entry, at the position of the first problem that was left out.
+    More(usize),
 }
 
 /// Writes `a, b or c`.
@@ -181,6 +185,8 @@ impl fmt::Display for ConfigErrorKind {
                 "[background] applies while a game is running, but no rule has \
                  'game = true'; mark the games, or set 'when = \"always\"'",
             ),
+            Self::More(1) => f.write_str("1 more problem is not listed"),
+            Self::More(count) => write!(f, "{count} more problems are not listed"),
         }
     }
 }

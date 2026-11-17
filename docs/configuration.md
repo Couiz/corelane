@@ -156,7 +156,9 @@ On AMD Ryzen 9 9950X3D 16-Core Processor:
   38    everything else         freq            CPUs 16-31  while a game is running
 ```
 
-Problems are listed with their position, all at once:
+Problems are listed with their position, all at once rather than one per run
+(a file with more than a hundred gets the first hundred and a count of the
+rest):
 
 ```console
 > corelane validate broken.toml
