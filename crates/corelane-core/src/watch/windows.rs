@@ -27,7 +27,8 @@ use std::thread::JoinHandle;
 use std::{fmt, io, slice};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, GetLastError,
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, ERROR_SUCCESS,
+    ERROR_WMI_INSTANCE_NOT_FOUND, GetLastError,
 };
 use windows_sys::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
@@ -233,8 +234,9 @@ impl Session {
         }
     }
 
-    /// Stops whatever session has corelane's name.
-    fn stop_named(name: &[u16; NAME_UNITS]) {
+    /// Stops whatever session has the name, and returns what Windows said
+    /// to that.
+    fn stop_named(name: &[u16; NAME_UNITS]) -> u32 {
         let mut properties = Properties::new(false);
         // SAFETY: `name` is NUL-terminated and `properties` is a buffer of
         // the size it declares; both outlive the call.
@@ -244,7 +246,7 @@ impl Session {
                 name.as_ptr(),
                 &raw mut properties.head,
                 EVENT_TRACE_CONTROL_STOP,
-            );
+            )
         }
     }
 
@@ -411,7 +413,7 @@ impl Watcher {
 
     /// [`Watcher::start`] with a session name of the caller's choosing, so
     /// that tests never touch the session a running corelane depends on.
-    fn start_named(
+    pub(crate) fn start_named(
         dir: &Path,
         session: &str,
     ) -> Result<(Self, Receiver<ProcessEvent>), WatchError> {
@@ -452,6 +454,37 @@ impl Watcher {
             _lock: lock,
         };
         Ok((watcher, receiver))
+    }
+
+    /// Stops the session that a run which died left going, if there is
+    /// one, and returns whether there was. Such a session costs little and
+    /// is taken over by the next watcher, but it is something corelane
+    /// left behind.
+    ///
+    /// `dir` is the directory every watcher keeps its lock in.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WatchError::InUse`] when a watcher is running, whose
+    /// session is not left over, and another [`WatchError`] when the lock
+    /// cannot be taken or Windows will not stop the session.
+    pub fn stop_leftover(dir: &Path) -> Result<bool, WatchError> {
+        Self::stop_leftover_named(dir, SESSION)
+    }
+
+    /// [`Watcher::stop_leftover`] for a session name of the caller's
+    /// choosing.
+    fn stop_leftover_named(dir: &Path, session: &str) -> Result<bool, WatchError> {
+        // With the lock held, no live watcher has a session of that name.
+        let _lock = lock(dir)?;
+        match Session::stop_named(&wide(session)) {
+            ERROR_SUCCESS => Ok(true),
+            ERROR_WMI_INSTANCE_NOT_FOUND => Ok(false),
+            code => Err(WatchError::Os {
+                doing: "stopping the event session an earlier run left",
+                code,
+            }),
+        }
     }
 
     /// Whether events have stopped coming for good, because the session was
@@ -495,7 +528,6 @@ mod tests {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::ERROR_WMI_INSTANCE_NOT_FOUND;
     use windows_sys::Win32::System::Diagnostics::Etw::EVENT_TRACE_CONTROL_QUERY;
 
     use super::*;
@@ -594,6 +626,43 @@ mod tests {
         fn drop(&mut self) {
             Session::stop_named(&wide(&self.0));
         }
+    }
+
+    #[test]
+    fn where_no_session_was_left_there_is_none_to_stop() {
+        let dir = TempDir::new("watch-no-leftover");
+        let session = TestSession::new("no-leftover");
+        // Without administrator rights Windows may not even say that there
+        // is no such session.
+        match Watcher::stop_leftover_named(dir.path(), &session.0) {
+            Ok(stopped) => assert!(!stopped),
+            Err(WatchError::Os { code, .. }) => assert_eq!(code, ERROR_ACCESS_DENIED),
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "needs administrator rights"]
+    fn elevated_a_session_left_by_a_dead_run_can_be_stopped() {
+        let dir = TempDir::new("watch-leftover");
+        let session = TestSession::new("leftover");
+        let (mut watcher, _events) = Watcher::start_named(dir.path(), &session.0).unwrap();
+        // While a watcher runs, its session is nobody's leftover.
+        assert!(matches!(
+            Watcher::stop_leftover_named(dir.path(), &session.0),
+            Err(WatchError::InUse)
+        ));
+        assert!(session.exists());
+
+        // What a run that died leaves: its session still going, its lock
+        // released.
+        std::mem::forget(watcher.session.take());
+        drop(watcher);
+        assert!(session.exists());
+
+        assert!(Watcher::stop_leftover_named(dir.path(), &session.0).unwrap());
+        assert!(!session.exists());
+        assert!(!Watcher::stop_leftover_named(dir.path(), &session.0).unwrap());
     }
 
     #[test]

@@ -5,9 +5,11 @@ CPU cores.
 
 > [!WARNING]
 > corelane is in early development. It can describe a processor
-> (`corelane topology`) and check a configuration (`corelane validate`), but
-> it does not assign cores yet; the rest of this page describes what is being
-> built, not what exists.
+> (`corelane topology`), check a configuration (`corelane validate`) and
+> place programs as one says for as long as it runs in an elevated terminal
+> (`corelane run`). It has no installer and no tray icon, and does not start
+> with Windows yet; where this page goes beyond that, it describes what is
+> being built.
 
 ## The problem
 
@@ -42,6 +44,22 @@ and usable with most games that reject affinity changes. Hard affinity will be
 available as an explicit per-rule opt-in.
 
 [CPU Sets]: https://learn.microsoft.com/windows/win32/procthread/cpu-sets
+
+## Running it
+
+From an elevated terminal, with a [configuration](#configuration):
+
+```console
+> corelane run my-config.toml
+corelane is running and has looked at 385 processes. Press Ctrl+C to stop.
+game.exe (25116): CPUs 0-15 (rule on line 12)
+game.exe (25116): priority above-normal (rule on line 12)
+[background] applies from now on
+browser.exe (9120): CPUs 16-31 (background)
+```
+
+corelane places the programs that are running, then each program as it
+starts, and says what it does. Ctrl+C stops it and puts everything back.
 
 ## Undoing what corelane changed
 

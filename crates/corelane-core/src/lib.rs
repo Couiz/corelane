@@ -15,6 +15,8 @@ pub mod datadir;
 pub mod engine;
 pub mod journal;
 pub mod process;
+#[cfg(windows)]
+pub mod run;
 #[cfg(test)]
 mod testing;
 pub mod topology;

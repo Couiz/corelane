@@ -13,21 +13,52 @@
 //! one sure way to tell that a process has exited; where it is refused, the
 //! process is opened without it and its exit code has to do.
 
+use std::mem::{size_of, zeroed};
 use std::ptr::null;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, FILETIME,
-    GetLastError, HANDLE, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
+    ERROR_NO_MORE_FILES, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetExitCodeProcess, GetPriorityClass,
     GetProcessDefaultCpuSets, GetProcessTimes, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
-    NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
-    PROCESS_SET_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, REALTIME_PRIORITY_CLASS,
-    SetPriorityClass, SetProcessDefaultCpuSets, WaitForSingleObject,
+    NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SET_INFORMATION, PROCESS_SET_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    QueryFullProcessImageNameW, REALTIME_PRIORITY_CLASS, SetPriorityClass,
+    SetProcessDefaultCpuSets, WaitForSingleObject,
 };
 
 use super::{PriorityClass, ProcessError, ProcessKey, Processes, Property, Replaced, Value};
+
+/// Longest path Windows hands out, in UTF-16 units.
+const LONGEST_PATH: usize = 32_768;
+
+/// What Windows says a running process is, apart from the values corelane
+/// changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Details {
+    /// The process.
+    pub process: ProcessKey,
+    /// The full path of its executable, such as `C:\Games\game.exe`; `None`
+    /// when Windows would not say.
+    pub image: Option<String>,
+    /// The session it runs in; `None` when Windows would not say.
+    pub session: Option<u32>,
+}
+
+/// The session a process id belongs to, if it belongs to a process.
+#[must_use]
+pub fn session_of(pid: u32) -> Option<u32> {
+    let mut session = 0u32;
+    // SAFETY: `session` is valid for a write; the id may be anything.
+    (unsafe { ProcessIdToSessionId(pid, &raw mut session) } != 0).then_some(session)
+}
 
 /// The processes of the machine corelane runs on.
 #[derive(Debug, Clone, Copy, Default)]
@@ -47,7 +78,72 @@ impl System {
             created: handle.created()?,
         })
     }
+
+    /// Says what the process that has `pid` right now is.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError::Gone`] when no process has that id or the
+    /// one that had it has exited, and another [`ProcessError`] when the
+    /// process cannot be opened: then there is no telling which process it
+    /// is.
+    pub fn details(self, pid: u32) -> Result<Details, ProcessError> {
+        let handle = match Handle::open(pid, PROCESS_SYNCHRONIZE) {
+            Err(ProcessError::Denied) => Handle::open(pid, 0)?,
+            opened => opened?,
+        };
+        let created = handle.created()?;
+        if !handle.is_running()? {
+            return Err(ProcessError::Gone);
+        }
+        Ok(Details {
+            process: ProcessKey { pid, created },
+            image: handle.image(),
+            session: session_of(pid),
+        })
+    }
+
+    /// The id of every process there is, with the id of the process that
+    /// started it. Both are bare ids: by the time they are looked at, a
+    /// process may have exited and its id passed on.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProcessError`] when Windows will not list its processes.
+    pub fn list(self) -> Result<Vec<(u32, u32)>, ProcessError> {
+        // SAFETY: the call takes no pointers; a failure is handled.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(last_error());
+        }
+        // Closed like any other handle when this goes out of scope.
+        let snapshot = Handle(snapshot);
+        // SAFETY: all zeroes is a valid value of this plain structure.
+        let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
+        entry.dwSize = ENTRY_BYTES;
+        let mut listed = Vec::new();
+        // SAFETY: the snapshot is open, and `entry` is valid for a write and
+        // says how large it is.
+        let mut more = unsafe { Process32FirstW(snapshot.0, &raw mut entry) };
+        while more != 0 {
+            listed.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            // SAFETY: as above.
+            more = unsafe { Process32NextW(snapshot.0, &raw mut entry) };
+        }
+        // SAFETY: the function has no preconditions.
+        match unsafe { GetLastError() } {
+            ERROR_NO_MORE_FILES => Ok(listed),
+            ERROR_ACCESS_DENIED => Err(ProcessError::Denied),
+            code => Err(ProcessError::Os(code)),
+        }
+    }
 }
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the structure is a few hundred bytes"
+)]
+const ENTRY_BYTES: u32 = size_of::<PROCESSENTRY32W>() as u32;
 
 impl Processes for System {
     fn read(&self, process: ProcessKey, property: Property) -> Result<Value, ProcessError> {
@@ -193,6 +289,37 @@ impl Handle {
             return Err(last_error());
         }
         Ok(u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
+    }
+
+    /// The full path of the executable, in the form paths usually have
+    /// (`C:\Games\game.exe`); `None` when Windows will not say.
+    fn image(&self) -> Option<String> {
+        let mut path = vec![0u16; 512];
+        loop {
+            let mut length = u32::try_from(path.len()).unwrap_or(u32::MAX);
+            // SAFETY: the handle is open with the right to query, `path` is
+            // valid for writes of `length` units, which is no more than it
+            // holds, and `length` is valid for a read and a write.
+            let ok = unsafe {
+                QueryFullProcessImageNameW(
+                    self.0,
+                    PROCESS_NAME_WIN32,
+                    path.as_mut_ptr(),
+                    &raw mut length,
+                )
+            };
+            if ok != 0 {
+                // On success `length` is what was written, without the
+                // terminator.
+                return Some(String::from_utf16_lossy(path.get(..length as usize)?));
+            }
+            // SAFETY: the function has no preconditions.
+            let too_small = unsafe { GetLastError() } == ERROR_INSUFFICIENT_BUFFER;
+            if !too_small || path.len() >= LONGEST_PATH {
+                return None;
+            }
+            path.resize(LONGEST_PATH, 0);
+        }
     }
 
     /// A process that has exited stays openable for as long as anyone holds
@@ -417,6 +544,43 @@ mod tests {
     fn an_id_nobody_has_is_gone() {
         // Process ids are multiples of four; this one cannot exist.
         assert_eq!(System.key(u32::MAX), Err(ProcessError::Gone));
+    }
+
+    #[test]
+    fn the_details_of_a_process_say_what_it_is() {
+        let target = Target::start();
+
+        let details = System.details(target.key.pid).unwrap();
+
+        assert_eq!(details.process, target.key);
+        // The child is this test program run again, in the same session.
+        let own = std::env::current_exe().unwrap();
+        let image = std::path::PathBuf::from(details.image.unwrap());
+        assert!(image.is_absolute(), "{}", image.display());
+        assert_eq!(image.file_name(), own.file_name());
+        assert!(details.session.is_some());
+        assert_eq!(details.session, session_of(std::process::id()));
+    }
+
+    #[test]
+    fn a_process_that_has_exited_has_no_details() {
+        let mut target = Target::start();
+        // The handle the test holds keeps the process openable.
+        target.finish();
+        assert_eq!(System.details(target.key.pid), Err(ProcessError::Gone));
+        assert_eq!(System.details(u32::MAX), Err(ProcessError::Gone));
+        assert_eq!(session_of(u32::MAX), None);
+    }
+
+    #[test]
+    fn the_list_of_processes_says_who_started_whom() {
+        let target = Target::start();
+
+        let listed = System.list().unwrap();
+
+        let own = std::process::id();
+        assert!(listed.iter().any(|&(pid, _)| pid == own));
+        assert!(listed.contains(&(target.key.pid, own)), "{listed:?}");
     }
 
     #[test]

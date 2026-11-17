@@ -16,7 +16,7 @@ use std::fmt;
 mod windows;
 
 #[cfg(windows)]
-pub use windows::System;
+pub use windows::{Details, System, session_of};
 
 use crate::config::Priority;
 
