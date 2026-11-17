@@ -20,9 +20,19 @@ use crate::process::ProcessKey;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessEvent {
     /// A process started.
-    Started(Subject),
+    Started {
+        /// The new process.
+        process: Subject,
+        /// The id of the process that started it. Like every bare id, it
+        /// may have passed to another process since; `None` when the event
+        /// came in a layout this build does not know.
+        parent: Option<u32>,
+    },
     /// A process exited.
-    Exited(Subject),
+    Exited {
+        /// The process that is gone.
+        process: Subject,
+    },
 }
 
 /// The process an event is about.
@@ -67,19 +77,30 @@ fn created_offset(id: u16, version: u8) -> Option<usize> {
     }
 }
 
+/// The bytes of a field of `N` bytes at `offset`, if the data is that long.
+fn field<const N: usize>(data: &[u8], offset: usize) -> Option<[u8; N]> {
+    data.get(offset..offset.checked_add(N)?)?.try_into().ok()
+}
+
 /// Reads an event of the kernel's process provider from its id, version and
 /// data. Events other than a start or an exit, and data too short to hold a
 /// process id, give `None`.
 pub(crate) fn decode(id: u16, version: u8, data: &[u8]) -> Option<ProcessEvent> {
-    let pid = u32::from_le_bytes(data.get(..4)?.try_into().ok()?);
-    let created = created_offset(id, version)
-        .and_then(|at| data.get(at..at + 8))
-        .and_then(|bytes| bytes.try_into().ok())
+    let pid = u32::from_le_bytes(field(data, 0)?);
+    let created_at = created_offset(id, version);
+    let created = created_at
+        .and_then(|at| field(data, at))
         .map(u64::from_le_bytes);
-    let subject = Subject { pid, created };
+    let process = Subject { pid, created };
     match id {
-        STARTED => Some(ProcessEvent::Started(subject)),
-        EXITED => Some(ProcessEvent::Exited(subject)),
+        // The parent's id follows the creation time of a start event.
+        STARTED => Some(ProcessEvent::Started {
+            process,
+            parent: created_at
+                .and_then(|at| field(data, at + 8))
+                .map(u32::from_le_bytes),
+        }),
+        EXITED => Some(ProcessEvent::Exited { process }),
         _ => None,
     }
 }
@@ -89,17 +110,21 @@ mod tests {
     use super::*;
 
     const PID: u32 = 0x1234;
+    const PARENT: u32 = 0x0BB8;
     const CREATED: u64 = 0x01DC_5A00_1122_3344;
 
-    /// The start of an event's data: the process id, a sequence number in
-    /// the layouts that have one, the creation time, and something after.
+    /// The start of a start event's data: the process id, a sequence number
+    /// in the layouts that have one, the creation time, the parent's id,
+    /// and something after. An exit event has other fields where the parent
+    /// is, which a reader of exit events never looks at.
     fn data(with_sequence: bool) -> Vec<u8> {
         let mut data = PID.to_le_bytes().to_vec();
         if with_sequence {
             data.extend(0xAAAA_BBBB_CCCC_DDDDu64.to_le_bytes());
         }
         data.extend(CREATED.to_le_bytes());
-        data.extend([0x77; 24]);
+        data.extend(PARENT.to_le_bytes());
+        data.extend([0x77; 20]);
         data
     }
 
@@ -107,19 +132,32 @@ mod tests {
         Subject { pid: PID, created }
     }
 
+    fn started(created: Option<u64>, parent: Option<u32>) -> ProcessEvent {
+        ProcessEvent::Started {
+            process: subject(created),
+            parent,
+        }
+    }
+
+    fn exited(created: Option<u64>) -> ProcessEvent {
+        ProcessEvent::Exited {
+            process: subject(created),
+        }
+    }
+
     #[test]
     fn every_known_version_of_the_start_event_is_read() {
         for version in 0..=2 {
             assert_eq!(
                 decode(STARTED, version, &data(false)),
-                Some(ProcessEvent::Started(subject(Some(CREATED)))),
+                Some(started(Some(CREATED), Some(PARENT))),
                 "version {version}"
             );
         }
         for version in 3..=4 {
             assert_eq!(
                 decode(STARTED, version, &data(true)),
-                Some(ProcessEvent::Started(subject(Some(CREATED)))),
+                Some(started(Some(CREATED), Some(PARENT))),
                 "version {version}"
             );
         }
@@ -130,26 +168,17 @@ mod tests {
         for version in 0..=1 {
             assert_eq!(
                 decode(EXITED, version, &data(false)),
-                Some(ProcessEvent::Exited(subject(Some(CREATED)))),
+                Some(exited(Some(CREATED))),
                 "version {version}"
             );
         }
-        assert_eq!(
-            decode(EXITED, 2, &data(true)),
-            Some(ProcessEvent::Exited(subject(Some(CREATED))))
-        );
+        assert_eq!(decode(EXITED, 2, &data(true)), Some(exited(Some(CREATED))));
     }
 
     #[test]
     fn a_layout_from_the_future_still_gives_the_process_id() {
-        assert_eq!(
-            decode(STARTED, 5, &data(true)),
-            Some(ProcessEvent::Started(subject(None)))
-        );
-        assert_eq!(
-            decode(EXITED, 3, &data(true)),
-            Some(ProcessEvent::Exited(subject(None)))
-        );
+        assert_eq!(decode(STARTED, 5, &data(true)), Some(started(None, None)));
+        assert_eq!(decode(EXITED, 3, &data(true)), Some(exited(None)));
     }
 
     #[test]
@@ -168,13 +197,21 @@ mod tests {
         for length in 4..20 {
             assert_eq!(
                 decode(STARTED, 4, &full[..length]),
-                Some(ProcessEvent::Started(subject(None))),
+                Some(started(None, None)),
+                "{length} bytes"
+            );
+        }
+        // Enough for the creation time, not for the parent.
+        for length in 20..24 {
+            assert_eq!(
+                decode(STARTED, 4, &full[..length]),
+                Some(started(Some(CREATED), None)),
                 "{length} bytes"
             );
         }
         assert_eq!(
-            decode(STARTED, 4, &full[..20]),
-            Some(ProcessEvent::Started(subject(Some(CREATED))))
+            decode(STARTED, 4, &full[..24]),
+            Some(started(Some(CREATED), Some(PARENT)))
         );
     }
 

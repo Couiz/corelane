@@ -335,15 +335,18 @@ mod tests {
 
     fn started(event: ProcessEvent) -> Option<Subject> {
         match event {
-            ProcessEvent::Started(subject) => Some(subject),
-            ProcessEvent::Exited(_) => None,
+            // Every process of these tests is started by the test program.
+            ProcessEvent::Started { process, parent } => {
+                (parent == Some(std::process::id())).then_some(process)
+            }
+            ProcessEvent::Exited { .. } => None,
         }
     }
 
     fn exited(event: ProcessEvent) -> Option<Subject> {
         match event {
-            ProcessEvent::Exited(subject) => Some(subject),
-            ProcessEvent::Started(_) => None,
+            ProcessEvent::Exited { process } => Some(process),
+            ProcessEvent::Started { .. } => None,
         }
     }
 
