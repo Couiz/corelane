@@ -814,7 +814,16 @@ impl<P: Processes> Engine<P> {
                     Ok(Released::Gone) => {
                         gone.insert(release.process);
                     }
-                    Ok(_) => {}
+                    Ok(_) => {
+                        // What it took and gave back can be asked for
+                        // again; what it refused cannot.
+                        if let Some(tracked) = self.known.get_mut(&release.process) {
+                            let asked = &mut tracked.asked[slot(property)];
+                            if !asked.refused {
+                                asked.value = None;
+                            }
+                        }
+                    }
                     Err(_) => {
                         self.stuck.insert((release.process, property));
                     }

@@ -1595,3 +1595,68 @@ fn a_value_that_was_to_be_replaced_and_could_not_be_is_taken_back() {
     assert_eq!(machine.priority(210), NORMAL);
     assert_eq!(engine.sync(vec![game, encoder]).unwrap(), []);
 }
+
+#[test]
+fn the_background_makes_room_for_one_game_after_another() {
+    let machine = Machine::new("engine-two-games");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    run(&machine, &mut engine, browser.clone());
+
+    for game in [200, 300, 400] {
+        // Nothing else happens between one game and the next.
+        let notices = run(&machine, &mut engine, program(game, "game.exe"));
+        assert_eq!(
+            notices[2..],
+            [
+                Notice::BackgroundOn,
+                placed(
+                    &browser,
+                    Source::Background,
+                    sets("freq"),
+                    Ok(Applied::Changed)
+                ),
+            ]
+        );
+        assert_eq!(machine.cores(100), sets("freq"));
+        assert_eq!(
+            end(&machine, &mut engine, game),
+            [
+                Notice::BackgroundOff,
+                released(&browser, Property::CpuSets, Released::Restored),
+            ]
+        );
+        assert_eq!(machine.cores(100), anywhere());
+    }
+}
+
+#[test]
+fn a_program_that_had_the_cores_already_is_asked_again_the_next_time() {
+    let machine = Machine::new("engine-already-set");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    run(&machine, &mut engine, browser.clone());
+    // Someone put it on the cores the background goes to.
+    machine.fake.set(100, sets("freq"));
+
+    let notices = run(&machine, &mut engine, program(200, "game.exe"));
+    assert_eq!(
+        notices[3],
+        placed(
+            &browser,
+            Source::Background,
+            sets("freq"),
+            Ok(Applied::AlreadySet)
+        )
+    );
+    // It is not the engine's to take back.
+    assert_eq!(end(&machine, &mut engine, 200), [Notice::BackgroundOff]);
+    assert_eq!(machine.cores(100), sets("freq"));
+
+    // Moved elsewhere since, it is moved like any other for the next game.
+    machine.fake.set(100, sets("ccd0"));
+    run(&machine, &mut engine, program(300, "game.exe"));
+    assert_eq!(machine.cores(100), sets("freq"));
+    end(&machine, &mut engine, 300);
+    assert_eq!(machine.cores(100), sets("ccd0"));
+}
