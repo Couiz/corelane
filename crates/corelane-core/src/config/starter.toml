@@ -52,5 +52,5 @@ schema = 1
 # in the notification area. Choose ones that nothing else uses.
 #
 # [hotkeys]
-# pause = "Ctrl+Alt+P"   # pause corelane, and have it go on again
-# reload = "Ctrl+Alt+R"  # read this file again
+# pause = "Ctrl+Alt+F9"   # pause corelane, and have it go on again
+# reload = "Ctrl+Alt+F10"  # read this file again

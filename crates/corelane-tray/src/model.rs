@@ -1,6 +1,8 @@
 //! What the notification area shows, worked out from what corelane is
 //! doing. Nothing here touches Windows, so all of it can be tested.
 
+use std::collections::VecDeque;
+
 use corelane_core::config::{Hotkey, Hotkeys};
 
 /// What corelane is doing, as far as its icon tells.
@@ -16,6 +18,19 @@ pub enum Status {
     Stopped(String),
 }
 
+/// Something the icon is to say in a notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notice {
+    /// corelane stopped, and why.
+    Stopped(String),
+    /// Something else worth a line, such as a hotkey that could not do
+    /// what it is for.
+    Note(String),
+}
+
+/// Most notifications that are remembered as handed on and not shown.
+const MOST_SENT: usize = 16;
+
 /// The status, and what is still to be told about it.
 ///
 /// Whoever shows the status may look late, and then sees only where things
@@ -25,15 +40,20 @@ pub enum Status {
 ///
 /// Showing it is not one step. It is handed to Windows, which may show it
 /// later or, if the taskbar goes first, never. So what was handed on is
-/// remembered until Windows says it was shown, and is told again if the
-/// icon it was handed to is lost while it is still true.
+/// remembered, in the order it was handed on, until Windows says it showed
+/// something: Windows does not say what, and shows things in the order it
+/// got them. If the icon they were handed to is lost first, the reason
+/// corelane stopped is told again while it is still true.
 #[derive(Debug)]
 pub struct Board {
     status: Status,
     /// Why corelane stopped, not handed on yet.
     news: Option<String>,
-    /// The same, handed on and not known to have been shown.
-    sent: Option<String>,
+    /// Something else to say, not handed on yet. It gives way to `news`.
+    note: Option<String>,
+    /// What was handed on and not known to have been shown, oldest first:
+    /// the reason corelane stopped, or `None` for a note.
+    sent: VecDeque<Option<String>>,
     /// Whether what was handed on is to be taken back: it is no longer
     /// so, and may not have been shown yet.
     withdrawn: bool,
@@ -46,7 +66,8 @@ impl Board {
         Self {
             status: Status::Starting,
             news: None,
-            sent: None,
+            note: None,
+            sent: VecDeque::new(),
             withdrawn: false,
         }
     }
@@ -58,19 +79,18 @@ impl Board {
     }
 
     /// Changes the status. That it stopped is news each time it happens,
-    /// and the latest takes the place of what was not shown yet. Once
+    /// and the latest takes the place of what was not handed on yet. Once
     /// corelane is at work again, there is nothing left to tell, and what
     /// is on its way to being shown is to be taken back.
     pub fn set(&mut self, status: Status) {
         match &status {
-            Status::Stopped(why) => {
-                self.news = Some(why.clone());
-                self.sent = None;
-            }
+            Status::Stopped(why) => self.news = Some(why.clone()),
             Status::Running | Status::Paused => {
                 self.news = None;
-                if self.sent.take().is_some() {
+                if self.sent.iter().any(Option::is_some) {
                     self.withdrawn = true;
+                    // What is taken back will not be reported as shown.
+                    self.sent.clear();
                 }
             }
             // It may yet fail, and what was to be told stays true till
@@ -80,14 +100,31 @@ impl Board {
         self.status = status;
     }
 
-    /// Why corelane stopped, if that was not handed on yet, to hand it on
-    /// now.
-    pub fn take_news(&mut self) -> Option<String> {
-        let news = self.news.take()?;
-        self.sent = Some(news.clone());
+    /// Asks for something else to be said. The latest takes the place of
+    /// one that was not handed on yet.
+    pub fn note(&mut self, text: String) {
+        self.note = Some(text);
+    }
+
+    /// What is to be said next, to hand it on now. That corelane stopped
+    /// comes first, and a note that waited behind it is dropped: there is
+    /// room for one thing at a time, and the note is in the log.
+    pub fn take_notice(&mut self) -> Option<Notice> {
+        let notice = match (self.news.take(), self.note.take()) {
+            (Some(why), _) => Notice::Stopped(why),
+            (None, Some(text)) => Notice::Note(text),
+            (None, None) => return None,
+        };
+        if self.sent.len() == MOST_SENT {
+            self.sent.pop_front();
+        }
+        self.sent.push_back(match &notice {
+            Notice::Stopped(why) => Some(why.clone()),
+            Notice::Note(_) => None,
+        });
         // Handing this on puts it in the place of whatever went before.
         self.withdrawn = false;
-        Some(news)
+        Some(notice)
     }
 
     /// Whether what was handed on is to be taken back. Asked once.
@@ -95,16 +132,18 @@ impl Board {
         std::mem::take(&mut self.withdrawn)
     }
 
-    /// What was handed on has been shown.
+    /// Windows has shown something: the oldest of what it was handed.
     pub fn shown(&mut self) {
-        self.sent = None;
+        self.sent.pop_front();
     }
 
     /// What was handed on may never be shown: the icon it went to is
-    /// gone, or would not take it. It is told again, unless there is newer
-    /// or it is no longer why corelane is not running.
+    /// gone, or would not take it. Why corelane stopped is told again,
+    /// unless there is newer or it is no longer why corelane is not
+    /// running. Notes are not: they are in the log.
     pub fn unsent(&mut self) {
-        let Some(sent) = self.sent.take() else {
+        let latest = self.sent.drain(..).rev().flatten().next();
+        let Some(sent) = latest else {
             return;
         };
         let still_true = matches!(&self.status, Status::Stopped(why) if *why == sent);
@@ -118,6 +157,45 @@ impl Default for Board {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Windows as far as hotkeys go: something that gives a key combination
+/// to one asker at a time.
+pub trait Registrar {
+    /// Gives back what was had for a purpose, if anything.
+    fn release(&mut self, press: Press);
+
+    /// Asks for a key combination for a purpose. Returns whether it was
+    /// given.
+    fn claim(&mut self, press: Press, hotkey: Hotkey) -> bool;
+}
+
+/// Has the hotkeys of a configuration take the place of those that were
+/// had so far. Returns the ones that were given, and those that were not.
+///
+/// Everything is given back before anything is asked for: a combination
+/// may move from one purpose to the other, and would be refused while the
+/// other still has it.
+pub fn rebind(asked: &Hotkeys, registrar: &mut impl Registrar) -> (Hotkeys, Vec<Hotkey>) {
+    for press in Press::ALL {
+        registrar.release(press);
+    }
+    let mut bound = Hotkeys::default();
+    let mut refused = Vec::new();
+    for press in Press::ALL {
+        let Some(hotkey) = press.key(asked) else {
+            continue;
+        };
+        if registrar.claim(press, hotkey) {
+            match press {
+                Press::Pause => bound.pause = Some(hotkey),
+                Press::Reload => bound.reload = Some(hotkey),
+            }
+        } else {
+            refused.push(hotkey);
+        }
+    }
+    (bound, refused)
 }
 
 /// What can be chosen from the menu.
@@ -399,22 +477,31 @@ mod tests {
             .collect()
     }
 
+    /// What the board hands on next, if it is that corelane stopped.
+    fn news(board: &mut Board) -> Option<String> {
+        match board.take_notice() {
+            Some(Notice::Stopped(why)) => Some(why),
+            Some(Notice::Note(text)) => panic!("a note: {text}"),
+            None => None,
+        }
+    }
+
     #[test]
     fn that_it_stopped_is_told_once_each_time() {
         let mut board = Board::new();
         assert_eq!(board.status(), &Status::Starting);
-        assert_eq!(board.take_news(), None);
+        assert_eq!(news(&mut board), None);
 
         board.set(Status::Running);
         board.set(Status::Paused);
-        assert_eq!(board.take_news(), None);
+        assert_eq!(news(&mut board), None);
 
         board.set(stopped());
         assert_eq!(board.status(), &stopped());
-        assert_eq!(board.take_news().as_deref(), Some("something went wrong"));
-        assert_eq!(board.take_news(), None);
+        assert_eq!(news(&mut board).as_deref(), Some("something went wrong"));
+        assert_eq!(news(&mut board), None);
         board.shown();
-        assert_eq!(board.take_news(), None);
+        assert_eq!(news(&mut board), None);
         // Still stopped, and nothing new about it.
         assert_eq!(board.status(), &stopped());
     }
@@ -423,33 +510,33 @@ mod tests {
     fn a_start_that_fails_at_once_is_not_missed() {
         let mut board = Board::new();
         board.set(stopped());
-        let _ = board.take_news();
+        let _ = board.take_notice();
         board.shown();
 
         // Nobody looked in between: all there is to see is "stopped", as
         // before.
         board.set(Status::Starting);
         board.set(Status::Stopped("it went wrong again".to_owned()));
-        assert_eq!(board.take_news().as_deref(), Some("it went wrong again"));
+        assert_eq!(news(&mut board).as_deref(), Some("it went wrong again"));
     }
 
     #[test]
     fn what_was_handed_on_and_not_shown_is_told_again() {
         let mut board = Board::new();
         board.set(stopped());
-        assert!(board.take_news().is_some());
+        assert!(board.take_notice().is_some());
         // The icon went before Windows said it had shown anything.
         board.unsent();
-        assert_eq!(board.take_news().as_deref(), Some("something went wrong"));
+        assert_eq!(news(&mut board).as_deref(), Some("something went wrong"));
 
         // And again, for as long as it is not shown.
         board.unsent();
-        assert_eq!(board.take_news().as_deref(), Some("something went wrong"));
+        assert_eq!(news(&mut board).as_deref(), Some("something went wrong"));
 
         // Once it was shown, losing the icon tells nothing again.
         board.shown();
         board.unsent();
-        assert_eq!(board.take_news(), None);
+        assert_eq!(news(&mut board), None);
     }
 
     #[test]
@@ -457,27 +544,27 @@ mod tests {
         // Newer news takes the place of what was on its way.
         let mut board = Board::new();
         board.set(stopped());
-        let _ = board.take_news();
+        let _ = board.take_notice();
         board.set(Status::Stopped("newer".to_owned()));
         board.unsent();
-        assert_eq!(board.take_news().as_deref(), Some("newer"));
-        assert_eq!(board.take_news(), None);
+        assert_eq!(news(&mut board).as_deref(), Some("newer"));
+        assert_eq!(news(&mut board), None);
 
         // What was on its way when corelane got going again is dropped.
         let mut board = Board::new();
         board.set(stopped());
-        let _ = board.take_news();
+        let _ = board.take_notice();
         board.set(Status::Starting);
         board.set(Status::Running);
         board.unsent();
-        assert_eq!(board.take_news(), None);
+        assert_eq!(news(&mut board), None);
 
         // So is what nobody had taken yet.
         let mut board = Board::new();
         board.set(stopped());
         board.set(Status::Starting);
         board.set(Status::Running);
-        assert_eq!(board.take_news(), None);
+        assert_eq!(news(&mut board), None);
     }
 
     #[test]
@@ -485,7 +572,7 @@ mod tests {
         let mut board = Board::new();
         board.set(stopped());
         assert!(!board.take_withdrawn());
-        let _ = board.take_news();
+        let _ = board.take_notice();
         board.set(Status::Starting);
         assert!(!board.take_withdrawn());
         board.set(Status::Running);
@@ -495,7 +582,7 @@ mod tests {
         // Nothing is taken back that was shown, or never handed on.
         let mut board = Board::new();
         board.set(stopped());
-        let _ = board.take_news();
+        let _ = board.take_notice();
         board.shown();
         board.set(Status::Running);
         assert!(!board.take_withdrawn());
@@ -505,14 +592,22 @@ mod tests {
         board.set(Status::Running);
         assert!(!board.take_withdrawn());
 
+        // A note on its way is not what is taken back.
+        let mut board = Board::new();
+        board.set(Status::Running);
+        board.note("a note".to_owned());
+        let _ = board.take_notice();
+        board.set(Status::Paused);
+        assert!(!board.take_withdrawn());
+
         // A stop that follows is told in place of what was to be taken
         // back.
         let mut board = Board::new();
         board.set(stopped());
-        let _ = board.take_news();
+        let _ = board.take_notice();
         board.set(Status::Running);
         board.set(Status::Stopped("again".to_owned()));
-        assert_eq!(board.take_news().as_deref(), Some("again"));
+        assert_eq!(news(&mut board).as_deref(), Some("again"));
         assert!(!board.take_withdrawn());
     }
 
@@ -522,7 +617,137 @@ mod tests {
         board.set(stopped());
         // Start was chosen before there was an icon to say it with.
         board.set(Status::Starting);
-        assert_eq!(board.take_news().as_deref(), Some("something went wrong"));
+        assert_eq!(news(&mut board).as_deref(), Some("something went wrong"));
+    }
+
+    #[test]
+    fn a_note_is_handed_on_once_and_gives_way_to_a_stop() {
+        let mut board = Board::new();
+        board.set(Status::Running);
+        board.note("first".to_owned());
+        board.note("second".to_owned());
+        assert_eq!(board.take_notice(), Some(Notice::Note("second".to_owned())));
+        assert_eq!(board.take_notice(), None);
+
+        // That corelane stopped is said, and the note that waited is not.
+        board.note("a note".to_owned());
+        board.set(stopped());
+        assert_eq!(
+            board.take_notice(),
+            Some(Notice::Stopped("something went wrong".to_owned()))
+        );
+        assert_eq!(board.take_notice(), None);
+
+        // A note is not told again when the icon is lost.
+        let mut board = Board::new();
+        board.set(Status::Running);
+        board.note("a note".to_owned());
+        let _ = board.take_notice();
+        board.unsent();
+        assert_eq!(board.take_notice(), None);
+    }
+
+    #[test]
+    fn a_note_that_is_shown_does_not_stand_for_the_stop_behind_it() {
+        let mut board = Board::new();
+        board.set(Status::Running);
+        // A hotkey could not do what it is for; then corelane stopped.
+        board.note("a note".to_owned());
+        let _ = board.take_notice();
+        board.set(stopped());
+        assert_eq!(news(&mut board).as_deref(), Some("something went wrong"));
+
+        // Windows shows the note. The stop is still on its way, and the
+        // taskbar goes before it is shown.
+        board.shown();
+        board.unsent();
+        assert_eq!(news(&mut board).as_deref(), Some("something went wrong"));
+
+        // The other way round, once both were shown nothing is left.
+        board.shown();
+        board.shown();
+        board.unsent();
+        assert_eq!(news(&mut board), None);
+    }
+
+    #[test]
+    fn what_is_remembered_as_handed_on_is_bounded() {
+        let mut board = Board::new();
+        board.set(Status::Running);
+        for number in 0..MOST_SENT * 3 {
+            board.note(format!("note {number}"));
+            let _ = board.take_notice();
+        }
+        assert_eq!(board.sent.len(), MOST_SENT);
+    }
+
+    /// Hands out each key combination to one purpose at a time, as
+    /// Windows does, and refuses the ones something else has.
+    #[derive(Default)]
+    struct Fake {
+        held: Vec<(Press, Hotkey)>,
+        taken_by_others: Vec<Hotkey>,
+    }
+
+    impl Registrar for Fake {
+        fn release(&mut self, press: Press) {
+            self.held.retain(|(held, _)| *held != press);
+        }
+
+        fn claim(&mut self, press: Press, hotkey: Hotkey) -> bool {
+            let free = !self.taken_by_others.contains(&hotkey)
+                && self.held.iter().all(|(_, held)| *held != hotkey);
+            if free {
+                self.held.push((press, hotkey));
+            }
+            free
+        }
+    }
+
+    #[test]
+    fn hotkeys_take_the_place_of_those_that_were_had() {
+        let mut windows = Fake::default();
+        let first = keys(Some("Ctrl+Alt+F9"), Some("Ctrl+Alt+F10"));
+        assert_eq!(rebind(&first, &mut windows), (first, vec![]));
+
+        // The two change places: each is free by the time it is asked for.
+        let swapped = keys(Some("Ctrl+Alt+F10"), Some("Ctrl+Alt+F9"));
+        assert_eq!(rebind(&swapped, &mut windows), (swapped, vec![]));
+
+        // One moves to the other purpose, which had another.
+        let moved = keys(Some("Ctrl+Alt+F9"), None);
+        assert_eq!(rebind(&moved, &mut windows), (moved, vec![]));
+        assert_eq!(windows.held.len(), 1);
+
+        // None are asked for: all are given back.
+        let none = keys(None, None);
+        assert_eq!(rebind(&none, &mut windows), (none, vec![]));
+        assert_eq!(windows.held.len(), 0);
+    }
+
+    #[test]
+    fn a_hotkey_something_else_has_is_left_out_and_the_other_is_had() {
+        let mut windows = Fake::default();
+        let f9: Hotkey = "Ctrl+Alt+F9".parse().unwrap();
+        let f10: Hotkey = "Ctrl+Alt+F10".parse().unwrap();
+        windows.taken_by_others.push(f9);
+
+        let asked = keys(Some("Ctrl+Alt+F9"), Some("Ctrl+Alt+F10"));
+        assert_eq!(
+            rebind(&asked, &mut windows),
+            (keys(None, Some("Ctrl+Alt+F10")), vec![f9])
+        );
+
+        windows.taken_by_others.push(f10);
+        assert_eq!(
+            rebind(&asked, &mut windows),
+            (keys(None, None), vec![f9, f10])
+        );
+        assert_eq!(windows.held.len(), 0);
+
+        // Once they are free, asking again gets them.
+        windows.taken_by_others.clear();
+        assert_eq!(rebind(&asked, &mut windows), (asked, vec![]));
     }
 
     fn keys(pause: Option<&str>, reload: Option<&str>) -> Hotkeys {
@@ -562,12 +787,12 @@ mod tests {
 
     #[test]
     fn menu_items_show_the_hotkey_that_does_the_same() {
-        let both = keys(Some("ctrl+alt+p"), Some("Ctrl+Alt+R"));
-        assert_eq!(label(Action::Pause, &both), "&Pause\tCtrl+Alt+P");
-        assert_eq!(label(Action::Resume, &both), "&Resume\tCtrl+Alt+P");
+        let both = keys(Some("ctrl+alt+f9"), Some("Ctrl+Alt+F10"));
+        assert_eq!(label(Action::Pause, &both), "&Pause\tCtrl+Alt+F9");
+        assert_eq!(label(Action::Resume, &both), "&Resume\tCtrl+Alt+F9");
         assert_eq!(
             label(Action::Reload, &both),
-            "Re&load configuration\tCtrl+Alt+R"
+            "Re&load configuration\tCtrl+Alt+F10"
         );
         assert_eq!(label(Action::Exit, &both), "E&xit");
         assert_eq!(label(Action::Start, &both), "&Start");

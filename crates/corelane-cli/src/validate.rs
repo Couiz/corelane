@@ -231,7 +231,7 @@ On Model: four identical cores:
     #[test]
     fn lists_the_hotkeys_with_what_they_do() {
         let config = Config::parse(
-            "[hotkeys]\npause = 'alt+ctrl+p'\nreload = 'Ctrl+Alt+R'\n\n\
+            "[hotkeys]\npause = 'alt+ctrl+f9'\nreload = 'Ctrl+Alt+F10'\n\n\
              [[rule]]\nname = 'a.exe'\ncores = 'all'\n",
         )
         .unwrap();
@@ -241,8 +241,8 @@ corelane.toml is valid: 1 rule.
 
 While corelane is in the notification area:
 
-  Ctrl+Alt+P pauses corelane, and has it go on again
-  Ctrl+Alt+R reads the configuration again
+  Ctrl+Alt+F9 pauses corelane, and has it go on again
+  Ctrl+Alt+F10 reads the configuration again
 
 On Model: four identical cores:
 

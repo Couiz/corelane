@@ -42,7 +42,6 @@ use corelane_core::output::Lines;
 use corelane_core::run::{self, Inbox, Remote};
 use corelane_core::topology::{self, Topology};
 use corelane_core::{paths, text};
-use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -67,7 +66,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::icon;
-use crate::model::{self, Action, Board, Entry, Glyph, Press, Status};
+use crate::model::{self, Action, Board, Entry, Glyph, Notice, Press, Registrar, Status};
 use crate::wide::{field, wide};
 
 /// Name of the window's class. Another program with administrator rights
@@ -351,6 +350,25 @@ fn serve(config: Config, topology: &Topology, inbox: &Inbox, shared: &Shared) {
     shared.set(Status::Stopped(why));
 }
 
+/// Windows, asked for hotkeys for a window.
+struct Windows(HWND);
+
+impl Registrar for Windows {
+    fn release(&mut self, press: Press) {
+        // SAFETY: the call takes no pointers. Giving back a hotkey that
+        // was never had fails and does no harm.
+        unsafe { UnregisterHotKey(self.0, press.id()) };
+    }
+
+    fn claim(&mut self, press: Press, hotkey: Hotkey) -> bool {
+        // Holding the keys down is one press, not many.
+        let modifiers = modifiers(hotkey) | MOD_NOREPEAT;
+        let key = u32::from(hotkey.key.code());
+        // SAFETY: the call takes no pointers.
+        unsafe { RegisterHotKey(self.0, press.id(), modifiers, key) != 0 }
+    }
+}
+
 /// The keys of a hotkey that are held, as Windows counts them.
 fn modifiers(hotkey: Hotkey) -> u32 {
     [
@@ -575,16 +593,20 @@ impl App {
         // it with.
         let (news, withdrawn) = {
             let mut board = self.shared.board();
-            (board.take_news(), board.take_withdrawn())
+            (board.take_notice(), board.take_withdrawn())
         };
         let before = self.shown.replace(Some(status.clone()));
         if news.is_none() && !withdrawn && before.as_ref() == Some(&status) {
             return;
         }
-        if let Some(why) = &news {
+        if let Some(news) = &news {
+            let (title, text) = match news {
+                Notice::Stopped(why) => ("corelane is not running", why),
+                Notice::Note(text) => ("corelane", text),
+            };
             notice.uFlags |= NIF_INFO;
-            notice.szInfoTitle = field("corelane is not running");
-            notice.szInfo = field(why);
+            notice.szInfoTitle = field(title);
+            notice.szInfo = field(text);
             notice.dwInfoFlags = NIIF_WARNING;
         } else if withdrawn {
             // A notification with nothing in it takes back the one that
@@ -638,19 +660,11 @@ impl App {
         }
     }
 
-    /// Shows a notification that is not about corelane having stopped.
+    /// Shows a notification that is not about corelane having stopped. It
+    /// goes the way that one goes, so that neither is taken for the other.
     fn notify(&self, text: &str) {
-        if !self.placed.get() {
-            return;
-        }
-        let mut notice = self.notice(&self.shared.status());
-        notice.uFlags |= NIF_INFO;
-        notice.szInfoTitle = field("corelane");
-        notice.szInfo = field(text);
-        notice.dwInfoFlags = NIIF_WARNING;
-        // If it cannot be shown, it is in the log all the same.
-        // SAFETY: `notice` is valid for the call.
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const notice) };
+        self.shared.board().note(text.to_owned());
+        self.show();
     }
 
     /// Opens the menu and does what is chosen from it.
@@ -669,7 +683,12 @@ impl App {
     /// Does what a hotkey is for, if that is anything just now.
     fn pressed(&self, id: i32) {
         let status = self.shared.status();
-        if let Some(action) = Press::from_id(id).and_then(|press| press.action(&status)) {
+        // Only a hotkey this window has: the message says no more than a
+        // number, and anything can send a number.
+        let action = Press::from_id(id)
+            .filter(|press| press.key(&self.bound.get()).is_some())
+            .and_then(|press| press.action(&status));
+        if let Some(action) = action {
             self.act(action, &status, By::Key);
         }
     }
@@ -714,34 +733,13 @@ impl App {
     /// those it has given so far. One that another program has is left
     /// out, and said in the log.
     fn bind(&self, asked: Hotkeys) {
-        let mut bound = Hotkeys::default();
-        for press in Press::ALL {
-            // SAFETY: the call takes no pointers. Giving back a hotkey
-            // that was never had fails and does no harm.
-            unsafe { UnregisterHotKey(self.window, press.id()) };
-            let Some(hotkey) = press.key(&asked) else {
-                continue;
-            };
-            // Holding the keys down is one press, not many.
-            let modifiers = modifiers(hotkey) | MOD_NOREPEAT;
-            let key = u32::from(hotkey.key.code());
-            // SAFETY: the call takes no pointers.
-            if unsafe { RegisterHotKey(self.window, press.id(), modifiers, key) } == 0 {
-                // SAFETY: the call takes no arguments and only reads
-                // thread state.
-                let code = unsafe { GetLastError() };
-                self.shared.say(&format!(
-                    "the hotkey {hotkey} could not be had; another program may have it (error \
-                     {code})"
-                ));
-                continue;
-            }
-            match press {
-                Press::Pause => bound.pause = Some(hotkey),
-                Press::Reload => bound.reload = Some(hotkey),
-            }
-        }
+        let (bound, refused) = model::rebind(&asked, &mut Windows(self.window));
         self.bound.set(bound);
+        for hotkey in refused {
+            self.shared.say(&format!(
+                "the hotkey {hotkey} could not be had; another program may have it"
+            ));
+        }
     }
 
     /// Sends a thread on an errand. What it finds comes back in a message,

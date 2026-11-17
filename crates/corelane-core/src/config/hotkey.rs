@@ -1,4 +1,4 @@
-//! Key combinations a configuration asks for, such as `Ctrl+Alt+P`.
+//! Key combinations a configuration asks for, such as `Ctrl+Alt+F9`.
 
 use std::fmt;
 use std::str::FromStr;
@@ -88,10 +88,15 @@ impl Key {
     }
 
     /// Whether the key may be a hotkey by itself. Only the function keys
-    /// no ordinary keyboard has: nothing else uses them, and keyboards
-    /// with spare keys send them.
+    /// an ordinary keyboard does not have, which keyboards with spare
+    /// keys can send.
     fn stands_alone(self) -> bool {
         matches!(self, Self::Function(13..=24))
+    }
+
+    /// Whether the key types a character.
+    fn types(self) -> bool {
+        matches!(self, Self::Letter(_) | Self::Digit(_))
     }
 
     fn parse(text: &str) -> Option<Self> {
@@ -196,12 +201,16 @@ pub enum HotkeyError {
     /// Nothing but Shift is held, with a key that types something or is
     /// used by itself.
     NeedsModifier,
+    /// Ctrl and Alt are held with a letter or a digit, and Win is not:
+    /// that is how many keyboards type characters, with the key called
+    /// `AltGr`.
+    TypesCharacter,
 }
 
 impl fmt::Display for HotkeyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Empty => f.write_str("a hotkey is written like Ctrl+Alt+P"),
+            Self::Empty => f.write_str("a hotkey is written like Ctrl+Alt+F9"),
             Self::Unknown(part) => write!(
                 f,
                 "'{part}' is not a key corelane knows; it knows Ctrl, Alt, Shift and Win, the \
@@ -215,9 +224,13 @@ impl fmt::Display for HotkeyError {
                 "'{part}' comes after the key; a hotkey is Ctrl, Alt, Shift or Win and then one \
                  key"
             ),
-            Self::NeedsModifier => f.write_str(
-                "a hotkey needs Ctrl, Alt or Win, so that it is not a key you type with; only \
-                 F13 to F24 may stand alone",
+            Self::NeedsModifier => {
+                f.write_str("a hotkey needs Ctrl, Alt or Win; only F13 to F24 may stand alone")
+            }
+            Self::TypesCharacter => f.write_str(
+                "Ctrl and Alt with a letter or a digit is how many keyboards type characters, \
+                 with the AltGr key; add Win, leave out Ctrl or Alt, or use another key, like \
+                 Ctrl+Alt+F9",
             ),
         }
     }
@@ -264,12 +277,19 @@ impl FromStr for Hotkey {
         if !(more_than_shift || key.stands_alone()) {
             return Err(HotkeyError::NeedsModifier);
         }
+        // AltGr is Ctrl and Alt to Windows. With Win held it is not
+        // typing any more.
+        let alt_gr = modifiers.contains(Modifiers::CTRL.with(Modifiers::ALT))
+            && !modifiers.contains(Modifiers::WIN);
+        if alt_gr && key.types() {
+            return Err(HotkeyError::TypesCharacter);
+        }
         Ok(Self { modifiers, key })
     }
 }
 
 impl fmt::Display for Hotkey {
-    /// Writes the hotkey the one way corelane writes it: `Ctrl+Alt+P`.
+    /// Writes the hotkey the one way corelane writes it: `Ctrl+Alt+F9`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (modifier, name) in Modifiers::NAMED {
             if self.modifiers.contains(modifier) {
@@ -314,17 +334,17 @@ mod tests {
     #[test]
     fn modifiers_and_a_key_make_a_hotkey() {
         assert_eq!(
-            hotkey("Ctrl+Alt+P"),
+            hotkey("Ctrl+Alt+F9"),
             Hotkey {
                 modifiers: Modifiers::CTRL.with(Modifiers::ALT),
-                key: Key::Letter('P'),
+                key: Key::Function(9),
             }
         );
         assert_eq!(
-            hotkey("Win+Shift+F9"),
+            hotkey("Win+Shift+P"),
             Hotkey {
                 modifiers: Modifiers::WIN.with(Modifiers::SHIFT),
-                key: Key::Function(9),
+                key: Key::Letter('P'),
             }
         );
         assert_eq!(hotkey("Alt+7").key, Key::Digit(7));
@@ -346,12 +366,12 @@ mod tests {
 
     #[test]
     fn case_spaces_and_the_order_of_modifiers_do_not_matter() {
-        let plain = hotkey("Ctrl+Alt+P");
+        let plain = hotkey("Ctrl+Alt+F9");
         for text in [
-            "ctrl+alt+p",
-            "ALT+CTRL+P",
-            " Ctrl + Alt + P ",
-            "Control+Alt+p",
+            "ctrl+alt+f9",
+            "ALT+CTRL+F9",
+            " Ctrl + Alt + F9 ",
+            "Control+Alt+f9",
         ] {
             assert_eq!(hotkey(text), plain, "{text}");
         }
@@ -361,7 +381,7 @@ mod tests {
     #[test]
     fn a_hotkey_is_written_one_way() {
         for (text, written) in [
-            ("alt+ctrl+p", "Ctrl+Alt+P"),
+            ("alt+ctrl+f9", "Ctrl+Alt+F9"),
             ("win+shift+alt+ctrl+f12", "Ctrl+Alt+Shift+Win+F12"),
             ("ctrl+pagedown", "Ctrl+PageDown"),
             ("Alt+0", "Alt+0"),
@@ -417,6 +437,27 @@ mod tests {
     }
 
     #[test]
+    fn what_some_keyboards_type_with_is_not_a_hotkey() {
+        // AltGr and a letter: a character of its own on a Polish or a
+        // German keyboard, with or without Shift.
+        for text in ["Ctrl+Alt+A", "Ctrl+Alt+Q", "Ctrl+Alt+Shift+A", "Alt+Ctrl+2"] {
+            assert_eq!(error(text), HotkeyError::TypesCharacter, "{text}");
+        }
+        // With Win it is not typing, and neither is it without one of the
+        // two, or with a key that types nothing.
+        for text in [
+            "Ctrl+Alt+Win+A",
+            "Ctrl+Shift+A",
+            "Alt+Shift+A",
+            "Ctrl+Alt+F9",
+            "Ctrl+Alt+Pause",
+            "Ctrl+Alt+Shift+Delete",
+        ] {
+            assert!(text.parse::<Hotkey>().is_ok(), "{text}");
+        }
+    }
+
+    #[test]
     fn what_is_not_a_hotkey_is_refused_with_the_reason() {
         assert_eq!(error(""), HotkeyError::Empty);
         assert_eq!(error("Ctrl+"), HotkeyError::Empty);
@@ -439,7 +480,7 @@ mod tests {
     fn errors_say_what_to_write() {
         assert_eq!(
             HotkeyError::Empty.to_string(),
-            "a hotkey is written like Ctrl+Alt+P"
+            "a hotkey is written like Ctrl+Alt+F9"
         );
         assert!(
             HotkeyError::Unknown("Escape".to_owned())
@@ -450,10 +491,14 @@ mod tests {
             HotkeyError::Repeated("Alt").to_string(),
             "Alt is named twice"
         );
+        assert_eq!(
+            HotkeyError::NeedsModifier.to_string(),
+            "a hotkey needs Ctrl, Alt or Win; only F13 to F24 may stand alone"
+        );
         assert!(
-            HotkeyError::NeedsModifier
+            HotkeyError::TypesCharacter
                 .to_string()
-                .contains("F13 to F24")
+                .ends_with("like Ctrl+Alt+F9")
         );
     }
 
@@ -461,7 +506,7 @@ mod tests {
     fn a_table_without_hotkeys_is_empty() {
         assert!(Hotkeys::default().is_empty());
         let one = Hotkeys {
-            pause: Some(hotkey("Ctrl+Alt+P")),
+            pause: Some(hotkey("Ctrl+Alt+F9")),
             reload: None,
         };
         assert!(!one.is_empty());

@@ -163,22 +163,31 @@ are pressed, in a game included, while corelane is in the notification area.
 
 ```toml
 [hotkeys]
-pause = "Ctrl+Alt+P"
-reload = "Ctrl+Alt+R"
+pause = "Ctrl+Alt+F9"
+reload = "Ctrl+Alt+F10"
 ```
 
 A combination is `Ctrl`, `Alt`, `Shift` or `Win`, in any order, and then one
 key: a letter, a digit, `F1` to `F24`, `Pause`, `ScrollLock`, `Insert`,
-`Delete`, `Home`, `End`, `PageUp` or `PageDown`. It needs `Ctrl`, `Alt` or
-`Win`, so that it is never a key you type with; only `F13` to `F24`, which
-keyboards with spare keys can send, may stand alone.
+`Delete`, `Home`, `End`, `PageUp` or `PageDown`. Two kinds are refused, because
+they are how people type:
+
+- a key with nothing but `Shift`, or nothing at all. A hotkey needs `Ctrl`,
+  `Alt` or `Win`; only `F13` to `F24`, which keyboards with spare keys can
+  send, may stand alone.
+- `Ctrl` and `Alt` with a letter or a digit, unless `Win` is held too. To
+  Windows that is the `AltGr` key, which types characters on many keyboards:
+  `ą` on a Polish one, `@` on a German one.
 
 There are no hotkeys unless you name them. A combination that another program
-or Windows itself already has is left to it: corelane says so in its log, and
-the menu shows the hotkeys it did get next to what they do.
+or Windows itself has registered as a hotkey of its own is left to it:
+corelane says so in its log, and the menu shows the hotkeys it did get next
+to what they do.
 
-While a hotkey is corelane's, the program in front does not see that
-combination. Pick ones nothing else needs.
+Everything else is yours to choose, and corelane takes what it is given.
+While a hotkey is corelane's, no program sees that combination any more, the
+one in front included: with `pause = "Ctrl+C"` you could no longer copy. Pick
+combinations nothing else needs.
 
 ## Cores
 

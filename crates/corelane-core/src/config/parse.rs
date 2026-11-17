@@ -403,7 +403,7 @@ impl Walker<'_> {
         let text = self.string(
             value,
             key,
-            "a key combination in quotes, like \"Ctrl+Alt+P\"",
+            "a key combination in quotes, like \"Ctrl+Alt+F9\"",
         )?;
         match text.parse() {
             Ok(hotkey) => Some(hotkey),
@@ -1101,15 +1101,16 @@ when = "always"
     #[test]
     fn hotkeys_are_read() {
         let config =
-            Config::parse("[hotkeys]\npause = 'Ctrl+Alt+P'\nreload = 'alt + ctrl + r'\n").unwrap();
+            Config::parse("[hotkeys]\npause = 'Ctrl+Alt+F9'\nreload = 'alt + ctrl + f10'\n")
+                .unwrap();
         let written = |hotkey: Option<Hotkey>| hotkey.map(|hotkey| hotkey.to_string());
         assert_eq!(
             written(config.hotkeys().pause).as_deref(),
-            Some("Ctrl+Alt+P")
+            Some("Ctrl+Alt+F9")
         );
         assert_eq!(
             written(config.hotkeys().reload).as_deref(),
-            Some("Ctrl+Alt+R")
+            Some("Ctrl+Alt+F10")
         );
 
         let one = Config::parse("[hotkeys]\nreload = 'F13'\n").unwrap();
@@ -1144,7 +1145,7 @@ when = "always"
             problem("[hotkeys]\npause = 1\n").2,
             Kind::WrongType {
                 key: "pause",
-                expected: "a key combination in quotes, like \"Ctrl+Alt+P\"",
+                expected: "a key combination in quotes, like \"Ctrl+Alt+F9\"",
                 found: "a whole number",
             }
         );
@@ -1160,7 +1161,7 @@ when = "always"
             )
         );
         assert_eq!(
-            problem("hotkeys = 'Ctrl+Alt+P'\n").2,
+            problem("hotkeys = 'Ctrl+Alt+F9'\n").2,
             Kind::WrongType {
                 key: "hotkeys",
                 expected: "one table, written [hotkeys]",
@@ -1172,19 +1173,19 @@ when = "always"
     #[test]
     fn one_key_combination_does_one_thing() {
         assert_eq!(
-            problem("[hotkeys]\npause = 'Ctrl+Alt+P'\nreload = 'alt+ctrl+p'\n"),
-            (3, 10, Kind::RepeatedHotkey("Ctrl+Alt+P".to_owned()))
+            problem("[hotkeys]\npause = 'Ctrl+Alt+F9'\nreload = 'alt+ctrl+f9'\n"),
+            (3, 10, Kind::RepeatedHotkey("Ctrl+Alt+F9".to_owned()))
         );
         // A hotkey that is wrong in itself is not also a repeat.
         assert_eq!(
-            problems("[hotkeys]\npause = 'Ctrl+Alt+P'\nreload = 'P'\n").len(),
+            problems("[hotkeys]\npause = 'Ctrl+Alt+F9'\nreload = 'P'\n").len(),
             1
         );
     }
 
     #[test]
     fn hotkeys_do_not_make_a_file_place_anything() {
-        let config = Config::parse("[hotkeys]\npause = 'Ctrl+Alt+P'\n").unwrap();
+        let config = Config::parse("[hotkeys]\npause = 'Ctrl+Alt+F9'\n").unwrap();
         assert_eq!(config.rules(), []);
         assert_eq!(config.background(), None);
     }
@@ -1195,16 +1196,16 @@ when = "always"
             |source: &str| -> String { Config::parse(source).unwrap_err()[0].to_string() };
         assert_eq!(
             hotkeys("[hotkeys]\npause = 'Shift+P'\n"),
-            "line 2, column 9: 'pause': a hotkey needs Ctrl, Alt or Win, so that it is not a \
-             key you type with; only F13 to F24 may stand alone"
+            "line 2, column 9: 'pause': a hotkey needs Ctrl, Alt or Win; only F13 to F24 may \
+             stand alone"
         );
         assert_eq!(
-            hotkeys("[hotkeys]\npause = 'Ctrl+Alt+P'\nreload = 'Ctrl+Alt+P'\n"),
-            "line 3, column 10: Ctrl+Alt+P is asked for twice; one key combination can do one \
+            hotkeys("[hotkeys]\npause = 'Ctrl+Alt+F9'\nreload = 'Ctrl+Alt+F9'\n"),
+            "line 3, column 10: Ctrl+Alt+F9 is asked for twice; one key combination can do one \
              thing"
         );
         assert_eq!(
-            hotkeys("[hotkeys]\nstop = 'Ctrl+Alt+P'\n"),
+            hotkeys("[hotkeys]\nstop = 'Ctrl+Alt+F9'\n"),
             "line 2, column 1: unknown key 'stop' in [hotkeys]; expected pause or reload"
         );
         let text = |source: &str| -> Vec<String> {
