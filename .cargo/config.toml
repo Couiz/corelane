@@ -1,0 +1,6 @@
+# The C runtime is built into the programs. corelane starts with
+# administrator rights from a folder that holds its programs and nothing
+# else; a runtime it had to find elsewhere would be looked for along the
+# search path, where anyone can put one.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -10,6 +10,7 @@ use corelane_core::text;
 use corelane_core::topology::Topology;
 
 mod init;
+mod install;
 mod reset;
 mod run;
 mod topology;
@@ -26,6 +27,8 @@ Commands:
   validate  Check a configuration and show what it does on this processor
   run       Place programs as a configuration says, until stopped
   reset     Put back everything corelane changed on running programs
+  install   Install corelane and start it whenever you sign in
+  uninstall Remove what install put in place
 
 Options:
   -h, --help     Print this help
@@ -92,6 +95,39 @@ Options:
   -h, --help  Print this help
 ";
 
+const INSTALL_USAGE: &str = "\
+Install corelane and start it whenever you sign in.
+
+The programs next to this one are copied to a folder of their own among the
+programs of this computer, which only administrators can change, and Windows
+is told to start corelane in the notification area, with administrator
+rights, whenever you sign in. It is started right away as well.
+
+Run it again to install a newer corelane over an older one.
+
+Needs an elevated terminal.
+
+Usage: corelane install
+
+Options:
+  -h, --help  Print this help
+";
+
+const UNINSTALL_USAGE: &str = "\
+Remove what install put in place.
+
+corelane is stopped, which puts back everything it changed. Then the task
+that starts it, its programs and its own files are removed. Your
+configuration is left where it is.
+
+Needs an elevated terminal.
+
+Usage: corelane uninstall
+
+Options:
+  -h, --help  Print this help
+";
+
 const TOPOLOGY_USAGE: &str = "\
 Show this processor's layout and the core groups it provides.
 
@@ -117,6 +153,10 @@ enum Command {
     Run { file: Option<PathBuf> },
     ResetHelp,
     Reset,
+    InstallHelp,
+    Install,
+    UninstallHelp,
+    Uninstall,
 }
 
 /// A command line that could not be understood.
@@ -152,6 +192,12 @@ where
             Some("run") if command == Command::Help => return parse_file(args, FileCommand::Run),
             Some("reset") if command == Command::Help => {
                 return parse_bare(args, Command::Reset, Command::ResetHelp);
+            }
+            Some("install") if command == Command::Help => {
+                return parse_bare(args, Command::Install, Command::InstallHelp);
+            }
+            Some("uninstall") if command == Command::Help => {
+                return parse_bare(args, Command::Uninstall, Command::UninstallHelp);
             }
             Some("init") if command == Command::Help => {
                 return parse_bare(args, Command::Init, Command::InitHelp);
@@ -438,6 +484,74 @@ fn reset() -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// Installs corelane and has Windows start it at sign-in.
+#[cfg(windows)]
+fn install() -> ExitCode {
+    match corelane_core::install::install() {
+        Ok(installed) => {
+            // Whether the account has a configuration is worth a word, if
+            // it can be told; that it cannot is not.
+            let configured = corelane_core::paths::config_file().ok().map(|file| {
+                !matches!(
+                    corelane_core::config::read_own(&file),
+                    Err(ReadError::NotFound)
+                )
+            });
+            print(&install::installed(
+                &installed.folder,
+                installed.started,
+                configured,
+            ))
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Removes what `install` put in place.
+#[cfg(windows)]
+fn uninstall() -> ExitCode {
+    match corelane_core::install::uninstall() {
+        Ok(removed) => {
+            fn paths(paths: &[PathBuf]) -> Vec<&std::path::Path> {
+                paths.iter().map(PathBuf::as_path).collect()
+            }
+            let printed = print(&install::removed(
+                removed.task,
+                &paths(&removed.after_restart),
+                &paths(&removed.left),
+                removed
+                    .data_kept
+                    .as_ref()
+                    .map(|(path, why)| (path.as_path(), *why)),
+            ));
+            if removed.left.is_empty() && removed.data_kept.is_none() {
+                printed
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn install() -> ExitCode {
+    eprintln!("error: install is only supported on Windows");
+    ExitCode::FAILURE
+}
+
+#[cfg(not(windows))]
+fn uninstall() -> ExitCode {
+    eprintln!("error: uninstall is only supported on Windows");
+    ExitCode::FAILURE
+}
+
 /// Writes to standard output. A reader that went away, as in
 /// `corelane topology | more` closed early, is not an error worth reporting.
 fn print(text: &str) -> ExitCode {
@@ -467,6 +581,10 @@ fn main() -> ExitCode {
         Ok(Command::Run { file }) => run(file),
         Ok(Command::ResetHelp) => print(RESET_USAGE),
         Ok(Command::Reset) => reset(),
+        Ok(Command::InstallHelp) => print(INSTALL_USAGE),
+        Ok(Command::Install) => install(),
+        Ok(Command::UninstallHelp) => print(UNINSTALL_USAGE),
+        Ok(Command::Uninstall) => uninstall(),
         Err(UsageError::UnknownArgument(arg)) => {
             eprintln!("error: unknown argument '{arg}'\n\n{USAGE}");
             ExitCode::from(2)
@@ -612,6 +730,18 @@ mod tests {
         assert_eq!(parse_strs(&["reset", "-h"]), Ok(Command::ResetHelp));
         assert_eq!(parse_strs(&["reset", "--all"]), unknown_argument("--all"));
         assert_eq!(parse_strs(&["reset", "4242"]), unknown_argument("4242"));
+        assert_eq!(parse_strs(&["install"]), Ok(Command::Install));
+        assert_eq!(parse_strs(&["install", "-h"]), Ok(Command::InstallHelp));
+        assert_eq!(parse_strs(&["install", "now"]), unknown_argument("now"));
+        assert_eq!(parse_strs(&["uninstall"]), Ok(Command::Uninstall));
+        assert_eq!(
+            parse_strs(&["uninstall", "--help"]),
+            Ok(Command::UninstallHelp)
+        );
+        assert_eq!(
+            parse_strs(&["uninstall", "--purge"]),
+            unknown_argument("--purge")
+        );
     }
 
     #[test]

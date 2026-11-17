@@ -55,14 +55,14 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreateIconFromResourceEx, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GWLP_USERDATA, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HICON, IDI_APPLICATION,
-    IsWindow, KillTimer, LR_DEFAULTCOLOR, LoadIconW, MB_ICONERROR, MB_ICONINFORMATION,
-    MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MESSAGEBOX_STYLE, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, MSG, MSGFLT_ALLOW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_CLOSE,
-    WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_NULL, WM_QUERYENDSESSION, WM_TIMER,
-    WNDCLASSEXW,
+    FindWindowW, GWLP_USERDATA, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HICON,
+    IDI_APPLICATION, IsWindow, KillTimer, LR_DEFAULTCOLOR, LoadIconW, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MESSAGEBOX_STYLE,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_NULL,
+    WM_QUERYENDSESSION, WM_TIMER, WNDCLASSEXW,
 };
 
 use crate::icon;
@@ -71,8 +71,8 @@ use crate::wide::{field, wide};
 
 /// Name of the window's class. Another program with administrator rights
 /// can find the window by it and close it, which is how this one is asked
-/// to leave.
-const CLASS: &str = "corelane-tray";
+/// to leave: `corelane install` and `corelane uninstall` do.
+const CLASS: &str = corelane_core::install::TRAY_WINDOW_CLASS;
 
 /// What the notification area sends when something is done to the icon.
 /// Windows lets it through from programs without administrator rights,
@@ -1035,7 +1035,7 @@ fn window() -> Option<HWND> {
     if unsafe { RegisterClassExW(&raw const registration) } == 0 {
         return None;
     }
-    let title = wide("corelane");
+    let title = wide(corelane_core::install::TRAY_WINDOW_TITLE);
     // SAFETY: the class was just registered, and both texts end with a
     // zero and outlive the call.
     let window = unsafe {
@@ -1057,28 +1057,44 @@ fn window() -> Option<HWND> {
     (!window.is_null()).then_some(window)
 }
 
-/// Opens the log in the data directory. `Err` is what to tell the person
-/// instead of starting.
-fn open_log() -> Result<(Arc<DataDir>, Lines), String> {
-    let data = DataDir::open().map_err(|error| format!("corelane cannot start: {error}"))?;
+/// Why corelane does not start in the notification area.
+enum NoStart {
+    /// Something else has the log: another corelane in the notification
+    /// area, or one that is being installed or removed.
+    Taken,
+    /// What to tell the person.
+    Failed(String),
+}
+
+/// Opens the log in the data directory.
+fn open_log() -> Result<(Arc<DataDir>, Lines), NoStart> {
+    let failed = |why: String| NoStart::Failed(format!("corelane cannot start: {why}"));
+    let data = DataDir::open().map_err(|error| failed(error.to_string()))?;
     let data = Arc::new(data);
     let log = LogFile::open(data.path()).map_err(|error| {
         if error.kind() == io::ErrorKind::ResourceBusy {
-            "corelane is already in the notification area, perhaps for someone else who is \
-             signed in to this computer."
-                .to_owned()
+            NoStart::Taken
         } else {
-            format!("corelane cannot start: its log could not be opened: {error}")
+            failed(format!("its log could not be opened: {error}"))
         }
     })?;
     let held = HeldLog {
         log,
         _data: Arc::clone(&data),
     };
-    let lines = Lines::to(held).map_err(|error| {
-        format!("corelane cannot start: a thread could not be started: {error}")
-    })?;
+    let lines = Lines::to(held)
+        .map_err(|error| failed(format!("a thread could not be started: {error}")))?;
     Ok((data, lines))
+}
+
+/// Whether a corelane with a window of its own is in the notification
+/// area.
+fn another_is_there() -> bool {
+    let class = wide(CLASS);
+    let title = wide(corelane_core::install::TRAY_WINDOW_TITLE);
+    // SAFETY: both texts end with a zero and outlive the call.
+    let window = unsafe { FindWindowW(class.as_ptr(), title.as_ptr()) };
+    !window.is_null()
 }
 
 /// Runs corelane in the notification area until the person leaves it or
@@ -1087,8 +1103,23 @@ fn open_log() -> Result<(Arc<DataDir>, Lines), String> {
 pub fn run() -> ExitCode {
     let (data, log) = match open_log() {
         Ok(opened) => opened,
-        Err(why) => {
+        Err(NoStart::Failed(why)) => {
             message(Kind::Error, &why);
+            return ExitCode::FAILURE;
+        }
+        Err(NoStart::Taken) => {
+            // Said only when there is a corelane to point at. While
+            // corelane is being installed or removed there is none, and
+            // this one, which Windows may have started at sign-in with
+            // nobody waiting for it, leaves without a word: a message
+            // would keep it running until someone closed it.
+            if another_is_there() {
+                message(
+                    Kind::Information,
+                    "corelane is already in the notification area, perhaps for someone else \
+                     who is signed in to this computer.",
+                );
+            }
             return ExitCode::FAILURE;
         }
     };

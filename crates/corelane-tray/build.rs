@@ -27,4 +27,9 @@ fn main() {
     // The file says which rights are asked for; the linker must not add an
     // answer of its own.
     println!("cargo:rustc-link-arg-bins=/MANIFESTUAC:NO");
+    // What the program is linked against is looked for in the Windows
+    // system folder and nowhere else: it runs with administrator rights
+    // from a folder that holds the programs of corelane and nothing more,
+    // and a library missing there must not be taken from the search path.
+    println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
 }

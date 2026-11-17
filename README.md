@@ -7,9 +7,10 @@ CPU cores.
 > corelane is in early development. It can describe a processor
 > (`corelane topology`), check a configuration (`corelane validate`) and
 > place programs as one says for as long as it runs, in an elevated terminal
-> (`corelane run`) or in the notification area (`corelane-tray`). It has no
-> installer and does not start with Windows yet; where this page goes beyond
-> that, it describes what is being built.
+> (`corelane run`) or in the notification area (`corelane-tray`), where
+> `corelane install` has Windows start it whenever you sign in. There are no
+> releases to download yet, and it does not update itself; where this page
+> goes beyond that, it describes what is being built.
 
 ## The problem
 
@@ -100,6 +101,33 @@ kept to about a megabyte, with the megabyte before that in `log.old.txt`.
 
 Only one corelane runs on a computer at a time, in the notification area or
 in a terminal.
+
+## Installing it
+
+With `corelane.exe` and `corelane-tray.exe` next to each other, from an
+elevated terminal:
+
+```console
+> corelane install
+corelane is installed in C:\Program Files\corelane and starts whenever you sign in.
+It is running now: look for its icon in the notification area.
+```
+
+This copies the two programs to a folder of their own and registers a task
+that starts corelane in the notification area, with administrator rights,
+whenever you sign in, without asking each time. That is why the folder is
+one only administrators can change: whoever could replace a program in it
+would have those rights at your next sign-in. corelane makes the folder that
+way, and refuses to install into one that is not.
+
+The task is for the account that runs `corelane install`, so run it as
+yourself. Running it again installs a newer corelane over an older one.
+
+`corelane uninstall`, also from an elevated terminal, stops corelane, which
+puts everything back, and removes the task, the programs and corelane's own
+files in `%ProgramData%\corelane`. Those files are kept, and it says so, if
+they record changes that were not put back. Your configuration stays where
+it is.
 
 ## Undoing what corelane changed
 

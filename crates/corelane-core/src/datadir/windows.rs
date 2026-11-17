@@ -67,6 +67,15 @@ const PLAIN_GRANT: u8 = 0;
 /// directory get too.
 const PASSED_ON_TO_FILES: u8 = 0x1;
 
+/// Where an entry that is a plain grant says what it grants.
+const RIGHTS_AT: usize = offset_of!(ACCESS_ALLOWED_ACE, Mask);
+
+/// Everything an entry may grant and still be for reading and running
+/// only: the rights Windows gathers under reading a file and under running
+/// one, and the two words that stand for those on entries that are passed
+/// on.
+const READING_AND_RUNNING: u32 = 0x0012_00a9 | 0x8000_0000 | 0x2000_0000;
+
 /// Where the trustee sits in an entry that is a plain grant.
 const TRUSTEE_AT: usize = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
 
@@ -372,6 +381,30 @@ fn create(path: &Path, sddl: &str) -> Result<(), DataDirError> {
     }
 }
 
+/// Creates a directory with the protection `sddl` describes, unless
+/// something is already at `path`, for the other directory corelane makes:
+/// the one its programs are installed in. The error is the code Windows
+/// gave.
+pub(crate) fn make(path: &Path, sddl: &str) -> Result<(), u32> {
+    create(path, sddl).map_err(|error| match error {
+        DataDirError::Os { code, .. } => code,
+        _ => ERROR_INVALID_OWNER,
+    })
+}
+
+/// Reads what is at `path`, itself and not what it may link to: its
+/// attributes and how it is protected. The error is the code Windows gave.
+pub(crate) fn inspect(path: &Path) -> Result<(u32, Protection), u32> {
+    let code = |error| match error {
+        DataDirError::Os { code, .. } => code,
+        _ => 0,
+    };
+    let opened = look_at(path).map_err(|error| code_of(&error))?;
+    let attributes = attributes_of(&opened).map_err(code)?;
+    let protection = protection_of(&opened).map_err(code)?;
+    Ok((attributes, protection))
+}
+
 /// Opens what is at `path`, itself and not what it may link to, with the
 /// rights and the sharing given on top of reading its attributes and its
 /// protection.
@@ -532,6 +565,7 @@ unsafe fn entries(list: *const ACL) -> Result<Vec<Entry>, DataDirError> {
         trustee: Trustee::Other,
         grants: false,
         passed_on: false,
+        reads_only: false,
     };
 
     // SAFETY: all zeroes is a valid value of this plain structure.
@@ -579,11 +613,17 @@ unsafe fn entries(list: *const ACL) -> Result<Vec<Entry>, DataDirError> {
             if room < MIN_IDENTIFIER + 4 * usize::from(parts) {
                 return Ok(SOMETHING_ELSE);
             }
+            // A plain grant has its rights at a fixed place in front of
+            // the trustee, which was just found to be in the entry.
+            let rights = entry.wrapping_byte_add(RIGHTS_AT).cast::<u32>();
+            // SAFETY: as above; the place is inside the entry.
+            let rights = unsafe { rights.read_unaligned() };
             Ok(Entry {
                 // SAFETY: the identifier lies within the entry in full.
                 trustee: unsafe { trustee(identifier) },
                 grants: true,
                 passed_on: header.AceFlags & PASSED_ON_TO_FILES != 0,
+                reads_only: rights & !READING_AND_RUNNING == 0,
             })
         })
         .collect()
@@ -670,11 +710,106 @@ mod tests {
             trustee,
             grants: true,
             passed_on,
+            reads_only: false,
         };
         Protection {
             owner: Trustee::Administrators,
             entries: Some(vec![grant(Trustee::System), grant(Trustee::Administrators)]),
         }
+    }
+
+    /// How grants to the users of the machine read back when they are the
+    /// only entries of what is at `path`. Each of `rights` is how `icacls`
+    /// writes what one entry grants.
+    fn users_entries(path: &Path, rights: &[&str]) -> Vec<Entry> {
+        let set = Command::new("icacls")
+            .arg(path)
+            .args(["/inheritance:r", "/grant"])
+            .args(
+                rights
+                    .iter()
+                    .map(|rights| format!("*S-1-5-32-545:{rights}")),
+            )
+            .output()
+            .unwrap();
+        assert!(set.status.success(), "{rights:?}: {set:?}");
+        let (_, protection) =
+            inspect(path).unwrap_or_else(|code| panic!("{rights:?}: error {code}"));
+        let entries = protection.entries.unwrap();
+        assert_eq!(entries.len(), rights.len(), "{rights:?}");
+        for entry in &entries {
+            assert_eq!(entry.trustee, Trustee::Other);
+            assert!(entry.grants);
+        }
+        entries
+    }
+
+    #[test]
+    fn only_reading_and_running_counts_as_reading_only() {
+        let dir = TempDir::new("datadir-rights");
+        // A new file each time: what is granted is added to what is
+        // there.
+        let granted = |rights: &str| {
+            let file = dir.path().join("file");
+            fs::write(&file, "").unwrap();
+            let entry = users_entries(&file, &[rights])[0];
+            fs::remove_file(&file).unwrap();
+            entry
+        };
+        for reading in [
+            "(R)",
+            "(RX)",
+            "(GR,GE)",
+            "(GR)",
+            "(GE)",
+            "(RD,RA,REA,X,RC,S)",
+        ] {
+            assert!(granted(reading).reads_only, "{reading}");
+        }
+        // Everything else lets a program be changed, removed, or handed
+        // to someone who then can.
+        for more in [
+            "(F)",
+            "(M)",
+            "(W)",
+            "(GA)",
+            "(GW)",
+            "(GR,GE,WD)",
+            "(GR,GE,AD)",
+            "(GR,GE,WA)",
+            "(GR,GE,WEA)",
+            "(GR,GE,DE)",
+            "(GR,GE,DC)",
+            "(GR,GE,WDAC)",
+            "(GR,GE,WO)",
+        ] {
+            assert!(!granted(more).reads_only, "{more}");
+        }
+
+        // On a folder, what is only there to be passed on is judged the
+        // same way. The folder itself must let its owner look at it, so
+        // each time there is an entry that stays with it too.
+        let passed_on = |rights: &str| {
+            let folder = dir.path().join("folder");
+            fs::create_dir(&folder).unwrap();
+            let rights = format!("(OI)(CI)(IO){rights}");
+            let entries = users_entries(&folder, &["(RX)", &rights]);
+            let reset = Command::new("icacls")
+                .arg(&folder)
+                .arg("/reset")
+                .output()
+                .unwrap();
+            assert!(reset.status.success(), "{reset:?}");
+            fs::remove_dir(&folder).unwrap();
+            let kept: Vec<_> = entries.iter().filter(|entry| !entry.passed_on).collect();
+            assert_eq!(kept.len(), 1, "{rights}");
+            assert!(kept[0].reads_only);
+            *entries.iter().find(|entry| entry.passed_on).unwrap()
+        };
+        assert!(passed_on("(GR,GE)").reads_only);
+        assert!(!passed_on("(GW)").reads_only);
+        assert!(!passed_on("(GA)").reads_only);
+        assert!(!passed_on("(GR,GE,DE)").reads_only);
     }
 
     #[test]

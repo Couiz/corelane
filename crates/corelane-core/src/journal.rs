@@ -331,6 +331,77 @@ fn from_text(text: &str) -> Result<Changes, FormatError> {
     Ok(changes)
 }
 
+/// Takes the lock that keeps other corelane processes away from the
+/// journal in `dir`.
+fn lock(dir: &Path) -> Result<File, JournalError> {
+    let io = |doing| move |error| JournalError::Io { doing, error };
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(LOCK))
+        .map_err(io("opening the journal lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => Err(JournalError::InUse),
+        Err(TryLockError::Error(error)) => Err(io("locking the journal")(error)),
+    }
+}
+
+/// What a journal on disk says, without anything being done about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Record {
+    /// Nothing is left to put back.
+    Empty,
+    /// It lists changes that are still to be put back.
+    Pending,
+    /// It cannot be read, or an earlier one that could not be read was
+    /// set aside: what corelane changed then is not known.
+    Damaged,
+}
+
+/// The journal of a directory, held so that no corelane can use it, and
+/// left exactly as it is.
+///
+/// This is for whoever must know that corelane is not placing programs,
+/// and will not start to, while they do something else: installing or
+/// removing it. Opening the journal would do as well, but that repairs
+/// what it finds, which is for a corelane that is about to go to work.
+#[derive(Debug)]
+pub struct Reserved {
+    dir: PathBuf,
+    /// Released when this is dropped.
+    _lock: File,
+}
+
+impl Reserved {
+    /// What the journal says. Nothing is moved, removed or written.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError::Io`] when the journal cannot be read at
+    /// all.
+    pub fn record(&self) -> Result<Record, JournalError> {
+        let io = |doing| move |error| JournalError::Io { doing, error };
+        let set_aside = self
+            .dir
+            .join(DAMAGED)
+            .try_exists()
+            .map_err(io("looking for a damaged journal"))?;
+        if set_aside {
+            return Ok(Record::Damaged);
+        }
+        Ok(
+            match Journal::read(&self.dir.join(JOURNAL)).map_err(io("reading the journal"))? {
+                None => Record::Empty,
+                Some(Ok(changes)) if changes.is_empty() => Record::Empty,
+                Some(Ok(_)) => Record::Pending,
+                Some(Err(_)) => Record::Damaged,
+            },
+        )
+    }
+}
+
 /// The journal of one directory, loaded and locked.
 #[derive(Debug)]
 pub struct Journal {
@@ -343,6 +414,21 @@ pub struct Journal {
 }
 
 impl Journal {
+    /// Holds the journal kept in `dir`, which must exist, without reading
+    /// or changing it: see [`Reserved`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError::InUse`] when a corelane process has the
+    /// journal open, and [`JournalError::Io`] when the directory cannot be
+    /// used.
+    pub fn reserve(dir: &Path) -> Result<Reserved, JournalError> {
+        Ok(Reserved {
+            dir: dir.to_owned(),
+            _lock: lock(dir)?,
+        })
+    }
+
     /// Opens the journal kept in `dir`, which must exist.
     ///
     /// A journal that cannot be read is moved aside and an empty one takes
@@ -357,19 +443,7 @@ impl Journal {
     /// used.
     pub fn open(dir: &Path) -> Result<(Self, Option<FormatError>), JournalError> {
         let io = |doing| move |error| JournalError::Io { doing, error };
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join(LOCK))
-            .map_err(io("opening the journal lock"))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Err(JournalError::InUse),
-            Err(TryLockError::Error(error)) => {
-                return Err(io("locking the journal")(error));
-            }
-        }
+        let lock = lock(dir)?;
 
         // A scratch file is what a save leaves behind when it is cut short.
         // The journal next to it is still the last complete one.
@@ -673,6 +747,60 @@ corelane-journal 1
         ));
         drop(first);
         let _second = open(&dir);
+    }
+
+    #[test]
+    fn a_reserved_journal_keeps_everyone_out_and_is_left_as_it_is() {
+        let dir = TempDir::new("journal-reserved");
+        let reserved = Journal::reserve(dir.path()).unwrap();
+        assert!(matches!(
+            Journal::open(dir.path()),
+            Err(JournalError::InUse)
+        ));
+        assert!(matches!(
+            Journal::reserve(dir.path()),
+            Err(JournalError::InUse)
+        ));
+        assert_eq!(reserved.record().unwrap(), Record::Empty);
+        drop(reserved);
+
+        // And the other way round.
+        let journal = open(&dir);
+        assert!(matches!(
+            Journal::reserve(dir.path()),
+            Err(JournalError::InUse)
+        ));
+        drop(journal);
+        assert!(!dir.path().join(JOURNAL).exists());
+    }
+
+    #[test]
+    fn a_reserved_journal_says_what_is_on_record_without_touching_it() {
+        let dir = TempDir::new("journal-record");
+        let file = dir.path().join(JOURNAL);
+
+        // Changes that are still to be put back.
+        fs::write(&file, EXAMPLE).unwrap();
+        let reserved = Journal::reserve(dir.path()).unwrap();
+        assert_eq!(reserved.record().unwrap(), Record::Pending);
+        assert_eq!(fs::read_to_string(&file).unwrap(), EXAMPLE);
+
+        // A journal with nothing in it.
+        fs::write(&file, "corelane-journal 1\n").unwrap();
+        assert_eq!(reserved.record().unwrap(), Record::Empty);
+
+        // One that cannot be read stays where it is, unlike when it is
+        // opened.
+        fs::write(&file, "what is this\n").unwrap();
+        assert_eq!(reserved.record().unwrap(), Record::Damaged);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "what is this\n");
+        assert!(!dir.path().join(DAMAGED).exists());
+
+        // One that was set aside earlier still counts, whatever the
+        // journal says now.
+        fs::remove_file(&file).unwrap();
+        fs::write(dir.path().join(DAMAGED), "what was this\n").unwrap();
+        assert_eq!(reserved.record().unwrap(), Record::Damaged);
     }
 
     #[test]

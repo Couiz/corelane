@@ -43,6 +43,10 @@ change what they cover:
 cargo test --workspace --lib --locked -- --ignored elevated
 ```
 
+One of them installs stand-ins for the programs to a folder of its own among
+the machine's programs, under a task of its own, and removes both again; the
+rest keep to temporary folders and to corelane's data directory.
+
 `corelane-tray.exe` asks for administrator rights when it is started, so
 `cargo run -p corelane-tray` only works from an elevated terminal. Its tests
 do not: they are built from the library, which asks for nothing.
