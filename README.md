@@ -6,10 +6,10 @@ CPU cores.
 > [!WARNING]
 > corelane is in early development. It can describe a processor
 > (`corelane topology`), check a configuration (`corelane validate`) and
-> place programs as one says for as long as it runs in an elevated terminal
-> (`corelane run`). It has no installer and no tray icon, and does not start
-> with Windows yet; where this page goes beyond that, it describes what is
-> being built.
+> place programs as one says for as long as it runs, in an elevated terminal
+> (`corelane run`) or in the notification area (`corelane-tray`). It has no
+> installer and does not start with Windows yet; where this page goes beyond
+> that, it describes what is being built.
 
 ## The problem
 
@@ -65,6 +65,37 @@ browser.exe (9120): CPUs 16-31 (background)
 
 corelane places the programs that are running, then each program as it
 starts, and says what it does. Ctrl+C stops it and puts everything back.
+
+## In the notification area
+
+`corelane-tray` does the same without a terminal. Start it and allow it to
+make changes: it places programs as your configuration says, and shows an icon
+in the notification area for as long as it runs.
+
+| Icon             | Meaning |
+| ---------------- | ------- |
+| Three bars       | Programs are being placed. |
+| Two upright bars | Paused: everything is put back, and nothing is placed until you resume. |
+| A square         | Not running. The menu says why. |
+
+The menu opens with either mouse button:
+
+- **Pause** and **Resume**, for when you want corelane out of the way for a
+  while without closing it.
+- **Reload configuration**, after you have edited the file. A file with a
+  problem is not taken: the configuration in use stays in use, and the
+  problems are shown.
+- **Edit configuration** opens the file in your editor. The editor runs
+  without administrator rights, although corelane has them.
+- **Show recent activity** shows the last lines of the log.
+- **Exit** puts everything back and leaves.
+
+What corelane does is written to `log.txt` in `%ProgramData%\corelane`. The
+log names the programs you run, so only administrators can read it. It is
+kept to about a megabyte, with the megabyte before that in `log.old.txt`.
+
+Only one corelane runs on a computer at a time, in the notification area or
+in a terminal.
 
 ## Undoing what corelane changed
 

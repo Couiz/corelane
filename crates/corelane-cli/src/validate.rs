@@ -1,64 +1,12 @@
 //! The `corelane validate` command.
 
 use std::fmt::Write as _;
-use std::path::Path;
 
-use corelane_core::config::{
-    Config, ConfigError, ConfigErrorKind, Mode, Placement, Priority, ReadError, When,
-};
+use corelane_core::config::{Config, Mode, Placement, Priority, When};
 use corelane_core::text::cpu_list;
 use corelane_core::topology::Topology;
 
 use crate::topology::table;
-
-/// Says why a configuration file could not be read.
-pub(crate) fn unreadable(path: &Path, error: &ReadError) -> String {
-    let name = path.display();
-    match error {
-        ReadError::NotFound | ReadError::Io(_) => format!("cannot read {name}: {error}"),
-        // These begin with "it is".
-        ReadError::NotAFile | ReadError::Protected | ReadError::TooLarge | ReadError::NotText => {
-            let what = error.to_string();
-            format!("{name} {}", what.strip_prefix("it ").unwrap_or(&what))
-        }
-    }
-}
-
-/// Reads a configuration file, giving up once it is larger than any
-/// configuration may be.
-#[cfg(test)]
-fn read(path: &Path) -> Result<String, String> {
-    corelane_core::config::read(path).map_err(|error| unreadable(path, &error))
-}
-
-/// Lists the problems of a file that is not a valid configuration.
-pub(crate) fn problems(name: &str, errors: &[ConfigError]) -> String {
-    let mut out = String::new();
-    for error in errors {
-        let _ = writeln!(out, "{name}: {error}");
-    }
-    let _ = writeln!(
-        out,
-        "{} found; nothing in this file would be applied",
-        match total(errors) {
-            1 => "1 problem".to_owned(),
-            count => format!("{count} problems"),
-        }
-    );
-    out
-}
-
-/// How many problems a file has, counting the ones that were left out of the
-/// list because there were too many.
-fn total(errors: &[ConfigError]) -> usize {
-    errors
-        .iter()
-        .map(|error| match error.kind {
-            ConfigErrorKind::More(left_out) => left_out,
-            _ => 1,
-        })
-        .sum()
-}
 
 /// Describes a valid configuration and what it does on a processor, or why
 /// the processor could not be read.
@@ -266,61 +214,5 @@ On Model: four identical cores:
             "corelane.toml is valid: 3 rules and a background rule.\n\n\
              The rules were not checked against this processor: no such thing\n"
         );
-    }
-
-    #[test]
-    fn lists_every_problem_with_its_position() {
-        let errors = Config::parse("rules = 1\n[[rule]]\nname = 'a.exe'\n").unwrap_err();
-        assert_eq!(
-            problems("my.toml", &errors),
-            "my.toml: line 1, column 1: unknown key 'rules' in the top of the file; expected \
-             schema, rule or background\n\
-             my.toml: line 2, column 1: [[rule]] needs 'cores'\n\
-             2 problems found; nothing in this file would be applied\n"
-        );
-        assert!(problems("my.toml", &errors[..1]).contains("1 problem found"));
-    }
-
-    #[test]
-    fn counts_the_problems_that_were_too_many_to_list() {
-        let mut text = String::new();
-        for n in 0..250 {
-            let _ = writeln!(text, "x{n} = 0");
-        }
-        let errors = Config::parse(&text).unwrap_err();
-        let listed = problems("my.toml", &errors);
-        assert_eq!(listed.lines().count(), 102);
-        assert!(listed.contains("my.toml: line 101, column 1: 150 more problems are not listed\n"));
-        assert!(listed.ends_with("250 problems found; nothing in this file would be applied\n"));
-    }
-
-    #[test]
-    fn reads_only_files_that_can_be_configurations() {
-        let folder = std::env::temp_dir().join(format!("corelane-validate-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-
-        let good = folder.join("good.toml");
-        std::fs::write(&good, "schema = 1\n").unwrap();
-        assert_eq!(read(&good), Ok("schema = 1\n".to_owned()));
-
-        let binary = folder.join("binary.toml");
-        std::fs::write(&binary, [0xff, 0xfe, b's', 0]).unwrap();
-        assert!(read(&binary).unwrap_err().ends_with("save it as UTF-8"));
-
-        let huge = folder.join("huge.toml");
-        std::fs::write(
-            &huge,
-            vec![b'#'; corelane_core::config::MAX_CONFIG_BYTES + 1],
-        )
-        .unwrap();
-        assert!(read(&huge).unwrap_err().contains("is larger than 1024 KiB"));
-
-        assert!(
-            read(&folder.join("missing.toml"))
-                .unwrap_err()
-                .ends_with("missing.toml: there is no such file")
-        );
-        assert!(read(&folder).unwrap_err().starts_with("cannot read"));
-        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

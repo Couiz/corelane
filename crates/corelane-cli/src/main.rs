@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use corelane_core::config::{Config, ReadError};
+use corelane_core::text;
 use corelane_core::topology::Topology;
 
 mod init;
@@ -270,17 +271,14 @@ fn load(file: &ConfigFile) -> Option<Config> {
             return None;
         }
         Err(error) => {
-            eprintln!("error: {}", validate::unreadable(file, &error));
+            eprintln!("error: {}", text::unreadable(file, &error));
             return None;
         }
     };
     match Config::parse(&text) {
         Ok(config) => Some(config),
         Err(errors) => {
-            eprint!(
-                "{}",
-                validate::problems(&file.display().to_string(), &errors)
-            );
+            eprint!("{}", text::problems(&file.display().to_string(), &errors));
             None
         }
     }

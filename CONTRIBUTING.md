@@ -40,8 +40,12 @@ default, so CI does not run them. Run them from an elevated terminal when you
 change what they cover:
 
 ```console
-cargo test -p corelane-core --lib --locked -- --ignored elevated
+cargo test --workspace --lib --locked -- --ignored elevated
 ```
+
+`corelane-tray.exe` asks for administrator rights when it is started, so
+`cargo run -p corelane-tray` only works from an elevated terminal. Its tests
+do not: they are built from the library, which asks for nothing.
 
 Dependency licences and advisories are checked with [cargo-deny]:
 

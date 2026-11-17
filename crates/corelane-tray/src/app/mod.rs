@@ -1,0 +1,888 @@
+//! corelane in the notification area.
+//!
+//! One thread owns a window that is never shown, the icon and its menu;
+//! another serves, as `corelane run` does. The serving thread says what it
+//! does in the log and what state it is in to the first thread, and never
+//! waits for either.
+//!
+//! The process runs with administrator rights on a desktop where programs
+//! without them run too, so what it takes from that desktop is kept small.
+//! Windows keeps those programs from sending this window anything, with
+//! two exceptions the notification area needs: the icon's own message,
+//! which the taskbar sends, and the news that a taskbar was made. Neither
+//! is trusted with anything. The first can at most open the menu, whose
+//! answer is a return value and comes from the person's own keyboard and
+//! mouse; the second has the icon put in place again. And nothing a person
+//! opens from here runs with corelane's rights.
+
+mod unelevated;
+
+use std::cell::{Cell, RefCell};
+use std::io;
+use std::process::ExitCode;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use corelane_core::config::{self, Config, ReadError};
+use corelane_core::datadir::DataDir;
+use corelane_core::logfile::{self, LogFile};
+use corelane_core::output::Lines;
+use corelane_core::run::{self, Inbox, Remote};
+use corelane_core::topology::{self, Topology};
+use corelane_core::{paths, text};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Shell::{
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, ChangeWindowMessageFilterEx, CreateIconFromResourceEx, CreatePopupMenu,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
+    GWLP_USERDATA, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HICON, IDI_APPLICATION,
+    IsWindow, KillTimer, LR_DEFAULTCOLOR, LoadIconW, MB_ICONERROR, MB_ICONINFORMATION,
+    MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MESSAGEBOX_STYLE, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, MSG, MSGFLT_ALLOW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_CLOSE,
+    WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_NULL, WM_QUERYENDSESSION, WM_TIMER, WNDCLASSEXW,
+};
+
+use crate::icon;
+use crate::model::{self, Action, Entry, Glyph, Status};
+use crate::wide::{field, wide};
+
+/// Name of the window's class. Another program with administrator rights
+/// can find the window by it and close it, which is how this one is asked
+/// to leave.
+const CLASS: &str = "corelane-tray";
+
+/// What the notification area sends when something is done to the icon.
+/// Windows lets it through from programs without administrator rights,
+/// because the taskbar is one; so it may come from any of them.
+const CALLBACK: u32 = WM_APP + 1;
+/// What the serving thread sends when the status has changed. It carries
+/// nothing: the status is read from where it is kept.
+const CHANGED: u32 = WM_APP + 2;
+
+/// The icon's number among the icons of the window.
+const ICON: u32 = 1;
+/// The timer that tries again to put the icon in place.
+const RETRY: usize = 1;
+/// How long it waits between two tries, in milliseconds.
+const RETRY_EVERY: u32 = 2000;
+
+/// How long leaving waits for everything to be put back.
+const LEAVING: Duration = Duration::from_secs(5);
+/// How long it waits when Windows is shutting down or the person is
+/// signing out. Windows gives a program a few seconds, and then ends it.
+const ENDING: Duration = Duration::from_secs(3);
+/// How long the last lines of the log are waited for.
+const LAST_WORDS: Duration = Duration::from_secs(2);
+
+/// How many lines of the log "Show recent activity" shows.
+const RECENT: usize = 12;
+/// How many lines of a longer text a message shows.
+const MOST_LINES: usize = 12;
+
+/// What kind of news a message is.
+#[derive(Clone, Copy)]
+enum Kind {
+    Information,
+    Warning,
+    Error,
+}
+
+/// Shows a message and waits until it is closed. It stays above other
+/// windows: while it is open the icon does nothing, and a message that was
+/// lost behind a window would leave the icon looking dead.
+fn message(kind: Kind, text: &str) {
+    let style: MESSAGEBOX_STYLE = match kind {
+        Kind::Information => MB_ICONINFORMATION,
+        Kind::Warning => MB_ICONWARNING,
+        Kind::Error => MB_ICONERROR,
+    };
+    let text = wide(text);
+    let title = wide(&model::name());
+    // SAFETY: both texts end with a zero and outlive the call.
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_SETFOREGROUND | MB_TOPMOST | style,
+        )
+    };
+}
+
+/// What the two threads share.
+struct Shared {
+    status: Mutex<Status>,
+    /// The log, until the last line was said.
+    log: Mutex<Option<Lines>>,
+    /// The window to wake when the status changes; null before there is
+    /// one.
+    window: AtomicPtr<core::ffi::c_void>,
+    /// Kept in hand for as long as the log is written: see
+    /// [`corelane_core::logfile`].
+    data: DataDir,
+}
+
+impl Shared {
+    fn status(&self) -> Status {
+        self.status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Changes the status and tells the window, without waiting for it.
+    fn set(&self, status: Status) {
+        *self.status.lock().unwrap_or_else(PoisonError::into_inner) = status;
+        let window = self.window.load(Ordering::Relaxed);
+        if !window.is_null() {
+            // SAFETY: posting takes no pointers. If the window is gone,
+            // the call fails and nothing is lost.
+            unsafe { PostMessageW(window, CHANGED, 0, 0) };
+        }
+    }
+
+    /// Adds lines to the log, each with the time, without waiting for them
+    /// to be written.
+    fn say(&self, lines: &str) {
+        let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(log) = log.as_mut() {
+            let stamp = logfile::stamp();
+            for line in lines.lines() {
+                log.say(format!("{stamp} {line}"));
+            }
+        }
+    }
+
+    /// Waits for the log to be written, but not for long. Nothing can be
+    /// said after this.
+    fn finish(&self) {
+        let log = self
+            .log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(log) = log {
+            let _ = log.finish(LAST_WORDS);
+        }
+    }
+}
+
+/// Reads the person's configuration, or says why it cannot be used.
+fn load() -> Result<Config, String> {
+    let path = paths::config_file().map_err(|code| {
+        format!("Windows would not say where your application settings are (error {code:#010x})")
+    })?;
+    let text = match config::read_own(&path) {
+        Ok(text) => text,
+        Err(ReadError::NotFound) => {
+            return Err(format!(
+                "there is no configuration yet. Run `corelane init` in a terminal that is not \
+                 elevated, then choose Start from this menu. It will be {}",
+                path.display()
+            ));
+        }
+        Err(error) => return Err(text::unreadable(&path, &error)),
+    };
+    Config::parse(&text).map_err(|problems| text::problems(&path.display().to_string(), &problems))
+}
+
+/// Serves until told to stop or until it cannot go on, and leaves the
+/// status saying which.
+fn serve(config: Config, topology: &Topology, inbox: &Inbox, shared: &Shared) {
+    let served = run::serve(config, inbox, |report| {
+        if let Some(line) = text::report(&report, topology) {
+            shared.say(&line);
+        }
+        if let Some(status) = model::after(&report) {
+            shared.set(status);
+        }
+    });
+    let why = match served {
+        Ok(()) => {
+            shared.say("corelane has stopped.");
+            "it was told to stop".to_owned()
+        }
+        Err(error) => {
+            let why = error.to_string();
+            shared.say(&format!("error: {why}"));
+            why
+        }
+    };
+    shared.set(Status::Stopped(why));
+}
+
+/// An icon for the notification area.
+struct Icon {
+    handle: HICON,
+    /// Whether it was made here, and is to be destroyed here.
+    made: bool,
+}
+
+impl Icon {
+    /// The icon for a glyph, `size` pixels wide and high. If Windows will
+    /// not make it, the icon every program without one gets.
+    fn new(glyph: Glyph, size: i32) -> Self {
+        let image = icon::image(glyph, u32::try_from(size).unwrap_or(16));
+        let length = u32::try_from(image.len()).unwrap_or(0);
+        // SAFETY: `image` is valid for `length` bytes, and is an icon
+        // image in the format version 3, which the fourth argument says.
+        let handle = unsafe {
+            CreateIconFromResourceEx(
+                image.as_ptr(),
+                length,
+                1,
+                0x0003_0000,
+                size,
+                size,
+                LR_DEFAULTCOLOR,
+            )
+        };
+        if !handle.is_null() {
+            return Self { handle, made: true };
+        }
+        // SAFETY: with no module, the name is that of an icon of Windows'
+        // own.
+        let handle = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+        Self {
+            handle,
+            made: false,
+        }
+    }
+}
+
+impl Drop for Icon {
+    fn drop(&mut self) {
+        if self.made {
+            // SAFETY: the icon was made in `new` and is destroyed once.
+            unsafe { DestroyIcon(self.handle) };
+        }
+    }
+}
+
+/// The icon in each of its looks.
+struct Icons {
+    lanes: Icon,
+    pause: Icon,
+    stop: Icon,
+}
+
+impl Icons {
+    fn new(size: i32) -> Self {
+        Self {
+            lanes: Icon::new(Glyph::Lanes, size),
+            pause: Icon::new(Glyph::Pause, size),
+            stop: Icon::new(Glyph::Stop, size),
+        }
+    }
+
+    fn of(&self, glyph: Glyph) -> HICON {
+        match glyph {
+            Glyph::Lanes => self.lanes.handle,
+            Glyph::Pause => self.pause.handle,
+            Glyph::Stop => self.stop.handle,
+        }
+    }
+}
+
+/// Shows a menu at a place on the screen and returns what was chosen.
+fn choose(window: HWND, entries: &[Entry], x: i32, y: i32) -> Option<Action> {
+    // SAFETY: the call takes no arguments.
+    let menu = unsafe { CreatePopupMenu() };
+    if menu.is_null() {
+        return None;
+    }
+    for entry in entries {
+        let (flags, id, label) = match entry {
+            Entry::Title(title) => (MF_STRING | MF_GRAYED, 0, Some(wide(title))),
+            Entry::Separator => (MF_SEPARATOR, 0, None),
+            Entry::Item(action) => (
+                MF_STRING,
+                usize::try_from(action.id()).unwrap_or(0),
+                Some(wide(action.label())),
+            ),
+        };
+        let label = label.as_ref().map_or(null(), Vec::as_ptr);
+        // SAFETY: the menu was just made, and the label is null or text
+        // that ends with a zero, which the menu copies.
+        unsafe { AppendMenuW(menu, flags, id, label) };
+    }
+    // A menu only closes when something else is clicked if its window is
+    // in front.
+    // SAFETY: the call takes no pointers.
+    unsafe { SetForegroundWindow(window) };
+    // The choice is the return value: no message is sent for it, so none
+    // can be made up by another program.
+    // SAFETY: the menu and the window are valid for the call.
+    let chosen = unsafe {
+        TrackPopupMenuEx(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            x,
+            y,
+            window,
+            null(),
+        )
+    };
+    // SAFETY: posting takes no pointers. Windows asks for a message after
+    // a menu of this kind, or the next one may not close as it should.
+    unsafe { PostMessageW(window, WM_NULL, 0, 0) };
+    // SAFETY: the menu was made here and is destroyed once.
+    unsafe { DestroyMenu(menu) };
+    u32::try_from(chosen).ok().and_then(Action::from_id)
+}
+
+/// What the window's thread keeps.
+struct App {
+    window: HWND,
+    shared: Arc<Shared>,
+    icons: Icons,
+    /// The message Windows sends to every window when the taskbar was
+    /// made anew, and every icon with it is gone.
+    taskbar_created: u32,
+    /// The means to tell the serving thread what to do, while there is
+    /// one.
+    remote: RefCell<Option<Remote>>,
+    serving: RefCell<Option<JoinHandle<()>>>,
+    /// Whether the icon is in the notification area.
+    placed: Cell<bool>,
+    /// The status the icon shows.
+    shown: RefCell<Option<Status>>,
+    /// Whether a menu or a message is open. Another menu is not opened
+    /// then: Windows shows one at a time.
+    busy: Cell<bool>,
+    /// Whether serving was stopped for good and the log is closed.
+    over: Cell<bool>,
+}
+
+impl App {
+    /// What Windows is told about the icon.
+    fn notice(&self, status: &Status) -> NOTIFYICONDATAW {
+        NOTIFYICONDATAW {
+            cbSize: u32::try_from(size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
+            hWnd: self.window,
+            uID: ICON,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
+            uCallbackMessage: CALLBACK,
+            hIcon: self.icons.of(Glyph::of(status)),
+            szTip: field(&model::tooltip(status)),
+            ..NOTIFYICONDATAW::default()
+        }
+    }
+
+    /// Makes the icon show the status as it is now, putting the icon in
+    /// place first if it is not there.
+    fn show(&self) {
+        let status = self.shared.status();
+        let mut notice = self.notice(&status);
+        let placed_now = !self.placed.get();
+        if placed_now {
+            // SAFETY: `notice` is valid for the call.
+            if unsafe { Shell_NotifyIconW(NIM_ADD, &raw const notice) } == 0 {
+                // There may be no taskbar yet, or it is busy. Windows says
+                // when a taskbar is made, but not when it is no longer
+                // busy.
+                // SAFETY: the call takes no pointers.
+                unsafe { SetTimer(self.window, RETRY, RETRY_EVERY, None) };
+                return;
+            }
+            // SAFETY: the call takes no pointers.
+            unsafe { KillTimer(self.window, RETRY) };
+            notice.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            // SAFETY: `notice` is valid for the call.
+            unsafe { Shell_NotifyIconW(NIM_SETVERSION, &raw const notice) };
+            self.placed.set(true);
+        }
+        let before = self.shown.replace(Some(status.clone()));
+        if before.as_ref() == Some(&status) {
+            return;
+        }
+        // That it stopped is said once, when it happens: nobody looks at
+        // an icon to find out.
+        let stopped = match (&status, &before) {
+            (Status::Stopped(_), Some(Status::Stopped(_))) => None,
+            (Status::Stopped(why), _) => Some(why),
+            _ => None,
+        };
+        if let Some(why) = stopped {
+            notice.uFlags |= NIF_INFO;
+            notice.szInfoTitle = field("corelane is not running");
+            notice.szInfo = field(why);
+            notice.dwInfoFlags = NIIF_WARNING;
+        } else if placed_now {
+            return;
+        }
+        // SAFETY: `notice` is valid for the call.
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const notice) } == 0 {
+            // The taskbar is gone, and the icon with it.
+            self.lost();
+        }
+    }
+
+    /// The icon is no longer in the notification area: put it back when
+    /// that can be done.
+    fn lost(&self) {
+        self.placed.set(false);
+        // What it showed is not what is there now.
+        *self.shown.borrow_mut() = None;
+        // SAFETY: the call takes no pointers.
+        unsafe { SetTimer(self.window, RETRY, RETRY_EVERY, None) };
+    }
+
+    fn remove_icon(&self) {
+        if self.placed.replace(false) {
+            let notice = self.notice(&Status::Starting);
+            // SAFETY: `notice` is valid for the call.
+            unsafe { Shell_NotifyIconW(NIM_DELETE, &raw const notice) };
+        }
+    }
+
+    /// Shows a message, and keeps the menu from opening behind it.
+    fn tell(&self, kind: Kind, text: &str) {
+        let before = self.busy.replace(true);
+        message(kind, text);
+        self.busy.set(before);
+    }
+
+    /// Opens the menu and does what is chosen from it.
+    fn menu(&self, x: i32, y: i32) {
+        if self.busy.replace(true) {
+            return;
+        }
+        let status = self.shared.status();
+        let chosen = choose(self.window, &model::menu(&status), x, y);
+        self.busy.set(false);
+        if let Some(action) = chosen {
+            self.act(action, &status);
+        }
+    }
+
+    fn act(&self, action: Action, status: &Status) {
+        match action {
+            Action::Pause => self.ask(Remote::pause),
+            Action::Resume => self.ask(Remote::resume),
+            Action::Start => self.start(),
+            Action::Reload => self.reload(),
+            Action::Why => {
+                if let Status::Stopped(why) = status {
+                    let why = model::brief(why, MOST_LINES);
+                    self.tell(Kind::Warning, &format!("corelane is not running: {why}"));
+                }
+            }
+            Action::Edit => self.edit(),
+            Action::Activity => self.activity(),
+            Action::Exit => self.exit(),
+        }
+    }
+
+    /// Asks the serving thread for something. That it was done shows in
+    /// the icon and in the log; only that it could not be asked is said
+    /// here.
+    fn ask(&self, request: impl FnOnce(&Remote) -> bool) {
+        let taken = self.remote.borrow().as_ref().is_some_and(request);
+        if !taken {
+            self.tell(
+                Kind::Warning,
+                "corelane could not take that just now. Try again in a moment.",
+            );
+        }
+    }
+
+    /// Starts serving with the configuration as it is now.
+    fn start(&self) {
+        // Whoever served before has ended, or is about to: it says that it
+        // stopped as the last thing it does.
+        if let Some(thread) = self.serving.borrow_mut().take() {
+            let _ = thread.join();
+        }
+        self.shared.set(Status::Starting);
+        let prepared = load().and_then(|config| {
+            let topology = topology::detect()
+                .map_err(|error| format!("could not read the processor topology: {error}"))?;
+            Ok((config, topology))
+        });
+        let (config, topology) = match prepared {
+            Ok(prepared) => prepared,
+            Err(why) => {
+                self.shared.say(&format!("not started: {why}"));
+                self.shared.set(Status::Stopped(why));
+                return;
+            }
+        };
+        let inbox = Inbox::new();
+        let remote = inbox.remote();
+        let shared = Arc::clone(&self.shared);
+        let thread = thread::Builder::new()
+            .name("corelane-serve".to_owned())
+            .spawn(move || serve(config, &topology, &inbox, &shared));
+        match thread {
+            Ok(thread) => {
+                *self.remote.borrow_mut() = Some(remote);
+                *self.serving.borrow_mut() = Some(thread);
+            }
+            Err(error) => {
+                let why = format!("could not start a thread: {error}");
+                self.shared.say(&format!("not started: {why}"));
+                self.shared.set(Status::Stopped(why));
+            }
+        }
+    }
+
+    /// Reads the configuration again and hands it to the serving thread.
+    fn reload(&self) {
+        match load() {
+            Ok(config) => self.ask(|remote| remote.reload(config)),
+            Err(why) => {
+                self.shared
+                    .say(&format!("the configuration was not read again: {why}"));
+                self.tell(
+                    Kind::Warning,
+                    &format!(
+                        "The configuration was not read again, and the one in use stays in \
+                         use.\n\n{}",
+                        model::brief(&why, MOST_LINES)
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Opens the configuration in the person's editor.
+    fn edit(&self) {
+        let path = match paths::config_file() {
+            Ok(path) => path,
+            Err(code) => {
+                self.tell(
+                    Kind::Warning,
+                    &format!(
+                        "Windows would not say where your application settings are (error \
+                         {code:#010x})."
+                    ),
+                );
+                return;
+            }
+        };
+        // Windows Explorer opens a folder of its own choosing when it is
+        // given a file that is not there.
+        if matches!(config::read_own(&path), Err(ReadError::NotFound)) {
+            self.tell(
+                Kind::Information,
+                &format!(
+                    "There is no configuration yet. Run `corelane init` in a terminal that is \
+                     not elevated to create one. It will be {}",
+                    path.display()
+                ),
+            );
+            return;
+        }
+        if let Err(error) = unelevated::open(&path) {
+            self.tell(
+                Kind::Warning,
+                &format!(
+                    "The configuration could not be opened: {error}.\n\nIt is {}",
+                    path.display()
+                ),
+            );
+        }
+    }
+
+    /// Shows the last lines of the log.
+    fn activity(&self) {
+        let folder = self.shared.data.path();
+        match logfile::tail(folder, RECENT) {
+            Ok(lines) if lines.is_empty() => {
+                self.tell(Kind::Information, "Nothing is in the log yet.");
+            }
+            Ok(lines) => self.tell(
+                Kind::Information,
+                &format!(
+                    "{}\n\nThe whole log is log.txt in {}. Reading it takes administrator \
+                     rights.",
+                    lines.join("\n"),
+                    folder.display()
+                ),
+            ),
+            Err(error) => self.tell(
+                Kind::Warning,
+                &format!("The log could not be read: {error}"),
+            ),
+        }
+    }
+
+    /// Stops serving, which puts everything back, takes the icon away and
+    /// closes the log. Waits for the serving thread, but no longer than
+    /// `patience`.
+    fn shut_down(&self, patience: Duration) {
+        if self.over.replace(true) {
+            return;
+        }
+        if let Some(remote) = self.remote.borrow_mut().take() {
+            if remote.stop_and_wait(patience) {
+                // It has a last line to say, and says it at once.
+                if let Some(thread) = self.serving.borrow_mut().take() {
+                    let _ = thread.join();
+                }
+            } else {
+                self.shared.say(
+                    "corelane did not stop in time. What it changed is on record: start it \
+                     again, or run `corelane reset`, to put it back.",
+                );
+            }
+        }
+        self.remove_icon();
+        // Nothing is shown from here on, and the window may be gone before
+        // a thread that did not stop finds out.
+        self.shared.window.store(null_mut(), Ordering::Relaxed);
+        self.shared.say("corelane-tray has left.");
+        self.shared.finish();
+    }
+
+    /// Leaves: the window goes, and with it the program.
+    fn exit(&self) {
+        self.shut_down(LEAVING);
+        // SAFETY: the window is this thread's own.
+        unsafe { DestroyWindow(self.window) };
+    }
+
+    /// Deals with a message to the window. `None` leaves it to Windows.
+    fn handle(&self, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        // Once everything is put back and the log is closed, all that is
+        // left to do is to go.
+        if self.over.get() && message != WM_DESTROY {
+            return None;
+        }
+        match message {
+            CALLBACK => {
+                // What was done to the icon is in the lower half of one
+                // number, and where on the screen in the halves of the
+                // other.
+                let [low, high, ..] = lparam.to_le_bytes();
+                let event = u32::from(u16::from_le_bytes([low, high]));
+                if matches!(event, WM_CONTEXTMENU | NIN_SELECT) || event == NIN_SELECT | NINF_KEY {
+                    let [x0, x1, y0, y1, ..] = wparam.to_le_bytes();
+                    let x = i32::from(i16::from_le_bytes([x0, x1]));
+                    let y = i32::from(i16::from_le_bytes([y0, y1]));
+                    self.menu(x, y);
+                }
+                Some(0)
+            }
+            CHANGED => {
+                self.show();
+                Some(0)
+            }
+            WM_TIMER if wparam == RETRY => {
+                self.show();
+                Some(0)
+            }
+            WM_CLOSE => {
+                self.exit();
+                Some(0)
+            }
+            // Signing out and shutting down are never held up.
+            WM_QUERYENDSESSION => Some(1),
+            WM_ENDSESSION => {
+                if wparam != 0 {
+                    self.shut_down(ENDING);
+                }
+                Some(0)
+            }
+            WM_DESTROY => {
+                // SAFETY: the call takes no pointers.
+                unsafe { PostQuitMessage(0) };
+                Some(0)
+            }
+            message if message == self.taskbar_created => {
+                // Usually the icon went with the old taskbar. Windows also
+                // says this when the taskbar only changed, and another
+                // program may say it for no reason; then the icon is still
+                // there and could not be put in place a second time.
+                self.placed.set(true);
+                self.remove_icon();
+                self.show();
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The window's procedure: finds the [`App`] of the window and lets it
+/// deal with the message.
+unsafe extern "system" fn procedure(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: the call takes no pointers.
+    let kept = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) };
+    let app = std::ptr::with_exposed_provenance::<App>(kept.cast_unsigned());
+    // SAFETY: what is kept with the window is null or the pointer `run`
+    // put there, to an `App` that lives until after the window is gone and
+    // that only this thread refers to, and never mutably.
+    let handled = unsafe { app.as_ref() }.and_then(|app| app.handle(message, wparam, lparam));
+    match handled {
+        Some(result) => result,
+        // SAFETY: the arguments are those Windows gave.
+        None => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+
+/// Makes the window that is never shown. It is an ordinary window all the
+/// same, not one for messages only: those are not told when a taskbar is
+/// made or when the person signs out.
+fn window() -> Option<HWND> {
+    let class = wide(CLASS);
+    // SAFETY: with no name, the module is the program itself.
+    let module = unsafe { GetModuleHandleW(null()) };
+    let registration = WNDCLASSEXW {
+        cbSize: u32::try_from(size_of::<WNDCLASSEXW>()).unwrap_or(0),
+        lpfnWndProc: Some(procedure),
+        hInstance: module,
+        lpszClassName: class.as_ptr(),
+        ..WNDCLASSEXW::default()
+    };
+    // SAFETY: `registration` is valid for the call, and the name it points
+    // to outlives it.
+    if unsafe { RegisterClassExW(&raw const registration) } == 0 {
+        return None;
+    }
+    let title = wide("corelane");
+    // SAFETY: the class was just registered, and both texts end with a
+    // zero and outlive the call.
+    let window = unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            title.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            module,
+            null(),
+        )
+    };
+    (!window.is_null()).then_some(window)
+}
+
+/// Opens the log in the data directory. `Err` is what to tell the person
+/// instead of starting.
+fn open_log() -> Result<(DataDir, Lines), String> {
+    let data = DataDir::open().map_err(|error| format!("corelane cannot start: {error}"))?;
+    let log = LogFile::open(data.path()).map_err(|error| {
+        if error.kind() == io::ErrorKind::ResourceBusy {
+            "corelane is already in the notification area, perhaps for someone else who is \
+             signed in to this computer."
+                .to_owned()
+        } else {
+            format!("corelane cannot start: its log could not be opened: {error}")
+        }
+    })?;
+    let lines = Lines::to(log).map_err(|error| {
+        format!("corelane cannot start: a thread could not be started: {error}")
+    })?;
+    Ok((data, lines))
+}
+
+/// Runs corelane in the notification area until the person leaves it or
+/// signs out.
+#[must_use]
+pub fn run() -> ExitCode {
+    let (data, log) = match open_log() {
+        Ok(opened) => opened,
+        Err(why) => {
+            message(Kind::Error, &why);
+            return ExitCode::FAILURE;
+        }
+    };
+    let shared = Arc::new(Shared {
+        status: Mutex::new(Status::Starting),
+        log: Mutex::new(Some(log)),
+        window: AtomicPtr::new(null_mut()),
+        data,
+    });
+    shared.say(&format!("{} is in the notification area.", model::name()));
+
+    let Some(window) = window() else {
+        shared.say("error: the window could not be made");
+        shared.finish();
+        message(
+            Kind::Error,
+            "corelane cannot start: Windows would not make a window for it.",
+        );
+        return ExitCode::FAILURE;
+    };
+    let taskbar_created = wide("TaskbarCreated");
+    // SAFETY: the name ends with a zero and outlives the call.
+    let taskbar_created = unsafe { RegisterWindowMessageW(taskbar_created.as_ptr()) };
+    // The taskbar belongs to a program without administrator rights, whose
+    // messages Windows keeps from a window that has them. This one carries
+    // nothing and only has the icon put back.
+    // SAFETY: the window is valid, and no details are asked for.
+    unsafe { ChangeWindowMessageFilterEx(window, taskbar_created, MSGFLT_ALLOW, null_mut()) };
+    // SAFETY: the call takes no pointers.
+    let size = unsafe { GetSystemMetrics(SM_CXSMICON) };
+
+    let app = Box::into_raw(Box::new(App {
+        window,
+        shared: Arc::clone(&shared),
+        icons: Icons::new(size),
+        taskbar_created,
+        remote: RefCell::new(None),
+        serving: RefCell::new(None),
+        placed: Cell::new(false),
+        shown: RefCell::new(None),
+        busy: Cell::new(false),
+        over: Cell::new(false),
+    }));
+    // SAFETY: the call takes no pointers; what is kept is read back in
+    // `procedure`.
+    unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, app.expose_provenance().cast_signed()) };
+    shared.window.store(window, Ordering::Relaxed);
+    {
+        // SAFETY: the pointer was just made from a box, and nothing refers
+        // to what it points to mutably.
+        let app = unsafe { &*app };
+        app.show();
+        app.start();
+    }
+
+    let mut message = MSG::default();
+    // Zero is the request to leave, and less than zero an error.
+    // SAFETY: `message` is valid for a write.
+    while unsafe { GetMessageW(&raw mut message, null_mut(), 0, 0) } > 0 {
+        // SAFETY: the message is the one that was just read.
+        unsafe { DispatchMessageW(&raw const message) };
+    }
+
+    {
+        // SAFETY: as above.
+        let app = unsafe { &*app };
+        app.shut_down(LEAVING);
+    }
+    // SAFETY: the call takes no pointers.
+    if unsafe { IsWindow(window) } != 0 {
+        // SAFETY: the call takes no pointers; from here on the window's
+        // procedure finds nothing kept with the window.
+        unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, 0) };
+        // SAFETY: the window is this thread's own.
+        unsafe { DestroyWindow(window) };
+    }
+    // SAFETY: the pointer came from a box, the window that knew it is gone
+    // or has forgotten it, and it is not used after this.
+    drop(unsafe { Box::from_raw(app) });
+    ExitCode::SUCCESS
+}

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/corelane-core", "crates/corelane-cli"]
+members = ["crates/corelane-core", "crates/corelane-cli", "crates/corelane-tray"]
 
 [workspace.package]
 version = "0.0.0"

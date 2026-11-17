@@ -1,0 +1,40 @@
+[package]
+name = "corelane-tray"
+description = "corelane in the notification area: places programs for as long as you are signed in"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[lib]
+name = "corelane_tray"
+path = "src/lib.rs"
+
+[[bin]]
+name = "corelane-tray"
+path = "src/main.rs"
+# The executable asks for administrator rights in its manifest, so a test
+# program built from it could not be started without them. Everything worth
+# testing is in the library, which carries no manifest.
+test = false
+
+[dependencies]
+corelane-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Security",
+  "Win32_System_LibraryLoader",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true

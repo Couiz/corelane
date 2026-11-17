@@ -5,9 +5,10 @@ programs run on which cores. It names cores by role instead of by number, so
 the same file works on a different processor and can be shared.
 
 > [!NOTE]
-> `corelane validate` checks a configuration without changing anything, and
-> `corelane run`, from an elevated terminal, applies one until it is stopped.
-> This page describes what each setting means.
+> `corelane validate` checks a configuration without changing anything.
+> `corelane run`, from an elevated terminal, and `corelane-tray`, in the
+> notification area, apply one until they are stopped. This page describes
+> what each setting means.
 
 ## An example
 
