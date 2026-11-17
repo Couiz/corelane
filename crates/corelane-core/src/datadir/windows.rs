@@ -13,15 +13,15 @@
 //! directory that passed, so what a path names in it cannot be changed by
 //! anyone the checks are there to keep out.
 
-use std::ffi::{OsStr, OsString, c_void};
+use std::ffi::{OsStr, c_void};
 use std::fs::{self, File};
+use std::io;
 use std::mem::{offset_of, size_of, zeroed};
-use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
-use std::{io, slice};
 
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME, ERROR_INVALID_OWNER,
@@ -43,9 +43,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
 };
-use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath};
+use windows_sys::Win32::UI::Shell::FOLDERID_ProgramData;
+
+use crate::paths::known_folder;
 
 use super::{DataDirError, Entry, Protection, Trustee, Unprotected, admit, judge, judge_directory};
 
@@ -225,7 +226,8 @@ impl Drop for Local {
 /// Whether this process has the rights of the local Administrators group:
 /// it does when started elevated or as the system, and does not when the
 /// group is in its token only to be denied by.
-fn is_administrator() -> bool {
+#[must_use]
+pub fn is_administrator() -> bool {
     // Room for the largest security identifier there is, aligned for one.
     let mut administrators = [0u32; SECURITY_MAX_SID_SIZE as usize / 4];
     let mut size = SECURITY_MAX_SID_SIZE;
@@ -320,39 +322,12 @@ fn require_fit_process() -> Result<(), DataDirError> {
 /// Windows is asked for the folder rather than the environment, which is
 /// handed down by whoever started this process and says what they like.
 fn location() -> Result<PathBuf, DataDirError> {
-    /// Memory that `CoTaskMemFree` gives back.
-    struct Returned(*mut u16);
-
-    impl Drop for Returned {
-        fn drop(&mut self) {
-            // SAFETY: the pointer is the one `SHGetKnownFolderPath` set,
-            // which is to be released this way whether or not it succeeded;
-            // releasing a null pointer does nothing.
-            unsafe { CoTaskMemFree(self.0.cast()) };
-        }
-    }
-
-    let mut folder = Returned(null_mut());
-    // SAFETY: the identifier is a constant, and the last argument is where
-    // the function leaves a pointer to text it allocated.
-    let result =
-        unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, null_mut(), &raw mut folder.0) };
-    if result < 0 || folder.0.is_null() {
-        return Err(DataDirError::Os {
+    known_folder(&FOLDERID_ProgramData)
+        .map(|folder| folder.join(NAME))
+        .map_err(|code| DataDirError::Os {
             doing: "finding the folder for program data",
-            code: result.cast_unsigned(),
-        });
-    }
-    let mut length = 0;
-    // SAFETY: on success the pointer is to UTF-16 text that ends with a
-    // terminator, and nothing past the terminator is read.
-    while unsafe { folder.0.wrapping_add(length).read() } != 0 {
-        length += 1;
-    }
-    // SAFETY: the text is `length` units long, as counted above, and stays
-    // allocated until `folder` is dropped.
-    let text = unsafe { slice::from_raw_parts(folder.0, length) };
-    Ok(PathBuf::from(OsString::from_wide(text)).join(NAME))
+            code,
+        })
 }
 
 /// Creates the directory with the protection `sddl` describes, unless

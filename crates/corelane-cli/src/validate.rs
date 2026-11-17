@@ -1,37 +1,33 @@
 //! The `corelane validate` command.
 
 use std::fmt::Write as _;
-use std::fs::File;
-use std::io::Read as _;
 use std::path::Path;
 
 use corelane_core::config::{
-    Config, ConfigError, ConfigErrorKind, MAX_CONFIG_BYTES, Mode, Placement, Priority, When,
+    Config, ConfigError, ConfigErrorKind, Mode, Placement, Priority, ReadError, When,
 };
 use corelane_core::topology::Topology;
 
 use crate::topology::{cpu_list, table};
 
+/// Says why a configuration file could not be read.
+pub(crate) fn unreadable(path: &Path, error: &ReadError) -> String {
+    let name = path.display();
+    match error {
+        ReadError::NotFound | ReadError::Io(_) => format!("cannot read {name}: {error}"),
+        // These begin with "it is".
+        ReadError::NotAFile | ReadError::Protected | ReadError::TooLarge | ReadError::NotText => {
+            let what = error.to_string();
+            format!("{name} {}", what.strip_prefix("it ").unwrap_or(&what))
+        }
+    }
+}
+
 /// Reads a configuration file, giving up once it is larger than any
 /// configuration may be.
-pub(crate) fn read(path: &Path) -> Result<String, String> {
-    let name = path.display();
-    let cannot_read = |error: std::io::Error| format!("cannot read {name}: {error}");
-    let limit = u64::try_from(MAX_CONFIG_BYTES).unwrap_or(u64::MAX);
-
-    let mut bytes = Vec::new();
-    File::open(path)
-        .map_err(cannot_read)?
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(cannot_read)?;
-    if bytes.len() > MAX_CONFIG_BYTES {
-        return Err(format!(
-            "{name} is larger than {} KiB",
-            MAX_CONFIG_BYTES / 1024
-        ));
-    }
-    String::from_utf8(bytes).map_err(|_| format!("{name} is not UTF-8 text; save it as UTF-8"))
+#[cfg(test)]
+fn read(path: &Path) -> Result<String, String> {
+    corelane_core::config::read(path).map_err(|error| unreadable(path, &error))
 }
 
 /// Lists the problems of a file that is not a valid configuration.
@@ -311,14 +307,19 @@ On Model: four identical cores:
         assert!(read(&binary).unwrap_err().ends_with("save it as UTF-8"));
 
         let huge = folder.join("huge.toml");
-        std::fs::write(&huge, vec![b'#'; MAX_CONFIG_BYTES + 1]).unwrap();
+        std::fs::write(
+            &huge,
+            vec![b'#'; corelane_core::config::MAX_CONFIG_BYTES + 1],
+        )
+        .unwrap();
         assert!(read(&huge).unwrap_err().contains("is larger than 1024 KiB"));
 
         assert!(
             read(&folder.join("missing.toml"))
                 .unwrap_err()
-                .starts_with("cannot read")
+                .ends_with("missing.toml: there is no such file")
         );
+        assert!(read(&folder).unwrap_err().starts_with("cannot read"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

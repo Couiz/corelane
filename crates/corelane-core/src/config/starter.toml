@@ -1,0 +1,49 @@
+# corelane configuration: which programs run on which cores.
+#
+# Nothing below is active yet. Remove the "# " in front of the lines of a
+# rule to turn it on, and change the names to the programs you use.
+#
+# Check this file with:     corelane validate
+# See what your processor   corelane topology
+# offers with:
+# Every setting is described in docs/configuration.md of the project.
+
+schema = 1
+
+# Rules are tried from top to bottom. The first one that matches a program
+# decides where it runs.
+
+# A game, by the name of its executable. On a processor with cache cores it
+# gets those; on one with performance and efficiency cores, the performance
+# cores; on any other, the rule does nothing.
+#
+# [[rule]]
+# name = "game.exe"
+# cores = ["cache", "p-cores"]
+# game = true
+
+# Every game in a Steam library, on any drive, kept off the first core.
+#
+# [[rule]]
+# path = "**/steamapps/common/**"
+# cores = ["cache:no-core0", "p-cores:no-core0"]
+# game = true
+
+# A program that stays off the cores games get, whether or not one runs.
+#
+# [[rule]]
+# name = "encoder.exe"
+# cores = ["freq", "e-cores"]
+# priority = "below-normal"
+
+# A program that must be left alone, also by the [background] table below.
+#
+# [[rule]]
+# name = "voicechat.exe"
+# cores = "all"
+
+# Every other program moves aside while a game is running, and gets its
+# cores back when the game exits.
+#
+# [background]
+# cores = ["freq", "e-cores"]

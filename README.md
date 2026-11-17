@@ -47,10 +47,15 @@ available as an explicit per-rule opt-in.
 
 ## Running it
 
-From an elevated terminal, with a [configuration](#configuration):
+`corelane init`, from an ordinary terminal, creates a
+[configuration](#configuration) to start from, with every kind of rule
+explained and none switched on. It is `corelane\config.toml` among your
+application settings, where `validate` and `run` look when they are not given
+a file. Edit it, check it with `corelane validate`, and then, from an elevated
+terminal:
 
 ```console
-> corelane run my-config.toml
+> corelane run
 corelane is running and has looked at 385 processes. Press Ctrl+C to stop.
 game.exe (25116): CPUs 0-15 (rule on line 12)
 game.exe (25116): priority above-normal (rule on line 12)
