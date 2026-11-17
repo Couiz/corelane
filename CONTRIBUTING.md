@@ -35,6 +35,14 @@ cargo test --workspace --locked
 cargo doc --workspace --no-deps --locked
 ```
 
+Tests that need administrator rights are named `elevated_*` and ignored by
+default, so CI does not run them. Run them from an elevated terminal when you
+change what they cover:
+
+```console
+cargo test -p corelane-core --lib --locked -- --ignored elevated
+```
+
 Dependency licences and advisories are checked with [cargo-deny]:
 
 ```console

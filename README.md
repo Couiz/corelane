@@ -43,6 +43,25 @@ available as an explicit per-rule opt-in.
 
 [CPU Sets]: https://learn.microsoft.com/windows/win32/procthread/cpu-sets
 
+## Undoing what corelane changed
+
+Before corelane changes a program, it writes down what the program had.
+Everything is put back when corelane stops. If it was stopped without getting
+the chance, `corelane reset` does it, from an elevated terminal:
+
+```console
+> corelane reset
+Put back 3 settings of 2 programs.
+```
+
+A setting that something else has changed in the meantime is left as it is.
+
+That record is kept in `%ProgramData%\corelane`. What it says is acted on with
+administrator rights, so corelane creates the folder for Administrators and
+SYSTEM only, and refuses to use one that belongs to anyone else or lets anyone
+else in. Such a folder is never repaired, because there is no telling what was
+put in it; delete it from an elevated terminal and corelane makes a new one.
+
 ## Configuration
 
 One TOML file says which programs run where:

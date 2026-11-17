@@ -11,6 +11,7 @@
 
 pub mod apply;
 pub mod config;
+pub mod datadir;
 pub mod journal;
 pub mod process;
 #[cfg(test)]
