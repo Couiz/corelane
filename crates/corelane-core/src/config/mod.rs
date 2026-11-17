@@ -31,7 +31,7 @@ mod pattern;
 mod plan;
 
 pub use error::{ConfigError, ConfigErrorKind, Section};
-pub use file::{ReadError, read};
+pub use file::{ReadError, read, read_own};
 pub use pattern::{Matcher, Pattern, PatternError};
 pub use plan::{Placement, Plan};
 

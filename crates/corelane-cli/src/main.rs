@@ -250,7 +250,14 @@ fn load(file: &ConfigFile) -> Option<Config> {
         ConfigFile::Named(file) => (file.as_path(), true),
         ConfigFile::Usual(file) => (file.as_path(), false),
     };
-    let text = match corelane_core::config::read(file) {
+    // The usual file is in a place its owner controls, and is read as one
+    // the account must be able to read by itself.
+    let read = if named {
+        corelane_core::config::read
+    } else {
+        corelane_core::config::read_own
+    };
+    let text = match read(file) {
         Ok(text) => text,
         // Nobody asked for this file by name, so that it is missing is no
         // mistake of theirs: say how to get one.

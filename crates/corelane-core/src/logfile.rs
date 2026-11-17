@@ -200,12 +200,15 @@ fn end_of(path: &Path) -> io::Result<Option<String>> {
     };
     let length = file.metadata()?.len();
     let from = length.saturating_sub(TAIL_BYTES);
-    file.seek(SeekFrom::Start(from))?;
+    // One byte more than is looked at, the one in front of it: if that
+    // ends a line, what follows starts with a whole one.
+    file.seek(SeekFrom::Start(from.saturating_sub(1)))?;
     let mut bytes = Vec::new();
-    file.take(TAIL_BYTES).read_to_end(&mut bytes)?;
+    file.take(TAIL_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
     let text = String::from_utf8_lossy(&bytes);
-    // Unless it starts where the file does, what was read begins in the
-    // middle of a line, which is left out.
+    // Unless it starts where the file does, what was read begins with the
+    // end of a line, be it only the byte that ends it, which is left out.
     let whole = if from == 0 {
         &*text
     } else {
@@ -429,6 +432,23 @@ mod tests {
                 .iter()
                 .all(|line| line == "0123456789abcdef")
         );
+    }
+
+    #[test]
+    fn a_line_that_starts_exactly_where_the_look_does_is_a_whole_line() {
+        let dir = TempDir::new("log-tail-boundary");
+        let bound = usize::try_from(TAIL_BYTES).unwrap();
+        // The last line and the byte that ends it are exactly as much as
+        // is looked at, and the byte in front of them ends a line.
+        let last = "x".repeat(bound - 1);
+        fs::write(dir.path().join(CURRENT), format!("old\n{last}\n")).unwrap();
+        assert_eq!(tail(dir.path(), 1).unwrap(), std::slice::from_ref(&last));
+        assert_eq!(tail(dir.path(), 2).unwrap(), [last]);
+
+        // One byte longer, it starts before the look does and is left out.
+        let longer = "x".repeat(bound);
+        fs::write(dir.path().join(CURRENT), format!("old\n{longer}\n")).unwrap();
+        assert_eq!(tail(dir.path(), 1).unwrap(), Vec::<String>::new());
     }
 
     #[test]

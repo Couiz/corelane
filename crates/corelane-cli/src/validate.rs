@@ -16,7 +16,7 @@ pub(crate) fn unreadable(path: &Path, error: &ReadError) -> String {
     match error {
         ReadError::NotFound | ReadError::Io(_) => format!("cannot read {name}: {error}"),
         // These begin with "it is".
-        ReadError::NotAFile | ReadError::TooLarge | ReadError::NotText => {
+        ReadError::NotAFile | ReadError::Protected | ReadError::TooLarge | ReadError::NotText => {
             let what = error.to_string();
             format!("{name} {}", what.strip_prefix("it ").unwrap_or(&what))
         }

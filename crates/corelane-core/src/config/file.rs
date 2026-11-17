@@ -6,6 +6,9 @@
 //! nothing is concluded from looking at the path beforehand: the file is
 //! opened in a way that gives nothing away, and what was opened is looked
 //! at before a byte is read.
+//!
+//! What this does not bound is time. A file on a network share is read at
+//! the pace of the share.
 
 use std::fmt;
 use std::fs::File;
@@ -22,6 +25,10 @@ pub enum ReadError {
     /// What is there is not an ordinary file: a pipe or a device, which
     /// could keep a reader waiting for ever or feed it without end.
     NotAFile,
+    /// It is a file the account could not read without the administrator
+    /// rights this process has, in the place where the account keeps its
+    /// own configuration.
+    Protected,
     /// It is larger than a configuration may be.
     TooLarge,
     /// It is not UTF-8 text.
@@ -35,6 +42,7 @@ impl fmt::Display for ReadError {
         match self {
             Self::NotFound => f.write_str("there is no such file"),
             Self::NotAFile => f.write_str("it is not an ordinary file"),
+            Self::Protected => f.write_str("it cannot be read without administrator rights"),
             Self::TooLarge => write!(f, "it is larger than {} KiB", MAX_CONFIG_BYTES / 1024),
             Self::NotText => f.write_str("it is not UTF-8 text; save it as UTF-8"),
             Self::Io(error) => error.fmt(f),
@@ -44,8 +52,8 @@ impl fmt::Display for ReadError {
 
 impl std::error::Error for ReadError {}
 
-/// Reads the text of a configuration file, giving up once it is larger
-/// than any configuration may be.
+/// Reads the text of a configuration file that was named by whoever runs
+/// corelane, giving up once it is larger than any configuration may be.
 ///
 /// # Errors
 ///
@@ -53,12 +61,38 @@ impl std::error::Error for ReadError {}
 /// is not an ordinary file, when it is too large or not text, or when it
 /// cannot be read.
 pub fn read(path: &Path) -> Result<String, ReadError> {
+    read_from(path, false)
+}
+
+/// Reads the configuration of the account this process runs as, from the
+/// place where it is kept when none is named.
+///
+/// That place is its owner's, who can put a link there to any file at all.
+/// Read with administrator rights, a file the account could not open by
+/// itself would show in what corelane says is wrong with it. So when this
+/// process has rights that the account does not have otherwise, the file
+/// must be one the account could read without them. A file that is named
+/// outright is not held to this: whoever names it with administrator
+/// rights at hand means that file.
+///
+/// # Errors
+///
+/// As for [`read`], and [`ReadError::Protected`] when the file is beyond
+/// what the account can read by itself.
+pub fn read_own(path: &Path) -> Result<String, ReadError> {
+    read_from(path, true)
+}
+
+fn read_from(path: &Path, own: bool) -> Result<String, ReadError> {
     let file = open(path).map_err(|error| match error.kind() {
         io::ErrorKind::NotFound => ReadError::NotFound,
         _ => ReadError::Io(error),
     })?;
     if !is_ordinary(&file) {
         return Err(ReadError::NotAFile);
+    }
+    if own && !readable_without_elevation(&file).map_err(ReadError::Io)? {
+        return Err(ReadError::Protected);
     }
     let limit = u64::try_from(MAX_CONFIG_BYTES).unwrap_or(u64::MAX);
     let mut bytes = Vec::new();
@@ -73,9 +107,11 @@ pub fn read(path: &Path) -> Result<String, ReadError> {
 
 /// Opens a file that may turn out to be something else.
 ///
-/// If the path leads to a named pipe, whoever serves the pipe learns who
-/// opened it and nothing more. Without that limit Windows would let them
-/// act in the name of this process, administrator rights and all.
+/// If the path leads to a named pipe on this machine, whoever serves the
+/// pipe learns who opened it and nothing more. Without that limit Windows
+/// would let them act in the name of this process, administrator rights
+/// and all. A pipe on another machine is not bound by it; like any pipe,
+/// it is turned away before anything is read from it.
 #[cfg(windows)]
 fn open(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt as _;
@@ -110,6 +146,180 @@ fn is_ordinary(file: &File) -> bool {
     file.metadata().is_ok_and(|metadata| metadata.is_file())
 }
 
+#[cfg(not(windows))]
+fn readable_without_elevation(_file: &File) -> io::Result<bool> {
+    Ok(true)
+}
+
+/// Whether the account this process runs as could read an open file
+/// without the administrator rights the process has.
+///
+/// Windows gives an administrator two sets of rights: the full one, which
+/// an elevated process has, and a limited one for everything else. If this
+/// process has the full one, the file's protection is put to the limited
+/// one. A process that has no such other half is not held to anything:
+/// what it can read is what its account can read.
+#[cfg(windows)]
+fn readable_without_elevation(file: &File) -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle as _;
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        AccessCheck, DACL_SECURITY_INFORMATION, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION,
+        OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, PSECURITY_DESCRIPTOR,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    };
+
+    /// Memory that `LocalFree` gives back.
+    struct Local(PSECURITY_DESCRIPTOR);
+
+    impl Drop for Local {
+        fn drop(&mut self) {
+            // SAFETY: the pointer came from `GetSecurityInfo`, which is to
+            // be released this way, and is released once.
+            unsafe { LocalFree(self.0) };
+        }
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the structure is a few dozen bytes"
+    )]
+    const PRIVILEGES_BYTES: u32 = size_of::<PRIVILEGE_SET>() as u32;
+
+    let Some(limited) = limited_token()? else {
+        return Ok(true);
+    };
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: the handle is open with the right to read the protection,
+    // and the last argument is where the function leaves the descriptor it
+    // allocated. The owner and the group are asked for because the check
+    // below needs them to be there.
+    let code = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &raw mut descriptor,
+        )
+    };
+    if code != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(code.cast_signed()));
+    }
+    let descriptor = Local(descriptor);
+    // What the general rights mean for a file.
+    let meaning = GENERIC_MAPPING {
+        GenericRead: FILE_GENERIC_READ,
+        GenericWrite: FILE_GENERIC_WRITE,
+        GenericExecute: FILE_GENERIC_EXECUTE,
+        GenericAll: FILE_ALL_ACCESS,
+    };
+    // SAFETY: all zeroes is a valid value of this plain structure.
+    let mut privileges: PRIVILEGE_SET = unsafe { std::mem::zeroed() };
+    let mut size = PRIVILEGES_BYTES;
+    let (mut granted, mut allowed) = (0u32, 0);
+    // SAFETY: the descriptor and the token are valid for the call, the
+    // token is one for checking and not for acting, and every pointer is
+    // to something of the size it is said to have.
+    let checked = unsafe {
+        AccessCheck(
+            descriptor.0,
+            limited.as_raw_handle(),
+            FILE_GENERIC_READ,
+            &raw const meaning,
+            &raw mut privileges,
+            &raw mut size,
+            &raw mut granted,
+            &raw mut allowed,
+        )
+    };
+    if checked == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(allowed != 0)
+}
+
+/// The limited rights of the account, if this process runs with its full
+/// ones; `None` if the account has no such other half.
+#[cfg(windows)]
+fn limited_token() -> io::Result<Option<std::os::windows::io::OwnedHandle>> {
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_LINKED_TOKEN, TOKEN_QUERY, TokenElevationType,
+        TokenElevationTypeFull, TokenLinkedToken,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the structure is the size of a pointer"
+    )]
+    const LINKED_BYTES: u32 = size_of::<TOKEN_LINKED_TOKEN>() as u32;
+
+    // SAFETY: gives a pseudo handle that is always valid and never closed.
+    let process = unsafe { GetCurrentProcess() };
+    let mut token = null_mut();
+    // SAFETY: the process handle is valid, and the last argument is where
+    // the function leaves the handle it opened.
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the handle was just opened and is owned by nothing else.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+
+    let mut kind = 0i32;
+    let mut used = 0u32;
+    // SAFETY: the token is open for querying, and `kind` is the four bytes
+    // this class of information fills in.
+    let asked = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenElevationType,
+            (&raw mut kind).cast(),
+            4,
+            &raw mut used,
+        )
+    };
+    if asked == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if kind != TokenElevationTypeFull {
+        return Ok(None);
+    }
+
+    let mut linked = TOKEN_LINKED_TOKEN {
+        LinkedToken: null_mut(),
+    };
+    // SAFETY: the token is open for querying, and `linked` is the
+    // structure this class of information fills in, of the size given.
+    let asked = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenLinkedToken,
+            (&raw mut linked).cast(),
+            LINKED_BYTES,
+            &raw mut used,
+        )
+    };
+    if asked == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: Windows opened this handle for the caller, who owns it.
+    Ok(Some(unsafe {
+        OwnedHandle::from_raw_handle(linked.LinkedToken)
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -123,29 +333,34 @@ mod tests {
         let file = dir.path().join("config.toml");
         fs::write(&file, "schema = 1\n").unwrap();
         assert_eq!(read(&file).unwrap(), "schema = 1\n");
+        // A file of the account's own, in a folder of its own.
+        assert_eq!(read_own(&file).unwrap(), "schema = 1\n");
     }
 
     #[test]
     fn what_cannot_be_a_configuration_is_refused() {
         let dir = TempDir::new("config-refused");
-        assert!(matches!(
-            read(&dir.path().join("missing.toml")),
-            Err(ReadError::NotFound)
-        ));
+        for read in [read, read_own] {
+            assert!(matches!(
+                read(&dir.path().join("missing.toml")),
+                Err(ReadError::NotFound)
+            ));
 
-        let binary = dir.path().join("binary.toml");
-        fs::write(&binary, [0xFF, 0xFE, 0x00]).unwrap();
-        assert!(matches!(read(&binary), Err(ReadError::NotText)));
+            let binary = dir.path().join("binary.toml");
+            fs::write(&binary, [0xFF, 0xFE, 0x00]).unwrap();
+            assert!(matches!(read(&binary), Err(ReadError::NotText)));
 
-        // One byte more than a configuration may have, and exactly as many.
-        let large = dir.path().join("large.toml");
-        fs::write(&large, "#".repeat(MAX_CONFIG_BYTES + 1)).unwrap();
-        assert!(matches!(read(&large), Err(ReadError::TooLarge)));
-        fs::write(&large, "#".repeat(MAX_CONFIG_BYTES)).unwrap();
-        assert_eq!(read(&large).unwrap().len(), MAX_CONFIG_BYTES);
+            // One byte more than a configuration may have, and exactly as
+            // many.
+            let large = dir.path().join("large.toml");
+            fs::write(&large, "#".repeat(MAX_CONFIG_BYTES + 1)).unwrap();
+            assert!(matches!(read(&large), Err(ReadError::TooLarge)));
+            fs::write(&large, "#".repeat(MAX_CONFIG_BYTES)).unwrap();
+            assert_eq!(read(&large).unwrap().len(), MAX_CONFIG_BYTES);
 
-        // A folder is no file either.
-        assert!(read(dir.path()).is_err());
+            // A folder is no file either.
+            assert!(read(dir.path()).is_err());
+        }
     }
 
     #[cfg(windows)]
@@ -153,6 +368,10 @@ mod tests {
     fn a_device_is_not_read() {
         // It would read as an empty file, which is a valid configuration.
         assert!(matches!(read(Path::new("NUL")), Err(ReadError::NotAFile)));
+        assert!(matches!(
+            read_own(Path::new("NUL")),
+            Err(ReadError::NotAFile)
+        ));
     }
 
     #[cfg(windows)]
@@ -194,9 +413,52 @@ mod tests {
         assert!(matches!(read(Path::new(&name)), Err(ReadError::NotAFile)));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_process_without_more_rights_than_its_account_is_held_to_nothing() {
+        // Started without elevation, this process has no other half to be
+        // compared with; started with it, the file below is the account's
+        // own all the same.
+        let dir = TempDir::new("config-own");
+        let file = dir.path().join("config.toml");
+        fs::write(&file, "").unwrap();
+        let opened = File::open(&file).unwrap();
+        assert!(readable_without_elevation(&opened).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs administrator rights"]
+    fn elevated_a_file_the_account_cannot_read_by_itself_is_not_its_configuration() {
+        let dir = TempDir::new("config-protected");
+        let file = dir.path().join("config.toml");
+        fs::write(&file, "schema = 1\n").unwrap();
+        assert!(limited_token().unwrap().is_some());
+        assert_eq!(read_own(&file).unwrap(), "schema = 1\n");
+
+        // Now only administrators and the system may read it, as a file
+        // would be that a link in the account's settings leads to.
+        let restricted = std::process::Command::new("icacls")
+            .arg(&file)
+            .args(["/inheritance:r", "/grant:r", "*S-1-5-32-544:(F)"])
+            .args(["/grant:r", "*S-1-5-18:(F)"])
+            .output()
+            .unwrap();
+        assert!(restricted.status.success(), "{restricted:?}");
+
+        assert!(matches!(read_own(&file), Err(ReadError::Protected)));
+        // Named outright, it is read: whoever names it with administrator
+        // rights at hand means that file.
+        assert_eq!(read(&file).unwrap(), "schema = 1\n");
+    }
+
     #[test]
     fn errors_say_what_is_wrong() {
         assert_eq!(ReadError::NotFound.to_string(), "there is no such file");
+        assert_eq!(
+            ReadError::Protected.to_string(),
+            "it cannot be read without administrator rights"
+        );
         assert_eq!(
             ReadError::TooLarge.to_string(),
             "it is larger than 1024 KiB"
