@@ -38,7 +38,7 @@ use std::path::PathBuf;
 mod windows;
 
 #[cfg(windows)]
-pub use windows::DataDir;
+pub use windows::{DataDir, is_administrator};
 
 /// Who the ownership of a file or directory, or an entry of its access
 /// list, is about.

@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use corelane_core::config::Config;
 use corelane_core::topology::Topology;
 
+mod init;
 mod reset;
 mod run;
 mod topology;
@@ -20,8 +21,9 @@ Usage: corelane <COMMAND>
 
 Commands:
   topology  Show this processor's layout and the core groups it provides
-  validate  Check a configuration file and show what it does on this processor
-  run       Place programs as a configuration file says, until stopped
+  init      Create a configuration to start from
+  validate  Check a configuration and show what it does on this processor
+  run       Place programs as a configuration says, until stopped
   reset     Put back everything corelane changed on running programs
 
 Options:
@@ -29,27 +31,46 @@ Options:
   -V, --version  Print the version
 ";
 
+const INIT_USAGE: &str = "\
+Create a configuration to start from.
+
+The file is corelane\\config.toml among your application settings, where
+`validate` and `run` look when they are not given a file. It explains every
+kind of rule and switches none of them on. A configuration that is there
+already is left as it is.
+
+Run it from an ordinary terminal, not an elevated one.
+
+Usage: corelane init
+
+Options:
+  -h, --help  Print this help
+";
+
 const VALIDATE_USAGE: &str = "\
-Check a configuration file and show what it does on this processor.
+Check a configuration and show what it does on this processor.
 
-Nothing is changed: the file is only read.
+Nothing is changed: the file is only read. Without FILE, the configuration
+that `corelane init` creates is checked.
 
-Usage: corelane validate <FILE>
+Usage: corelane validate [FILE]
 
 Options:
   -h, --help  Print this help
 ";
 
 const RUN_USAGE: &str = "\
-Place programs as a configuration file says, until stopped.
+Place programs as a configuration says, until stopped.
 
 corelane watches programs start and exit, and gives each one the cores and
 the priority the configuration asks for. Press Ctrl+C to stop: everything it
 changed is then put back.
 
+Without FILE, the configuration that `corelane init` creates is used.
+
 Needs an elevated terminal. Only one corelane can run at a time.
 
-Usage: corelane run <FILE>
+Usage: corelane run [FILE]
 
 Options:
   -h, --help  Print this help
@@ -87,10 +108,12 @@ enum Command {
     Version,
     TopologyHelp,
     Topology { dump: bool },
+    InitHelp,
+    Init,
     ValidateHelp,
-    Validate { file: PathBuf },
+    Validate { file: Option<PathBuf> },
     RunHelp,
-    Run { file: PathBuf },
+    Run { file: Option<PathBuf> },
     ResetHelp,
     Reset,
 }
@@ -99,8 +122,6 @@ enum Command {
 #[derive(Debug, PartialEq, Eq)]
 enum UsageError {
     UnknownArgument(String),
-    /// A command that works on a configuration file was not told which.
-    MissingFile(FileCommand),
 }
 
 /// The commands that take a configuration file.
@@ -108,22 +129,6 @@ enum UsageError {
 enum FileCommand {
     Validate,
     Run,
-}
-
-impl FileCommand {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Validate => "validate",
-            Self::Run => "run",
-        }
-    }
-
-    fn usage(self) -> &'static str {
-        match self {
-            Self::Validate => VALIDATE_USAGE,
-            Self::Run => RUN_USAGE,
-        }
-    }
 }
 
 /// Parses the arguments that follow the program name.
@@ -144,14 +149,19 @@ where
                 return parse_file(args, FileCommand::Validate);
             }
             Some("run") if command == Command::Help => return parse_file(args, FileCommand::Run),
-            Some("reset") if command == Command::Help => return parse_reset(args),
+            Some("reset") if command == Command::Help => {
+                return parse_bare(args, Command::Reset, Command::ResetHelp);
+            }
+            Some("init") if command == Command::Help => {
+                return parse_bare(args, Command::Init, Command::InitHelp);
+            }
             _ => return Err(unknown(&arg)),
         }
     }
     Ok(command)
 }
 
-/// Parses the arguments that follow a command that takes one file.
+/// Parses the arguments that follow a command that takes at most one file.
 fn parse_file<I>(args: I, command: FileCommand) -> Result<Command, UsageError>
 where
     I: IntoIterator<Item = OsString>,
@@ -170,22 +180,21 @@ where
             _ => file = Some(PathBuf::from(arg)),
         }
     }
-    let file = file.ok_or(UsageError::MissingFile(command))?;
     Ok(match command {
         FileCommand::Validate => Command::Validate { file },
         FileCommand::Run => Command::Run { file },
     })
 }
 
-/// Parses the arguments that follow `reset`, which takes none of its own.
-fn parse_reset<I>(args: I) -> Result<Command, UsageError>
+/// Parses the arguments that follow a command that takes none of its own.
+fn parse_bare<I>(args: I, command: Command, help: Command) -> Result<Command, UsageError>
 where
     I: IntoIterator<Item = OsString>,
 {
     match args.into_iter().next() {
-        None => Ok(Command::Reset),
+        None => Ok(command),
         Some(arg) => match arg.to_str() {
-            Some("-h" | "--help") => Ok(Command::ResetHelp),
+            Some("-h" | "--help") => Ok(help),
             _ => Err(unknown(&arg)),
         },
     }
@@ -256,9 +265,86 @@ fn load(file: &Path) -> Option<Config> {
     }
 }
 
+/// Where the configuration is kept when no file is named.
+#[cfg(windows)]
+fn usual_config() -> Option<PathBuf> {
+    corelane_core::paths::config_file()
+}
+
+/// Where the configuration is kept when no file is named.
+#[cfg(not(windows))]
+fn usual_config() -> Option<PathBuf> {
+    None
+}
+
+/// The file a command is to work on: the one that was named, or the
+/// configuration `corelane init` creates. What is wrong when there is none
+/// goes to standard error.
+fn config_file(named: Option<PathBuf>) -> Option<PathBuf> {
+    if named.is_some() {
+        return named;
+    }
+    match usual_config() {
+        Some(file) if file.exists() => Some(file),
+        Some(file) => {
+            eprintln!(
+                "error: there is no configuration at {}; create one with `corelane init`, or \
+                 name a file",
+                file.display()
+            );
+            None
+        }
+        None => {
+            eprintln!("error: say which configuration file to use");
+            None
+        }
+    }
+}
+
+/// Whether this runs with administrator rights.
+#[cfg(windows)]
+fn elevated() -> bool {
+    corelane_core::datadir::is_administrator()
+}
+
+/// Whether this runs with administrator rights.
+#[cfg(not(windows))]
+fn elevated() -> bool {
+    false
+}
+
+/// Creates a configuration to start from where `validate` and `run` look
+/// for one.
+fn init() -> ExitCode {
+    // The file goes into a folder its owner can put a link in the way of,
+    // which is nothing to write to with administrator rights.
+    if elevated() {
+        eprintln!(
+            "error: init writes to your own settings and must not run with administrator \
+             rights; use an ordinary terminal"
+        );
+        return ExitCode::FAILURE;
+    }
+    let Some(file) = usual_config() else {
+        eprintln!("error: init is only supported on Windows");
+        return ExitCode::FAILURE;
+    };
+    match init::create(&file) {
+        Ok(()) => print(&init::created(&file)),
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Checks a configuration file. The report goes to standard output and
 /// problems go to standard error, so a script can tell them apart.
-fn validate(file: &Path) -> ExitCode {
+fn validate(file: Option<PathBuf>) -> ExitCode {
+    let Some(file) = config_file(file) else {
+        return ExitCode::FAILURE;
+    };
+    let file = file.as_path();
     let Some(config) = load(file) else {
         return ExitCode::FAILURE;
     };
@@ -273,8 +359,8 @@ fn validate(file: &Path) -> ExitCode {
 
 /// Places programs as a configuration file says until Ctrl+C. What happens
 /// goes to standard output as it happens.
-fn run(file: &Path) -> ExitCode {
-    let Some(config) = load(file) else {
+fn run(file: Option<PathBuf>) -> ExitCode {
+    let Some(config) = config_file(file).and_then(|file| load(&file)) else {
         return ExitCode::FAILURE;
     };
     match detect() {
@@ -346,22 +432,16 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Ok(Command::InitHelp) => print(INIT_USAGE),
+        Ok(Command::Init) => init(),
         Ok(Command::ValidateHelp) => print(VALIDATE_USAGE),
-        Ok(Command::Validate { file }) => validate(&file),
+        Ok(Command::Validate { file }) => validate(file),
         Ok(Command::RunHelp) => print(RUN_USAGE),
-        Ok(Command::Run { file }) => run(&file),
+        Ok(Command::Run { file }) => run(file),
         Ok(Command::ResetHelp) => print(RESET_USAGE),
         Ok(Command::Reset) => reset(),
         Err(UsageError::UnknownArgument(arg)) => {
             eprintln!("error: unknown argument '{arg}'\n\n{USAGE}");
-            ExitCode::from(2)
-        }
-        Err(UsageError::MissingFile(command)) => {
-            eprintln!(
-                "error: {} needs a configuration file\n\n{}",
-                command.name(),
-                command.usage()
-            );
             ExitCode::from(2)
         }
     }
@@ -437,16 +517,17 @@ mod tests {
         assert_eq!(
             parse_strs(&["validate", "my config.toml"]),
             Ok(Command::Validate {
-                file: PathBuf::from("my config.toml")
+                file: Some(PathBuf::from("my config.toml"))
             })
         );
         assert_eq!(
             parse_strs(&["validate", "a.toml", "--help"]),
             Ok(Command::ValidateHelp)
         );
+        // Without one, the usual place is looked in.
         assert_eq!(
             parse_strs(&["validate"]),
-            Err(UsageError::MissingFile(FileCommand::Validate))
+            Ok(Command::Validate { file: None })
         );
         assert_eq!(
             parse_strs(&["validate", "a.toml", "b.toml"]),
@@ -463,14 +544,11 @@ mod tests {
         assert_eq!(
             parse_strs(&["run", "my config.toml"]),
             Ok(Command::Run {
-                file: PathBuf::from("my config.toml")
+                file: Some(PathBuf::from("my config.toml"))
             })
         );
         assert_eq!(parse_strs(&["run", "--help"]), Ok(Command::RunHelp));
-        assert_eq!(
-            parse_strs(&["run"]),
-            Err(UsageError::MissingFile(FileCommand::Run))
-        );
+        assert_eq!(parse_strs(&["run"]), Ok(Command::Run { file: None }));
         assert_eq!(
             parse_strs(&["run", "a.toml", "b.toml"]),
             unknown_argument("b.toml")
@@ -479,6 +557,22 @@ mod tests {
             parse_strs(&["run", "--once", "a.toml"]),
             unknown_argument("--once")
         );
+    }
+
+    #[test]
+    fn init_takes_nothing_but_a_request_for_help() {
+        assert_eq!(parse_strs(&["init"]), Ok(Command::Init));
+        assert_eq!(parse_strs(&["init", "--help"]), Ok(Command::InitHelp));
+        assert_eq!(
+            parse_strs(&["init", "here.toml"]),
+            unknown_argument("here.toml")
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_named_is_the_one_that_is_used() {
+        let named = PathBuf::from("no such file.toml");
+        assert_eq!(config_file(Some(named.clone())), Some(named));
     }
 
     #[test]

@@ -188,7 +188,8 @@ not background.
 ## Checking a file
 
 `corelane validate` reads a configuration without changing anything, and shows
-what each rule comes to on the processor it runs on:
+what each rule comes to on the processor it runs on. Without a file it checks
+your own configuration, the one `corelane init` creates.
 
 ```console
 > corelane validate examples/corelane.toml

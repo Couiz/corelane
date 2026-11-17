@@ -35,6 +35,10 @@ pub use plan::{Placement, Plan};
 
 use crate::topology::GroupExpr;
 
+/// A configuration to start from: every kind of rule, explained and
+/// switched off, so that it is valid and does nothing until it is edited.
+pub const STARTER: &str = include_str!("starter.toml");
+
 /// The schema version this build reads. A file may state it as `schema = 1`.
 pub const SCHEMA: i64 = 1;
 

@@ -14,6 +14,10 @@ pub mod config;
 pub mod datadir;
 pub mod engine;
 pub mod journal;
+pub mod logfile;
+pub mod output;
+#[cfg(windows)]
+pub mod paths;
 pub mod process;
 #[cfg(windows)]
 pub mod run;
