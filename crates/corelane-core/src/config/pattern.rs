@@ -55,6 +55,9 @@ pub enum PatternError {
     /// `**` is glued to other text; it only crosses folders when it is a
     /// whole component.
     GluedDoubleStar,
+    /// A character Windows does not allow in file and folder names: `<`,
+    /// `>`, `"`, `|`, or a `:` anywhere but after a drive letter.
+    Forbidden(char),
 }
 
 impl fmt::Display for PatternError {
@@ -80,6 +83,9 @@ impl fmt::Display for PatternError {
             Self::GluedDoubleStar => {
                 "** must stand alone between separators, as in **/steamapps/**"
             }
+            Self::Forbidden(c) => {
+                return write!(f, "'{c}' cannot be part of a file or folder name");
+            }
         })
     }
 }
@@ -97,6 +103,9 @@ impl Matcher {
         check_text(text)?;
         if text.contains(['/', '\\', ':']) {
             return Err(PatternError::NameIsPath);
+        }
+        if let Some(c) = text.chars().find(|c| FORBIDDEN.contains(c)) {
+            return Err(PatternError::Forbidden(c));
         }
         Ok(Self::Name(Pattern {
             written: text.to_owned(),
@@ -136,7 +145,16 @@ impl Matcher {
         if network {
             parts.extend([Part::Text(Vec::new()), Part::Text(Vec::new())]);
         }
-        for component in rest {
+        // The one place a colon belongs is after the drive letter.
+        let drive = !network && matches!(rest, [[_, ':'], ..]);
+        for (at, component) in rest.iter().enumerate() {
+            let forbidden = match component.iter().find(|c| FORBIDDEN.contains(c)) {
+                Some(_) if drive && at == 0 => None,
+                found => found,
+            };
+            if let Some(&c) = forbidden {
+                return Err(PatternError::Forbidden(c));
+            }
             parts.push(match component {
                 [] => return Err(PatternError::EmptyComponent),
                 ['*', '*'] => Part::AnyDirs,
@@ -196,10 +214,16 @@ fn check_text(text: &str) -> Result<(), PatternError> {
     Ok(())
 }
 
+/// Characters Windows does not allow in the name of a file or folder, apart
+/// from the separators and the wildcards. A pattern holding one could never
+/// match. The colon is allowed in one place, after a drive letter.
+const FORBIDDEN: [char; 5] = ['<', '>', '"', '|', ':'];
+
 /// Turns `/` into `\` and every character into the one that stands for it
-/// when case is ignored, so that a pattern and a path that are the same file
-/// to Windows compare equal. One character in, one character out: a `?`
-/// must not see two where the name has one.
+/// when case is ignored. A pattern and a path that compare equal afterwards
+/// are equal to Windows when it ignores case; a few names that Windows
+/// considers equal are not equal here (see the `case` module). One character
+/// in, one character out: a `?` must not see two where the name has one.
 pub(super) fn fold(text: &str) -> Vec<char> {
     text.chars()
         .map(|c| if c == '/' { '\\' } else { case::upper(c) })
@@ -472,6 +496,43 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn characters_windows_forbids_in_names_are_refused() {
+        for (text, c) in [
+            ("C:/Games/<bad>.exe", '<'),
+            ("**/a|b/**", '|'),
+            ("C:/Games/\"game\".exe", '"'),
+            ("C:/Games/game.exe:stream", ':'),
+            ("//server/sh:are/game.exe", ':'),
+            ("**/C:/game.exe", ':'),
+        ] {
+            assert_eq!(
+                Matcher::path(text),
+                Err(PatternError::Forbidden(c)),
+                "{text}"
+            );
+        }
+        for (text, c) in [
+            ("<game>.exe", '<'),
+            ("game>.exe", '>'),
+            ("a|b.exe", '|'),
+            ("\"game\".exe", '"'),
+        ] {
+            assert_eq!(
+                Matcher::name(text),
+                Err(PatternError::Forbidden(c)),
+                "{text}"
+            );
+        }
+        // The colon after a drive letter and the wildcards are not names.
+        assert!(Matcher::path("C:/Games/*/ga?e.exe").is_ok());
+        assert!(Matcher::path("?:/Games/**").is_ok());
+        assert_eq!(
+            PatternError::Forbidden('<').to_string(),
+            "'<' cannot be part of a file or folder name"
+        );
     }
 
     #[test]

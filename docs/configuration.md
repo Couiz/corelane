@@ -43,13 +43,14 @@ A rule has either `name` or `path`, never both.
 ### `name`
 
 `name` is compared with the file name of the executable, whatever folder it is
-in. Case does not matter. `?` stands for one character and `*` for any number
-of characters, so `"shooter*.exe"` matches `shooter-win64.exe`.
+in. [Letter case](#letter-case) is ignored. `?` stands for one character and
+`*` for any number of characters, so `"shooter*.exe"` matches
+`shooter-win64.exe`.
 
 ### `path`
 
-`path` is compared with the full path of the executable. Case does not matter,
-and `/` and `\` mean the same.
+`path` is compared with the full path of the executable.
+[Letter case](#letter-case) is ignored, and `/` and `\` mean the same.
 
 - `?` stands for one character and `*` for any number of characters within
   one folder or file name.
@@ -66,6 +67,14 @@ Windows paths in single quotes or with forward slashes:
 path = 'C:\Games\**'
 path = "C:/Games/**"
 ```
+
+### Letter case
+
+`name` and `path` ignore case one character at a time, and never more loosely
+than Windows does when it compares file names: `game.exe` matches `GAME.EXE`
+and `żółw.exe` matches `ŻÓŁW.EXE`, but `ß` does not match `SS`. A few Greek
+letters with an iota subscript are compared more strictly than Windows
+compares them, and match only in the case they are written in.
 
 ### `game`
 

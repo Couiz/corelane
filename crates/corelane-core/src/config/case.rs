@@ -9,9 +9,12 @@
 //!
 //! [`upper`] is that table as far as this crate needs it. It never changes a
 //! character that Windows leaves alone, so two names that compare equal here
-//! are the same file to Windows. The reverse does not always hold: Windows
-//! also upper-cases a few Greek letters with an iota subscript, which are
-//! left alone here and so only match in the case they were written in.
+//! are also equal to Windows when it ignores case. (It does not always: a
+//! folder can be made case-sensitive, and there Windows tells apart names
+//! that match each other here.) The reverse does not always hold either:
+//! Windows also upper-cases a few Greek letters with an iota subscript,
+//! which are left alone here and so only match in the case they were
+//! written in.
 
 use std::cmp::Ordering;
 
