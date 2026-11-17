@@ -1,0 +1,926 @@
+//! Tests of the engine against processes that exist only in memory.
+
+use std::cell::RefCell;
+
+use super::*;
+use crate::apply::Released;
+use crate::journal::Journal;
+use crate::process::PriorityClass;
+use crate::testing::TempDir;
+use crate::topology::testing::{ryzen_9800x3d, ryzen_9950x3d};
+
+/// The session the engine runs in, in these tests.
+const SESSION: u32 = 1;
+/// The process the engine runs in.
+const OWN: u32 = 4;
+
+const CONFIG: &str = r#"
+[[rule]]
+name = "game.exe"
+cores = "cache"
+priority = "above-normal"
+game = true
+
+[[rule]]
+name = "encoder.exe"
+cores = "freq:no-smt"
+
+[[rule]]
+name = "voice.exe"
+cores = "all"
+
+[background]
+cores = "freq"
+"#;
+
+/// Line of the rule for `game.exe` in [`CONFIG`].
+const GAME_LINE: usize = 2;
+
+const NORMAL: Value = Value::Priority(PriorityClass::Normal);
+const ABOVE: Value = Value::Priority(PriorityClass::AboveNormal);
+
+/// Processes that exist only in memory.
+#[derive(Default)]
+struct Fake {
+    values: RefCell<BTreeMap<(ProcessKey, Property), Value>>,
+    /// Ids of processes that refuse every change.
+    refusing: RefCell<BTreeSet<u32>>,
+}
+
+impl Fake {
+    fn get(&self, pid: u32, property: Property) -> Value {
+        self.values.borrow()[&(key(pid), property)].clone()
+    }
+
+    /// Changes a value the way the user or another program would.
+    fn set(&self, pid: u32, value: Value) {
+        self.values
+            .borrow_mut()
+            .insert((key(pid), value.property()), value);
+    }
+
+    fn exit(&self, pid: u32) {
+        self.values
+            .borrow_mut()
+            .retain(|(process, _), _| process.pid != pid);
+    }
+}
+
+impl Processes for Fake {
+    fn read(&self, process: ProcessKey, property: Property) -> Result<Value, ProcessError> {
+        self.values
+            .borrow()
+            .get(&(process, property))
+            .cloned()
+            .ok_or(ProcessError::Gone)
+    }
+
+    fn write(&self, process: ProcessKey, value: &Value) -> Result<(), ProcessError> {
+        let mut values = self.values.borrow_mut();
+        let slot = values
+            .get_mut(&(process, value.property()))
+            .ok_or(ProcessError::Gone)?;
+        if self.refusing.borrow().contains(&process.pid) {
+            return Err(ProcessError::Denied);
+        }
+        *slot = value.clone();
+        Ok(())
+    }
+}
+
+/// A process is as old as its id is low, so that one with a lower id can
+/// have started one with a higher.
+fn key(pid: u32) -> ProcessKey {
+    ProcessKey {
+        pid,
+        created: u64::from(pid) * 10,
+    }
+}
+
+/// The CPU Sets a core group stands for on the processor of these tests.
+fn sets(group: &str) -> Value {
+    let topology = ryzen_9950x3d();
+    let selection = topology.resolve(group.parse().unwrap()).unwrap();
+    Value::cpu_sets(selection.ids().into_iter().map(|id| id.0))
+}
+
+/// No CPU Sets: what a process has that nobody placed.
+fn anywhere() -> Value {
+    Value::cpu_sets([])
+}
+
+/// An ordinary program of the user: in the engine's session, outside the
+/// Windows directory.
+fn program(pid: u32, name: &str) -> Facts {
+    Facts {
+        process: key(pid),
+        parent: None,
+        image: Some(format!(r"C:\Programs\{name}")),
+        session: Some(SESSION),
+    }
+}
+
+fn child_of(parent: u32, facts: Facts) -> Facts {
+    Facts {
+        parent: Some(parent),
+        ..facts
+    }
+}
+
+/// A machine for one test: its processes and the directory of the journal.
+struct Machine {
+    fake: Fake,
+    dir: TempDir,
+}
+
+impl Machine {
+    fn new(name: &str) -> Self {
+        Self {
+            fake: Fake::default(),
+            dir: TempDir::new(name),
+        }
+    }
+
+    fn applier(&self) -> Applier<&Fake> {
+        let (journal, problem) = Journal::open(self.dir.path()).unwrap();
+        assert_eq!(problem, None);
+        Applier::new(&self.fake, journal)
+    }
+
+    /// An engine with [`CONFIG`] and nothing to recover.
+    fn engine(&self) -> Engine<&Fake> {
+        self.engine_with(CONFIG, &ryzen_9950x3d())
+    }
+
+    fn engine_with(&self, config: &str, topology: &Topology) -> Engine<&Fake> {
+        let (engine, recovered) = Engine::new(setup(config, topology), self.applier()).unwrap();
+        assert_eq!(recovered, []);
+        engine
+    }
+
+    /// A process as Windows starts it: no CPU Sets, normal priority.
+    fn start(&self, facts: &Facts) {
+        self.fake.set(facts.process.pid, anywhere());
+        self.fake.set(facts.process.pid, NORMAL);
+    }
+
+    fn cores(&self, pid: u32) -> Value {
+        self.fake.get(pid, Property::CpuSets)
+    }
+
+    fn priority(&self, pid: u32) -> Value {
+        self.fake.get(pid, Property::Priority)
+    }
+}
+
+fn setup(config: &str, topology: &Topology) -> Setup {
+    let host = Host {
+        pid: OWN,
+        session: SESSION,
+        windows: r"C:\Windows".to_owned(),
+    };
+    Setup::new(Config::parse(config).unwrap(), topology, host).unwrap()
+}
+
+/// Starts a process on the machine and tells the engine.
+fn run(machine: &Machine, engine: &mut Engine<&Fake>, facts: Facts) -> Vec<Notice> {
+    machine.start(&facts);
+    engine.started(facts).unwrap()
+}
+
+/// Ends a process on the machine and tells the engine.
+fn end(machine: &Machine, engine: &mut Engine<&Fake>, pid: u32) -> Vec<Notice> {
+    machine.fake.exit(pid);
+    engine.exited(pid, Some(key(pid).created)).unwrap()
+}
+
+fn placed(
+    facts: &Facts,
+    source: Source,
+    value: Value,
+    outcome: Result<Applied, ApplyError>,
+) -> Notice {
+    Notice::Placed {
+        process: facts.process,
+        image: facts.image.as_deref().map(Arc::from),
+        source,
+        value,
+        outcome,
+    }
+}
+
+fn released(facts: &Facts, property: Property, outcome: Released) -> Notice {
+    Notice::Released {
+        release: Release {
+            process: facts.process,
+            property,
+            outcome: Ok(outcome),
+        },
+        image: facts.image.as_deref().map(Arc::from),
+    }
+}
+
+#[test]
+fn a_rule_places_the_program_it_matches() {
+    let machine = Machine::new("engine-rule");
+    let mut engine = machine.engine();
+    let encoder = program(100, "encoder.exe");
+
+    let notices = run(&machine, &mut engine, encoder.clone());
+
+    assert_eq!(machine.cores(100), sets("freq:no-smt"));
+    assert_eq!(machine.priority(100), NORMAL);
+    assert_eq!(
+        notices,
+        [placed(
+            &encoder,
+            Source::Rule { line: 8 },
+            sets("freq:no-smt"),
+            Ok(Applied::Changed)
+        )]
+    );
+    assert_eq!(engine.known(), 1);
+
+    assert_eq!(end(&machine, &mut engine, 100), []);
+    assert_eq!(engine.known(), 0);
+}
+
+#[test]
+fn a_rule_gives_its_priority_too() {
+    let machine = Machine::new("engine-priority");
+    let mut engine = machine.engine();
+    let game = program(100, "game.exe");
+
+    let notices = run(&machine, &mut engine, game.clone());
+
+    assert_eq!(machine.cores(100), sets("cache"));
+    assert_eq!(machine.priority(100), ABOVE);
+    let source = Source::Rule { line: GAME_LINE };
+    assert_eq!(
+        notices,
+        [
+            placed(&game, source, sets("cache"), Ok(Applied::Changed)),
+            placed(&game, source, ABOVE, Ok(Applied::Changed)),
+            Notice::BackgroundOn,
+        ]
+    );
+}
+
+#[test]
+fn a_rule_for_all_cores_leaves_the_cores_alone() {
+    let machine = Machine::new("engine-all");
+    let mut engine = machine.engine();
+    // It has CPU Sets someone else gave it.
+    let voice = program(100, "voice.exe");
+    machine.start(&voice);
+    machine.fake.set(100, sets("ccd1"));
+
+    assert_eq!(engine.started(voice).unwrap(), []);
+    assert_eq!(machine.cores(100), sets("ccd1"));
+
+    // Nor is it background when a game starts.
+    run(&machine, &mut engine, program(200, "game.exe"));
+    assert_eq!(machine.cores(100), sets("ccd1"));
+}
+
+#[test]
+fn a_rule_whose_cores_do_not_exist_here_does_nothing_at_all() {
+    let machine = Machine::new("engine-inactive");
+    // One core complex: no `cache`, no `freq`.
+    let mut engine = machine.engine_with(CONFIG, &ryzen_9800x3d());
+    let game = program(100, "game.exe");
+    let other = program(101, "browser.exe");
+
+    assert_eq!(run(&machine, &mut engine, other), []);
+    assert_eq!(run(&machine, &mut engine, game), []);
+
+    // Not even the priority, and the background has nowhere to go.
+    assert_eq!(machine.priority(100), NORMAL);
+    assert_eq!(machine.cores(100), anywhere());
+    assert_eq!(machine.cores(101), anywhere());
+    assert!(!engine.background_applies());
+}
+
+#[test]
+fn a_rule_that_asks_for_affinity_gets_cpu_sets() {
+    let config = r#"
+[[rule]]
+name = "pinned.exe"
+cores = "ccd1"
+mode = "affinity"
+"#;
+    let machine = Machine::new("engine-affinity");
+    let mut engine = machine.engine_with(config, &ryzen_9950x3d());
+
+    run(&machine, &mut engine, program(100, "pinned.exe"));
+
+    assert_eq!(machine.cores(100), sets("ccd1"));
+}
+
+#[test]
+fn a_game_brings_along_what_it_starts() {
+    let machine = Machine::new("engine-tree");
+    let mut engine = machine.engine();
+    run(&machine, &mut engine, program(100, "game.exe"));
+
+    let helper = child_of(100, program(110, "crash-handler.exe"));
+    let notices = run(&machine, &mut engine, helper.clone());
+
+    let source = Source::Game { line: GAME_LINE };
+    assert_eq!(
+        notices,
+        [
+            placed(&helper, source, sets("cache"), Ok(Applied::Changed)),
+            placed(&helper, source, ABOVE, Ok(Applied::Changed)),
+        ]
+    );
+
+    // And what that starts in turn, even without a readable path.
+    let grandchild = Facts {
+        image: None,
+        ..child_of(110, program(120, "unreadable.exe"))
+    };
+    run(&machine, &mut engine, grandchild);
+    assert_eq!(machine.cores(120), sets("cache"));
+    assert_eq!(machine.priority(120), ABOVE);
+}
+
+#[test]
+fn a_rule_of_its_own_beats_the_game_that_started_a_program() {
+    let machine = Machine::new("engine-own-rule");
+    let mut engine = machine.engine();
+    run(&machine, &mut engine, program(100, "game.exe"));
+
+    run(
+        &machine,
+        &mut engine,
+        child_of(100, program(110, "encoder.exe")),
+    );
+
+    assert_eq!(machine.cores(110), sets("freq:no-smt"));
+    assert_eq!(machine.priority(110), NORMAL);
+    // It is not a game, so what it starts is nobody's but the background's.
+    run(
+        &machine,
+        &mut engine,
+        child_of(110, program(120, "tool.exe")),
+    );
+    assert_eq!(machine.cores(120), sets("freq"));
+}
+
+#[test]
+fn only_games_bring_along_what_they_start() {
+    let machine = Machine::new("engine-not-a-game");
+    let mut engine = machine.engine();
+    run(&machine, &mut engine, program(100, "encoder.exe"));
+
+    run(
+        &machine,
+        &mut engine,
+        child_of(100, program(110, "tool.exe")),
+    );
+
+    assert_eq!(machine.cores(110), anywhere());
+}
+
+#[test]
+fn a_parent_id_that_passed_to_a_younger_process_is_not_a_parent() {
+    let machine = Machine::new("engine-reused-id");
+    let mut engine = machine.engine();
+    // The game is younger than the program whose parent had the same id.
+    run(&machine, &mut engine, program(200, "game.exe"));
+
+    run(
+        &machine,
+        &mut engine,
+        child_of(200, program(150, "tool.exe")),
+    );
+
+    // It is background, not the game's.
+    assert_eq!(machine.cores(150), sets("freq"));
+    assert_eq!(machine.priority(150), NORMAL);
+}
+
+#[test]
+fn the_background_makes_room_while_a_game_runs() {
+    let machine = Machine::new("engine-background");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    let chat = program(101, "chat.exe");
+    assert_eq!(run(&machine, &mut engine, browser.clone()), []);
+    assert_eq!(run(&machine, &mut engine, chat.clone()), []);
+    assert_eq!(machine.cores(100), anywhere());
+    assert!(!engine.background_applies());
+
+    // The game starts: both move.
+    let game = program(200, "game.exe");
+    let notices = run(&machine, &mut engine, game);
+    assert!(engine.background_applies());
+    assert_eq!(
+        notices[2..],
+        [
+            Notice::BackgroundOn,
+            placed(
+                &browser,
+                Source::Background,
+                sets("freq"),
+                Ok(Applied::Changed)
+            ),
+            placed(
+                &chat,
+                Source::Background,
+                sets("freq"),
+                Ok(Applied::Changed)
+            ),
+        ]
+    );
+    assert_eq!(machine.cores(100), sets("freq"));
+    assert_eq!(machine.cores(101), sets("freq"));
+
+    // A program that starts meanwhile moves at once.
+    let editor = program(300, "editor.exe");
+    assert_eq!(
+        run(&machine, &mut engine, editor.clone()),
+        [placed(
+            &editor,
+            Source::Background,
+            sets("freq"),
+            Ok(Applied::Changed)
+        )]
+    );
+
+    // The game exits: all three get back what they had.
+    let notices = end(&machine, &mut engine, 200);
+    assert!(!engine.background_applies());
+    assert_eq!(
+        notices,
+        [
+            Notice::BackgroundOff,
+            released(&browser, Property::CpuSets, Released::Restored),
+            released(&chat, Property::CpuSets, Released::Restored),
+            released(&editor, Property::CpuSets, Released::Restored),
+        ]
+    );
+    for pid in [100, 101, 300] {
+        assert_eq!(machine.cores(pid), anywhere());
+    }
+
+    // And what starts afterwards is left where it is.
+    assert_eq!(run(&machine, &mut engine, program(400, "late.exe")), []);
+    assert_eq!(machine.cores(400), anywhere());
+}
+
+#[test]
+fn a_game_is_running_until_the_last_process_it_started_is_gone() {
+    let machine = Machine::new("engine-last-game");
+    let mut engine = machine.engine();
+    run(&machine, &mut engine, program(100, "browser.exe"));
+    // A launcher that is the game as far as the rule goes, and the real
+    // executable it starts.
+    run(&machine, &mut engine, program(200, "game.exe"));
+    run(
+        &machine,
+        &mut engine,
+        child_of(200, program(210, "game-win64.exe")),
+    );
+
+    // The launcher exits; the game goes on.
+    assert_eq!(end(&machine, &mut engine, 200), []);
+    assert!(engine.background_applies());
+    assert_eq!(machine.cores(100), sets("freq"));
+
+    // A second game, then the end of the first.
+    run(&machine, &mut engine, program(300, "game.exe"));
+    assert_eq!(end(&machine, &mut engine, 210), []);
+    assert!(engine.background_applies());
+
+    assert_eq!(end(&machine, &mut engine, 300)[0], Notice::BackgroundOff);
+    assert_eq!(machine.cores(100), anywhere());
+}
+
+#[test]
+fn a_background_for_all_times_applies_from_the_first_process() {
+    let config = r#"
+[[rule]]
+name = "game.exe"
+cores = "cache"
+
+[background]
+cores = "freq"
+when = "always"
+"#;
+    let machine = Machine::new("engine-always");
+    let mut engine = machine.engine_with(config, &ryzen_9950x3d());
+    let browser = program(100, "browser.exe");
+
+    let notices = run(&machine, &mut engine, browser.clone());
+
+    assert_eq!(
+        notices,
+        [
+            Notice::BackgroundOn,
+            placed(
+                &browser,
+                Source::Background,
+                sets("freq"),
+                Ok(Applied::Changed)
+            ),
+        ]
+    );
+    // The program a rule is for is not background.
+    run(&machine, &mut engine, program(200, "game.exe"));
+    assert_eq!(machine.cores(200), sets("cache"));
+    // Nothing switches it off.
+    end(&machine, &mut engine, 200);
+    assert!(engine.background_applies());
+    assert_eq!(machine.cores(100), sets("freq"));
+}
+
+#[test]
+fn the_background_leaves_alone_what_it_must_not_touch() {
+    let machine = Machine::new("engine-left-alone");
+    let mut engine = machine.engine();
+    let ordinary = program(100, "browser.exe");
+    let own = Facts {
+        process: key(OWN),
+        ..program(OWN, "corelane.exe")
+    };
+    let service = Facts {
+        session: Some(0),
+        ..program(101, "updater.exe")
+    };
+    let system = Facts {
+        image: Some(r"c:\WINDOWS\System32\dwm.exe".to_owned()),
+        ..program(102, "dwm.exe")
+    };
+    let launcher = Facts {
+        image: Some(r"D:\Steam\STEAM.EXE".to_owned()),
+        ..program(103, "steam.exe")
+    };
+    let anti_cheat = program(104, "EasyAntiCheat_EOS.exe");
+    let nameless = Facts {
+        image: None,
+        ..program(105, "unknown.exe")
+    };
+    let sessionless = Facts {
+        session: None,
+        ..program(106, "unknown.exe")
+    };
+    // Next to the Windows directory, not in it.
+    let neighbour = Facts {
+        image: Some(r"C:\Windows.old\tool.exe".to_owned()),
+        ..program(107, "tool.exe")
+    };
+    let everyone = [
+        ordinary,
+        own,
+        service,
+        system,
+        launcher,
+        anti_cheat,
+        nameless,
+        sessionless,
+        neighbour,
+    ];
+    for facts in &everyone {
+        run(&machine, &mut engine, facts.clone());
+    }
+
+    run(&machine, &mut engine, program(200, "game.exe"));
+
+    let moved: Vec<u32> = everyone
+        .iter()
+        .map(|facts| facts.process.pid)
+        .filter(|&pid| machine.cores(pid) == sets("freq"))
+        .collect();
+    assert_eq!(moved, [100, 107]);
+    for facts in &everyone {
+        let pid = facts.process.pid;
+        if !moved.contains(&pid) {
+            assert_eq!(machine.cores(pid), anywhere(), "process {pid}");
+        }
+    }
+}
+
+#[test]
+fn a_rule_reaches_what_the_background_leaves_alone() {
+    let machine = Machine::new("engine-rule-reaches");
+    let mut engine = machine.engine();
+    let service = Facts {
+        session: Some(0),
+        image: Some(r"C:\Windows\encoder.exe".to_owned()),
+        ..program(100, "encoder.exe")
+    };
+
+    run(&machine, &mut engine, service);
+
+    assert_eq!(machine.cores(100), sets("freq:no-smt"));
+}
+
+#[test]
+fn a_program_that_refuses_is_reported_and_not_asked_again() {
+    let machine = Machine::new("engine-refused");
+    let mut engine = machine.engine();
+    let stubborn = program(100, "stubborn.exe");
+    run(&machine, &mut engine, stubborn.clone());
+    machine.fake.refusing.borrow_mut().insert(100);
+
+    let notices = run(&machine, &mut engine, program(200, "game.exe"));
+    assert_eq!(
+        notices[3],
+        placed(
+            &stubborn,
+            Source::Background,
+            sets("freq"),
+            Err(ApplyError::Process(ProcessError::Denied))
+        )
+    );
+    end(&machine, &mut engine, 200);
+
+    // The next game does not try it again, although it would now work.
+    machine.fake.refusing.borrow_mut().clear();
+    let notices = run(&machine, &mut engine, program(300, "game.exe"));
+    assert_eq!(notices.len(), 3, "{notices:?}");
+    assert_eq!(machine.cores(100), anywhere());
+}
+
+#[test]
+fn a_game_that_refuses_still_counts_as_running() {
+    let machine = Machine::new("engine-refusing-game");
+    let mut engine = machine.engine();
+    run(&machine, &mut engine, program(100, "browser.exe"));
+    let game = program(200, "game.exe");
+    machine.start(&game);
+    machine.fake.refusing.borrow_mut().insert(200);
+
+    let notices = engine.started(game.clone()).unwrap();
+
+    let denied = Err(ApplyError::Process(ProcessError::Denied));
+    let source = Source::Rule { line: GAME_LINE };
+    assert_eq!(
+        notices[..3],
+        [
+            placed(&game, source, sets("cache"), denied),
+            placed(&game, source, ABOVE, denied),
+            Notice::BackgroundOn,
+        ]
+    );
+    assert_eq!(machine.cores(200), anywhere());
+    assert_eq!(machine.cores(100), sets("freq"));
+}
+
+#[test]
+fn what_someone_else_changed_meanwhile_is_left_as_it_is() {
+    let machine = Machine::new("engine-foreign");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    run(&machine, &mut engine, browser.clone());
+    run(&machine, &mut engine, program(200, "game.exe"));
+    // The user moves the browser somewhere else while the game runs.
+    machine.fake.set(100, sets("ccd0"));
+
+    let notices = end(&machine, &mut engine, 200);
+
+    assert_eq!(
+        notices,
+        [
+            Notice::BackgroundOff,
+            released(&browser, Property::CpuSets, Released::Foreign),
+        ]
+    );
+    assert_eq!(machine.cores(100), sets("ccd0"));
+}
+
+#[test]
+fn an_exit_without_a_creation_time_is_the_process_known_by_that_id() {
+    let machine = Machine::new("engine-bare-exit");
+    let mut engine = machine.engine();
+    run(&machine, &mut engine, program(100, "browser.exe"));
+    run(&machine, &mut engine, program(200, "game.exe"));
+    machine.fake.exit(200);
+
+    let notices = engine.exited(200, None).unwrap();
+
+    assert_eq!(notices[0], Notice::BackgroundOff);
+    assert_eq!(engine.known(), 1);
+    // An id nobody has is nobody's exit.
+    assert_eq!(engine.exited(999, None).unwrap(), []);
+}
+
+#[test]
+fn an_exit_of_an_earlier_holder_of_an_id_does_not_end_the_later_one() {
+    let machine = Machine::new("engine-stale-exit");
+    let mut engine = machine.engine();
+    run(&machine, &mut engine, program(200, "game.exe"));
+
+    // The exit of a process that had the id before the game did.
+    assert_eq!(engine.exited(200, Some(5)).unwrap(), []);
+
+    assert_eq!(engine.known(), 1);
+    assert!(engine.background_applies());
+}
+
+#[test]
+fn an_id_that_shows_up_again_means_its_last_holder_exited_unseen() {
+    let machine = Machine::new("engine-missed-exit");
+    let mut engine = machine.engine();
+    run(&machine, &mut engine, program(100, "browser.exe"));
+    run(&machine, &mut engine, program(200, "game.exe"));
+    assert!(engine.background_applies());
+
+    // The game exited without the engine being told, and its id went to a
+    // new program.
+    machine.fake.exit(200);
+    let successor = Facts {
+        process: ProcessKey {
+            pid: 200,
+            created: 9000,
+        },
+        ..program(200, "tool.exe")
+    };
+    machine.fake.values.borrow_mut().extend([
+        ((successor.process, Property::CpuSets), anywhere()),
+        ((successor.process, Property::Priority), NORMAL),
+    ]);
+    let notices = engine.started(successor).unwrap();
+
+    assert_eq!(notices[0], Notice::BackgroundOff);
+    assert!(!engine.background_applies());
+    assert_eq!(engine.known(), 2);
+    assert_eq!(machine.cores(100), anywhere());
+}
+
+#[test]
+fn a_process_reported_twice_is_placed_once() {
+    let machine = Machine::new("engine-twice");
+    let mut engine = machine.engine();
+    let game = program(200, "game.exe");
+    run(&machine, &mut engine, game.clone());
+
+    assert_eq!(engine.started(game).unwrap(), []);
+    assert_eq!(engine.known(), 1);
+    // One exit is still enough.
+    end(&machine, &mut engine, 200);
+    assert!(!engine.background_applies());
+}
+
+#[test]
+fn starting_up_places_what_is_already_running() {
+    let machine = Machine::new("engine-sync");
+    let mut engine = machine.engine();
+    // Listed with the child first: the order Windows lists them in says
+    // nothing about who started whom.
+    let running = [
+        child_of(200, program(210, "game-win64.exe")),
+        program(100, "browser.exe"),
+        program(200, "game.exe"),
+        child_of(100, program(110, "browser-helper.exe")),
+    ];
+    for facts in &running {
+        machine.start(facts);
+    }
+
+    let notices = engine.sync(running.to_vec()).unwrap();
+
+    assert_eq!(engine.known(), 4);
+    assert_eq!(machine.cores(200), sets("cache"));
+    assert_eq!(machine.cores(210), sets("cache"));
+    assert_eq!(machine.priority(210), ABOVE);
+    assert_eq!(machine.cores(100), sets("freq"));
+    assert_eq!(machine.cores(110), sets("freq"));
+    // The games first, in one go, then the background in another.
+    let switch = notices
+        .iter()
+        .position(|notice| *notice == Notice::BackgroundOn)
+        .unwrap();
+    assert_eq!((switch, notices.len()), (4, 7));
+}
+
+#[test]
+fn syncing_again_finds_what_was_missed() {
+    let machine = Machine::new("engine-resync");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    let game = program(200, "game.exe");
+    run(&machine, &mut engine, browser.clone());
+    run(&machine, &mut engine, game.clone());
+
+    // Nothing changed: nothing is done.
+    assert_eq!(
+        engine.sync(vec![browser.clone(), game.clone()]).unwrap(),
+        []
+    );
+
+    // The game exited and an editor started, and neither was reported.
+    machine.fake.exit(200);
+    let editor = program(300, "editor.exe");
+    machine.start(&editor);
+    let notices = engine.sync(vec![editor.clone(), browser.clone()]).unwrap();
+
+    assert_eq!(
+        notices,
+        // The editor is not moved only to be moved back.
+        [
+            Notice::BackgroundOff,
+            released(&browser, Property::CpuSets, Released::Restored),
+        ]
+    );
+    assert_eq!(engine.known(), 2);
+    assert_eq!(machine.cores(100), anywhere());
+    assert_eq!(machine.cores(300), anywhere());
+}
+
+#[test]
+fn stopping_puts_everything_back() {
+    let machine = Machine::new("engine-stop");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    let game = program(200, "game.exe");
+    run(&machine, &mut engine, browser.clone());
+    run(&machine, &mut engine, game.clone());
+
+    let notices = engine.stop().unwrap();
+
+    assert_eq!(
+        notices,
+        [
+            released(&browser, Property::CpuSets, Released::Restored),
+            released(&game, Property::CpuSets, Released::Restored),
+            released(&game, Property::Priority, Released::Restored),
+        ]
+    );
+    assert_eq!(machine.cores(100), anywhere());
+    assert_eq!(machine.cores(200), anywhere());
+    assert_eq!(machine.priority(200), NORMAL);
+    // Nothing is left for the next run to find.
+    assert!(machine.applier().journal().is_empty());
+}
+
+#[test]
+fn a_new_engine_first_undoes_what_a_dead_one_left() {
+    let machine = Machine::new("engine-recover");
+    let game = program(200, "game.exe");
+    {
+        let mut engine = machine.engine();
+        run(&machine, &mut engine, game.clone());
+        // Dropped without stopping, as a run that was killed.
+    }
+    assert_eq!(machine.cores(200), sets("cache"));
+
+    let (engine, recovered) =
+        Engine::new(setup(CONFIG, &ryzen_9950x3d()), machine.applier()).unwrap();
+
+    let release = |property| {
+        Notice::Recovered(Release {
+            process: game.process,
+            property,
+            outcome: Ok(Released::Restored),
+        })
+    };
+    assert_eq!(
+        recovered,
+        [release(Property::CpuSets), release(Property::Priority)]
+    );
+    assert_eq!(machine.cores(200), anywhere());
+    assert_eq!(machine.priority(200), NORMAL);
+    assert_eq!(engine.known(), 0);
+}
+
+#[test]
+fn a_journal_that_cannot_be_written_stops_everything() {
+    let machine = Machine::new("engine-journal");
+    let mut engine = machine.engine();
+    let game = program(200, "game.exe");
+    machine.start(&game);
+    // A folder where the journal's scratch file belongs.
+    std::fs::create_dir(machine.dir.path().join("journal.new")).unwrap();
+
+    assert!(matches!(engine.started(game), Err(JournalError::Io { .. })));
+    // Nothing was changed that is not on record.
+    assert_eq!(machine.cores(200), anywhere());
+    assert_eq!(machine.priority(200), NORMAL);
+}
+
+#[test]
+fn every_program_left_alone_by_name_is_a_valid_name() {
+    for name in LEFT_ALONE {
+        assert!(Matcher::name(name).is_ok(), "{name}");
+    }
+}
+
+#[test]
+fn a_windows_directory_that_is_not_a_full_path_is_refused() {
+    let host = Host {
+        pid: OWN,
+        session: SESSION,
+        windows: "Windows".to_owned(),
+    };
+    let config = Config::parse(CONFIG).unwrap();
+    assert!(Setup::new(config.clone(), &ryzen_9950x3d(), host.clone()).is_err());
+    // A separator at the end is no obstacle.
+    let host = Host {
+        windows: r"C:\Windows\".to_owned(),
+        ..host
+    };
+    assert!(Setup::new(config, &ryzen_9950x3d(), host).is_ok());
+}

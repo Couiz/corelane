@@ -89,10 +89,18 @@ impl Config {
     /// first one that matches it.
     #[must_use]
     pub fn rule_for(&self, image_path: &str) -> Option<&Rule> {
+        self.rule_index_for(image_path)
+            .map(|index| &self.rules[index])
+    }
+
+    /// The position in [`Config::rules`] of the rule [`Config::rule_for`]
+    /// gives.
+    #[must_use]
+    pub fn rule_index_for(&self, image_path: &str) -> Option<usize> {
         let folded = pattern::fold(image_path);
         self.rules
             .iter()
-            .find(|rule| rule.matcher.matches_folded(&folded))
+            .position(|rule| rule.matcher.matches_folded(&folded))
     }
 }
 
