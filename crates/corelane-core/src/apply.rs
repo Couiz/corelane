@@ -365,6 +365,14 @@ impl<P: Processes> Applier<P> {
         }
     }
 
+    /// Whether the operating system shows a process to be running: it is
+    /// there to be looked at, and is the very process, not a later one
+    /// with its id.
+    #[must_use]
+    pub fn is_running(&self, process: ProcessKey) -> bool {
+        self.processes.read(process, Property::Priority).is_ok()
+    }
+
     /// Whether the operating system says a process is gone. A process that
     /// cannot be looked at is not known to be.
     #[must_use]

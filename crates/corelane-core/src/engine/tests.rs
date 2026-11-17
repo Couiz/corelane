@@ -1032,71 +1032,6 @@ fn a_game_that_is_gone_before_it_is_placed_does_not_count() {
 }
 
 #[test]
-fn after_losing_track_nobody_is_a_games_child_until_all_are_gone_over() {
-    let machine = Machine::new("engine-lost-track");
-    let mut engine = machine.engine();
-    let browser = program(100, "browser.exe");
-    let game = program(200, "game.exe");
-    run(&machine, &mut engine, browser.clone());
-    run(&machine, &mut engine, game.clone());
-
-    // Starts or exits went unreported, so the engine cannot be sure that
-    // the process it knows by an id is still the one that has it.
-    engine.lost_track();
-    let child = child_of(200, program(210, "game-win64.exe"));
-    let notices = run(&machine, &mut engine, child.clone());
-    assert_eq!(
-        notices,
-        [placed(
-            &child,
-            Source::Background,
-            sets("freq"),
-            Ok(Applied::Changed)
-        )]
-    );
-
-    // Going over everything shows the game is still there.
-    let notices = engine.sync(vec![browser, game, child.clone()]).unwrap();
-    let source = Source::Game { line: GAME_LINE };
-    assert_eq!(
-        notices,
-        [
-            released(&child, Property::CpuSets, Released::Restored),
-            placed(&child, source, sets("cache"), Ok(Applied::Changed)),
-            placed(&child, source, ABOVE, Ok(Applied::Changed)),
-        ]
-    );
-    // And the child keeps the game running when the game itself exits.
-    assert_eq!(end(&machine, &mut engine, 200), []);
-    assert!(engine.background_applies());
-}
-
-#[test]
-fn an_id_that_passed_on_unseen_does_not_make_a_stranger_a_games_child() {
-    let machine = Machine::new("engine-stale-parent");
-    let mut engine = machine.engine();
-    run(&machine, &mut engine, program(200, "game.exe"));
-
-    // The game exits and its id goes to another program, both unreported;
-    // then that program starts one of its own.
-    machine.fake.exit(200);
-    let heir = successor(&machine, 200, 9000, "tool.exe");
-    let stranger = child_of(200, successor(&machine, 300, 9500, "tool-helper.exe"));
-    engine.lost_track();
-    engine.started(stranger.clone()).unwrap();
-    // Background at most, while the game still seems to run; never the
-    // cores of the game or its priority.
-    assert_eq!(cores_of(&machine, &stranger), sets("freq"));
-
-    engine.sync(vec![heir.clone(), stranger.clone()]).unwrap();
-
-    assert_eq!(engine.known(), 2);
-    assert!(!engine.background_applies());
-    assert_eq!(cores_of(&machine, &stranger), anywhere());
-    assert_eq!(cores_of(&machine, &heir), anywhere());
-}
-
-#[test]
 fn going_over_everything_finds_the_game_whose_start_went_unreported() {
     let machine = Machine::new("engine-missed-game");
     let mut engine = machine.engine();
@@ -1304,4 +1239,240 @@ fn a_list_that_lacks_a_live_process_does_not_make_it_forgotten() {
     engine.stop().unwrap();
     assert_eq!(machine.cores(200), anywhere());
     assert_eq!(machine.priority(200), NORMAL);
+}
+
+#[test]
+fn a_parent_that_is_gone_is_the_parent_once_its_exit_is_reported() {
+    let machine = Machine::new("engine-quick-launcher");
+    let mut engine = machine.engine();
+    run(&machine, &mut engine, program(100, "browser.exe"));
+    // A launcher that starts the game and is gone before the engine hears
+    // of either.
+    run(&machine, &mut engine, program(200, "game.exe"));
+    machine.fake.exit(200);
+    let real = child_of(200, program(210, "game-win64.exe"));
+
+    // Whether the launcher started it cannot be told yet: something else
+    // may have had the id since. It is not the game's for now.
+    let notices = run(&machine, &mut engine, real.clone());
+    assert_eq!(
+        notices,
+        [placed(
+            &real,
+            Source::Background,
+            sets("freq"),
+            Ok(Applied::Changed)
+        )]
+    );
+
+    // The exit of the launcher is reported after the start of the game, so
+    // the launcher was alive when the game started.
+    let notices = engine.exited(200, Some(key(200).created)).unwrap();
+    let source = Source::Game { line: GAME_LINE };
+    assert_eq!(
+        notices,
+        [
+            placed(&real, source, sets("cache"), Ok(Applied::Changed)),
+            placed(&real, source, ABOVE, Ok(Applied::Changed)),
+        ]
+    );
+    // The game goes on without its launcher.
+    assert!(engine.background_applies());
+    assert_eq!(machine.cores(100), sets("freq"));
+
+    // And when it exits, nothing of the detour is left behind.
+    assert_eq!(end(&machine, &mut engine, 210)[0], Notice::BackgroundOff);
+    assert_eq!(machine.cores(100), anywhere());
+}
+
+#[test]
+fn an_id_that_passed_on_unseen_does_not_make_a_stranger_a_games_child() {
+    let machine = Machine::new("engine-stale-parent");
+    let mut engine = machine.engine();
+    run(&machine, &mut engine, program(200, "game.exe"));
+
+    // The game exits and its id goes to another program, both unreported;
+    // then that program starts one of its own, which is reported before
+    // anyone knows that reports are missing.
+    machine.fake.exit(200);
+    successor(&machine, 200, 9000, "tool.exe");
+    let stranger = child_of(200, successor(&machine, 300, 9500, "tool-helper.exe"));
+    engine.started(stranger.clone()).unwrap();
+    // Background at most, while the game still seems to run; never the
+    // cores of the game or its priority.
+    assert_eq!(cores_of(&machine, &stranger), sets("freq"));
+
+    // The exit of the heir shows that the game is gone, not that the game
+    // started anything.
+    engine.exited(200, Some(9000)).unwrap();
+    assert_eq!(engine.known(), 1);
+    assert!(!engine.background_applies());
+    assert_eq!(cores_of(&machine, &stranger), anywhere());
+
+    // Nor does going over everything make it the game's.
+    assert_eq!(engine.sync(vec![stranger.clone()]).unwrap(), []);
+    assert_eq!(cores_of(&machine, &stranger), anywhere());
+}
+
+#[test]
+fn a_stranger_stays_a_stranger_when_everything_is_gone_over() {
+    let machine = Machine::new("engine-stale-parent-sync");
+    let mut engine = machine.engine();
+    run(&machine, &mut engine, program(200, "game.exe"));
+    machine.fake.exit(200);
+    let heir = successor(&machine, 200, 9000, "tool.exe");
+    let stranger = child_of(200, successor(&machine, 300, 9500, "tool-helper.exe"));
+    engine.started(stranger.clone()).unwrap();
+
+    // The list has the heir where the game was.
+    engine.sync(vec![heir.clone(), stranger.clone()]).unwrap();
+
+    assert_eq!(engine.known(), 2);
+    assert!(!engine.background_applies());
+    assert_eq!(cores_of(&machine, &stranger), anywhere());
+    assert_eq!(cores_of(&machine, &heir), anywhere());
+}
+
+#[test]
+fn a_parent_read_once_is_remembered_when_a_list_leaves_it_out() {
+    let machine = Machine::new("engine-parent-kept");
+    let mut engine = machine.engine();
+    // The game started unseen; what it started was reported, parent and
+    // all.
+    let game = program(200, "game.exe");
+    machine.start(&game);
+    let child = child_of(200, program(210, "game-win64.exe"));
+    assert_eq!(run(&machine, &mut engine, child.clone()), []);
+
+    // The list knows the game, but not who started the child.
+    let orphan = Facts {
+        parent: None,
+        ..child
+    };
+    engine.sync(vec![game, orphan]).unwrap();
+
+    assert_eq!(machine.cores(210), sets("cache"));
+    assert_eq!(machine.priority(210), ABOVE);
+}
+
+#[test]
+fn what_could_not_be_taken_back_on_a_change_of_hands_is_asked_for_again() {
+    let machine = Machine::new("engine-owed");
+    let mut engine = machine.engine();
+    run(&machine, &mut engine, program(200, "game.exe"));
+    // Started by the game, and unreadable at first.
+    let voice = child_of(200, program(210, "voice.exe"));
+    let unreadable = Facts {
+        image: None,
+        ..voice.clone()
+    };
+    run(&machine, &mut engine, unreadable);
+    assert_eq!(machine.cores(210), sets("cache"));
+    assert_eq!(machine.priority(210), ABOVE);
+
+    // It turns out to have a rule of its own, which asks for nothing; but
+    // it will not give back what it got.
+    machine.fake.refusing.borrow_mut().insert(210);
+    let game = program(200, "game.exe");
+    assert_eq!(
+        engine.sync(vec![game.clone(), voice.clone()]).unwrap(),
+        [
+            not_released(&voice, Property::CpuSets, ProcessError::Denied),
+            not_released(&voice, Property::Priority, ProcessError::Denied),
+        ]
+    );
+    // Not at every start and exit...
+    assert_eq!(
+        run(&machine, &mut engine, program(300, "editor.exe")).len(),
+        1
+    );
+    assert_eq!(machine.cores(210), sets("cache"));
+
+    // ...but the next time everything is gone over.
+    machine.fake.refusing.borrow_mut().clear();
+    let editor = program(300, "editor.exe");
+    assert_eq!(
+        engine
+            .sync(vec![game.clone(), voice.clone(), editor.clone()])
+            .unwrap(),
+        [
+            released(&voice, Property::CpuSets, Released::Restored),
+            released(&voice, Property::Priority, Released::Restored),
+        ]
+    );
+    assert_eq!(machine.cores(210), anywhere());
+    assert_eq!(machine.priority(210), NORMAL);
+    assert_eq!(engine.sync(vec![game, voice, editor]).unwrap(), []);
+}
+
+#[test]
+fn learning_why_a_program_is_placed_does_not_place_it_again() {
+    let machine = Machine::new("engine-provenance");
+    let mut engine = machine.engine();
+    let launcher = program(200, "game.exe");
+    run(&machine, &mut engine, launcher.clone());
+    // Started by the game and unreadable: placed as the game's.
+    let second = child_of(200, program(210, "game.exe"));
+    let unreadable = Facts {
+        image: None,
+        ..second.clone()
+    };
+    run(&machine, &mut engine, unreadable);
+    // The user decides otherwise about it.
+    machine.fake.set(210, sets("ccd1"));
+    machine.fake.set(210, NORMAL);
+
+    // Its name turns out to match the same rule the game was placed by.
+    assert_eq!(engine.sync(vec![launcher, second]).unwrap(), []);
+
+    assert_eq!(machine.cores(210), sets("ccd1"));
+    assert_eq!(machine.priority(210), NORMAL);
+}
+
+#[test]
+fn a_change_of_hands_keeps_what_both_hands_agree_on() {
+    let config = r#"
+[[rule]]
+name = "game.exe"
+cores = "cache"
+priority = "above-normal"
+game = true
+
+[[rule]]
+name = "helper.exe"
+cores = "cache"
+"#;
+    let machine = Machine::new("engine-partial-change");
+    let mut engine = machine.engine_with(config, &ryzen_9950x3d());
+    let game = program(200, "game.exe");
+    run(&machine, &mut engine, game.clone());
+    let helper = child_of(200, program(210, "helper.exe"));
+    let unreadable = Facts {
+        image: None,
+        ..helper.clone()
+    };
+    run(&machine, &mut engine, unreadable);
+
+    // Its own rule gives the same cores and no priority: only the priority
+    // goes back, and the cores are not asked for a second time.
+    assert_eq!(
+        engine.sync(vec![game, helper.clone()]).unwrap(),
+        [released(&helper, Property::Priority, Released::Restored)]
+    );
+    assert_eq!(machine.cores(210), sets("cache"));
+    assert_eq!(machine.priority(210), NORMAL);
+}
+
+#[test]
+fn a_program_put_back_and_found_gone_is_forgotten() {
+    let machine = Machine::new("engine-gone-on-release");
+    let mut engine = machine.engine();
+    run(&machine, &mut engine, program(100, "browser.exe"));
+    run(&machine, &mut engine, program(200, "game.exe"));
+    // The browser exits unseen, then the game exits.
+    machine.fake.exit(100);
+
+    end(&machine, &mut engine, 200);
+
+    assert_eq!(engine.known(), 0);
 }
