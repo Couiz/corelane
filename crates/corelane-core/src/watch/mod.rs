@@ -197,6 +197,7 @@ mod tests {
         // parent of a start event four after that.
         for (id, version, with_sequence) in [
             (STARTED, 0, false),
+            (STARTED, 1, false),
             (STARTED, 2, false),
             (STARTED, 3, true),
             (STARTED, 4, true),

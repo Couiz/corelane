@@ -18,6 +18,7 @@
 use std::ffi::c_void;
 use std::fs::{File, TryLockError};
 use std::mem::{offset_of, size_of, zeroed};
+use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::ptr::null;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,6 +42,10 @@ use super::{ProcessEvent, decode};
 
 /// Name of the session. There is one per machine.
 const SESSION: &str = "corelane-process-events";
+
+/// `FILE_SHARE_READ | FILE_SHARE_WRITE`: everything but the right of others
+/// to rename or delete the file while it is open.
+const SHARE_READ_AND_WRITE: u32 = 0x1 | 0x2;
 
 /// Name of the lock file, inside the directory given to [`Watcher::start`].
 const LOCK: &str = "watch.lock";
@@ -103,8 +108,8 @@ impl Properties {
         // Timestamps from the performance counter.
         head.Wnode.ClientContext = 1;
         head.BufferSize = BUFFER_KIB;
-        // Buffers shared by all processors rather than a set for each, so
-        // that events are handed over in the order they were written.
+        // Buffers shared by all processors rather than a set for each. For
+        // events this rare that halved the time they took to arrive.
         head.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING;
         if fine {
             head.LogFileMode |= USE_MS_FLUSH_TIMER;
@@ -117,14 +122,14 @@ impl Properties {
     }
 }
 
-/// The session name as Windows wants it.
-fn session_name() -> [u16; NAME_UNITS] {
-    let mut name = [0u16; NAME_UNITS];
-    // The name is shorter than the buffer, so the last unit stays zero.
-    for (slot, unit) in name.iter_mut().zip(SESSION.encode_utf16()) {
+/// A session name as Windows wants it: UTF-16 with a terminator. A name too
+/// long for the buffer is cut, which keeps the terminator in place.
+fn wide(name: &str) -> [u16; NAME_UNITS] {
+    let mut units = [0u16; NAME_UNITS];
+    for (slot, unit) in units[..NAME_UNITS - 1].iter_mut().zip(name.encode_utf16()) {
         *slot = unit;
     }
-    name
+    units
 }
 
 /// Why process events cannot be received.
@@ -182,6 +187,10 @@ fn lock(dir: &Path) -> Result<File, WatchError> {
         .create(true)
         .truncate(false)
         .write(true)
+        // Others may read and write the file, but not rename or delete it
+        // while it is open: a lock on a file that was moved out of the way
+        // would guard nothing.
+        .share_mode(SHARE_READ_AND_WRITE)
         .open(dir.join(LOCK))
         .map_err(io("opening the watch lock"))?;
     match file.try_lock() {
@@ -318,7 +327,8 @@ impl Drop for Trace {
     fn drop(&mut self) {
         // SAFETY: the handle came from `OpenTraceW` and is closed once.
         // Closing while `ProcessTrace` runs is how Windows wants a consumer
-        // cancelled; it then returns once the event in hand is dealt with.
+        // cancelled; it then returns once the events it already holds are
+        // dealt with.
         unsafe { CloseTrace(self.0) };
     }
 }
@@ -381,12 +391,14 @@ impl Watcher {
     /// machine, so every corelane must use the same directory, and it must
     /// be one that only administrators can write to.
     ///
-    /// Events are a hint, not a record. Windows hands them over about a
-    /// tenth of a second after the fact, in the order it wrote them as a
-    /// rule but without promising it, and drops them rather than slow the
-    /// system down. Those of the first moments after starting may be
-    /// missing too. A caller that must not miss a process has to look at
-    /// all processes when it starts, and again now and then.
+    /// Events are a hint, not a record. Windows hands them over some time
+    /// after the fact: about a tenth of a second as a rule, about a second
+    /// on a Windows that does not offer the finer timer, and neither is a
+    /// promise. It tries to keep them in order without promising that
+    /// either, and it drops them rather than slow the system down. Those of
+    /// the first moments after starting may be missing too. A caller that
+    /// must not miss a process has to look at all processes when it starts,
+    /// and again now and then.
     ///
     /// # Errors
     ///
@@ -394,8 +406,17 @@ impl Watcher {
     /// and another [`WatchError`] when the session cannot be set up, which
     /// is the case without administrator rights.
     pub fn start(dir: &Path) -> Result<(Self, Receiver<ProcessEvent>), WatchError> {
+        Self::start_named(dir, SESSION)
+    }
+
+    /// [`Watcher::start`] with a session name of the caller's choosing, so
+    /// that tests never touch the session a running corelane depends on.
+    fn start_named(
+        dir: &Path,
+        session: &str,
+    ) -> Result<(Self, Receiver<ProcessEvent>), WatchError> {
         let lock = lock(dir)?;
-        let mut name = session_name();
+        let mut name = wide(session);
         // Each of these is undone when dropped, so leaving early from here
         // on leaks nothing.
         let session = Session::start(&name)?;
@@ -518,7 +539,23 @@ mod tests {
     #[test]
     fn the_session_name_fits_with_its_terminator() {
         assert!(SESSION.encode_utf16().count() < NAME_UNITS);
-        assert_eq!(session_name()[NAME_UNITS - 1], 0);
+        assert_eq!(wide(SESSION)[NAME_UNITS - 1], 0);
+        // A name that does not fit is cut, never left without a terminator.
+        let long = wide(&"x".repeat(NAME_UNITS * 2));
+        assert_eq!(long[NAME_UNITS - 2], u16::from(b'x'));
+        assert_eq!(long[NAME_UNITS - 1], 0);
+    }
+
+    /// A session name no running corelane and no other test uses.
+    fn test_session(test: &str) -> String {
+        format!("corelane-test-{}-{test}", std::process::id())
+    }
+
+    #[test]
+    fn test_sessions_have_names_of_their_own() {
+        assert_ne!(test_session("a"), SESSION);
+        assert_ne!(test_session("a"), test_session("b"));
+        assert!(test_session("identity").encode_utf16().count() < NAME_UNITS);
     }
 
     #[test]
@@ -560,7 +597,10 @@ mod tests {
         let dir = TempDir::new("watch-lock");
         // Held the way a running watcher holds it.
         let held = lock(dir.path()).unwrap();
-        assert!(matches!(Watcher::start(dir.path()), Err(WatchError::InUse)));
+        assert!(matches!(
+            Watcher::start_named(dir.path(), &test_session("lock")),
+            Err(WatchError::InUse)
+        ));
         assert!(matches!(lock(dir.path()), Err(WatchError::InUse)));
         drop(held);
         drop(lock(dir.path()).unwrap());
@@ -571,7 +611,7 @@ mod tests {
         let dir = TempDir::new("watch-denied");
         // Without administrator rights starting is refused by Windows; with
         // them it works. Either way the lock must be free again afterwards.
-        match Watcher::start(dir.path()) {
+        match Watcher::start_named(dir.path(), &test_session("denied")) {
             Ok(watcher) => drop(watcher),
             Err(WatchError::Os { code, .. }) => assert_eq!(code, ERROR_ACCESS_DENIED),
             Err(other) => panic!("{other}"),
@@ -583,22 +623,24 @@ mod tests {
     fn a_directory_that_does_not_exist_is_an_error() {
         let dir = TempDir::new("watch-missing");
         assert!(matches!(
-            Watcher::start(&dir.path().join("nowhere")),
+            Watcher::start_named(&dir.path().join("nowhere"), &test_session("missing")),
             Err(WatchError::Io { .. })
         ));
     }
 
-    // The tests below open the session with corelane's name, which needs
-    // administrator rights and a machine on which no corelane is running.
-    // They are not run by default. From an elevated prompt, one at a time:
+    // The tests below open an event session, which needs administrator
+    // rights, so they are not run by default. Each uses a session name of
+    // its own and never the one a running corelane uses. From an elevated
+    // prompt:
     //
-    //     cargo test -p corelane-core --lib -- --ignored elevated --test-threads=1
+    //     cargo test -p corelane-core --lib -- --ignored elevated --nocapture
 
     #[test]
     #[ignore = "needs administrator rights"]
     fn elevated_starts_and_exits_are_reported_with_the_process_identity() {
         let dir = TempDir::new("watch-identity");
-        let (watcher, events) = Watcher::start(dir.path()).unwrap();
+        let session = test_session("identity");
+        let (watcher, events) = Watcher::start_named(dir.path(), &session).unwrap();
 
         let mut target = Target::start();
         let subject = wait_for(&events, started, target.key.pid);
@@ -613,14 +655,18 @@ mod tests {
 
         assert!(!watcher.has_stopped());
         assert!(!watcher.take_missed());
-        assert!(matches!(Watcher::start(dir.path()), Err(WatchError::InUse)));
+        assert!(matches!(
+            Watcher::start_named(dir.path(), &session),
+            Err(WatchError::InUse)
+        ));
     }
 
     #[test]
     #[ignore = "needs administrator rights"]
     fn elevated_a_session_left_by_a_dead_run_is_reclaimed() {
         let dir = TempDir::new("watch-reclaim");
-        let (mut first, _events) = Watcher::start(dir.path()).unwrap();
+        let session = test_session("reclaim");
+        let (mut first, _events) = Watcher::start_named(dir.path(), &session).unwrap();
         // What a run that died leaves: its session still going, its lock
         // released. Dropping a watcher that cannot stop its session must
         // still end; an event a moment later gives Windows the occasion to
@@ -638,7 +684,7 @@ mod tests {
         );
         nudge.join().unwrap();
 
-        let (second, events) = Watcher::start(dir.path()).unwrap();
+        let (second, events) = Watcher::start_named(dir.path(), &session).unwrap();
         let target = Target::start();
         assert_eq!(
             wait_for(&events, started, target.key.pid).key(),
@@ -646,7 +692,7 @@ mod tests {
         );
 
         // Someone stops the session from outside; the watcher notices.
-        Session::stop_named(&session_name());
+        Session::stop_named(&wide(&session));
         let deadline = Instant::now() + Duration::from_secs(10);
         while !second.has_stopped() {
             assert!(Instant::now() < deadline, "the session never ended");
@@ -654,18 +700,25 @@ mod tests {
         }
         // Dropping it now must neither hang nor fail.
         drop(second);
-        let (_third, _events) = Watcher::start(dir.path()).unwrap();
+        let (_third, _events) = Watcher::start_named(dir.path(), &session).unwrap();
     }
 
     #[test]
     #[ignore = "needs administrator rights"]
     fn elevated_processes_that_exit_at_once_start_before_they_exit() {
         let dir = TempDir::new("watch-order");
-        let (_watcher, events) = Watcher::start(dir.path()).unwrap();
+        let (_watcher, events) = Watcher::start_named(dir.path(), &test_session("order")).unwrap();
 
         // This test program again, asked to run a test that does not
-        // exist: it starts, finds nothing to do and exits.
-        let mut pids = Vec::new();
+        // exist: it starts, finds nothing to do and exits. One after the
+        // other, so this is about a start and an exit that are close
+        // together, not about many processes at once; and it shows what
+        // was seen here, not what Windows promises.
+        //
+        // Ids repeat among processes this short-lived; id and creation time
+        // together do not. Both can still be asked for after the process
+        // has exited, for as long as its handle is held.
+        let mut seen: BTreeMap<ProcessKey, Vec<&str>> = BTreeMap::new();
         for _ in 0..30 {
             let mut child = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "no-such-test"])
@@ -674,29 +727,22 @@ mod tests {
                 .stderr(Stdio::null())
                 .spawn()
                 .unwrap();
-            pids.push(child.id());
+            seen.insert(System.key(child.id()).unwrap(), Vec::new());
             child.wait().unwrap();
         }
 
-        // Ids repeat among processes this short-lived; id and creation
-        // time together do not.
-        let mut seen: BTreeMap<ProcessKey, Vec<&str>> = BTreeMap::new();
+        // Only these processes count: other tests start processes too.
         let deadline = Instant::now() + Duration::from_secs(10);
-        while seen.values().filter(|what| what.len() == 2).count() < pids.len() {
+        while seen.values().any(|what| what.len() < 2) {
             let left = deadline.saturating_duration_since(Instant::now());
             let event = events.recv_timeout(left).expect("events are missing");
             let (process, what) = match event {
-                ProcessEvent::Started { process, parent } => {
-                    if parent != Some(std::process::id()) {
-                        continue;
-                    }
-                    (process, "started")
-                }
+                ProcessEvent::Started { process, .. } => (process, "started"),
                 ProcessEvent::Exited { process } => (process, "exited"),
             };
-            let key = process.key().expect("a known event layout");
-            if what == "started" || seen.contains_key(&key) {
-                seen.entry(key).or_default().push(what);
+            let ours = process.key().and_then(|key| seen.get_mut(&key));
+            if let Some(events_of_process) = ours {
+                events_of_process.push(what);
             }
         }
         for (key, what) in &seen {
@@ -709,7 +755,7 @@ mod tests {
     #[ignore = "needs administrator rights"]
     fn elevated_report_how_quickly_a_start_is_reported() {
         let dir = TempDir::new("watch-delay");
-        let (_watcher, events) = Watcher::start(dir.path()).unwrap();
+        let (_watcher, events) = Watcher::start_named(dir.path(), &test_session("delay")).unwrap();
         let mut delays = Vec::new();
         for _ in 0..40 {
             let before = Instant::now();
@@ -726,6 +772,7 @@ mod tests {
             delays[delays.len() / 2],
             delays[delays.len() - 1]
         );
-        assert!(delays[delays.len() / 2] < Duration::from_millis(500));
+        // Loose enough for a Windows that only offers the one-second timer.
+        assert!(delays[delays.len() / 2] < Duration::from_secs(2));
     }
 }
