@@ -71,8 +71,8 @@ use crate::wide::{field, wide};
 
 /// Name of the window's class. Another program with administrator rights
 /// can find the window by it and close it, which is how this one is asked
-/// to leave.
-const CLASS: &str = "corelane-tray";
+/// to leave: `corelane install` and `corelane uninstall` do.
+const CLASS: &str = corelane_core::install::TRAY_WINDOW_CLASS;
 
 /// What the notification area sends when something is done to the icon.
 /// Windows lets it through from programs without administrator rights,
@@ -1035,7 +1035,7 @@ fn window() -> Option<HWND> {
     if unsafe { RegisterClassExW(&raw const registration) } == 0 {
         return None;
     }
-    let title = wide("corelane");
+    let title = wide(corelane_core::install::TRAY_WINDOW_TITLE);
     // SAFETY: the class was just registered, and both texts end with a
     // zero and outlive the call.
     let window = unsafe {

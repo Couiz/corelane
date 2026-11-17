@@ -13,6 +13,7 @@ pub mod apply;
 pub mod config;
 pub mod datadir;
 pub mod engine;
+pub mod install;
 pub mod journal;
 pub mod logfile;
 pub mod output;

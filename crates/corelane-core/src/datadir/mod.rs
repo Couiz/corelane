@@ -39,6 +39,8 @@ mod windows;
 
 #[cfg(windows)]
 pub use windows::{DataDir, is_administrator};
+#[cfg(windows)]
+pub(crate) use windows::{inspect, make};
 
 /// Who the ownership of a file or directory, or an entry of its access
 /// list, is about.
@@ -68,6 +70,9 @@ pub(crate) struct Entry {
     /// Whether a file created in the directory gets this entry too. Says
     /// nothing on the entry of a file.
     pub(crate) passed_on: bool,
+    /// Whether all it grants is reading and running: nothing that changes
+    /// what is there, who it belongs to or who may get at it.
+    pub(crate) reads_only: bool,
 }
 
 /// What stands between a file or directory and the users of the machine.
@@ -132,6 +137,46 @@ pub(crate) fn judge(protection: &Protection) -> Result<(), Unprotected> {
         Ok(())
     } else {
         Err(Unprotected::AccessList)
+    }
+}
+
+/// Decides whether something protected like this can be changed by
+/// administrators only, while others may read and run it: owned by
+/// Administrators or SYSTEM, and granting anyone else no more than that.
+///
+/// This is for the programs corelane installs, which Windows starts with
+/// administrator rights when their owner signs in. Whoever could change
+/// one of them would have those rights the next time.
+pub(crate) fn judge_readable(protection: &Protection) -> Result<(), Unprotected> {
+    if !protection.owner.is_trusted() {
+        return Err(Unprotected::Owner);
+    }
+    let Some(entries) = &protection.entries else {
+        return Err(Unprotected::NoAccessList);
+    };
+    if entries
+        .iter()
+        .all(|entry| entry.grants && (entry.trustee.is_trusted() || entry.reads_only))
+    {
+        Ok(())
+    } else {
+        Err(Unprotected::AccessList)
+    }
+}
+
+/// [`judge_readable`] for a directory, which must also hand its protection
+/// on to the files created in it.
+pub(crate) fn judge_readable_directory(protection: &Protection) -> Result<(), Unprotected> {
+    judge_readable(protection)?;
+    let passed_on = protection
+        .entries
+        .iter()
+        .flatten()
+        .any(|entry| entry.passed_on && entry.trustee.is_trusted());
+    if passed_on {
+        Ok(())
+    } else {
+        Err(Unprotected::NotPassedOn)
     }
 }
 
@@ -235,6 +280,15 @@ mod tests {
             trustee,
             grants: true,
             passed_on: true,
+            reads_only: false,
+        }
+    }
+
+    /// A grant of reading and running, and nothing else.
+    fn reading(trustee: Trustee) -> Entry {
+        Entry {
+            reads_only: true,
+            ..grant(trustee)
         }
     }
 
@@ -251,6 +305,66 @@ mod tests {
             owner,
             entries: Some(entries.to_vec()),
         }
+    }
+
+    #[test]
+    fn programs_may_be_read_by_everyone_and_changed_by_administrators_only() {
+        let installed = protection(
+            Trustee::Administrators,
+            &[
+                grant(Trustee::System),
+                grant(Trustee::Administrators),
+                reading(Trustee::Other),
+            ],
+        );
+        assert_eq!(judge_readable(&installed), Ok(()));
+        assert_eq!(judge_readable_directory(&installed), Ok(()));
+        // The data directory is stricter: nobody else gets in at all.
+        assert_eq!(judge(&installed), Err(Unprotected::AccessList));
+
+        // Anyone else who may do more than read and run could replace the
+        // program.
+        let writable = protection(
+            Trustee::Administrators,
+            &[grant(Trustee::Administrators), grant(Trustee::Other)],
+        );
+        assert_eq!(judge_readable(&writable), Err(Unprotected::AccessList));
+
+        // So could an owner who is not an administrator, whatever the list
+        // says now.
+        let owned = protection(Trustee::Other, &[grant(Trustee::Administrators)]);
+        assert_eq!(judge_readable(&owned), Err(Unprotected::Owner));
+
+        let open = Protection {
+            owner: Trustee::Administrators,
+            entries: None,
+        };
+        assert_eq!(judge_readable(&open), Err(Unprotected::NoAccessList));
+
+        let denial = Entry {
+            grants: false,
+            ..reading(Trustee::Other)
+        };
+        let arranged = protection(
+            Trustee::Administrators,
+            &[grant(Trustee::Administrators), denial],
+        );
+        assert_eq!(judge_readable(&arranged), Err(Unprotected::AccessList));
+    }
+
+    #[test]
+    fn a_folder_for_programs_hands_administrators_rights_on_to_its_files() {
+        // Only the readers' entry is passed on: a file made there would be
+        // nobody's to manage but its creator's.
+        let readers_only = protection(
+            Trustee::Administrators,
+            &[kept(Trustee::Administrators), reading(Trustee::Other)],
+        );
+        assert_eq!(judge_readable(&readers_only), Ok(()));
+        assert_eq!(
+            judge_readable_directory(&readers_only),
+            Err(Unprotected::NotPassedOn)
+        );
     }
 
     /// What both a file and a directory are refused for.

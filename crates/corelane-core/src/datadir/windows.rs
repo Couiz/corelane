@@ -67,6 +67,15 @@ const PLAIN_GRANT: u8 = 0;
 /// directory get too.
 const PASSED_ON_TO_FILES: u8 = 0x1;
 
+/// Where an entry that is a plain grant says what it grants.
+const RIGHTS_AT: usize = offset_of!(ACCESS_ALLOWED_ACE, Mask);
+
+/// Everything an entry may grant and still be for reading and running
+/// only: the rights Windows gathers under reading a file and under running
+/// one, and the two words that stand for those on entries that are passed
+/// on.
+const READING_AND_RUNNING: u32 = 0x0012_00a9 | 0x8000_0000 | 0x2000_0000;
+
 /// Where the trustee sits in an entry that is a plain grant.
 const TRUSTEE_AT: usize = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
 
@@ -372,6 +381,30 @@ fn create(path: &Path, sddl: &str) -> Result<(), DataDirError> {
     }
 }
 
+/// Creates a directory with the protection `sddl` describes, unless
+/// something is already at `path`, for the other directory corelane makes:
+/// the one its programs are installed in. The error is the code Windows
+/// gave.
+pub(crate) fn make(path: &Path, sddl: &str) -> Result<(), u32> {
+    create(path, sddl).map_err(|error| match error {
+        DataDirError::Os { code, .. } => code,
+        _ => ERROR_INVALID_OWNER,
+    })
+}
+
+/// Reads what is at `path`, itself and not what it may link to: its
+/// attributes and how it is protected. The error is the code Windows gave.
+pub(crate) fn inspect(path: &Path) -> Result<(u32, Protection), u32> {
+    let code = |error| match error {
+        DataDirError::Os { code, .. } => code,
+        _ => 0,
+    };
+    let opened = look_at(path).map_err(|error| code_of(&error))?;
+    let attributes = attributes_of(&opened).map_err(code)?;
+    let protection = protection_of(&opened).map_err(code)?;
+    Ok((attributes, protection))
+}
+
 /// Opens what is at `path`, itself and not what it may link to, with the
 /// rights and the sharing given on top of reading its attributes and its
 /// protection.
@@ -532,6 +565,7 @@ unsafe fn entries(list: *const ACL) -> Result<Vec<Entry>, DataDirError> {
         trustee: Trustee::Other,
         grants: false,
         passed_on: false,
+        reads_only: false,
     };
 
     // SAFETY: all zeroes is a valid value of this plain structure.
@@ -579,11 +613,17 @@ unsafe fn entries(list: *const ACL) -> Result<Vec<Entry>, DataDirError> {
             if room < MIN_IDENTIFIER + 4 * usize::from(parts) {
                 return Ok(SOMETHING_ELSE);
             }
+            // A plain grant has its rights at a fixed place in front of
+            // the trustee, which was just found to be in the entry.
+            let rights = entry.wrapping_byte_add(RIGHTS_AT).cast::<u32>();
+            // SAFETY: as above; the place is inside the entry.
+            let rights = unsafe { rights.read_unaligned() };
             Ok(Entry {
                 // SAFETY: the identifier lies within the entry in full.
                 trustee: unsafe { trustee(identifier) },
                 grants: true,
                 passed_on: header.AceFlags & PASSED_ON_TO_FILES != 0,
+                reads_only: rights & !READING_AND_RUNNING == 0,
             })
         })
         .collect()
@@ -670,6 +710,7 @@ mod tests {
             trustee,
             grants: true,
             passed_on,
+            reads_only: false,
         };
         Protection {
             owner: Trustee::Administrators,
