@@ -495,6 +495,7 @@ mod tests {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
+    use windows_sys::Win32::Foundation::ERROR_WMI_INSTANCE_NOT_FOUND;
     use windows_sys::Win32::System::Diagnostics::Etw::EVENT_TRACE_CONTROL_QUERY;
 
     use super::*;
@@ -553,10 +554,11 @@ mod tests {
         format!("corelane-test-{}-{test}", std::process::id())
     }
 
-    /// The session name of one test, with a promise attached: whatever
-    /// becomes of the test, including a panic half-way, no session of that
-    /// name is left running when this goes out of scope. Declare it before
-    /// the watchers that use it, so that it goes last.
+    /// The session name of one test. Whatever becomes of the test,
+    /// including a panic half-way, the session of that name is told to stop
+    /// when this goes out of scope. Declare it before the watchers that use
+    /// it, so that it goes last. It cannot help a test that is killed, or a
+    /// Windows that refuses to stop the session.
     struct TestSession(String);
 
     impl TestSession {
@@ -564,7 +566,9 @@ mod tests {
             Self(test_session(test))
         }
 
-        /// Whether Windows has a session of this name right now.
+        /// Whether Windows has a session of this name right now. Any answer
+        /// other than "yes" or "there is none" fails the test: an error is
+        /// not proof that the session is gone.
         fn exists(&self) -> bool {
             let name = wide(&self.0);
             let mut properties = Properties::new(false);
@@ -578,7 +582,11 @@ mod tests {
                     EVENT_TRACE_CONTROL_QUERY,
                 )
             };
-            code == ERROR_SUCCESS
+            match code {
+                ERROR_SUCCESS => true,
+                ERROR_WMI_INSTANCE_NOT_FOUND => false,
+                code => panic!("asking for session {} failed with error {code}", self.0),
+            }
         }
     }
 
