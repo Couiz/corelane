@@ -91,6 +91,9 @@ The menu opens with either mouse button:
 - **Show recent activity** shows the last lines of the log.
 - **Exit** puts everything back and leaves.
 
+Pausing and reloading can also be given key combinations that work from
+inside a game: see [`[hotkeys]`](docs/configuration.md#hotkeys).
+
 What corelane does is written to `log.txt` in `%ProgramData%\corelane`. The
 log names the programs you run, so only administrators can read it. It is
 kept to about a megabyte, with the megabyte before that in `log.old.txt`.

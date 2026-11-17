@@ -2,6 +2,7 @@
 
 use std::fmt::{self, Write as _};
 
+use super::hotkey::HotkeyError;
 use super::pattern::PatternError;
 use super::{MAX_CONFIG_BYTES, MAX_FALLBACKS, MAX_RULES, SCHEMA};
 use crate::topology::ParseGroupError;
@@ -26,6 +27,8 @@ pub enum Section {
     Rule,
     /// The `[background]` table.
     Background,
+    /// The `[hotkeys]` table.
+    Hotkeys,
 }
 
 impl Section {
@@ -33,9 +36,10 @@ impl Section {
     #[must_use]
     pub fn keys(self) -> &'static [&'static str] {
         match self {
-            Self::Top => &["schema", "rule", "background"],
+            Self::Top => &["schema", "rule", "background", "hotkeys"],
             Self::Rule => &["name", "path", "cores", "mode", "priority", "game"],
             Self::Background => &["cores", "when"],
+            Self::Hotkeys => &["pause", "reload"],
         }
     }
 }
@@ -46,6 +50,7 @@ impl fmt::Display for Section {
             Self::Top => "the top of the file",
             Self::Rule => "[[rule]]",
             Self::Background => "[background]",
+            Self::Hotkeys => "[hotkeys]",
         })
     }
 }
@@ -114,6 +119,16 @@ pub enum ConfigErrorKind {
     TooManyRules,
     /// `[background]` waits for a game, but no rule is marked as one.
     BackgroundWithoutGame,
+    /// A value in `[hotkeys]` is not a key combination.
+    Hotkey {
+        /// The key the value belongs to.
+        key: &'static str,
+        /// Why it was refused.
+        error: HotkeyError,
+    },
+    /// Two keys in `[hotkeys]` ask for the same combination, written here
+    /// the way corelane writes it.
+    RepeatedHotkey(String),
     /// The file has this many problems beyond the
     /// [`MAX_PROBLEMS`](super::MAX_PROBLEMS) that are listed. Always the last
     /// entry, at the position of the first problem that was left out.
@@ -184,6 +199,11 @@ impl fmt::Display for ConfigErrorKind {
             Self::BackgroundWithoutGame => f.write_str(
                 "[background] applies while a game is running, but no rule has \
                  'game = true'; mark the games, or set 'when = \"always\"'",
+            ),
+            Self::Hotkey { key, error } => write!(f, "'{key}': {error}"),
+            Self::RepeatedHotkey(hotkey) => write!(
+                f,
+                "{hotkey} is asked for twice; one key combination can do one thing"
             ),
             Self::More(1) => f.write_str("1 more problem is not listed"),
             Self::More(count) => write!(f, "{count} more problems are not listed"),

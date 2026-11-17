@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use corelane_core::config::{self, Config, ReadError};
+use corelane_core::config::{self, Config, Hotkey, Hotkeys, Modifiers, ReadError};
 use corelane_core::datadir::DataDir;
 use corelane_core::logfile::{self, LogFile};
 use corelane_core::output::Lines;
@@ -44,10 +44,13 @@ use corelane_core::topology::{self, Topology};
 use corelane_core::{paths, text};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, UnregisterHotKey,
+};
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONSHOW, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4,
-    NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreateIconFromResourceEx, CreatePopupMenu,
@@ -58,11 +61,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MF_STRING, MSG, MSGFLT_ALLOW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
     RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_CLOSE,
-    WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_NULL, WM_QUERYENDSESSION, WM_TIMER, WNDCLASSEXW,
+    WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_NULL, WM_QUERYENDSESSION, WM_TIMER,
+    WNDCLASSEXW,
 };
 
 use crate::icon;
-use crate::model::{self, Action, Board, Entry, Glyph, Status};
+use crate::model::{self, Action, Board, Entry, Glyph, Notice, Press, Registrar, Status, Step};
 use crate::wide::{field, wide};
 
 /// Name of the window's class. Another program with administrator rights
@@ -70,11 +74,10 @@ use crate::wide::{field, wide};
 /// to leave.
 const CLASS: &str = "corelane-tray";
 
-/// What the notification area sends when something is done to the icon,
-/// or when it has shown what it was handed. Windows lets it through from
-/// programs without administrator rights, because the taskbar is one; so
-/// it may come from any of them. The most a made-up one does is to open
-/// the menu, or to keep a notification from being shown a second time.
+/// What the notification area sends when something is done to the icon.
+/// Windows lets it through from programs without administrator rights,
+/// because the taskbar is one; so it may come from any of them. The most
+/// a made-up one does is to open the menu.
 const CALLBACK: u32 = WM_APP + 1;
 /// What the serving thread sends when the status has changed. It carries
 /// nothing: the status is read from where it is kept.
@@ -102,6 +105,16 @@ const LAST_WORDS: Duration = Duration::from_secs(2);
 const RECENT: usize = 12;
 /// How many lines of a longer text a message shows.
 const MOST_LINES: usize = 12;
+
+/// How something was asked for.
+#[derive(Clone, Copy)]
+enum By {
+    /// From the menu: whoever asked is looking at corelane.
+    Menu,
+    /// With a hotkey: whoever asked is looking at something else, most
+    /// likely a game, and a message put in front of it would be in the way.
+    Key,
+}
 
 /// What kind of news a message is.
 #[derive(Clone, Copy)]
@@ -254,7 +267,7 @@ enum Errand {
     /// Read the configuration and the processor, to start serving.
     Start,
     /// Read the configuration, to hand it to whoever serves.
-    Reload,
+    Reload(By),
     /// Open the configuration in the person's editor.
     Edit,
 }
@@ -262,7 +275,7 @@ enum Errand {
 /// What came of an errand.
 enum Back {
     Start(Result<(Config, Topology), String>),
-    Reload(Result<Config, String>),
+    Reload(Result<Config, String>, By),
     /// What to tell the person, if anything.
     Edit(Option<(Kind, String)>),
 }
@@ -275,7 +288,7 @@ impl Errand {
                     .map_err(|error| format!("could not read the processor topology: {error}"))?;
                 Ok((config, topology))
             })),
-            Self::Reload => Back::Reload(load()),
+            Self::Reload(by) => Back::Reload(load(), by),
             Self::Edit => Back::Edit(edit()),
         }
     }
@@ -334,6 +347,38 @@ fn serve(config: Config, topology: &Topology, inbox: &Inbox, shared: &Shared) {
         }
     };
     shared.set(Status::Stopped(why));
+}
+
+/// Windows, asked for hotkeys for a window.
+struct Windows(HWND);
+
+impl Registrar for Windows {
+    fn release(&mut self, press: Press) {
+        // SAFETY: the call takes no pointers. Giving back a hotkey that
+        // was never had fails and does no harm.
+        unsafe { UnregisterHotKey(self.0, press.id()) };
+    }
+
+    fn claim(&mut self, press: Press, hotkey: Hotkey) -> bool {
+        // Holding the keys down is one press, not many.
+        let modifiers = modifiers(hotkey) | MOD_NOREPEAT;
+        let key = u32::from(hotkey.key.code());
+        // SAFETY: the call takes no pointers.
+        unsafe { RegisterHotKey(self.0, press.id(), modifiers, key) != 0 }
+    }
+}
+
+/// The keys of a hotkey that are held, as Windows counts them.
+fn modifiers(hotkey: Hotkey) -> u32 {
+    [
+        (Modifiers::CTRL, MOD_CONTROL),
+        (Modifiers::ALT, MOD_ALT),
+        (Modifiers::SHIFT, MOD_SHIFT),
+        (Modifiers::WIN, MOD_WIN),
+    ]
+    .into_iter()
+    .filter(|(modifier, _)| hotkey.modifiers.contains(*modifier))
+    .fold(0, |held, (_, flag)| held | flag)
 }
 
 /// An icon for the notification area.
@@ -410,7 +455,7 @@ impl Icons {
 }
 
 /// Shows a menu at a place on the screen and returns what was chosen.
-fn choose(window: HWND, entries: &[Entry], x: i32, y: i32) -> Option<Action> {
+fn choose(window: HWND, entries: &[Entry], keys: &Hotkeys, x: i32, y: i32) -> Option<Action> {
     // SAFETY: the call takes no arguments.
     let menu = unsafe { CreatePopupMenu() };
     if menu.is_null() {
@@ -423,7 +468,7 @@ fn choose(window: HWND, entries: &[Entry], x: i32, y: i32) -> Option<Action> {
             Entry::Item(action) => (
                 MF_STRING,
                 usize::try_from(action.id()).unwrap_or(0),
-                Some(wide(action.label())),
+                Some(wide(&model::label(*action, keys))),
             ),
         };
         let label = label.as_ref().map_or(null(), Vec::as_ptr);
@@ -475,6 +520,8 @@ struct App {
     /// read the same file, and one that does not come back is not followed
     /// by more.
     away: Cell<bool>,
+    /// The hotkeys Windows has given this window.
+    bound: Cell<Hotkeys>,
     /// Whether the icon is in the notification area.
     placed: Cell<bool>,
     /// The status the icon shows.
@@ -541,31 +588,48 @@ impl App {
             *self.shown.borrow_mut() = Some(status.clone());
         }
         // That it stopped is said when it happens: nobody looks at an icon
-        // to find out. It is taken only now that there is an icon to say
-        // it with.
-        let (news, withdrawn) = {
-            let mut board = self.shared.board();
-            (board.take_news(), board.take_withdrawn())
-        };
-        let before = self.shown.replace(Some(status.clone()));
-        if news.is_none() && !withdrawn && before.as_ref() == Some(&status) {
-            return;
-        }
-        if let Some(why) = &news {
-            notice.uFlags |= NIF_INFO;
-            notice.szInfoTitle = field("corelane is not running");
-            notice.szInfo = field(why);
-            notice.dwInfoFlags = NIIF_WARNING;
-        } else if withdrawn {
-            // A notification with nothing in it takes back the one that
-            // waits to be shown: corelane is at work again.
-            notice.uFlags |= NIF_INFO;
-        }
-        // SAFETY: `notice` is valid for the call.
-        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const notice) } == 0 {
-            // The taskbar is gone and the icon with it, or the taskbar is
-            // too busy to answer.
-            self.lost();
+        // to find out. What there is to say is taken only now that there
+        // is an icon to say it with.
+        let mut changed = self.shown.replace(Some(status.clone())).as_ref() != Some(&status);
+        loop {
+            let step = self.shared.board().step();
+            if step.is_none() && !changed {
+                return;
+            }
+            let mut notice = self.notice(&status);
+            match &step {
+                // A notification with nothing in it takes back the one
+                // that waits to be shown.
+                Some(Step::Withdraw) => notice.uFlags |= NIF_INFO,
+                Some(Step::Tell(news)) => {
+                    let (title, text) = match news {
+                        Notice::Stopped(why) => ("corelane is not running", why),
+                        Notice::Note(text) => ("corelane", text),
+                    };
+                    notice.uFlags |= NIF_INFO;
+                    notice.szInfoTitle = field(title);
+                    notice.szInfo = field(text);
+                    notice.dwInfoFlags = NIIF_WARNING;
+                }
+                None => {}
+            }
+            // SAFETY: `notice` is valid for the call.
+            if unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const notice) } == 0 {
+                // The taskbar is gone and the icon with it, or the taskbar
+                // is too busy to answer and the icon is still there. What
+                // was to be done is done when there is an icon again,
+                // whichever it is.
+                if let Some(step) = &step {
+                    self.shared.board().failed(step);
+                }
+                self.lost();
+                return;
+            }
+            // The icon and its tip went along with whatever was said.
+            changed = false;
+            if step.is_none() {
+                return;
+            }
         }
     }
 
@@ -596,25 +660,61 @@ impl App {
         self.busy.set(before);
     }
 
+    /// Says that something asked for could not be done, where whoever
+    /// asked will see it.
+    fn complain(&self, by: By, text: &str) {
+        match by {
+            By::Menu => self.tell(Kind::Warning, text),
+            By::Key => {
+                self.shared.say(text);
+                self.notify(text);
+            }
+        }
+    }
+
+    /// Shows a notification that is not about corelane having stopped. It
+    /// goes the way that one goes, so that neither is taken for the other.
+    fn notify(&self, text: &str) {
+        self.shared.board().note(text.to_owned());
+        self.show();
+    }
+
     /// Opens the menu and does what is chosen from it.
     fn menu(&self, x: i32, y: i32) {
         if self.busy.replace(true) {
             return;
         }
         let status = self.shared.status();
-        let chosen = choose(self.window, &model::menu(&status), x, y);
+        let chosen = choose(self.window, &model::menu(&status), &self.bound.get(), x, y);
         self.busy.set(false);
         if let Some(action) = chosen {
-            self.act(action, &status);
+            self.act(action, &status, By::Menu);
         }
     }
 
-    fn act(&self, action: Action, status: &Status) {
+    /// Does what a hotkey is for, if that is anything just now.
+    fn pressed(&self, id: i32) {
+        let status = self.shared.status();
+        // Only a hotkey this window has: the message says no more than a
+        // number, and anything can send a number.
+        let action = Press::from_id(id)
+            .filter(|press| press.key(&self.bound.get()).is_some())
+            .and_then(|press| press.action(&status));
+        if let Some(action) = action {
+            self.act(action, &status, By::Key);
+        }
+    }
+
+    fn act(&self, action: Action, status: &Status, by: By) {
         match action {
-            Action::Pause => self.ask(Remote::pause),
-            Action::Resume => self.ask(Remote::resume),
+            Action::Pause => {
+                self.ask(by, Remote::pause);
+            }
+            Action::Resume => {
+                self.ask(by, Remote::resume);
+            }
             Action::Start => self.send(Errand::Start),
-            Action::Reload => self.send(Errand::Reload),
+            Action::Reload => self.send(Errand::Reload(by)),
             Action::Why => {
                 if let Status::Stopped(why) = status {
                     let why = model::brief(why, MOST_LINES);
@@ -627,25 +727,43 @@ impl App {
         }
     }
 
-    /// Asks the serving thread for something. That it was done shows in
-    /// the icon and in the log; only that it could not be asked is said
-    /// here.
-    fn ask(&self, request: impl FnOnce(&Remote) -> bool) {
+    /// Asks the serving thread for something, and returns whether it took
+    /// the request. That it was done shows in the icon and in the log;
+    /// only that it could not be asked is said here.
+    fn ask(&self, by: By, request: impl FnOnce(&Remote) -> bool) -> bool {
         let taken = self.remote.borrow().as_ref().is_some_and(request);
         if !taken {
-            self.tell(
-                Kind::Warning,
+            self.complain(
+                by,
                 "corelane could not take that just now. Try again in a moment.",
             );
+        }
+        taken
+    }
+
+    /// Asks Windows for the hotkeys a configuration names, in place of
+    /// those it has given so far. One that another program has is left
+    /// out, and said in the log.
+    fn bind(&self, asked: Hotkeys) {
+        let (bound, refused) = model::rebind(&asked, &mut Windows(self.window));
+        self.bound.set(bound);
+        for hotkey in refused {
+            self.shared.say(&format!(
+                "the hotkey {hotkey} could not be had; another program may have it"
+            ));
         }
     }
 
     /// Sends a thread on an errand. What it finds comes back in a message,
     /// to [`App::back`].
     fn send(&self, errand: Errand) {
+        let by = match errand {
+            Errand::Reload(by) => by,
+            Errand::Start | Errand::Edit => By::Menu,
+        };
         if self.away.replace(true) {
-            self.tell(
-                Kind::Warning,
+            self.complain(
+                by,
                 "corelane is still reading the configuration. Try again in a moment.",
             );
             return;
@@ -669,7 +787,7 @@ impl App {
             let why = format!("could not start a thread: {error}");
             match errand {
                 Errand::Start => self.not_started(why),
-                Errand::Reload | Errand::Edit => self.tell(Kind::Warning, &format!("{why}.")),
+                Errand::Reload(_) | Errand::Edit => self.complain(by, &format!("{why}.")),
             }
         }
     }
@@ -679,18 +797,32 @@ impl App {
         while let Ok(found) = self.errands.1.try_recv() {
             self.away.set(false);
             match found {
-                Back::Start(Ok((config, topology))) => self.serve(config, topology),
+                Back::Start(Ok((config, topology))) => {
+                    self.bind(*config.hotkeys());
+                    self.serve(config, topology);
+                }
                 Back::Start(Err(why)) => self.not_started(why),
-                Back::Reload(Ok(config)) => self.ask(|remote| remote.reload(config)),
-                Back::Reload(Err(why)) => {
+                Back::Reload(Ok(config), by) => {
+                    let hotkeys = *config.hotkeys();
+                    // The hotkeys go with the configuration that is in
+                    // use: not with one that was turned down.
+                    if self.ask(by, |remote| remote.reload(config)) {
+                        self.bind(hotkeys);
+                    }
+                }
+                Back::Reload(Err(why), by) => {
                     self.shared
                         .say(&format!("the configuration was not read again: {why}"));
-                    self.tell(
-                        Kind::Warning,
+                    let lines = match by {
+                        By::Menu => MOST_LINES,
+                        By::Key => 2,
+                    };
+                    self.complain(
+                        by,
                         &format!(
                             "The configuration was not read again, and the one in use stays in \
                              use.\n\n{}",
-                            model::brief(&why, MOST_LINES)
+                            model::brief(&why, lines)
                         ),
                     );
                 }
@@ -772,6 +904,8 @@ impl App {
             }
         }
         self.remove_icon();
+        // The hotkeys are given back: there is nothing left for them to do.
+        self.bind(Hotkeys::default());
         // Nothing is shown from here on, and the window may be gone before
         // a thread that did not stop finds out.
         self.shared.window.store(null_mut(), Ordering::Relaxed);
@@ -805,11 +939,6 @@ impl App {
                     let x = i32::from(i16::from_le_bytes([x0, x1]));
                     let y = i32::from(i16::from_le_bytes([y0, y1]));
                     self.menu(x, y);
-                } else if event == NIN_BALLOONSHOW {
-                    // Windows got as far as showing what it was handed.
-                    // Only this is taken for it: what follows when a
-                    // notification goes away may be about an earlier one.
-                    self.shared.board().shown();
                 }
                 Some(0)
             }
@@ -819,6 +948,11 @@ impl App {
             }
             BACK => {
                 self.back();
+                Some(0)
+            }
+            WM_HOTKEY => {
+                // Which hotkey it was is all that is taken from it.
+                self.pressed(i32::try_from(wparam).unwrap_or(0));
                 Some(0)
             }
             WM_TIMER if wparam == RETRY => {
@@ -995,6 +1129,7 @@ pub fn run() -> ExitCode {
         serving: RefCell::new(None),
         errands: channel(),
         away: Cell::new(false),
+        bound: Cell::new(Hotkeys::default()),
         placed: Cell::new(false),
         shown: RefCell::new(None),
         busy: Cell::new(false),

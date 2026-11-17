@@ -150,6 +150,45 @@ do more harm than good:
 A rule still applies to any of them: `[background]` is cautious on its own
 account, and a rule says what you want.
 
+## Hotkeys
+
+The optional `[hotkeys]` table names key combinations that work wherever they
+are pressed, in a game included, while corelane is in the notification area.
+`corelane run` in a terminal does not listen for them.
+
+| Key      | Value | Meaning |
+| -------- | ----- | ------- |
+| `pause`  | text  | Pauses corelane, and has it go on when it is paused. |
+| `reload` | text  | Reads the configuration again. |
+
+```toml
+[hotkeys]
+pause = "Ctrl+Alt+F9"
+reload = "Ctrl+Alt+F10"
+```
+
+A combination is `Ctrl`, `Alt`, `Shift` or `Win`, in any order, and then one
+key: a letter, a digit, `F1` to `F24`, `Pause`, `ScrollLock`, `Insert`,
+`Delete`, `Home`, `End`, `PageUp` or `PageDown`. Two kinds are refused, because
+they are how people type:
+
+- a key with nothing but `Shift`, or nothing at all. A hotkey needs `Ctrl`,
+  `Alt` or `Win`; only `F13` to `F24`, which keyboards with spare keys can
+  send, may stand alone.
+- `Ctrl` and `Alt` with a letter or a digit, unless `Win` is held too. To
+  Windows that is the `AltGr` key, which types characters on many keyboards:
+  `ą` on a Polish one, `@` on a German one.
+
+There are no hotkeys unless you name them. A combination that another program
+or Windows itself has registered as a hotkey of its own is left to it:
+corelane says so in its log, and the menu shows the hotkeys it did get next
+to what they do.
+
+Everything else is yours to choose, and corelane takes what it is given.
+While a hotkey is corelane's, no program sees that combination any more, the
+one in front included: with `pause = "Ctrl+C"` you could no longer copy. Pick
+combinations nothing else needs.
+
 ## Cores
 
 `cores` names a core group: `all`, `cache`, `freq`, `ccdN`, `p-cores` or
@@ -230,8 +269,11 @@ A configuration is meant to be passed around. To keep one portable:
   `["cache", "p-cores"]`.
 - Run `corelane validate` on a file you received before using it. corelane
   treats every configuration as untrusted: nothing in it is executed or
-  expanded, and it can do nothing but place programs on cores and set the
-  priorities listed above.
+  expanded, and it can do nothing but place programs on cores, set the
+  priorities listed above and claim the key combinations under `[hotkeys]`,
+  which `corelane validate` lists.
+- Leave `[hotkeys]` out of a file you pass on, or say that it is there: which
+  keys are free is different on every machine.
 
 ## Strictness and limits
 
