@@ -295,6 +295,7 @@ impl<P: Processes> Applier<P> {
     /// lists changes that are no longer in place, which is harmless: they
     /// are found not to be corelane's when they are next looked at.
     pub fn release(&mut self, processes: &[ProcessKey]) -> Result<Vec<Release>, JournalError> {
+        let processes: BTreeSet<ProcessKey> = processes.iter().copied().collect();
         self.release_where(|process, _| processes.contains(&process))
     }
 
@@ -309,6 +310,7 @@ impl<P: Processes> Applier<P> {
         processes: &[ProcessKey],
         property: Property,
     ) -> Result<Vec<Release>, JournalError> {
+        let processes: BTreeSet<ProcessKey> = processes.iter().copied().collect();
         self.release_where(|process, changed| changed == property && processes.contains(&process))
     }
 
@@ -361,6 +363,13 @@ impl<P: Processes> Applier<P> {
             Err(ProcessError::Gone) => Ok(Released::Gone),
             Err(error) => Err(error),
         }
+    }
+
+    /// Whether the operating system says a process is gone. A process that
+    /// cannot be looked at is not known to be.
+    #[must_use]
+    pub fn has_exited(&self, process: ProcessKey) -> bool {
+        self.processes.read(process, Property::Priority) == Err(ProcessError::Gone)
     }
 
     /// Drops what the journal says about a process that has exited, without

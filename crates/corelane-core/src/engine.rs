@@ -26,6 +26,12 @@
 //! until the last process it started is gone, even one that stays behind
 //! after the game itself has closed. And when the engine starts, a process
 //! whose parent has already exited has nobody to be the child of.
+//!
+//! Reports of starts and exits can be late, incomplete or missing, and ids
+//! are handed on from one process to the next. The engine is built not to
+//! take one process for another over that: see [`Engine`] for what it
+//! takes as proof that a process is gone, and [`Engine::lost_track`] and
+//! [`Engine::sync`] for how it finds its way again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -294,11 +300,26 @@ enum Role {
     LeftAlone(Skip),
 }
 
+/// Whether a process has the cores of `[background]` because of the
+/// engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moved {
+    /// It was not moved, or was moved back.
+    No,
+    /// It was moved and has not been moved back.
+    Yes,
+    /// It was to be moved back and that failed. It is tried again when the
+    /// engine next goes over every process, not at every start and exit.
+    Stuck,
+}
+
 /// A process the engine knows to be running.
 #[derive(Debug)]
 struct Tracked {
     role: Role,
     image: Option<Arc<str>>,
+    session: Option<u32>,
+    moved: Moved,
 }
 
 /// A value a process is to get.
@@ -310,6 +331,15 @@ struct Request {
 
 /// Places processes as a configuration says, and remembers which ones are
 /// running to do it.
+///
+/// What it remembers is given up only on proof. A process is forgotten,
+/// and the record of what it had with it, when an exit names it exactly,
+/// when its id turns up on a younger process, or when the operating system
+/// says it is gone; never because a report could be read that way.
+///
+/// After an error the engine must not be used any further. Its journal
+/// holds everything that was changed, and the next engine starts by
+/// undoing it.
 #[derive(Debug)]
 pub struct Engine<P> {
     setup: Setup,
@@ -321,6 +351,9 @@ pub struct Engine<P> {
     games: usize,
     /// Whether `[background]` applies at the moment.
     background_on: bool,
+    /// Whether starts or exits went unreported since the engine last went
+    /// over every process.
+    lost_track: bool,
 }
 
 impl<P: Processes> Engine<P> {
@@ -344,6 +377,7 @@ impl<P: Processes> Engine<P> {
             by_pid: BTreeMap::new(),
             games: 0,
             background_on: false,
+            lost_track: false,
         };
         Ok((engine, recovered))
     }
@@ -362,6 +396,10 @@ impl<P: Processes> Engine<P> {
 
     /// Takes note of a process that started, and places it.
     ///
+    /// A start that is older than what the engine knows of the id is
+    /// ignored: it was overtaken by the start of the process that has the
+    /// id now.
+    ///
     /// # Errors
     ///
     /// Returns a [`JournalError`] when the journal cannot be written. No
@@ -371,58 +409,117 @@ impl<P: Processes> Engine<P> {
         let mut notices = Vec::new();
         let requests = self.admit(facts);
         self.give(requests, &mut notices)?;
-        self.settle_background(&mut notices)?;
+        self.settle_background(false, &mut notices)?;
         Ok(notices)
     }
 
-    /// Takes note of a process that exited. Without `created` it is the
-    /// process the engine knows by that id.
+    /// Takes note of a process that exited.
+    ///
+    /// Without `created` the exit does not say which of the processes that
+    /// have had the id it is about. The one the engine knows by the id is
+    /// then forgotten only if the operating system confirms it is gone.
     ///
     /// # Errors
     ///
     /// As for [`Engine::started`].
     pub fn exited(&mut self, pid: u32, created: Option<u64>) -> Result<Vec<Notice>, JournalError> {
         let mut notices = Vec::new();
-        let process = match created {
-            Some(created) => Some(ProcessKey { pid, created }),
-            None => self.by_pid.get(&pid).copied(),
-        };
-        if let Some(process) = process {
-            self.forget(process);
+        match (self.by_pid.get(&pid).copied(), created) {
+            (Some(known), Some(created)) if created >= known.created => {
+                // The process itself, or a younger one with its id, which
+                // could only have had the id once this one was gone.
+                self.forget(known);
+            }
+            (Some(known), None) if self.applier.has_exited(known) => self.forget(known),
+            _ => {}
         }
-        self.settle_background(&mut notices)?;
+        self.settle_background(false, &mut notices)?;
         Ok(notices)
     }
 
-    /// Takes `running` for every process there is: what the engine does
-    /// when it starts, and when it may have missed a start or an exit.
-    /// Processes it knows that are not listed are taken to have exited, and
-    /// listed ones it does not know to have started.
+    /// Tells the engine that starts or exits went unreported.
+    ///
+    /// Until [`Engine::sync`] has gone over every process again, no process
+    /// is taken for a game's because of who started it: the engine can no
+    /// longer be sure who has which id. What that leaves out, `sync` makes
+    /// up for.
+    pub fn lost_track(&mut self) {
+        self.lost_track = true;
+    }
+
+    /// Goes over every process there is: what the engine does when it
+    /// starts, and after starts or exits went unreported.
+    ///
+    /// `running` must have been listed after the last start and exit the
+    /// engine was told of. Then
+    ///
+    /// - a process the engine knows that is not listed has exited, and is
+    ///   forgotten once the operating system confirms it;
+    /// - a listed process the engine does not know is placed;
+    /// - a process it knows is looked at again with what the list says. One
+    ///   whose executable can be read now, or whose parent turns out to be
+    ///   a game, is placed anew. What a process was given because a game
+    ///   started it stays, whether or not that game is still there.
+    ///
+    /// A process that would not take its cores back when the last game
+    /// exited is asked again.
     ///
     /// # Errors
     ///
     /// As for [`Engine::started`].
     pub fn sync(&mut self, mut running: Vec<Facts>) -> Result<Vec<Notice>, JournalError> {
         let mut notices = Vec::new();
-        let alive: BTreeSet<ProcessKey> = running.iter().map(|facts| facts.process).collect();
-        let gone: Vec<ProcessKey> = self
+        let listed: BTreeSet<ProcessKey> = running.iter().map(|facts| facts.process).collect();
+        let missing: Vec<ProcessKey> = self
             .known
             .keys()
-            .filter(|process| !alive.contains(process))
+            .filter(|process| !listed.contains(process))
             .copied()
             .collect();
-        for process in gone {
-            self.forget(process);
+        for process in missing {
+            // A list older than it should be would lack a process that is
+            // alive, and forgetting that one would lose what it had.
+            if self.applier.has_exited(process) {
+                self.forget(process);
+            }
         }
+        // What the engine knows by an id is now a process that is listed or
+        // that the operating system would not say is gone, and the list
+        // puts right the rest as it is gone through: who started whom can
+        // be told again.
+        self.lost_track = false;
         // A process is older than the processes it starts, so this puts
         // every parent in front of its children.
         running.sort_by_key(|facts| (facts.process.created, facts.process.pid));
+        let mut replaced = Vec::new();
         let mut requests = Vec::new();
         for facts in running {
-            requests.extend(self.admit(facts));
+            if self.known.contains_key(&facts.process) {
+                if let Some(anew) = self.review(facts) {
+                    replaced.push(anew.0);
+                    requests.extend(anew.1);
+                }
+            } else {
+                requests.extend(self.admit(facts));
+            }
+        }
+        // What a process had in its old role goes before it gets what its
+        // new one gives.
+        if !replaced.is_empty() {
+            let releases = self.applier.release(&replaced)?;
+            for release in releases {
+                if release.outcome.is_err()
+                    && release.property == Property::CpuSets
+                    && let Some(tracked) = self.known.get_mut(&release.process)
+                    && tracked.role == Role::Background
+                {
+                    tracked.moved = Moved::Stuck;
+                }
+                notices.push(self.released(release));
+            }
         }
         self.give(requests, &mut notices)?;
-        self.settle_background(&mut notices)?;
+        self.settle_background(true, &mut notices)?;
         Ok(notices)
     }
 
@@ -447,37 +544,16 @@ impl<P: Processes> Engine<P> {
         if self.known.contains_key(&process) {
             return Vec::new();
         }
-        // Windows gives an id to one process at a time, so the one that had
-        // it has exited without the engine being told.
-        if let Some(&earlier) = self.by_pid.get(&process.pid) {
-            self.forget(earlier);
+        if let Some(&holder) = self.by_pid.get(&process.pid) {
+            if holder.created > process.created {
+                // A younger process has the id: this one is long gone.
+                return Vec::new();
+            }
+            // Windows gives an id to one process at a time, so the older
+            // one exited without the engine being told.
+            self.forget(holder);
         }
         let role = self.role_of(&facts);
-        let requests = match role {
-            Role::Rule(index) | Role::GameChild(index) => {
-                let line = self.setup.config.rules()[index].line;
-                let source = match role {
-                    Role::Rule(_) => Source::Rule { line },
-                    _ => Source::Game { line },
-                };
-                self.setup.rules[index]
-                    .iter()
-                    .map(|value| Request {
-                        process,
-                        value: value.clone(),
-                        source,
-                    })
-                    .collect()
-            }
-            // Only while the background applies and is to go on applying.
-            // If it is about to be switched, the switch deals with every
-            // process at once, and moving this one now would be undone
-            // or done twice.
-            Role::Background if self.background_on && self.background_wanted() => {
-                self.background_request(process).into_iter().collect()
-            }
-            Role::Background | Role::LeftAlone(_) => Vec::new(),
-        };
         if self.is_game(role) {
             self.games += 1;
         }
@@ -486,13 +562,84 @@ impl<P: Processes> Engine<P> {
             Tracked {
                 role,
                 image: facts.image.map(Arc::from),
+                session: facts.session,
+                moved: Moved::No,
             },
         );
         self.by_pid.insert(process.pid, process);
-        requests
+        self.requests_of(process, role)
     }
 
-    /// Drops a process that is gone.
+    /// Looks again at a process the engine knows, with what is said about
+    /// it now. If that changes what it is to the engine, gives the process
+    /// and what it is to get in its new role.
+    fn review(&mut self, facts: Facts) -> Option<(ProcessKey, Vec<Request>)> {
+        let process = facts.process;
+        let tracked = self.known.get(&process)?;
+        let before = tracked.role;
+        // Neither the executable nor the session of a process changes, so
+        // what was read once holds even if it cannot be read again.
+        let facts = Facts {
+            image: facts
+                .image
+                .or_else(|| tracked.image.as_deref().map(str::to_owned)),
+            session: facts.session.or(tracked.session),
+            ..facts
+        };
+        let role = match (before, self.role_of(&facts)) {
+            // Once a game's, always a game's: the game that started it may
+            // be gone, which makes it no less part of the game. Only a
+            // rule of its own takes it away.
+            (Role::GameChild(rule), now) if !matches!(now, Role::Rule(_)) => Role::GameChild(rule),
+            // What refused once is not asked again.
+            (Role::LeftAlone(Skip::Refused), Role::Background) => before,
+            (_, now) => now,
+        };
+        let was_game = self.is_game(before);
+        let tracked = self.known.get_mut(&process)?;
+        tracked.image = facts.image.map(Arc::from);
+        tracked.session = facts.session;
+        if role == before {
+            return None;
+        }
+        tracked.role = role;
+        tracked.moved = Moved::No;
+        if was_game {
+            self.games = self.games.saturating_sub(1);
+        }
+        if self.is_game(role) {
+            self.games += 1;
+        }
+        Some((process, self.requests_of(process, role)))
+    }
+
+    /// What a process is to get for the rule that places it. Nothing, if
+    /// no rule does: the background is dealt with for all processes at
+    /// once.
+    fn requests_of(&self, process: ProcessKey, role: Role) -> Vec<Request> {
+        let (index, game) = match role {
+            Role::Rule(index) => (index, false),
+            Role::GameChild(index) => (index, true),
+            Role::Background | Role::LeftAlone(_) => return Vec::new(),
+        };
+        let line = self.setup.config.rules()[index].line;
+        let source = if game {
+            Source::Game { line }
+        } else {
+            Source::Rule { line }
+        };
+        self.setup.rules[index]
+            .iter()
+            .map(|value| Request {
+                process,
+                value: value.clone(),
+                source,
+            })
+            .collect()
+    }
+
+    /// Drops a process that is known to be gone, and the record of what it
+    /// had.
     fn forget(&mut self, process: ProcessKey) {
         if let Some(tracked) = self.known.remove(&process)
             && self.is_game(tracked.role)
@@ -526,10 +673,17 @@ impl<P: Processes> Engine<P> {
 
     /// The position of the rule that placed the game a process was started
     /// by, if it was started by one.
+    ///
+    /// The process that has the parent's id is the parent if it is the
+    /// older of the two and has not exited: an id passes on only when its
+    /// holder is gone, and then to a process younger than everything the
+    /// holder started. The engine drops a process when it exits, so the
+    /// second holds as long as no exit went unreported.
     fn game_above(&self, facts: &Facts) -> Option<usize> {
+        if self.lost_track {
+            return None;
+        }
         let parent = self.by_pid.get(&facts.parent?)?;
-        // A process cannot have been started by one that is younger: the
-        // id has passed to another process since.
         if parent.created > facts.process.created {
             return None;
         }
@@ -548,16 +702,8 @@ impl<P: Processes> Engine<P> {
         }
     }
 
-    fn background_request(&self, process: ProcessKey) -> Option<Request> {
-        let (value, _) = self.setup.background.as_ref()?;
-        Some(Request {
-            process,
-            value: value.clone(),
-            source: Source::Background,
-        })
-    }
-
-    /// Gives processes their values, and says what came of each.
+    /// Gives processes their values, and says what came of each. A process
+    /// that turns out to be gone is forgotten.
     fn give(
         &mut self,
         requests: Vec<Request>,
@@ -571,29 +717,38 @@ impl<P: Processes> Engine<P> {
             .map(|request| (request.process, request.value.clone()))
             .collect();
         let outcomes = self.applier.apply(&asked)?;
+        let mut gone = BTreeSet::new();
         for (request, outcome) in requests.into_iter().zip(outcomes) {
             let Request {
                 process,
                 value,
                 source,
             } = request;
-            // A process that will not be moved out of the way is not asked
-            // again every time a game starts.
-            let refused =
-                matches!(outcome, Err(ApplyError::Process(error)) if error != ProcessError::Gone);
-            if refused
-                && source == Source::Background
+            let image = self.image(process);
+            if outcome == Err(ApplyError::Process(ProcessError::Gone)) {
+                gone.insert(process);
+            } else if source == Source::Background
                 && let Some(tracked) = self.known.get_mut(&process)
             {
-                tracked.role = Role::LeftAlone(Skip::Refused);
+                if outcome.is_ok() {
+                    tracked.moved = Moved::Yes;
+                } else {
+                    // A process that will not be moved out of the way is
+                    // not asked again every time a game starts.
+                    tracked.role = Role::LeftAlone(Skip::Refused);
+                }
             }
             notices.push(Notice::Placed {
                 process,
-                image: self.image(process),
+                image,
                 source,
                 value,
                 outcome,
             });
+        }
+        // Only now, so that a game that is gone does not count as running.
+        for process in gone {
+            self.forget(process);
         }
         Ok(())
     }
@@ -608,34 +763,74 @@ impl<P: Processes> Engine<P> {
         }
     }
 
-    /// Switches `[background]` on or off when the number of games says so.
-    fn settle_background(&mut self, notices: &mut Vec<Notice>) -> Result<(), JournalError> {
+    /// Brings every process `[background]` is for in line with whether it
+    /// applies: moved while it does, moved back when it does not. With
+    /// `retry`, processes that would not move back earlier are asked again.
+    fn settle_background(
+        &mut self,
+        retry: bool,
+        notices: &mut Vec<Notice>,
+    ) -> Result<(), JournalError> {
         let wanted = self.background_wanted();
-        if wanted == self.background_on {
-            return Ok(());
+        if wanted != self.background_on {
+            self.background_on = wanted;
+            notices.push(if wanted {
+                Notice::BackgroundOn
+            } else {
+                Notice::BackgroundOff
+            });
         }
-        self.background_on = wanted;
+        let Some((cores, _)) = &self.setup.background else {
+            return Ok(());
+        };
+        if wanted {
+            let mut requests = Vec::new();
+            for (process, tracked) in &mut self.known {
+                match (tracked.role, tracked.moved) {
+                    (Role::Background, Moved::No) => requests.push(Request {
+                        process: *process,
+                        value: cores.clone(),
+                        source: Source::Background,
+                    }),
+                    // It never moved back, so it is where it should be.
+                    (_, Moved::Stuck) => tracked.moved = Moved::Yes,
+                    _ => {}
+                }
+            }
+            return self.give(requests, notices);
+        }
         let processes: Vec<ProcessKey> = self
             .known
             .iter()
-            .filter(|(_, tracked)| tracked.role == Role::Background)
+            .filter(|(_, tracked)| match tracked.moved {
+                Moved::No => false,
+                Moved::Yes => true,
+                Moved::Stuck => retry,
+            })
             .map(|(process, _)| *process)
             .collect();
-        if wanted {
-            notices.push(Notice::BackgroundOn);
-            let requests = processes
-                .into_iter()
-                .filter_map(|process| self.background_request(process))
-                .collect();
-            self.give(requests, notices)
-        } else {
-            notices.push(Notice::BackgroundOff);
-            let releases = self
-                .applier
-                .release_property(&processes, Property::CpuSets)?;
-            notices.extend(releases.into_iter().map(|release| self.released(release)));
-            Ok(())
+        if processes.is_empty() {
+            return Ok(());
         }
+        let releases = self
+            .applier
+            .release_property(&processes, Property::CpuSets)?;
+        let failed: BTreeSet<ProcessKey> = releases
+            .iter()
+            .filter(|release| release.outcome.is_err())
+            .map(|release| release.process)
+            .collect();
+        for process in processes {
+            if let Some(tracked) = self.known.get_mut(&process) {
+                tracked.moved = if failed.contains(&process) {
+                    Moved::Stuck
+                } else {
+                    Moved::No
+                };
+            }
+        }
+        notices.extend(releases.into_iter().map(|release| self.released(release)));
+        Ok(())
     }
 
     fn image(&self, process: ProcessKey) -> Option<Arc<str>> {
