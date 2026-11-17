@@ -263,7 +263,7 @@ mod tests {
     use std::io::Read as _;
 
     use super::*;
-    use crate::testing::{CHILD, Target, two_processors};
+    use crate::testing::{CHILD, Target, another_priority, some_processors};
 
     /// Not a test of anything: when started by [`Target::start`], this is
     /// the process the other tests read and change. It waits until its
@@ -279,7 +279,7 @@ mod tests {
     #[test]
     fn a_new_process_has_no_cpu_sets_and_takes_and_returns_them() {
         let target = Target::start();
-        let (ids, _) = two_processors();
+        let (ids, _) = some_processors();
         let none = Value::cpu_sets([]);
         let some = Value::cpu_sets(ids);
 
@@ -293,7 +293,7 @@ mod tests {
     #[test]
     fn affinity_can_be_narrowed_and_widened_again() {
         let target = Target::start();
-        let (_, mask) = two_processors();
+        let (_, mask) = some_processors();
         let before = System.read(target.key, Property::Affinity).unwrap();
 
         assert_eq!(System.write(target.key, &Value::Affinity(mask)), Ok(()));
@@ -315,19 +315,15 @@ mod tests {
     }
 
     #[test]
-    fn priority_can_be_lowered_and_put_back() {
+    fn priority_can_be_changed_and_put_back() {
         let target = Target::start();
-        let normal = Value::Priority(PriorityClass::Normal);
-        let lower = Value::Priority(PriorityClass::BelowNormal);
+        let before = System.read(target.key, Property::Priority).unwrap();
+        let other = another_priority(&before);
 
-        assert_eq!(
-            System.read(target.key, Property::Priority),
-            Ok(normal.clone())
-        );
-        assert_eq!(System.write(target.key, &lower), Ok(()));
-        assert_eq!(System.read(target.key, Property::Priority), Ok(lower));
-        assert_eq!(System.write(target.key, &normal), Ok(()));
-        assert_eq!(System.read(target.key, Property::Priority), Ok(normal));
+        assert_eq!(System.write(target.key, &other), Ok(()));
+        assert_eq!(System.read(target.key, Property::Priority), Ok(other));
+        assert_eq!(System.write(target.key, &before), Ok(()));
+        assert_eq!(System.read(target.key, Property::Priority), Ok(before));
     }
 
     #[test]
@@ -350,6 +346,7 @@ mod tests {
     #[test]
     fn the_same_id_with_another_start_time_is_gone() {
         let target = Target::start();
+        let before = System.read(target.key, Property::Priority).unwrap();
         let impostor = ProcessKey {
             created: target.key.created + 1,
             ..target.key
@@ -359,14 +356,11 @@ mod tests {
             Err(ProcessError::Gone)
         );
         assert_eq!(
-            System.write(impostor, &Value::Priority(PriorityClass::BelowNormal)),
+            System.write(impostor, &another_priority(&before)),
             Err(ProcessError::Gone)
         );
         // The real process was not touched.
-        assert_eq!(
-            System.read(target.key, Property::Priority),
-            Ok(Value::Priority(PriorityClass::Normal))
-        );
+        assert_eq!(System.read(target.key, Property::Priority), Ok(before));
     }
 
     #[test]

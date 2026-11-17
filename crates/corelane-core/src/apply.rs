@@ -978,17 +978,17 @@ mod tests {
     #[test]
     fn a_real_process_is_changed_and_put_back_by_a_later_run() {
         use crate::process::System;
-        use crate::testing::{Target, two_processors};
+        use crate::testing::{Target, another_priority, some_processors};
 
         let dir = TempDir::new("apply-real");
         let target = Target::start();
-        let (ids, mask) = two_processors();
+        let (ids, mask) = some_processors();
         let before = [Property::CpuSets, Property::Affinity, Property::Priority]
             .map(|property| System.read(target.key, property).unwrap());
         let wanted = [
             (target.key, Value::cpu_sets(ids)),
             (target.key, Value::Affinity(mask)),
-            (target.key, BELOW),
+            (target.key, another_priority(&before[2])),
         ];
 
         let (journal, problem) = Journal::open(dir.path()).unwrap();

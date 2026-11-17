@@ -32,14 +32,14 @@ impl Drop for TempDir {
 }
 
 #[cfg(windows)]
-pub(crate) use child::{CHILD, Target, two_processors};
+pub(crate) use child::{CHILD, Target, another_priority, some_processors};
 
 /// A process of our own for tests to read and change.
 #[cfg(windows)]
 mod child {
     use std::process::{Child, Command, Stdio};
 
-    use crate::process::{ProcessKey, System};
+    use crate::process::{PriorityClass, ProcessKey, System, Value};
     use crate::topology;
 
     /// Set in the environment of the process a test starts to act on.
@@ -79,8 +79,10 @@ mod child {
         }
     }
 
-    /// Two CPU Sets and the affinity mask of two processors of this machine.
-    pub(crate) fn two_processors() -> (Vec<u32>, u64) {
+    /// The CPU Sets of two processors of this machine and the affinity mask
+    /// of one: values that a process does not have by default on any
+    /// machine with more than one processor.
+    pub(crate) fn some_processors() -> (Vec<u32>, u64) {
         let topology = topology::detect().unwrap();
         let processors: Vec<_> = topology
             .processors()
@@ -89,7 +91,19 @@ mod child {
             .take(2)
             .collect();
         let ids = processors.iter().map(|p| p.id.0).collect();
-        let mask = processors.iter().map(|p| 1u64 << p.index).sum();
-        (ids, mask)
+        (ids, 1u64 << processors[0].index)
+    }
+
+    /// A priority class other than the one a process has. What a new
+    /// process starts with is not ours to assume: a child of a process that
+    /// runs below normal priority, as under Task Scheduler, starts there
+    /// too.
+    pub(crate) fn another_priority(current: &Value) -> Value {
+        let lower = Value::Priority(PriorityClass::BelowNormal);
+        if *current == lower {
+            Value::Priority(PriorityClass::Normal)
+        } else {
+            lower
+        }
     }
 }
