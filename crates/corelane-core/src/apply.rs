@@ -22,9 +22,10 @@
 //!   was setting.** If another program gives a process the very value
 //!   corelane gave it, corelane cannot tell and will undo it. The same goes
 //!   for a value corelane was in the middle of setting when it was cut
-//!   short: the journal names it as possibly in place, and a program that
-//!   set exactly that value at that moment has it undone by the next run,
-//!   even though corelane itself never got to write it.
+//!   short. The journal names it as possibly in place for as long as that
+//!   record stays unsettled, and a program that sets exactly that value in
+//!   the meantime, while corelane runs or after it has exited, has it
+//!   undone, even though corelane itself never got to write it.
 //! - **Looking and changing are two steps.** Whether a value is still
 //!   corelane's is looked at immediately before it is changed, but Windows
 //!   cannot compare and change at once: a change another program makes in

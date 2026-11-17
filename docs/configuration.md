@@ -94,7 +94,10 @@ in a configuration but not acted on yet, because it cannot be undone in full:
 changing a program's affinity also resets the affinity of each of its threads,
 and a program that had pinned its own threads does not get that back when the
 rule stops applying. Some programs also refuse an affinity change or behave
-badly under one. Prefer the default unless you know you need the hard limit.
+badly under one.
+
+Until that is settled, a rule with `mode = "affinity"` gives no hard limit.
+If you need one today, corelane cannot provide it.
 
 ### `priority`
 
