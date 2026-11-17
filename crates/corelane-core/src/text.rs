@@ -94,16 +94,28 @@ fn value(value: &Value, topology: &Topology) -> String {
     }
 }
 
-/// What a process has from corelane, as a line: the program, and the
-/// cores or the priority it was given.
+/// What corelane has on record about a process, as a line: the program,
+/// the cores or the priority corelane gave it, and what it is in the
+/// middle of giving it instead, if anything.
+///
+/// `image` is the program's executable if the process was found running;
+/// `None` says that it was not.
 #[must_use]
-pub fn holds(
+pub fn on_record(
     process: ProcessKey,
     image: Option<&str>,
-    given: &Value,
+    change: &crate::journal::Change,
     topology: &Topology,
 ) -> String {
-    format!("{}: {}", program(process, image), value(given, topology))
+    let mut line = match image {
+        Some(image) => program(process, Some(image)),
+        None => format!("{process} (not found running)"),
+    };
+    let _ = write!(line, ": {}", value(&change.applied, topology));
+    if let Some(pending) = &change.pending {
+        let _ = write!(line, ", being changed to {}", value(pending, topology));
+    }
+    line
 }
 
 fn source(source: Source) -> String {
@@ -545,25 +557,31 @@ mod tests {
     }
 
     #[test]
-    fn what_a_process_has_is_a_line_of_its_own() {
+    fn what_is_on_record_about_a_process_is_a_line_of_its_own() {
+        use crate::journal::Change;
+
         let topology = topology();
+        let cores = Change::new(Value::cpu_sets([]), cpus(&topology, 2, 15));
         assert_eq!(
-            holds(
-                process(1234),
-                Some(r"C:\Games\game.exe"),
-                &cpus(&topology, 2, 15),
-                &topology
-            ),
+            on_record(process(1234), Some(r"C:\Games\game.exe"), &cores, &topology),
             "game.exe (1234): CPUs 2-15"
         );
+        // A process that was not found is said to be.
         assert_eq!(
-            holds(
-                process(1234),
-                None,
-                &Value::Priority(PriorityClass::AboveNormal),
-                &topology
-            ),
-            format!("{}: priority above-normal", process(1234))
+            on_record(process(1234), None, &cores, &topology),
+            format!("{} (not found running): CPUs 2-15", process(1234))
+        );
+        // A change that was under way when the journal was written.
+        let replacing = Change {
+            pending: Some(Value::Priority(PriorityClass::Normal)),
+            ..Change::new(
+                Value::Priority(PriorityClass::Normal),
+                Value::Priority(PriorityClass::AboveNormal),
+            )
+        };
+        assert_eq!(
+            on_record(process(1234), Some("game.exe"), &replacing, &topology),
+            "game.exe (1234): priority above-normal, being changed to priority normal"
         );
     }
 

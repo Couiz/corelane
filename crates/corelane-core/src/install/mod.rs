@@ -22,7 +22,7 @@ use crate::datadir::{DataDirError, Unprotected};
 mod windows;
 
 #[cfg(windows)]
-pub use windows::{Installation, Installed, Removed, install, installation, uninstall};
+pub use windows::{Installation, Installed, Programs, Removed, install, installation, uninstall};
 
 /// Name of the task Windows starts corelane by.
 pub const TASK: &str = "corelane";

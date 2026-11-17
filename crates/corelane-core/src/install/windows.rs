@@ -90,28 +90,77 @@ pub struct Removed {
     pub data_kept: Option<(PathBuf, Kept)>,
 }
 
+/// How much of the programs is in their folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Programs {
+    /// All of them.
+    All,
+    /// Some and not others: an installation that was cut short.
+    Part,
+    /// None, or there is no such folder.
+    Missing,
+}
+
 /// What is there of an installation, as far as this process can tell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installation {
-    /// The folder of the programs, if it is there.
-    pub folder: Option<PathBuf>,
-    /// Whether Windows is set to start corelane at sign-in; `None` when
-    /// that cannot be told, which it cannot without administrator rights.
+    /// The folder the programs belong in.
+    pub folder: PathBuf,
+    /// How much of the programs is there; `None` when that could not be
+    /// told.
+    pub programs: Option<Programs>,
+    /// Whether a task of corelane's name is registered with Windows;
+    /// `None` when that could not be told, which it cannot without
+    /// administrator rights. That one is registered does not say that it
+    /// is enabled, or which account it is for.
     pub task: Option<bool>,
 }
 
 /// Looks for an installation without changing or holding anything.
+/// `None` when Windows will not say where programs are installed.
 #[must_use]
-pub fn installation() -> Installation {
-    let place = Place::usual().ok();
-    let folder = place
-        .as_ref()
-        .filter(|place| matches!(is_there(&place.folder), Ok(true)))
-        .map(|place| place.folder.clone());
-    let task = place
-        .and_then(|place| task_file(&place.task).ok())
+pub fn installation() -> Option<Installation> {
+    let place = Place::usual().ok()?;
+    let task = task_file(&place.task)
+        .ok()
         .and_then(|file| is_there(&file).ok());
-    Installation { folder, task }
+    Some(Installation {
+        programs: programs_in(&place.folder),
+        folder: place.folder,
+        task,
+    })
+}
+
+/// How much of the programs is in `folder`; `None` when it could not be
+/// told.
+fn programs_in(folder: &Path) -> Option<Programs> {
+    match inspect(folder) {
+        Err(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => return Some(Programs::Missing),
+        Err(_) => return None,
+        // Something else by the folder's name holds no programs.
+        Ok((attributes, _))
+            if attributes & FILE_ATTRIBUTE_DIRECTORY == 0
+                || attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 =>
+        {
+            return Some(Programs::Missing);
+        }
+        Ok(_) => {}
+    }
+    let mut found = 0;
+    for name in PROGRAMS {
+        // A folder by a program's name is not the program.
+        match fs::symlink_metadata(folder.join(name)) {
+            Ok(metadata) if metadata.is_file() => found += 1,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    Some(match found {
+        0 => Programs::Missing,
+        count if count == PROGRAMS.len() => Programs::All,
+        _ => Programs::Part,
+    })
 }
 
 /// Where corelane is installed, and under which name Windows starts it.
@@ -794,16 +843,38 @@ mod tests {
 
     #[test]
     fn an_installation_is_looked_for_without_administrator_rights() {
-        // Whatever is found, looking is not an error; and a folder that
-        // is said to be there is.
-        let found = installation();
-        if let Some(folder) = &found.folder {
-            assert!(folder.is_dir());
-            assert!(folder.ends_with("corelane"));
-        }
+        // Whatever is found, looking is not an error.
+        let found = installation().unwrap();
+        assert!(found.folder.ends_with("corelane"));
+        assert!(found.programs.is_some());
         if is_elevated() {
             assert!(found.task.is_some());
         }
+    }
+
+    #[test]
+    fn programs_are_all_there_or_partly_or_not() {
+        let dir = TempDir::new("install-programs");
+        assert_eq!(programs_in(dir.path()), Some(Programs::Missing));
+        assert_eq!(
+            programs_in(&dir.path().join("missing")),
+            Some(Programs::Missing)
+        );
+
+        fs::write(dir.path().join(PROGRAMS[0]), "").unwrap();
+        assert_eq!(programs_in(dir.path()), Some(Programs::Part));
+        // A folder by the other program's name is not the program.
+        fs::create_dir(dir.path().join(PROGRAMS[1])).unwrap();
+        assert_eq!(programs_in(dir.path()), Some(Programs::Part));
+        fs::remove_dir(dir.path().join(PROGRAMS[1])).unwrap();
+        fs::write(dir.path().join(PROGRAMS[1]), "").unwrap();
+        assert_eq!(programs_in(dir.path()), Some(Programs::All));
+
+        // A file by the folder's name holds no programs.
+        assert_eq!(
+            programs_in(&dir.path().join(PROGRAMS[0])),
+            Some(Programs::Missing)
+        );
     }
 
     #[test]

@@ -100,14 +100,15 @@ Options:
 const STATUS_USAGE: &str = "\
 Show whether corelane is running and what it has in place.
 
-Says whether corelane is in the notification area, whether it is installed
-and starts when you sign in, whether your configuration is valid, and whether
-another program that sets cores is running as well.
+Says whether a corelane is running, whether it is installed and set to start
+when you sign in, whether your configuration is valid, and whether another
+program that may set cores is running as well.
 
-From an elevated terminal it also lists what corelane has in place on which
-programs just now, and the last lines of its log.
+From an elevated terminal it also lists what corelane has on record as
+changed and not put back, and the last lines of its log.
 
-Nothing is changed.
+It only looks: nothing is changed, and what it could not find out it says it
+could not.
 
 Usage: corelane status
 

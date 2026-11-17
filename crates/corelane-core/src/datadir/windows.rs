@@ -152,8 +152,40 @@ impl DataDir {
         })
     }
 
+    /// Says where the data directory is, if there is one that can be
+    /// trusted, without keeping it in place: for someone who only wants
+    /// to read what is in it, and must not stand in the way of its being
+    /// removed. It is judged as [`DataDir::find`] judges it.
+    ///
+    /// What is read from it afterwards is read by its path. That is sound
+    /// for the same reason as with a directory that is held: nobody but an
+    /// administrator can change one that passed, or put another in its
+    /// place.
+    ///
+    /// # Errors
+    ///
+    /// As for [`DataDir::open`].
+    pub fn locate() -> Result<Option<PathBuf>, DataDirError> {
+        require_fit_process()?;
+        let path = location()?;
+        Ok(Self::judged(&path, look_at)?.map(|_| path))
+    }
+
     fn find_at(path: &Path) -> Result<Option<Self>, DataDirError> {
-        let held = match hold(path) {
+        Ok(Self::judged(path, hold)?.map(|held| Self {
+            path: path.to_owned(),
+            _held: held,
+        }))
+    }
+
+    /// Opens what is at `path` the way `open` does, and returns it if it
+    /// is a data directory that can be trusted; `None` if nothing is
+    /// there.
+    fn judged(
+        path: &Path,
+        open: fn(&Path) -> io::Result<File>,
+    ) -> Result<Option<File>, DataDirError> {
+        let held = match open(path) {
             Ok(held) => held,
             Err(error) => {
                 return match code_of(&error) {
@@ -181,10 +213,7 @@ impl DataDir {
         judge_directory(&protection_of(&held)?).map_err(unprotected)?;
         // Only now, when it is known that nobody else can add to it.
         check_contents(path)?;
-        Ok(Some(Self {
-            path: path.to_owned(),
-            _held: held,
-        }))
+        Ok(Some(held))
     }
 }
 

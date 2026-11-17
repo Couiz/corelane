@@ -131,27 +131,28 @@ it is.
 
 ## Seeing how it is doing
 
-`corelane status` says whether corelane is running, whether it is installed,
-and whether your configuration is valid. From an elevated terminal it also
-lists what corelane has in place on which programs just now, and the last
-lines of its log:
+`corelane status` says whether a corelane is running, whether it is
+installed, and whether your configuration is valid. From an elevated
+terminal it also lists what corelane has on record as changed and not put
+back, which is what it works from, and the last lines of its log:
 
 ```console
 > corelane status
-corelane is in the notification area (C:\Program Files\corelane\corelane-tray.exe).
-It is installed in C:\Program Files\corelane and starts whenever you sign in.
+corelane-tray.exe, which puts corelane in the notification area, is running (C:\Program Files\corelane\corelane-tray.exe).
+Its programs are in C:\Program Files\corelane, and a task named corelane is registered with Windows, as `corelane install` leaves it to start corelane at sign-in.
 Configuration: C:\Users\you\AppData\Roaming\corelane\config.toml is valid: 4 rules and a background rule.
 
-In place just now:
+On record as changed by corelane and not put back:
 
   game.exe (25116): CPUs 0-15
   game.exe (25116): priority above-normal
   browser.exe (9120): CPUs 16-31
 ```
 
-It also says so when another program that sets cores on programs, such as
-CPU Set Setter or Process Lasso, is running as well: two of them undo each
-other's work. Nothing is changed by looking.
+It also says so when another program that may set cores on programs, such
+as CPU Set Setter or Process Lasso, is running as well: two of them working
+on the same programs undo each other's work. It only looks, and says that it
+could not tell where it could not.
 
 ## Undoing what corelane changed
 
