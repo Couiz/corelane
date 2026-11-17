@@ -54,18 +54,21 @@ pub(crate) fn known_folder(id: &GUID) -> Result<PathBuf, u32> {
 
 /// Where the configuration of the account this process runs as is kept
 /// when no file is named: `corelane\config.toml` among the settings that
-/// follow the account from machine to machine. `None` when Windows will
-/// not say where that is.
+/// follow the account from machine to machine.
 ///
 /// A person edits this file without administrator rights, which is the
 /// point of keeping it here, and why what it says is never trusted: see
 /// [`crate::config`]. corelane itself does not write to it when it runs
 /// with administrator rights, because the folder is one its owner can put
 /// a link in the way of.
-#[must_use]
-pub fn config_file() -> Option<PathBuf> {
-    let folder = known_folder(&FOLDERID_RoamingAppData).ok()?;
-    Some(CONFIG.iter().fold(folder, |path, part| path.join(part)))
+///
+/// # Errors
+///
+/// Returns the code Windows gave when it will not say where those settings
+/// are.
+pub fn config_file() -> Result<PathBuf, u32> {
+    let folder = known_folder(&FOLDERID_RoamingAppData)?;
+    Ok(CONFIG.iter().fold(folder, |path, part| path.join(part)))
 }
 
 #[cfg(test)]

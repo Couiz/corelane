@@ -26,7 +26,7 @@ schema = 1
 #
 # [[rule]]
 # path = "**/steamapps/common/**"
-# cores = ["cache:no-core0", "p-cores"]
+# cores = ["cache:no-core0", "p-cores:no-core0"]
 # game = true
 
 # A program that stays off the cores games get, whether or not one runs.

@@ -2,10 +2,10 @@
 
 use std::ffi::OsString;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use corelane_core::config::Config;
+use corelane_core::config::{Config, ReadError};
 use corelane_core::topology::Topology;
 
 mod init;
@@ -245,11 +245,25 @@ fn topology_text(dump: bool) -> Result<String, String> {
 
 /// Reads a configuration file. What is wrong with one that cannot be used
 /// goes to standard error, and the caller gets nothing.
-fn load(file: &Path) -> Option<Config> {
-    let text = match validate::read(file) {
+fn load(file: &ConfigFile) -> Option<Config> {
+    let (file, named) = match file {
+        ConfigFile::Named(file) => (file.as_path(), true),
+        ConfigFile::Usual(file) => (file.as_path(), false),
+    };
+    let text = match corelane_core::config::read(file) {
         Ok(text) => text,
-        Err(message) => {
-            eprintln!("error: {message}");
+        // Nobody asked for this file by name, so that it is missing is no
+        // mistake of theirs: say how to get one.
+        Err(ReadError::NotFound) if !named => {
+            eprintln!(
+                "error: there is no configuration at {}; create one with `corelane init`, or \
+                 name a file",
+                file.display()
+            );
+            return None;
+        }
+        Err(error) => {
+            eprintln!("error: {}", validate::unreadable(file, &error));
             return None;
         }
     };
@@ -265,37 +279,42 @@ fn load(file: &Path) -> Option<Config> {
     }
 }
 
-/// Where the configuration is kept when no file is named.
+/// Where the configuration is kept when no file is named, or why that
+/// cannot be told.
 #[cfg(windows)]
-fn usual_config() -> Option<PathBuf> {
-    corelane_core::paths::config_file()
+fn usual_config() -> Result<PathBuf, String> {
+    corelane_core::paths::config_file().map_err(|code| {
+        format!("Windows would not say where your application settings are (error {code:#010x})")
+    })
 }
 
-/// Where the configuration is kept when no file is named.
+/// Where the configuration is kept when no file is named, or why that
+/// cannot be told.
 #[cfg(not(windows))]
-fn usual_config() -> Option<PathBuf> {
-    None
+fn usual_config() -> Result<PathBuf, String> {
+    Err("there is no usual place for a configuration on this system".to_owned())
 }
 
-/// The file a command is to work on: the one that was named, or the
-/// configuration `corelane init` creates. What is wrong when there is none
-/// goes to standard error.
-fn config_file(named: Option<PathBuf>) -> Option<PathBuf> {
-    if named.is_some() {
-        return named;
+/// The configuration file a command is to work on.
+#[derive(Debug, PartialEq, Eq)]
+enum ConfigFile {
+    /// The one that was named.
+    Named(PathBuf),
+    /// The one `corelane init` creates, since none was named.
+    Usual(PathBuf),
+}
+
+/// The file a command is to work on. Whether it is there shows when it is
+/// read, not before: what is at a path can change in between. What is
+/// wrong when no file can be told goes to standard error.
+fn config_file(named: Option<PathBuf>) -> Option<ConfigFile> {
+    if let Some(file) = named {
+        return Some(ConfigFile::Named(file));
     }
     match usual_config() {
-        Some(file) if file.exists() => Some(file),
-        Some(file) => {
-            eprintln!(
-                "error: there is no configuration at {}; create one with `corelane init`, or \
-                 name a file",
-                file.display()
-            );
-            None
-        }
-        None => {
-            eprintln!("error: say which configuration file to use");
+        Ok(file) => Some(ConfigFile::Usual(file)),
+        Err(message) => {
+            eprintln!("error: {message}; name a configuration file");
             None
         }
     }
@@ -325,9 +344,12 @@ fn init() -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
-    let Some(file) = usual_config() else {
-        eprintln!("error: init is only supported on Windows");
-        return ExitCode::FAILURE;
+    let file = match usual_config() {
+        Ok(file) => file,
+        Err(message) => {
+            eprintln!("error: {message}");
+            return ExitCode::FAILURE;
+        }
     };
     match init::create(&file) {
         Ok(()) => print(&init::created(&file)),
@@ -344,10 +366,10 @@ fn validate(file: Option<PathBuf>) -> ExitCode {
     let Some(file) = config_file(file) else {
         return ExitCode::FAILURE;
     };
-    let file = file.as_path();
-    let Some(config) = load(file) else {
+    let Some(config) = load(&file) else {
         return ExitCode::FAILURE;
     };
+    let (ConfigFile::Named(file) | ConfigFile::Usual(file)) = &file;
     let topology = detect();
     let topology = topology.as_ref().map_err(String::as_str);
     print(&validate::report(
@@ -572,7 +594,10 @@ mod tests {
     #[test]
     fn a_file_that_is_named_is_the_one_that_is_used() {
         let named = PathBuf::from("no such file.toml");
-        assert_eq!(config_file(Some(named.clone())), Some(named));
+        assert_eq!(
+            config_file(Some(named.clone())),
+            Some(ConfigFile::Named(named))
+        );
     }
 
     #[test]

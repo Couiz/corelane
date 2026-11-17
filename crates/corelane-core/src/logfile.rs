@@ -1,28 +1,41 @@
 //! The log: what corelane did, kept for someone to read afterwards.
 //!
-//! One file, written line after line. When it has grown as large as it may
-//! get, it is set aside as the previous log, in place of the one that was
-//! there, and a new one is begun: the two together never hold more than
-//! twice the limit, and never less than the most recent of what happened.
+//! One file, written line after line. When a line would take it past the
+//! size it may have, the file is set aside as the previous log, in place of
+//! the one that was there, and a new one is begun. A file is therefore at
+//! most a line larger than the limit, the two together hold at most twice
+//! that, and the most recent of what happened is always there.
 //!
 //! The log belongs in the data directory, like everything corelane writes
-//! with administrator rights. It names the programs a person runs, so it
-//! is nobody else's to read; and a file that an elevated process writes to
-//! must not be in a place where others can put a link in its way.
+//! with administrator rights, and whoever opens it must keep that
+//! directory in hand for as long as the log is written. It names the
+//! programs a person runs, so it is nobody else's to read; and a file that
+//! an elevated process writes to must not be in a place where others can
+//! put a link in its way.
+//!
+//! Losing a line of the log is no reason to stop what the log is about. A
+//! log that cannot be set aside is written to all the same, past its
+//! limit, and setting it aside is tried again with every line.
 
-use std::fs::{self, File};
-use std::io::{self, Read as _, Write};
+use std::fs::{self, File, TryLockError};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Name of the log inside its directory.
 const CURRENT: &str = "log.txt";
 /// Name the log gets when a new one is begun.
 const PREVIOUS: &str = "log.old.txt";
+/// Held open and locked for as long as a [`LogFile`] lives.
+const LOCK: &str = "log.lock";
 
 /// Largest size of a log file in bytes, give or take a line.
 pub const MAX_LOG_BYTES: u64 = 1024 * 1024;
 
-/// The log of one directory, open for writing at its end.
+/// How much of the end of a log file [`tail`] looks at.
+const TAIL_BYTES: u64 = MAX_LOG_BYTES;
+
+/// The log of one directory, open for writing at its end. There is one
+/// writer to a directory at a time.
 #[derive(Debug)]
 pub struct LogFile {
     dir: PathBuf,
@@ -33,6 +46,11 @@ pub struct LogFile {
     /// Whether the last thing written ended a line. A new file is only
     /// begun between lines.
     between_lines: bool,
+    /// Whether the log was set aside and no new one could be begun yet.
+    /// `file` is then the one that was set aside.
+    set_aside: bool,
+    /// Keeps other writers out. Released when this is dropped.
+    _lock: File,
 }
 
 impl LogFile {
@@ -40,12 +58,31 @@ impl LogFile {
     ///
     /// # Errors
     ///
-    /// Returns an error when the file cannot be opened.
+    /// Returns an error of the kind [`io::ErrorKind::ResourceBusy`] when
+    /// the log of that directory is being written by someone else, and
+    /// another error when the file cannot be opened.
     pub fn open(dir: &Path) -> io::Result<Self> {
         Self::with_limit(dir, MAX_LOG_BYTES)
     }
 
     fn with_limit(dir: &Path, limit: u64) -> io::Result<Self> {
+        // Two writers would each count for themselves, and set aside under
+        // the other what the other is still writing to.
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(LOCK))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    "the log is being written by another corelane",
+                ));
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
         let file = Self::current(dir)?;
         let size = file.metadata()?.len();
         Ok(Self {
@@ -56,6 +93,8 @@ impl LogFile {
             // A file that was cut off in the middle of a line is rare, and
             // then a line that is split over two files is the lesser evil.
             between_lines: true,
+            set_aside: false,
+            _lock: lock,
         })
     }
 
@@ -66,27 +105,48 @@ impl LogFile {
             .open(dir.join(CURRENT))
     }
 
-    /// Sets the log aside as the previous one and begins a new one.
-    fn begin_anew(&mut self) -> io::Result<()> {
-        self.file.flush()?;
-        fs::rename(self.dir.join(CURRENT), self.dir.join(PREVIOUS))?;
-        self.file = Self::current(&self.dir)?;
-        self.size = 0;
-        Ok(())
+    /// Sets the log aside as the previous one and begins a new one, as far
+    /// as that goes. Whatever comes of it, there is a file to write to.
+    fn begin_anew(&mut self) {
+        if !self.set_aside {
+            let _ = self.file.flush();
+            if fs::rename(self.dir.join(CURRENT), self.dir.join(PREVIOUS)).is_err() {
+                // Still the current log; written to past its limit.
+                return;
+            }
+            self.set_aside = true;
+        }
+        // If no new file can be had, the one that was set aside is written
+        // to in the meantime, so that nothing is lost.
+        if let Ok(file) = Self::current(&self.dir) {
+            self.size = file.metadata().map_or(0, |metadata| metadata.len());
+            self.file = file;
+            self.set_aside = false;
+        }
     }
 }
 
 impl Write for LogFile {
+    /// Writes as far as the end of the first line in `bytes`, so that a
+    /// new file can be begun before the next. Callers that have more go
+    /// on, as `write_all` does.
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let more = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        if self.between_lines && self.size > 0 && self.size.saturating_add(more) > self.limit {
-            self.begin_anew()?;
+        let line = bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(bytes, |end| &bytes[..=end]);
+        if self.between_lines {
+            let more = u64::try_from(line.len()).unwrap_or(u64::MAX);
+            let full = self.size > 0 && self.size.saturating_add(more) > self.limit;
+            if full || self.set_aside {
+                self.begin_anew();
+            }
         }
-        let written = self.file.write(bytes)?;
+        let written = self.file.write(line)?;
         self.size = self
             .size
             .saturating_add(u64::try_from(written).unwrap_or(u64::MAX));
-        if let Some(last) = bytes.get(..written).and_then(<[u8]>::last) {
+        if let Some(last) = line.get(..written).and_then(<[u8]>::last) {
             self.between_lines = *last == b'\n';
         }
         Ok(written)
@@ -100,6 +160,9 @@ impl Write for LogFile {
 /// The last `count` lines of the log kept in `dir`, oldest first. Fewer if
 /// the log does not hold as many, none if there is no log.
 ///
+/// Only the end of each file is looked at, so a log that has grown past
+/// all bounds costs no more to read than one that has not.
+///
 /// # Errors
 ///
 /// Returns an error when a log file is there and cannot be read.
@@ -110,17 +173,8 @@ pub fn tail(dir: &Path, count: usize) -> io::Result<Vec<String>> {
         if lines.len() >= count {
             break;
         }
-        let text = match File::open(dir.join(name)) {
-            Ok(file) => {
-                let mut bytes = Vec::new();
-                // No log is much larger than the limit; one that is has
-                // been tampered with, and is not read in full.
-                file.take(MAX_LOG_BYTES.saturating_mul(4))
-                    .read_to_end(&mut bytes)?;
-                String::from_utf8_lossy(&bytes).into_owned()
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+        let Some(text) = end_of(&dir.join(name))? else {
+            continue;
         };
         let missing = count - lines.len();
         let mut older: Vec<String> = text
@@ -134,6 +188,30 @@ pub fn tail(dir: &Path, count: usize) -> io::Result<Vec<String>> {
         lines = older;
     }
     Ok(lines)
+}
+
+/// The whole lines among the last [`TAIL_BYTES`] of a file; `None` if
+/// there is no such file.
+fn end_of(path: &Path) -> io::Result<Option<String>> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let length = file.metadata()?.len();
+    let from = length.saturating_sub(TAIL_BYTES);
+    file.seek(SeekFrom::Start(from))?;
+    let mut bytes = Vec::new();
+    file.take(TAIL_BYTES).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    // Unless it starts where the file does, what was read begins in the
+    // middle of a line, which is left out.
+    let whole = if from == 0 {
+        &*text
+    } else {
+        text.split_once('\n').map_or("", |(_, rest)| rest)
+    };
+    Ok(Some(whole.to_owned()))
 }
 
 /// The date and time of day on this machine's clock, as a log line begins
@@ -221,6 +299,23 @@ mod tests {
     }
 
     #[test]
+    fn lines_that_arrive_together_are_still_told_apart() {
+        let dir = TempDir::new("log-many-lines");
+        let mut log = LogFile::with_limit(dir.path(), 12).unwrap();
+        // Several lines in one go, the last one unfinished: a new file is
+        // begun where a line ends, not only where a write does.
+        log.write_all(b"one\ntwo\nthree\nfour\nfi").unwrap();
+        log.write_all(b"ve\nsix\n").unwrap();
+
+        assert_eq!(read(dir.path(), PREVIOUS), "three\nfour\n");
+        assert_eq!(read(dir.path(), CURRENT), "five\nsix\n");
+        // No file is more than a line larger than it may be.
+        for name in [CURRENT, PREVIOUS] {
+            assert!(read(dir.path(), name).len() <= 12);
+        }
+    }
+
+    #[test]
     fn a_log_that_is_reopened_knows_how_large_it_is() {
         let dir = TempDir::new("log-reopen");
         let mut log = LogFile::with_limit(dir.path(), 12).unwrap();
@@ -232,6 +327,70 @@ mod tests {
 
         assert_eq!(read(dir.path(), PREVIOUS), "12345678\n");
         assert_eq!(read(dir.path(), CURRENT), "abcdefgh\n");
+    }
+
+    #[test]
+    fn there_is_one_writer_to_a_directory() {
+        let dir = TempDir::new("log-one-writer");
+        let first = LogFile::open(dir.path()).unwrap();
+
+        let second = LogFile::open(dir.path()).unwrap_err();
+        assert_eq!(second.kind(), io::ErrorKind::ResourceBusy);
+
+        // Once the first is gone, the next may write.
+        drop(first);
+        let mut next = LogFile::open(dir.path()).unwrap();
+        writeln!(next, "mine").unwrap();
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_set_aside_is_written_to_all_the_same() {
+        let dir = TempDir::new("log-no-rename");
+        let mut log = LogFile::with_limit(dir.path(), 10).unwrap();
+        writeln!(log, "first line").unwrap();
+        // A folder where the previous log belongs: nothing can be renamed
+        // onto it.
+        fs::create_dir(dir.path().join(PREVIOUS)).unwrap();
+        fs::write(dir.path().join(PREVIOUS).join("in the way"), "").unwrap();
+
+        writeln!(log, "second line").unwrap();
+        writeln!(log, "third line").unwrap();
+        assert_eq!(
+            read(dir.path(), CURRENT),
+            "first line\nsecond line\nthird line\n"
+        );
+
+        // Once it can be, it is.
+        fs::remove_dir_all(dir.path().join(PREVIOUS)).unwrap();
+        writeln!(log, "fourth line").unwrap();
+        assert_eq!(
+            read(dir.path(), PREVIOUS),
+            "first line\nsecond line\nthird line\n"
+        );
+        assert_eq!(read(dir.path(), CURRENT), "fourth line\n");
+    }
+
+    #[test]
+    fn a_log_that_was_set_aside_gets_its_successor_when_one_can_be_had() {
+        let dir = TempDir::new("log-no-successor");
+        let mut log = LogFile::with_limit(dir.path(), 10).unwrap();
+        writeln!(log, "first line").unwrap();
+        // What a failure between the two steps leaves: the log set aside,
+        // and something where the new one belongs.
+        fs::rename(dir.path().join(CURRENT), dir.path().join(PREVIOUS)).unwrap();
+        fs::create_dir(dir.path().join(CURRENT)).unwrap();
+        log.set_aside = true;
+
+        // Nothing is lost meanwhile: it goes to the log that was set aside.
+        writeln!(log, "second line").unwrap();
+        assert_eq!(read(dir.path(), PREVIOUS), "first line\nsecond line\n");
+
+        // And the new log is begun as soon as it can be, without setting
+        // anything aside a second time.
+        fs::remove_dir(dir.path().join(CURRENT)).unwrap();
+        writeln!(log, "third line").unwrap();
+        assert_eq!(read(dir.path(), PREVIOUS), "first line\nsecond line\n");
+        assert_eq!(read(dir.path(), CURRENT), "third line\n");
     }
 
     #[test]
@@ -247,6 +406,29 @@ mod tests {
         assert_eq!(tail(dir.path(), 4).unwrap(), ["b", "c", "d", "e"]);
         assert_eq!(tail(dir.path(), 9).unwrap(), ["a", "b", "c", "d", "e"]);
         assert_eq!(tail(dir.path(), 0).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_end_of_a_log_that_grew_past_all_bounds_is_still_its_end() {
+        let dir = TempDir::new("log-tail-large");
+        // Far more than is looked at, in lines that do not divide it
+        // evenly, and then the line that matters.
+        let filler = "0123456789abcdef\n";
+        let many = usize::try_from(TAIL_BYTES).unwrap() * 3 / filler.len();
+        let mut text = filler.repeat(many);
+        text.push_str("LATEST\n");
+        fs::write(dir.path().join(CURRENT), text).unwrap();
+
+        assert_eq!(tail(dir.path(), 1).unwrap(), ["LATEST"]);
+        // Every line that is given is a whole one.
+        let lines = tail(dir.path(), usize::MAX).unwrap();
+        assert!(lines.len() > 1000);
+        assert_eq!(lines.last().map(String::as_str), Some("LATEST"));
+        assert!(
+            lines[..lines.len() - 1]
+                .iter()
+                .all(|line| line == "0123456789abcdef")
+        );
     }
 
     #[test]

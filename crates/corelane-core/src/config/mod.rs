@@ -25,11 +25,13 @@
 
 mod case;
 mod error;
+mod file;
 mod parse;
 mod pattern;
 mod plan;
 
 pub use error::{ConfigError, ConfigErrorKind, Section};
+pub use file::{ReadError, read};
 pub use pattern::{Matcher, Pattern, PatternError};
 pub use plan::{Placement, Plan};
 
@@ -232,6 +234,62 @@ mod tests {
     use crate::topology::testing;
 
     const EXAMPLE: &str = include_str!("../../../../examples/corelane.toml");
+
+    /// The starter as a person has it who removes the "# " in front of
+    /// every line that belongs to a rule.
+    fn starter_switched_on() -> String {
+        let mut text = String::new();
+        for line in STARTER.lines() {
+            let rule = line
+                .strip_prefix("# ")
+                .filter(|rest| rest.starts_with('[') || rest.contains(" = "));
+            text.push_str(rule.unwrap_or(line));
+            text.push('\n');
+        }
+        text
+    }
+
+    #[test]
+    fn the_starter_is_valid_and_does_nothing() {
+        let config = Config::parse(STARTER).unwrap();
+        assert_eq!(config.rules(), []);
+        assert_eq!(config.background(), None);
+    }
+
+    #[test]
+    fn the_rules_of_the_starter_do_what_it_says_of_them() {
+        let config = Config::parse(&starter_switched_on()).unwrap();
+        assert_eq!(config.rules().len(), 4);
+        assert!(config.background().is_some());
+        assert!(config.rules()[0].game && config.rules()[1].game);
+
+        // "Kept off the first core", on a processor with cache cores and
+        // on one with performance and efficiency cores alike.
+        for topology in [testing::ryzen_9950x3d(), testing::intel_8p_16e()] {
+            let first = &topology.processors()[0];
+            let plan = config.resolve(&topology);
+            let Placement::Cores { selection, .. } = &plan.rules[1] else {
+                panic!("the rule does nothing on {}", topology.name());
+            };
+            assert!(
+                selection
+                    .processors()
+                    .iter()
+                    .all(|processor| (processor.group, processor.core) != (first.group, first.core)),
+                "{}",
+                topology.name()
+            );
+            // The other rules and the background do something there too.
+            assert!(
+                plan.rules
+                    .iter()
+                    .chain(&plan.background)
+                    .all(|placement| matches!(placement, Placement::Cores { .. })),
+                "{}",
+                topology.name()
+            );
+        }
+    }
 
     #[test]
     fn the_first_matching_rule_wins() {
