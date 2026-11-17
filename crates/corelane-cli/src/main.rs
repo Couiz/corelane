@@ -27,7 +27,7 @@ Commands:
   init      Create a configuration to start from
   validate  Check a configuration and show what it does on this processor
   run       Place programs as a configuration says, until stopped
-  status    Show whether corelane is running and what it has in place
+  status    Show whether corelane is running, and what is known of it
   reset     Put back everything corelane changed on running programs
   install   Install corelane and start it whenever you sign in
   uninstall Remove what install put in place
@@ -98,11 +98,11 @@ Options:
 ";
 
 const STATUS_USAGE: &str = "\
-Show whether corelane is running and what it has in place.
+Show whether corelane is running, and what is known of it.
 
-Says whether a corelane is running, whether it is installed and set to start
-when you sign in, whether your configuration is valid, and whether another
-program that may set cores is running as well.
+Says whether a corelane is running, whether its programs and a task by its
+name are where `corelane install` puts them, whether your configuration is
+valid, and whether another program that may set cores is running as well.
 
 From an elevated terminal it also lists what corelane has on record as
 changed and not put back, and the last lines of its log.

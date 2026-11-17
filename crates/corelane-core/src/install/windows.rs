@@ -95,7 +95,7 @@ pub struct Removed {
 pub enum Programs {
     /// All of them.
     All,
-    /// Some and not others: an installation that was cut short.
+    /// Some and not others.
     Part,
     /// None, or there is no such folder.
     Missing,
@@ -109,10 +109,11 @@ pub struct Installation {
     /// How much of the programs is there; `None` when that could not be
     /// told.
     pub programs: Option<Programs>,
-    /// Whether a task of corelane's name is registered with Windows;
-    /// `None` when that could not be told, which it cannot without
-    /// administrator rights. That one is registered does not say that it
-    /// is enabled, or which account it is for.
+    /// Whether Windows keeps a task by corelane's name: a file where Task
+    /// Scheduler keeps its tasks. `None` when that could not be told.
+    /// That there is one does not say what the task starts, that it is
+    /// enabled, or which account it is for; that there is none does not
+    /// say that nothing starts corelane.
     pub task: Option<bool>,
 }
 
@@ -121,9 +122,14 @@ pub struct Installation {
 #[must_use]
 pub fn installation() -> Option<Installation> {
     let place = Place::usual().ok()?;
-    let task = task_file(&place.task)
-        .ok()
-        .and_then(|file| is_there(&file).ok());
+    let task = task_file(&place.task).ok().and_then(|file| {
+        match fs::symlink_metadata(&file) {
+            // A folder by the name is not a task.
+            Ok(metadata) => Some(metadata.is_file()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(false),
+            Err(_) => None,
+        }
+    });
     Some(Installation {
         programs: programs_in(&place.folder),
         folder: place.folder,
@@ -137,11 +143,11 @@ fn programs_in(folder: &Path) -> Option<Programs> {
     match inspect(folder) {
         Err(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => return Some(Programs::Missing),
         Err(_) => return None,
-        // Something else by the folder's name holds no programs.
-        Ok((attributes, _))
-            if attributes & FILE_ATTRIBUTE_DIRECTORY == 0
-                || attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 =>
-        {
+        // A link by the folder's name leads somewhere this does not go,
+        // and what is there is not looked at.
+        Ok((attributes, _)) if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 => return None,
+        // A file by the folder's name holds no programs.
+        Ok((attributes, _)) if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 => {
             return Some(Programs::Missing);
         }
         Ok(_) => {}
@@ -861,6 +867,10 @@ mod tests {
             Some(Programs::Missing)
         );
 
+        // Either of the two alone is part of them.
+        fs::write(dir.path().join(PROGRAMS[1]), "").unwrap();
+        assert_eq!(programs_in(dir.path()), Some(Programs::Part));
+        fs::remove_file(dir.path().join(PROGRAMS[1])).unwrap();
         fs::write(dir.path().join(PROGRAMS[0]), "").unwrap();
         assert_eq!(programs_in(dir.path()), Some(Programs::Part));
         // A folder by the other program's name is not the program.
@@ -875,6 +885,28 @@ mod tests {
             programs_in(&dir.path().join(PROGRAMS[0])),
             Some(Programs::Missing)
         );
+    }
+
+    #[test]
+    fn what_a_link_by_the_folders_name_leads_to_is_not_looked_at() {
+        let dir = TempDir::new("install-programs-link");
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        for name in PROGRAMS {
+            fs::write(real.join(name), "").unwrap();
+        }
+        assert_eq!(programs_in(&real), Some(Programs::All));
+
+        // A junction, which takes no special rights to make.
+        let link = dir.path().join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&link, &real])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        // Neither there nor missing: it cannot be told.
+        assert_eq!(programs_in(&link), None);
     }
 
     #[test]

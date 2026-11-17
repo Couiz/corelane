@@ -39,9 +39,10 @@ use windows_sys::Win32::Security::{
     WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateDirectoryW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
+    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, GetFileInformationByHandle, READ_CONTROL,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::Shell::FOLDERID_ProgramData;
@@ -108,6 +109,57 @@ pub struct DataDir {
     _held: File,
 }
 
+/// The data directory, judged and not kept in place.
+///
+/// Whoever holds this may read what is in the directory by its path, but
+/// the directory may be removed meanwhile, and then anyone can make
+/// another by its name: the folder around it lets every user of the
+/// machine make folders. So what was read is only to be believed once
+/// [`Located::is_still_there`] says the path still leads to the directory
+/// that was judged. One that was judged cannot be moved away and back by
+/// anyone but an administrator, so what the path led to in between was
+/// that directory too.
+#[derive(Debug)]
+pub struct Located {
+    path: PathBuf,
+    /// Open on the directory that was judged, without keeping anyone from
+    /// removing it.
+    judged: File,
+}
+
+impl Located {
+    /// Where the directory is, or was.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether the path still leads to the directory that was judged.
+    #[must_use]
+    pub fn is_still_there(&self) -> bool {
+        let Ok(now) = look_at(&self.path) else {
+            return false;
+        };
+        match (identity(&self.judged), identity(&now)) {
+            (Some(judged), Some(now)) => judged == now,
+            _ => false,
+        }
+    }
+}
+
+/// What tells one file or directory of this machine from every other: the
+/// volume it is on and its number there.
+fn identity(opened: &File) -> Option<(u32, u32, u32)> {
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open, and `information` is valid for a write.
+    let read = unsafe { GetFileInformationByHandle(opened.as_raw_handle(), &raw mut information) };
+    (read != 0).then_some((
+        information.dwVolumeSerialNumber,
+        information.nFileIndexHigh,
+        information.nFileIndexLow,
+    ))
+}
+
 impl DataDir {
     /// Opens the data directory, creating it if there is none.
     ///
@@ -152,23 +204,18 @@ impl DataDir {
         })
     }
 
-    /// Says where the data directory is, if there is one that can be
-    /// trusted, without keeping it in place: for someone who only wants
-    /// to read what is in it, and must not stand in the way of its being
-    /// removed. It is judged as [`DataDir::find`] judges it.
-    ///
-    /// What is read from it afterwards is read by its path. That is sound
-    /// for the same reason as with a directory that is held: nobody but an
-    /// administrator can change one that passed, or put another in its
-    /// place.
+    /// Finds the data directory, if there is one that can be trusted,
+    /// without keeping it in place: for someone who only wants to read
+    /// what is in it, and must not stand in the way of its being removed.
+    /// It is judged as [`DataDir::find`] judges it.
     ///
     /// # Errors
     ///
     /// As for [`DataDir::open`].
-    pub fn locate() -> Result<Option<PathBuf>, DataDirError> {
+    pub fn locate() -> Result<Option<Located>, DataDirError> {
         require_fit_process()?;
         let path = location()?;
-        Ok(Self::judged(&path, look_at)?.map(|_| path))
+        Ok(Self::judged(&path, look_at)?.map(|judged| Located { path, judged }))
     }
 
     fn find_at(path: &Path) -> Result<Option<Self>, DataDirError> {
@@ -745,6 +792,26 @@ mod tests {
             owner: Trustee::Administrators,
             entries: Some(vec![grant(Trustee::System), grant(Trustee::Administrators)]),
         }
+    }
+
+    #[test]
+    fn a_directory_is_told_from_another_by_the_same_name() {
+        let dir = TempDir::new("datadir-identity");
+        let path = dir.path().join("data");
+        fs::create_dir(&path).unwrap();
+        let located = Located {
+            judged: look_at(&path).unwrap(),
+            path: path.clone(),
+        };
+        assert!(located.is_still_there());
+        assert_eq!(located.path(), path);
+
+        // Holding it does not keep it from being removed, and what is
+        // made by its name afterwards is another directory.
+        fs::remove_dir(&path).unwrap();
+        assert!(!located.is_still_there());
+        fs::create_dir(&path).unwrap();
+        assert!(!located.is_still_there());
     }
 
     /// How grants to the users of the machine read back when they are the

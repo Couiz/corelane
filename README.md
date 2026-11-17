@@ -131,22 +131,23 @@ it is.
 
 ## Seeing how it is doing
 
-`corelane status` says whether a corelane is running, whether it is
-installed, and whether your configuration is valid. From an elevated
-terminal it also lists what corelane has on record as changed and not put
-back, which is what it works from, and the last lines of its log:
+`corelane status` says whether a corelane is running, whether its programs
+and a task by its name are where `corelane install` puts them, and whether
+your configuration is valid. From an elevated terminal it also lists what
+corelane has on record as changed and not put back, which is what it works
+from, and the last lines of its log:
 
 ```console
 > corelane status
 corelane-tray.exe, which puts corelane in the notification area, is running (C:\Program Files\corelane\corelane-tray.exe).
-Its programs are in C:\Program Files\corelane, and a task named corelane is registered with Windows, as `corelane install` leaves it to start corelane at sign-in.
+Its programs are in C:\Program Files\corelane. Windows has an entry for a task named corelane.
 Configuration: C:\Users\you\AppData\Roaming\corelane\config.toml is valid: 4 rules and a background rule.
 
 On record as changed by corelane and not put back:
 
+  browser.exe (9120): CPUs 16-31
   game.exe (25116): CPUs 0-15
   game.exe (25116): priority above-normal
-  browser.exe (9120): CPUs 16-31
 ```
 
 It also says so when another program that may set cores on programs, such
