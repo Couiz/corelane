@@ -1,0 +1,19 @@
+//! corelane in the notification area.
+//!
+//! `corelane-tray` does what `corelane run` does, without a terminal: it
+//! places programs as the person's configuration says for as long as they
+//! are signed in, and shows an icon with a menu to pause it, to read the
+//! configuration again, and to see what it did.
+//!
+//! What the icon and the menu show is worked out in [`model`], and the
+//! icon is drawn in [`icon`]; both are plain functions. The part that
+//! talks to Windows is behind [`run`].
+
+#[cfg(windows)]
+mod app;
+pub mod icon;
+pub mod model;
+pub mod wide;
+
+#[cfg(windows)]
+pub use app::run;
