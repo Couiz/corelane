@@ -49,6 +49,18 @@ pub const TRAY_WINDOW_TITLE: &str = "corelane";
 pub(crate) const FOLDER_PROTECTION: &str =
     "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
 
+/// Why the data directory was kept when corelane was removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// Its journal lists changes that are still to be put back on running
+    /// programs.
+    Pending,
+    /// Its journal cannot be read, or one that could not be read was set
+    /// aside there: what corelane changed is not known, and the record is
+    /// all there is to go by.
+    Damaged,
+}
+
 /// Why a task could not be described.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskError {

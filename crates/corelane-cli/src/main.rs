@@ -522,7 +522,10 @@ fn uninstall() -> ExitCode {
                 removed.task,
                 &paths(&removed.after_restart),
                 &paths(&removed.left),
-                removed.data_kept.as_deref(),
+                removed
+                    .data_kept
+                    .as_ref()
+                    .map(|(path, why)| (path.as_path(), *why)),
             ));
             if removed.left.is_empty() && removed.data_kept.is_none() {
                 printed

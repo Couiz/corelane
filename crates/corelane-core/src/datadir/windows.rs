@@ -718,6 +718,100 @@ mod tests {
         }
     }
 
+    /// How grants to the users of the machine read back when they are the
+    /// only entries of what is at `path`. Each of `rights` is how `icacls`
+    /// writes what one entry grants.
+    fn users_entries(path: &Path, rights: &[&str]) -> Vec<Entry> {
+        let set = Command::new("icacls")
+            .arg(path)
+            .args(["/inheritance:r", "/grant"])
+            .args(
+                rights
+                    .iter()
+                    .map(|rights| format!("*S-1-5-32-545:{rights}")),
+            )
+            .output()
+            .unwrap();
+        assert!(set.status.success(), "{rights:?}: {set:?}");
+        let (_, protection) =
+            inspect(path).unwrap_or_else(|code| panic!("{rights:?}: error {code}"));
+        let entries = protection.entries.unwrap();
+        assert_eq!(entries.len(), rights.len(), "{rights:?}");
+        for entry in &entries {
+            assert_eq!(entry.trustee, Trustee::Other);
+            assert!(entry.grants);
+        }
+        entries
+    }
+
+    #[test]
+    fn only_reading_and_running_counts_as_reading_only() {
+        let dir = TempDir::new("datadir-rights");
+        // A new file each time: what is granted is added to what is
+        // there.
+        let granted = |rights: &str| {
+            let file = dir.path().join("file");
+            fs::write(&file, "").unwrap();
+            let entry = users_entries(&file, &[rights])[0];
+            fs::remove_file(&file).unwrap();
+            entry
+        };
+        for reading in [
+            "(R)",
+            "(RX)",
+            "(GR,GE)",
+            "(GR)",
+            "(GE)",
+            "(RD,RA,REA,X,RC,S)",
+        ] {
+            assert!(granted(reading).reads_only, "{reading}");
+        }
+        // Everything else lets a program be changed, removed, or handed
+        // to someone who then can.
+        for more in [
+            "(F)",
+            "(M)",
+            "(W)",
+            "(GA)",
+            "(GW)",
+            "(GR,GE,WD)",
+            "(GR,GE,AD)",
+            "(GR,GE,WA)",
+            "(GR,GE,WEA)",
+            "(GR,GE,DE)",
+            "(GR,GE,DC)",
+            "(GR,GE,WDAC)",
+            "(GR,GE,WO)",
+        ] {
+            assert!(!granted(more).reads_only, "{more}");
+        }
+
+        // On a folder, what is only there to be passed on is judged the
+        // same way. The folder itself must let its owner look at it, so
+        // each time there is an entry that stays with it too.
+        let passed_on = |rights: &str| {
+            let folder = dir.path().join("folder");
+            fs::create_dir(&folder).unwrap();
+            let rights = format!("(OI)(CI)(IO){rights}");
+            let entries = users_entries(&folder, &["(RX)", &rights]);
+            let reset = Command::new("icacls")
+                .arg(&folder)
+                .arg("/reset")
+                .output()
+                .unwrap();
+            assert!(reset.status.success(), "{reset:?}");
+            fs::remove_dir(&folder).unwrap();
+            let kept: Vec<_> = entries.iter().filter(|entry| !entry.passed_on).collect();
+            assert_eq!(kept.len(), 1, "{rights}");
+            assert!(kept[0].reads_only);
+            *entries.iter().find(|entry| entry.passed_on).unwrap()
+        };
+        assert!(passed_on("(GR,GE)").reads_only);
+        assert!(!passed_on("(GW)").reads_only);
+        assert!(!passed_on("(GA)").reads_only);
+        assert!(!passed_on("(GR,GE,DE)").reads_only);
+    }
+
     #[test]
     fn the_directory_belongs_under_the_folder_for_program_data() {
         let location = location().unwrap();

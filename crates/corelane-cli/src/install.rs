@@ -5,6 +5,8 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
+use corelane_core::install::Kept;
+
 /// What is said after installing. `configured` is whether the account has
 /// a configuration, if that could be told.
 pub(crate) fn installed(folder: &Path, started: bool, configured: Option<bool>) -> String {
@@ -15,7 +17,7 @@ pub(crate) fn installed(folder: &Path, started: bool, configured: Option<bool>) 
     out.push_str(if started {
         "It is running now: look for its icon in the notification area.\n"
     } else {
-        "It could not be started just now. It starts when you next sign in, or when you start \
+        "It was not seen to start just now. It starts when you next sign in, or when you start \
          corelane-tray.exe in that folder.\n"
     });
     if configured == Some(false) {
@@ -34,7 +36,7 @@ pub(crate) fn removed(
     task: bool,
     after_restart: &[&Path],
     left: &[&Path],
-    data_kept: Option<&Path>,
+    data_kept: Option<(&Path, Kept)>,
 ) -> String {
     let mut out = String::new();
     out.push_str(if task {
@@ -56,13 +58,26 @@ pub(crate) fn removed(
             path.display()
         );
     }
-    if let Some(path) = data_kept {
-        let _ = writeln!(
-            out,
-            "{} is kept: it says what is still to be put back on running programs. Run \
-             `corelane reset`, then uninstall again.",
-            path.display()
-        );
+    match data_kept {
+        Some((path, Kept::Pending)) => {
+            let _ = writeln!(
+                out,
+                "{} is kept: it says what is still to be put back on running programs. Run \
+                 `corelane reset`, then uninstall again.",
+                path.display()
+            );
+        }
+        Some((path, Kept::Damaged)) => {
+            let _ = writeln!(
+                out,
+                "{} is kept: the record of what corelane changed on running programs cannot \
+                 be read, so whether anything is left to put back is not known. Those \
+                 programs get their cores back when they are restarted. The record is there \
+                 to look at; delete the folder when you no longer want it.",
+                path.display()
+            );
+        }
+        None => {}
     }
     out.push_str("Your configuration is yours and stays where it is.\n");
     out
@@ -95,7 +110,7 @@ mod tests {
     #[test]
     fn installing_says_what_is_still_to_do() {
         let text = installed(folder(), false, Some(false));
-        assert!(text.contains("It could not be started just now."));
+        assert!(text.contains("It was not seen to start just now."));
         assert!(text.ends_with(
             "Create one from a terminal that is not elevated:\n\n    \
              \"C:\\Program Files\\corelane\\corelane.exe\" init\n"
@@ -113,12 +128,17 @@ mod tests {
 
         let own = Path::new(r"C:\Windows\Temp\corelane-removed-1-corelane.exe");
         let data = Path::new(r"C:\ProgramData\corelane");
-        let text = removed(true, &[own], &[data], Some(data));
+        let text = removed(true, &[own], &[data], Some((data, Kept::Pending)));
         assert!(text.contains(
             "This program was in use. It is now C:\\Windows\\Temp\\corelane-removed-1-corelane.exe \
              and goes when Windows is next started.\n"
         ));
         assert!(text.contains("C:\\ProgramData\\corelane could not be removed and stays"));
         assert!(text.contains("Run `corelane reset`, then uninstall again."));
+
+        let damaged = removed(true, &[], &[], Some((data, Kept::Damaged)));
+        assert!(damaged.contains(r"C:\ProgramData\corelane is kept: the record of what"));
+        assert!(damaged.contains("delete the folder when you no longer want it."));
+        assert!(!damaged.contains("corelane reset"));
     }
 }
