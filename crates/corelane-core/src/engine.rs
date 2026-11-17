@@ -40,7 +40,7 @@ use std::sync::Arc;
 
 use crate::apply::{Applied, Applier, ApplyError, Release, Released};
 use crate::config::{Config, Matcher, PatternError, Placement, Priority, When};
-use crate::journal::JournalError;
+use crate::journal::{Change, JournalError};
 use crate::process::{ProcessError, ProcessKey, Processes, Property, Value};
 use crate::topology::{Group, GroupExpr, Topology};
 
@@ -330,6 +330,13 @@ struct Request {
     process: ProcessKey,
     value: Value,
     source: Source,
+}
+
+/// Whether a journal entry shows `value` to be the one corelane put in
+/// place. An entry in the middle of a replacement shows nothing of the
+/// kind: the process may have either of two values.
+fn settled_on(change: &Change, value: &Value) -> bool {
+    change.pending.is_none() && change.applied == *value
 }
 
 /// Where the engine keeps what it asked for a property.
@@ -741,21 +748,95 @@ impl<P: Processes> Engine<P> {
     /// them, and makes up the difference: for the processes `[background]`
     /// is for, or for all others.
     ///
-    /// For each property of each process:
-    ///
-    /// - the value it should have is the one in the journal: nothing to
-    ///   do, whatever the process has made of it since;
-    /// - it should have a value that was not asked for yet: it is asked
-    ///   for, once;
-    /// - the journal holds a value it should not have, or one that was to
-    ///   be replaced by a value the process would not take: it is taken
-    ///   back.
+    /// First every value a process should have, and that the journal does
+    /// not show to be in place, is asked for, once. Then every value the
+    /// journal holds that a process should not have is taken back: one
+    /// that nothing asks for any more, and one that was to be replaced by
+    /// a value the process would not take. Taking back comes second so
+    /// that it can clear up after a request that failed just now.
     fn reconcile(
         &mut self,
         background: bool,
         notices: &mut Vec<Notice>,
     ) -> Result<(), JournalError> {
+        self.ask(background, notices)?;
+        self.take_back(background, notices)
+    }
+
+    /// Asks for the values processes should have and were not asked for
+    /// yet.
+    fn ask(&mut self, background: bool, notices: &mut Vec<Notice>) -> Result<(), JournalError> {
         let mut requests = Vec::new();
+        let journal = self.applier.journal();
+        for (process, tracked) in &self.known {
+            if (tracked.role == Role::Background) != background {
+                continue;
+            }
+            for property in Property::ALL {
+                let wanted = self
+                    .setup
+                    .wanted(tracked.role, property, self.background_on);
+                let Some((value, source)) = wanted else {
+                    continue;
+                };
+                let in_place = journal
+                    .get(*process, property)
+                    .is_some_and(|change| settled_on(change, value));
+                let asked = tracked.asked[slot(property)].value.as_ref() == Some(value);
+                if !in_place && !asked {
+                    requests.push(Request {
+                        process: *process,
+                        value: value.clone(),
+                        source,
+                    });
+                }
+            }
+        }
+        if requests.is_empty() {
+            return Ok(());
+        }
+
+        let pairs: Vec<(ProcessKey, Value)> = requests
+            .iter()
+            .map(|request| (request.process, request.value.clone()))
+            .collect();
+        let outcomes = self.applier.apply(&pairs)?;
+        let mut gone = BTreeSet::new();
+        for (request, outcome) in requests.into_iter().zip(outcomes) {
+            let Request {
+                process,
+                value,
+                source,
+            } = request;
+            if outcome == Err(ApplyError::Process(ProcessError::Gone)) {
+                gone.insert(process);
+            } else if let Some(tracked) = self.known.get_mut(&process) {
+                let asked = &mut tracked.asked[slot(value.property())];
+                asked.value = Some(value.clone());
+                asked.refused = outcome.is_err();
+            }
+            notices.push(Notice::Placed {
+                process,
+                image: self.image(process),
+                source,
+                value,
+                outcome,
+            });
+        }
+        // Only now, so that the notices can still name them.
+        for process in gone {
+            self.forget(process);
+        }
+        Ok(())
+    }
+
+    /// Takes back the values the journal holds that processes should not
+    /// have.
+    fn take_back(
+        &mut self,
+        background: bool,
+        notices: &mut Vec<Notice>,
+    ) -> Result<(), JournalError> {
         let mut releases: [Vec<ProcessKey>; 2] = Default::default();
         let journal = self.applier.journal();
         for (process, tracked) in &mut self.known {
@@ -766,39 +847,29 @@ impl<P: Processes> Engine<P> {
                 let wanted = self
                     .setup
                     .wanted(tracked.role, property, self.background_on);
-                let in_place = journal.get(*process, property);
                 let asked = &mut tracked.asked[slot(property)];
-                let take_back = match (wanted, in_place) {
-                    (Some((value, _)), Some(change)) if change.is_ours(value) => {
+                match (wanted, journal.get(*process, property)) {
+                    (Some((value, _)), Some(change)) if settled_on(change, value) => {
                         // Where it should be; if it was to be taken back
                         // and was not, all the better.
                         self.stuck.remove(&(*process, property));
-                        false
                     }
-                    (Some((value, source)), _) if asked.value.as_ref() != Some(value) => {
-                        requests.push(Request {
-                            process: *process,
-                            value: value.clone(),
-                            source,
-                        });
-                        false
+                    // Nothing asks for what the journal holds, or what is
+                    // asked for is another value, which the process was
+                    // asked to take and did not.
+                    (_, Some(_)) => {
+                        if !self.stuck.contains(&(*process, property)) {
+                            releases[slot(property)].push(*process);
+                        }
                     }
-                    // The journal holds a value it should not have: none
-                    // is wanted, or the one that is wanted was asked for
-                    // and not taken, and an earlier one is still there.
-                    (_, Some(_)) => true,
-                    (Some(_), None) => false,
+                    (Some(_), None) => {}
                     (None, None) => {
                         // What it took and gave back can be asked for
                         // again; what it refused cannot.
                         if !asked.refused {
                             asked.value = None;
                         }
-                        false
                     }
-                };
-                if take_back && !self.stuck.contains(&(*process, property)) {
-                    releases[slot(property)].push(*process);
                 }
             }
         }
@@ -815,8 +886,6 @@ impl<P: Processes> Engine<P> {
                         gone.insert(release.process);
                     }
                     Ok(_) => {
-                        // What it took and gave back can be asked for
-                        // again; what it refused cannot.
                         if let Some(tracked) = self.known.get_mut(&release.process) {
                             let asked = &mut tracked.asked[slot(property)];
                             if !asked.refused {
@@ -831,37 +900,6 @@ impl<P: Processes> Engine<P> {
                 notices.push(self.released(release));
             }
         }
-
-        if !requests.is_empty() {
-            let pairs: Vec<(ProcessKey, Value)> = requests
-                .iter()
-                .map(|request| (request.process, request.value.clone()))
-                .collect();
-            let outcomes = self.applier.apply(&pairs)?;
-            for (request, outcome) in requests.into_iter().zip(outcomes) {
-                let Request {
-                    process,
-                    value,
-                    source,
-                } = request;
-                if outcome == Err(ApplyError::Process(ProcessError::Gone)) {
-                    gone.insert(process);
-                } else if let Some(tracked) = self.known.get_mut(&process) {
-                    let asked = &mut tracked.asked[slot(value.property())];
-                    asked.value = Some(value.clone());
-                    asked.refused = outcome.is_err();
-                }
-                notices.push(Notice::Placed {
-                    process,
-                    image: self.image(process),
-                    source,
-                    value,
-                    outcome,
-                });
-            }
-        }
-
-        // Only now, so that the notices can still name them.
         for process in gone {
             self.forget(process);
         }

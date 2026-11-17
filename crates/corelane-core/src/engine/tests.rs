@@ -1,6 +1,6 @@
 //! Tests of the engine against processes that exist only in memory.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use super::*;
 use crate::apply::Released;
@@ -45,6 +45,9 @@ struct Fake {
     values: RefCell<BTreeMap<(ProcessKey, Property), Value>>,
     /// Ids of processes that refuse every change.
     refusing: RefCell<BTreeSet<u32>>,
+    /// How many of the next changes are refused, whichever process they
+    /// are for.
+    refuse_next: Cell<u32>,
 }
 
 impl Fake {
@@ -81,6 +84,10 @@ impl Processes for Fake {
             .get_mut(&(process, value.property()))
             .ok_or(ProcessError::Gone)?;
         if self.refusing.borrow().contains(&process.pid) {
+            return Err(ProcessError::Denied);
+        }
+        if self.refuse_next.get() > 0 {
+            self.refuse_next.set(self.refuse_next.get() - 1);
             return Err(ProcessError::Denied);
         }
         *slot = value.clone();
@@ -1571,13 +1578,15 @@ fn a_value_that_was_to_be_replaced_and_could_not_be_is_taken_back() {
     assert_eq!(
         engine.sync(vec![game.clone(), encoder.clone()]).unwrap(),
         [
-            not_released(&encoder, Property::Priority, ProcessError::Denied),
             placed(
                 &encoder,
                 Source::Rule { line: 8 },
                 sets("freq:no-smt"),
                 denied
             ),
+            // Clearing up after the request that failed is tried at once.
+            not_released(&encoder, Property::CpuSets, ProcessError::Denied),
+            not_released(&encoder, Property::Priority, ProcessError::Denied),
         ]
     );
 
@@ -1659,4 +1668,127 @@ fn a_program_that_had_the_cores_already_is_asked_again_the_next_time() {
     assert_eq!(machine.cores(100), sets("freq"));
     end(&machine, &mut engine, 300);
     assert_eq!(machine.cores(100), sets("ccd0"));
+}
+
+#[test]
+fn a_replacement_that_fails_is_cleared_up_in_the_same_go() {
+    let machine = Machine::new("engine-refused-same-go");
+    let mut engine = machine.engine();
+    let game = program(200, "game.exe");
+    run(&machine, &mut engine, game.clone());
+    // Started by the game, and unreadable at first: placed as the game's.
+    let encoder = child_of(200, program(210, "encoder.exe"));
+    let unreadable = Facts {
+        image: None,
+        ..encoder.clone()
+    };
+    run(&machine, &mut engine, unreadable);
+    assert_eq!(machine.cores(210), sets("cache"));
+
+    // The next change, which asks for the cores of its own rule, fails;
+    // the ones after it, which put things back, do not.
+    machine.fake.refuse_next.set(1);
+    let notices = engine.sync(vec![game.clone(), encoder.clone()]).unwrap();
+
+    assert_eq!(
+        notices,
+        [
+            placed(
+                &encoder,
+                Source::Rule { line: 8 },
+                sets("freq:no-smt"),
+                Err(ApplyError::Process(ProcessError::Denied))
+            ),
+            released(&encoder, Property::CpuSets, Released::Restored),
+            released(&encoder, Property::Priority, Released::Restored),
+        ]
+    );
+    // Nothing of the game is left on it, without waiting for anything else
+    // to happen.
+    assert_eq!(machine.cores(210), anywhere());
+    assert_eq!(machine.priority(210), NORMAL);
+    // And it is not asked again for what it refused.
+    assert_eq!(engine.sync(vec![game, encoder]).unwrap(), []);
+}
+
+/// The journal of a run that died while it was replacing the cores of a
+/// process: it had given `cache` and was about to give `freq:no-smt`.
+fn in_the_middle_of_a_replacement(machine: &Machine, process: ProcessKey) {
+    let ids = |value: Value| match value {
+        Value::CpuSets(ids) => ids
+            .ids()
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+        Value::Priority(_) => unreachable!(),
+    };
+    let text = format!(
+        "corelane-journal 1\n{} {} cpu-sets - {} {}\n",
+        process.pid,
+        process.created,
+        ids(sets("cache")),
+        ids(sets("freq:no-smt"))
+    );
+    std::fs::write(machine.dir.path().join("journal"), text).unwrap();
+}
+
+#[test]
+fn a_replacement_a_dead_run_left_unfinished_is_finished() {
+    // The process may have either value: the one that was there, or the
+    // one that was about to replace it.
+    for had in ["cache", "freq:no-smt"] {
+        let machine = Machine::new("engine-pending");
+        let encoder = program(210, "encoder.exe");
+        machine.start(&encoder);
+        machine.fake.set(210, sets(had));
+        in_the_middle_of_a_replacement(&machine, encoder.process);
+        // The new run cannot put it back at first.
+        machine.fake.refusing.borrow_mut().insert(210);
+        let (mut engine, recovered) =
+            Engine::new(setup(CONFIG, &ryzen_9950x3d()), machine.applier()).unwrap();
+        assert_eq!(
+            recovered,
+            [Notice::Recovered(Release {
+                process: encoder.process,
+                property: Property::CpuSets,
+                outcome: Err(ProcessError::Denied),
+            })],
+            "had {had}"
+        );
+        machine.fake.refusing.borrow_mut().clear();
+
+        // The rule for the encoder asks for the value that was pending.
+        // That the journal names it does not show it is in place.
+        engine.sync(vec![encoder.clone()]).unwrap();
+        assert_eq!(machine.cores(210), sets("freq:no-smt"), "had {had}");
+        assert_eq!(engine.sync(vec![encoder.clone()]).unwrap(), [], "had {had}");
+
+        // And it goes back to what it had before corelane.
+        engine.stop().unwrap();
+        assert_eq!(machine.cores(210), anywhere(), "had {had}");
+    }
+}
+
+#[test]
+fn an_unfinished_replacement_nothing_asks_for_is_taken_back() {
+    for had in ["cache", "freq:no-smt"] {
+        let machine = Machine::new("engine-pending-unwanted");
+        // A program no rule is for, and no game running.
+        let tool = program(210, "tool.exe");
+        machine.start(&tool);
+        machine.fake.set(210, sets(had));
+        in_the_middle_of_a_replacement(&machine, tool.process);
+        machine.fake.refusing.borrow_mut().insert(210);
+        let (mut engine, _) =
+            Engine::new(setup(CONFIG, &ryzen_9950x3d()), machine.applier()).unwrap();
+        machine.fake.refusing.borrow_mut().clear();
+
+        assert_eq!(
+            engine.sync(vec![tool.clone()]).unwrap(),
+            [released(&tool, Property::CpuSets, Released::Restored)],
+            "had {had}"
+        );
+        assert_eq!(machine.cores(210), anywhere(), "had {had}");
+    }
 }
