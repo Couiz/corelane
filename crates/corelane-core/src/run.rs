@@ -428,6 +428,7 @@ fn facts_of(subject: Subject, parent: Option<u32>) -> Option<Facts> {
         // It cannot be opened. What the report says is all there is.
         Err(_) => Some(Facts {
             process: subject.key()?,
+            sequence: None,
             parent,
             image: None,
             session: session_of(subject.pid),
@@ -441,6 +442,7 @@ fn facts_of(subject: Subject, parent: Option<u32>) -> Option<Facts> {
 fn facts(details: Details, reported: Option<u32>) -> Facts {
     Facts {
         process: details.process,
+        sequence: details.sequence,
         parent: details.parent.or(reported),
         image: details.image,
         session: details.session,

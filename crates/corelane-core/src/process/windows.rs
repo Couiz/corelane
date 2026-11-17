@@ -47,6 +47,11 @@ const LONGEST_PATH: usize = 32_768;
 pub struct Details {
     /// The process.
     pub process: ProcessKey,
+    /// Its place in the order in which Windows created processes since it
+    /// started; `None` when Windows would not say. Unlike the creation
+    /// time, which is read from a clock that can be set back, this only
+    /// goes up.
+    pub sequence: Option<u64>,
     /// The id of the process that started it, as Windows has it on record
     /// for this very process; `None` when Windows would not say. Like
     /// every bare id, it may have passed to another process since.
@@ -104,6 +109,7 @@ impl System {
         }
         Ok(Details {
             process: ProcessKey { pid, created },
+            sequence: handle.sequence(),
             parent: handle.parent(),
             image: handle.image(),
             session: session_of(pid),
@@ -345,6 +351,34 @@ impl Handle {
             return None;
         }
         u32::try_from(basic.parent).ok()
+    }
+
+    /// The number Windows gave this process when it created it. Every
+    /// process gets the next one, so a lower number is an earlier creation,
+    /// whatever the clock said at the time.
+    ///
+    /// It is asked for by an information class that the Windows SDK does
+    /// not describe. `None` where Windows refuses it: whoever needs the
+    /// order of creation then has to do without, and must not fall back on
+    /// creation times.
+    fn sequence(&self) -> Option<u64> {
+        /// `ProcessSequenceNumber`.
+        const SEQUENCE_NUMBER: i32 = 92;
+
+        let mut sequence = 0u64;
+        // SAFETY: the handle is open with the right to query, and
+        // `sequence` is valid for a write of the eight bytes it is said to
+        // have, which is the size of what this class returns.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                self.0,
+                SEQUENCE_NUMBER,
+                (&raw mut sequence).cast(),
+                8,
+                null_mut(),
+            )
+        };
+        (status >= 0 && sequence != 0).then_some(sequence)
     }
 
     /// The full path of the executable, in the form paths usually have
@@ -612,6 +646,13 @@ mod tests {
         // The child is this test program run again, in the same session.
         let own = std::env::current_exe().unwrap();
         assert_eq!(details.parent, Some(std::process::id()));
+        // It was created after the test program that started it, and before
+        // one that is started now.
+        let runner = System.details(std::process::id()).unwrap();
+        let later = Target::start();
+        let later = System.details(later.key.pid).unwrap();
+        assert!(runner.sequence.unwrap() < details.sequence.unwrap());
+        assert!(details.sequence.unwrap() < later.sequence.unwrap());
         let image = std::path::PathBuf::from(details.image.unwrap());
         assert!(image.is_absolute(), "{}", image.display());
         assert_eq!(image.file_name(), own.file_name());

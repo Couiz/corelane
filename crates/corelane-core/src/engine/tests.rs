@@ -121,6 +121,8 @@ fn anywhere() -> Value {
 fn program(pid: u32, name: &str) -> Facts {
     Facts {
         process: key(pid),
+        // Created in the order of their ids.
+        sequence: Some(u64::from(pid)),
         parent: None,
         image: Some(format!(r"C:\Programs\{name}")),
         session: Some(SESSION),
@@ -949,6 +951,8 @@ fn not_released(facts: &Facts, property: Property, error: ProcessError) -> Notic
 fn successor(machine: &Machine, pid: u32, created: u64, name: &str) -> Facts {
     let facts = Facts {
         process: ProcessKey { pid, created },
+        // After everything the tests start by its id.
+        sequence: Some(created),
         ..program(pid, name)
     };
     machine.fake.values.borrow_mut().extend([
@@ -1811,4 +1815,101 @@ fn a_list_that_names_a_game_that_is_gone_makes_nobody_its_child() {
     assert_eq!(machine.priority(200), NORMAL);
     assert_eq!(engine.known(), 1);
     assert!(!engine.background_applies());
+}
+
+#[test]
+fn a_game_that_only_looks_older_is_nobodys_parent() {
+    let machine = Machine::new("engine-clock-back");
+    let mut engine = machine.engine();
+    // An ordinary program started a tool and exited. Then the clock was
+    // set back, and a game got the id the program had: going by creation
+    // times the game is the older of the two, but Windows created it long
+    // after the tool.
+    let tool = child_of(100, program(200, "tool.exe"));
+    machine.start(&tool);
+    let game = Facts {
+        sequence: Some(900),
+        ..successor(&machine, 100, 5, "game.exe")
+    };
+    assert!(game.process.created < tool.process.created);
+
+    engine.sync(vec![game.clone(), tool.clone()]).unwrap();
+
+    // The game is running and has the id the tool names as its parent,
+    // and still the tool is not the game's: it makes room like any other.
+    assert_eq!(cores_of(&machine, &game), sets("cache"));
+    assert_eq!(machine.cores(200), sets("freq"));
+    assert_eq!(machine.priority(200), NORMAL);
+
+    // A report of a start is judged the same way: created before the game,
+    // not its child...
+    let earlier = child_of(100, program(300, "tool.exe"));
+    run(&machine, &mut engine, earlier);
+    assert_eq!(machine.cores(300), sets("freq"));
+    // ...created after it, its child.
+    let later = Facts {
+        sequence: Some(950),
+        ..child_of(100, program(400, "helper.exe"))
+    };
+    run(&machine, &mut engine, later);
+    assert_eq!(machine.cores(400), sets("cache"));
+    assert_eq!(machine.priority(400), ABOVE);
+}
+
+#[test]
+fn where_the_order_of_creation_is_not_known_nobody_is_a_games_child() {
+    let machine = Machine::new("engine-no-order");
+    let mut engine = machine.engine();
+    run(&machine, &mut engine, program(200, "game.exe"));
+
+    // Windows would not say when this one was created among the others.
+    let unordered = Facts {
+        sequence: None,
+        ..child_of(200, program(210, "helper.exe"))
+    };
+    run(&machine, &mut engine, unordered);
+    assert_eq!(machine.cores(210), sets("freq"));
+
+    // Nor does it help when it is the game whose place is not known.
+    let machine = Machine::new("engine-no-order-game");
+    let mut engine = machine.engine();
+    let game = Facts {
+        sequence: None,
+        ..program(200, "game.exe")
+    };
+    run(&machine, &mut engine, game);
+    run(
+        &machine,
+        &mut engine,
+        child_of(200, program(210, "helper.exe")),
+    );
+    assert_eq!(machine.cores(210), sets("freq"));
+}
+
+#[test]
+fn reports_about_another_holder_of_an_id_cost_a_live_process_nothing() {
+    let machine = Machine::new("engine-other-holder");
+    let mut engine = machine.engine();
+    run(&machine, &mut engine, program(100, "browser.exe"));
+    run(&machine, &mut engine, program(200, "game.exe"));
+
+    // After the clock was set back, a process that had the id before the
+    // game can have a later creation time than the game. Neither its exit
+    // nor its start, reported late, says anything about the game.
+    assert_eq!(engine.exited(200, Some(9000)).unwrap(), []);
+    let other = Facts {
+        process: ProcessKey {
+            pid: 200,
+            created: 9000,
+        },
+        ..program(200, "tool.exe")
+    };
+    assert_eq!(engine.started(other).unwrap(), []);
+
+    assert_eq!(engine.known(), 2);
+    assert!(engine.background_applies());
+    // The record of what the game had is still there to be acted on.
+    engine.stop().unwrap();
+    assert_eq!(machine.cores(200), anywhere());
+    assert_eq!(machine.priority(200), NORMAL);
 }

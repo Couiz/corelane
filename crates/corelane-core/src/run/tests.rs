@@ -90,6 +90,7 @@ impl World {
                 pid,
                 created: u64::from(pid),
             },
+            sequence: Some(u64::from(pid)),
             parent: None,
             image: Some(format!(r"C:\Programs\{name}")),
             session: Some(SESSION),
