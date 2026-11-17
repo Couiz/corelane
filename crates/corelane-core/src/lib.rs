@@ -23,6 +23,7 @@ pub mod process;
 pub mod run;
 #[cfg(test)]
 mod testing;
+pub mod text;
 pub mod topology;
 pub mod watch;
 
