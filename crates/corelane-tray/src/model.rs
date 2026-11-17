@@ -44,11 +44,16 @@ pub enum Step {
 ///
 /// Handing it on is not showing it. Windows may show a notification
 /// later, or never, and does not say which of the things it was handed it
-/// has shown. So nothing here depends on being told. Instead the reason
-/// corelane stopped stays with the icon it was handed to: if that icon is
-/// lost while it is still the reason, it is handed to the next one, at
-/// the price of being seen twice by someone who had seen it; and when
-/// corelane is at work again, it is taken back.
+/// has shown. So nothing here depends on being told. Instead:
+///
+/// - The reason corelane stopped stays with the icon it was handed to. If
+///   that icon is lost, or taken for lost because it would not answer,
+///   while it is still the reason, it is handed on again, at the price of
+///   being seen twice by someone who had seen it.
+/// - Whatever was handed on is taken back before anything else is said
+///   once it is no longer so: corelane is at work again, or stopped for
+///   another reason, or the icon it went to may be gone. Taking back what
+///   is not there does nothing, so it is done whenever it may be needed.
 #[derive(Debug)]
 pub struct Board {
     status: Status,
@@ -82,21 +87,25 @@ impl Board {
         &self.status
     }
 
+    /// What was handed on is no longer to be shown.
+    fn retire(&mut self) {
+        if self.handed.take().is_some() {
+            self.withdraw = true;
+        }
+    }
+
     /// Changes the status. That it stopped is news each time it happens,
     /// and the latest takes the place of an earlier one. Once corelane is
-    /// at work again there is nothing left to tell, and what was handed
-    /// on is to be taken back.
+    /// at work again there is nothing left to tell.
     pub fn set(&mut self, status: Status) {
         match &status {
             Status::Stopped(why) => {
+                self.retire();
                 self.news = Some(why.clone());
-                self.handed = None;
             }
             Status::Running | Status::Paused => {
+                self.retire();
                 self.news = None;
-                if self.handed.take().is_some() {
-                    self.withdraw = true;
-                }
             }
             // It may yet fail, and what was to be told stays true till
             // then.
@@ -116,6 +125,9 @@ impl Board {
     /// wait behind what is no longer so. That corelane stopped comes
     /// before a note, and a note that waited behind it is dropped: the
     /// note is in the log.
+    ///
+    /// A step that could not be carried out is given back with
+    /// [`Board::failed`].
     pub fn step(&mut self) -> Option<Step> {
         if std::mem::take(&mut self.withdraw) {
             return Some(Step::Withdraw);
@@ -130,15 +142,29 @@ impl Board {
         }
     }
 
-    /// The icon is gone, and with it whatever it was handed and had not
-    /// shown. Why corelane stopped is told again, unless there is newer
-    /// or corelane is no longer stopped. Notes are not: they are in the
-    /// log. And there is nothing left to take back.
+    /// A step could not be carried out: the icon would not take it. What
+    /// was to be taken back still is; why corelane stopped is seen to by
+    /// [`Board::unsent`], which follows; a note is let go, being in the
+    /// log.
+    pub fn failed(&mut self, step: &Step) {
+        if *step == Step::Withdraw {
+            self.withdraw = true;
+        }
+    }
+
+    /// The icon is gone, or is taken for gone, and with it whatever it
+    /// was handed and had not shown. Why corelane stopped is told again,
+    /// unless there is newer or corelane is no longer stopped for it.
+    /// Notes are not: they are in the log.
+    ///
+    /// The icon may turn out to be there after all, with what it was
+    /// handed still waiting. So that is taken back first, whichever it
+    /// is.
     pub fn unsent(&mut self) {
-        self.withdraw = false;
         let Some(handed) = self.handed.take() else {
             return;
         };
+        self.withdraw = true;
         let still_true = matches!(&self.status, Status::Stopped(why) if *why == handed);
         if self.news.is_none() && still_true {
             self.news = Some(handed);
@@ -508,23 +534,59 @@ mod tests {
         let _ = steps(&mut board);
 
         // Nobody looked in between: all there is to see is "stopped", as
-        // before.
+        // before. The reason that was handed on is taken back, and the
+        // new one told.
         board.set(Status::Starting);
         board.set(Status::Stopped("it went wrong again".to_owned()));
-        assert_eq!(steps(&mut board), [tell_stopped("it went wrong again")]);
+        assert_eq!(
+            steps(&mut board),
+            [Step::Withdraw, tell_stopped("it went wrong again")]
+        );
+        assert_eq!(steps(&mut board), []);
+
+        // The same reason twice is two things that happened.
+        board.set(Status::Starting);
+        board.set(Status::Stopped("it went wrong again".to_owned()));
+        assert_eq!(
+            steps(&mut board),
+            [Step::Withdraw, tell_stopped("it went wrong again")]
+        );
     }
 
     #[test]
-    fn what_a_lost_icon_was_handed_is_told_to_the_next() {
+    fn a_reason_that_gave_way_to_another_is_taken_back_even_if_that_was_never_told() {
+        let mut board = Board::new();
+        board.set(stopped());
+        let _ = steps(&mut board);
+        // It fails for another reason, and then works, and nobody looked
+        // in between.
+        board.set(Status::Starting);
+        board.set(Status::Stopped("another reason".to_owned()));
+        board.set(Status::Starting);
+        board.set(Status::Running);
+        assert_eq!(steps(&mut board), [Step::Withdraw]);
+        assert_eq!(steps(&mut board), []);
+    }
+
+    #[test]
+    fn what_a_lost_icon_was_handed_is_handed_on_again() {
         let mut board = Board::new();
         board.set(stopped());
         assert_eq!(steps(&mut board).len(), 1);
+        // The icon may be there after all, so what it had is taken back
+        // before it is said again.
         board.unsent();
-        assert_eq!(steps(&mut board), [tell_stopped("something went wrong")]);
+        assert_eq!(
+            steps(&mut board),
+            [Step::Withdraw, tell_stopped("something went wrong")]
+        );
 
         // And again, for as long as it is why corelane is not running.
         board.unsent();
-        assert_eq!(steps(&mut board), [tell_stopped("something went wrong")]);
+        assert_eq!(
+            steps(&mut board),
+            [Step::Withdraw, tell_stopped("something went wrong")]
+        );
 
         // Before there was an icon to hand it to, nothing was handed on,
         // and losing one changes nothing.
@@ -542,18 +604,18 @@ mod tests {
         let _ = steps(&mut board);
         board.set(Status::Stopped("newer".to_owned()));
         board.unsent();
-        assert_eq!(steps(&mut board), [tell_stopped("newer")]);
+        assert_eq!(steps(&mut board), [Step::Withdraw, tell_stopped("newer")]);
         assert_eq!(steps(&mut board), []);
 
         // What was handed on before corelane got going again is not told
-        // to the next icon.
+        // to the next icon; it is only taken back.
         let mut board = Board::new();
         board.set(stopped());
         let _ = steps(&mut board);
         board.set(Status::Starting);
         board.set(Status::Running);
         board.unsent();
-        assert_eq!(steps(&mut board), []);
+        assert_eq!(steps(&mut board), [Step::Withdraw]);
 
         // Nor while corelane is trying again.
         let mut board = Board::new();
@@ -561,7 +623,10 @@ mod tests {
         let _ = steps(&mut board);
         board.set(Status::Starting);
         board.unsent();
-        assert_eq!(steps(&mut board), []);
+        assert_eq!(steps(&mut board), [Step::Withdraw]);
+        // If that try fails for the same reason, it is said anew.
+        board.set(stopped());
+        assert_eq!(steps(&mut board), [tell_stopped("something went wrong")]);
 
         // What nobody had taken yet when corelane got going is dropped.
         let mut board = Board::new();
@@ -595,12 +660,41 @@ mod tests {
         let _ = steps(&mut board);
         board.set(Status::Paused);
         assert_eq!(steps(&mut board), []);
+    }
 
-        // An icon that is gone has nothing to take back.
+    #[test]
+    fn taking_back_that_failed_is_tried_again() {
         let mut board = Board::new();
         board.set(stopped());
         let _ = steps(&mut board);
         board.set(Status::Running);
+        // The icon would not take it, and is taken for lost. It turns out
+        // to be there: what it holds is still to be taken back.
+        let step = board.step().unwrap();
+        assert_eq!(step, Step::Withdraw);
+        board.failed(&step);
+        board.unsent();
+        assert_eq!(steps(&mut board), [Step::Withdraw]);
+        assert_eq!(steps(&mut board), []);
+
+        // Telling that failed is told again, after what the icon may
+        // hold is taken back.
+        let mut board = Board::new();
+        board.set(stopped());
+        let step = board.step().unwrap();
+        board.failed(&step);
+        board.unsent();
+        assert_eq!(
+            steps(&mut board),
+            [Step::Withdraw, tell_stopped("something went wrong")]
+        );
+
+        // A note that failed is let go.
+        let mut board = Board::new();
+        board.set(Status::Running);
+        board.note("a note".to_owned());
+        let step = board.step().unwrap();
+        board.failed(&step);
         board.unsent();
         assert_eq!(steps(&mut board), []);
     }
@@ -623,9 +717,9 @@ mod tests {
         board.set(Status::Running);
         board.set(Status::Stopped("again".to_owned()));
         assert_eq!(steps(&mut board), [Step::Withdraw, tell_stopped("again")]);
-        // And the new one is what the next icon would be told.
+        // And the new one is what is handed on again.
         board.unsent();
-        assert_eq!(steps(&mut board), [tell_stopped("again")]);
+        assert_eq!(steps(&mut board), [Step::Withdraw, tell_stopped("again")]);
     }
 
     #[test]
@@ -676,7 +770,89 @@ mod tests {
         board.note("one more".to_owned());
         let _ = steps(&mut board);
         board.unsent();
-        assert_eq!(steps(&mut board), [tell_stopped("something went wrong")]);
+        assert_eq!(
+            steps(&mut board),
+            [Step::Withdraw, tell_stopped("something went wrong")]
+        );
+    }
+
+    #[test]
+    fn whatever_happens_the_board_comes_to_rest_and_says_what_is_so() {
+        // Every sequence of six things that can happen, each followed by
+        // the board being emptied: it never has more than a few steps,
+        // and a stop that is still the reason is never left unsaid once
+        // an icon was lost.
+        #[derive(Clone, Copy)]
+        enum Event {
+            Stop(&'static str),
+            Starting,
+            Running,
+            Note,
+            Lost,
+            Drain,
+        }
+        let events = [
+            Event::Stop("a"),
+            Event::Stop("b"),
+            Event::Starting,
+            Event::Running,
+            Event::Note,
+            Event::Lost,
+            Event::Drain,
+        ];
+        let mut indices = [0usize; 6];
+        loop {
+            let mut board = Board::new();
+            // What the icon was last handed about a stop, as Windows
+            // would hold it: told and not taken back.
+            let mut on_icon: Option<String> = None;
+            let apply = |board: &mut Board, on_icon: &mut Option<String>| {
+                let steps = steps(board);
+                assert!(steps.len() <= 3, "{steps:?}");
+                for step in steps {
+                    match step {
+                        Step::Withdraw => *on_icon = None,
+                        Step::Tell(Notice::Stopped(why)) => *on_icon = Some(why),
+                        Step::Tell(Notice::Note(_)) => {}
+                    }
+                }
+            };
+            for index in indices {
+                match events[index] {
+                    Event::Stop(why) => board.set(Status::Stopped(why.to_owned())),
+                    Event::Starting => board.set(Status::Starting),
+                    Event::Running => board.set(Status::Running),
+                    Event::Note => board.note("a note".to_owned()),
+                    // The icon is taken for lost but is still there, with
+                    // what it holds: the harder of the two cases.
+                    Event::Lost => board.unsent(),
+                    Event::Drain => apply(&mut board, &mut on_icon),
+                }
+            }
+            apply(&mut board, &mut on_icon);
+            assert_eq!(steps(&mut board), [], "{indices:?}");
+            match board.status() {
+                // What the icon holds is the reason, or nothing if the
+                // reason was said and corelane is trying again.
+                Status::Stopped(why) => assert_eq!(on_icon.as_ref(), Some(why), "{indices:?}"),
+                Status::Running | Status::Paused => assert_eq!(on_icon, None, "{indices:?}"),
+                Status::Starting => {}
+            }
+
+            // The next sequence.
+            let mut place = 0;
+            loop {
+                indices[place] += 1;
+                if indices[place] < events.len() {
+                    break;
+                }
+                indices[place] = 0;
+                place += 1;
+                if place == indices.len() {
+                    return;
+                }
+            }
+        }
     }
 
     /// Hands out each key combination to one purpose at a time, as

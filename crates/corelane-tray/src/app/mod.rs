@@ -616,7 +616,12 @@ impl App {
             // SAFETY: `notice` is valid for the call.
             if unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const notice) } == 0 {
                 // The taskbar is gone and the icon with it, or the taskbar
-                // is too busy to answer.
+                // is too busy to answer and the icon is still there. What
+                // was to be done is done when there is an icon again,
+                // whichever it is.
+                if let Some(step) = &step {
+                    self.shared.board().failed(step);
+                }
                 self.lost();
                 return;
             }
