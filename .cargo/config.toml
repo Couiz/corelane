@@ -3,9 +3,4 @@
 # else; a runtime it had to find elsewhere would be looked for along the
 # search path, where anyone can put one.
 [target.'cfg(all(windows, target_env = "msvc"))']
-rustflags = [
-  "-C", "target-feature=+crt-static",
-  # What a program is linked against is looked for in the Windows system
-  # folder and nowhere else.
-  "-C", "link-arg=/DEPENDENTLOADFLAG:0x800",
-]
+rustflags = ["-C", "target-feature=+crt-static"]

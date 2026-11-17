@@ -39,10 +39,20 @@ pub(crate) fn removed(
     data_kept: Option<(&Path, Kept)>,
 ) -> String {
     let mut out = String::new();
-    out.push_str(if task {
-        "corelane no longer starts when you sign in, and its programs are removed.\n"
-    } else {
-        "corelane was not set to start when you sign in. What was left of it is removed.\n"
+    out.push_str(match (task, left.is_empty()) {
+        (true, true) => {
+            "corelane no longer starts when you sign in, and its programs are removed.\n"
+        }
+        (true, false) => {
+            "corelane no longer starts when you sign in. Not all of it could be removed.\n"
+        }
+        (false, true) => {
+            "corelane was not set to start when you sign in. What was left of it is removed.\n"
+        }
+        (false, false) => {
+            "corelane was not set to start when you sign in. Not all of what was left of it \
+             could be removed.\n"
+        }
     });
     for path in after_restart {
         let _ = writeln!(
@@ -135,6 +145,13 @@ mod tests {
         ));
         assert!(text.contains("C:\\ProgramData\\corelane could not be removed and stays"));
         assert!(text.contains("Run `corelane reset`, then uninstall again."));
+
+        assert!(text.starts_with(
+            "corelane no longer starts when you sign in. Not all of it could be removed.\n"
+        ));
+        assert!(removed(false, &[], &[data], None).starts_with(
+            "corelane was not set to start when you sign in. Not all of what was left"
+        ));
 
         let damaged = removed(true, &[], &[], Some((data, Kept::Damaged)));
         assert!(damaged.contains(r"C:\ProgramData\corelane is kept: the record of what"));

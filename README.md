@@ -125,7 +125,9 @@ yourself. Running it again installs a newer corelane over an older one.
 
 `corelane uninstall`, also from an elevated terminal, stops corelane, which
 puts everything back, and removes the task, the programs and corelane's own
-files in `%ProgramData%\corelane`. Your configuration stays where it is.
+files in `%ProgramData%\corelane`. Those files are kept, and it says so, if
+they record changes that were not put back. Your configuration stays where
+it is.
 
 ## Undoing what corelane changed
 
