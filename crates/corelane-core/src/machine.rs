@@ -18,12 +18,12 @@ use windows_sys::Win32::System::Services::{
 /// Whether Windows' Game Mode is on for an account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameMode {
-    /// It was switched on.
+    /// The account has it switched on.
     On,
-    /// It was switched off.
+    /// The account has it switched off.
     Off,
-    /// It was never switched either way. Windows has it on until it is
-    /// switched off.
+    /// The account has no setting of its own. Windows has Game Mode on by
+    /// default.
     Unset,
 }
 
@@ -44,11 +44,13 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 /// Whether Game Mode is on for the account this process runs as, which is
-/// where Windows keeps the setting.
+/// where Windows keeps the setting. For a process that was given another
+/// account's administrator rights, that is the other account.
 ///
 /// # Errors
 ///
-/// Returns the code Windows gave when the setting could not be read.
+/// Returns the code Windows gave when the setting could not be read,
+/// which includes a setting that is not a number.
 pub fn game_mode() -> Result<GameMode, u32> {
     #[expect(clippy::cast_possible_truncation, reason = "four bytes")]
     const VALUE_BYTES: u32 = size_of::<u32>() as u32;
@@ -70,6 +72,12 @@ pub fn game_mode() -> Result<GameMode, u32> {
             &raw mut bytes,
         )
     };
+    game_mode_from(code, value)
+}
+
+/// What Windows' answer about the setting comes to: the code it gave, and
+/// the value it left when that says it has one.
+fn game_mode_from(code: u32, value: u32) -> Result<GameMode, u32> {
     match code {
         ERROR_SUCCESS if value == 0 => Ok(GameMode::Off),
         ERROR_SUCCESS => Ok(GameMode::On),
@@ -117,10 +125,7 @@ fn service(name: &str) -> Result<Service, u32> {
     // SAFETY: the manager is open, and the name ends with a NUL.
     let service = unsafe { OpenServiceW(manager.0, name.as_ptr(), SERVICE_QUERY_STATUS) };
     if service.is_null() {
-        return match last_error() {
-            ERROR_SERVICE_DOES_NOT_EXIST => Ok(Service::Absent),
-            code => Err(code),
-        };
+        return not_opened(last_error());
     }
     let service = Handle(service);
     let mut status = SERVICE_STATUS::default();
@@ -129,34 +134,88 @@ fn service(name: &str) -> Result<Service, u32> {
     if unsafe { QueryServiceStatus(service.0, &raw mut status) } == 0 {
         return Err(last_error());
     }
-    // One that is starting or stopping is not at work.
-    Ok(if status.dwCurrentState == SERVICE_RUNNING {
+    Ok(standing(status.dwCurrentState))
+}
+
+/// What it comes to that a service could not be opened, with the code
+/// Windows gave.
+fn not_opened(code: u32) -> Result<Service, u32> {
+    match code {
+        ERROR_SERVICE_DOES_NOT_EXIST => Ok(Service::Absent),
+        code => Err(code),
+    }
+}
+
+/// How a service stands that is in the state Windows gave. One that is
+/// starting or stopping is not at work.
+fn standing(state: u32) -> Service {
+    if state == SERVICE_RUNNING {
         Service::Running
     } else {
         Service::Stopped
-    })
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_UNSUPPORTED_TYPE};
+    use windows_sys::Win32::System::Services::{
+        SERVICE_CONTINUE_PENDING, SERVICE_PAUSE_PENDING, SERVICE_PAUSED, SERVICE_START_PENDING,
+        SERVICE_STOP_PENDING, SERVICE_STOPPED,
+    };
+
     use super::*;
 
     #[test]
-    fn game_mode_is_one_of_three_things() {
-        // Which one is up to whoever runs this.
-        let found = game_mode().unwrap();
-        assert!(matches!(
-            found,
-            GameMode::On | GameMode::Off | GameMode::Unset
-        ));
+    fn game_mode_is_what_the_account_set_or_nothing() {
+        assert_eq!(game_mode_from(ERROR_SUCCESS, 0), Ok(GameMode::Off));
+        assert_eq!(game_mode_from(ERROR_SUCCESS, 1), Ok(GameMode::On));
+        assert_eq!(game_mode_from(ERROR_SUCCESS, 7), Ok(GameMode::On));
+        // No setting, whatever was in the place for the value.
+        assert_eq!(game_mode_from(ERROR_FILE_NOT_FOUND, 0), Ok(GameMode::Unset));
+        assert_eq!(game_mode_from(ERROR_FILE_NOT_FOUND, 1), Ok(GameMode::Unset));
+        // A setting that is not a number, or may not be read, is not
+        // known: it is neither on nor off nor missing.
+        for code in [ERROR_UNSUPPORTED_TYPE, ERROR_ACCESS_DENIED] {
+            assert_eq!(game_mode_from(code, 0), Err(code));
+            assert_eq!(game_mode_from(code, 1), Err(code));
+        }
     }
 
     #[test]
     fn a_service_runs_or_does_not_or_is_not_there() {
-        // The one every other service of Windows is reached through.
-        assert_eq!(service("RpcSs"), Ok(Service::Running));
-        assert_eq!(service("corelane-no-such-service"), Ok(Service::Absent));
-        // Whether AMD's is there depends on the machine; asking works.
-        assert!(cache_optimizer().is_ok());
+        assert_eq!(standing(SERVICE_RUNNING), Service::Running);
+        for state in [
+            SERVICE_STOPPED,
+            SERVICE_START_PENDING,
+            SERVICE_STOP_PENDING,
+            SERVICE_CONTINUE_PENDING,
+            SERVICE_PAUSE_PENDING,
+            SERVICE_PAUSED,
+        ] {
+            assert_eq!(standing(state), Service::Stopped, "{state}");
+        }
+        assert_eq!(
+            not_opened(ERROR_SERVICE_DOES_NOT_EXIST),
+            Ok(Service::Absent)
+        );
+        // One that may not be asked about is not known to be absent.
+        assert_eq!(not_opened(ERROR_ACCESS_DENIED), Err(ERROR_ACCESS_DENIED));
+    }
+
+    #[test]
+    fn this_machine_can_be_asked() {
+        // What it answers is up to the machine, and so is whether it
+        // answers at all: asking must not be what fails.
+        let _ = game_mode();
+        let _ = cache_optimizer();
+        // Where Windows does answer, a service that cannot be there is
+        // not there, and the one every other is reached through runs.
+        if let Ok(found) = service("corelane-no-such-service") {
+            assert_eq!(found, Service::Absent);
+        }
+        if let Ok(found) = service("RpcSs") {
+            assert_eq!(found, Service::Running);
+        }
     }
 }

@@ -168,7 +168,7 @@ Processor: AMD Ryzen 9 9950X3D 16-Core Processor. `cache` is CPUs 0-15, `freq` i
 Configuration: C:\Users\you\AppData\Roaming\corelane\config.toml is valid: 4 rules and a background rule.
 corelane-tray.exe, which puts corelane in the notification area, is running (C:\Program Files\corelane\corelane-tray.exe).
 Its programs are in C:\Program Files\corelane. Windows has an entry for a task named corelane.
-Game Mode is on for this account.
+Game Mode is on for the account this runs as.
 AMD 3D V-Cache Performance Optimizer is running.
 No CPUs were parked when Windows was asked.
 What corelane has on record as changed and not put back can only be told from an elevated terminal.
@@ -179,8 +179,9 @@ Worth knowing:
 ```
 
 What keeps corelane from working comes under "To put right" and makes the
-exit code 1: a configuration it cannot start with, or changes left on record
-with no corelane running to put them back. Like `status`, it only looks, and
+exit code 1: a configuration it cannot start with, a record of its changes
+that makes no sense, or changes left on record with no corelane running to
+put them back. Like `status`, it only looks, and
 gives no advice about what it could not find out.
 
 ## Undoing what corelane changed

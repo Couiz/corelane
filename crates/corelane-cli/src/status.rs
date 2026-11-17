@@ -60,6 +60,26 @@ pub(crate) enum Programs {
     Missing,
 }
 
+/// Why what corelane has on record could not be given.
+#[derive(Debug)]
+pub(crate) enum Unread {
+    /// The data directory is one corelane refuses to use; why.
+    Refused(String),
+    /// The record is there and makes no sense; how.
+    Damaged(String),
+    /// It could not be read, which says nothing about what is in it; why.
+    Unknown(String),
+}
+
+impl Unread {
+    /// Why, in words.
+    pub(crate) fn why(&self) -> &str {
+        match self {
+            Self::Refused(why) | Self::Damaged(why) | Self::Unknown(why) => why,
+        }
+    }
+}
+
 /// What was found out about corelane on this machine.
 #[derive(Debug)]
 pub(crate) struct Seen {
@@ -89,7 +109,7 @@ pub(crate) struct Seen {
     /// What corelane has on record as changed and not put back, a line
     /// for each setting, or why that could not be read; `None` when only
     /// an administrator can tell.
-    pub(crate) on_record: Option<Result<Vec<String>, String>>,
+    pub(crate) on_record: Option<Result<Vec<String>, Unread>>,
     /// The last lines of the log, oldest first, or why they could not be
     /// read.
     pub(crate) lately: Result<Vec<String>, String>,
@@ -220,10 +240,11 @@ pub(crate) fn report(seen: &Seen) -> String {
             "What corelane has changed and not put back can only be told from an elevated \
              terminal.\n",
         ),
-        Some(Err(why)) => {
+        Some(Err(unread)) => {
             let _ = writeln!(
                 out,
-                "What corelane has changed and not put back could not be read: {why}"
+                "What corelane has changed and not put back could not be read: {}",
+                unread.why()
             );
         }
         Some(Ok(lines)) if lines.is_empty() => {
@@ -271,13 +292,13 @@ pub(crate) use windows::look;
 #[cfg(windows)]
 mod windows {
     use corelane_core::config::{self, Config, ReadError};
-    use corelane_core::datadir::{DataDir, Located, is_administrator};
+    use corelane_core::datadir::{DataDir, DataDirError, Located, is_administrator};
     use corelane_core::journal::Journal;
     use corelane_core::process::System;
     use corelane_core::text::Sighting;
     use corelane_core::{install, logfile, paths, text, topology};
 
-    use super::{Configured, Programs, Seen, rival};
+    use super::{Configured, Programs, Seen, Unread, rival};
 
     /// How many lines of the log are shown.
     const LATELY: usize = 5;
@@ -310,7 +331,13 @@ mod windows {
                 Ok(Some(data)) => (seen.on_record, seen.lately) = records(&data),
                 // corelane has not run here, or has been removed.
                 Ok(None) => seen.on_record = Some(Ok(Vec::new())),
-                Err(error) => seen.on_record = Some(Err(error.to_string())),
+                Err(error) => {
+                    let why = error.to_string();
+                    seen.on_record = Some(Err(match error {
+                        DataDirError::Unprotected { .. } => Unread::Refused(why),
+                        _ => Unread::Unknown(why),
+                    }));
+                }
             }
         }
         seen
@@ -370,7 +397,7 @@ mod windows {
     /// removed, anyone can make another by its name. So each file is
     /// opened in the directory that was judged and not by a path, and is
     /// read from there or not at all.
-    fn records(data: &Located) -> (Option<Result<Vec<String>, String>>, Lately) {
+    fn records(data: &Located) -> (Option<Result<Vec<String>, Unread>>, Lately) {
         let on_record = on_record(data);
         let lately =
             logfile::tail_with(|name| data.open(name), LATELY).map_err(|error| error.to_string());
@@ -378,7 +405,10 @@ mod windows {
         // what went wrong.
         if (on_record.is_err() || lately.is_err()) && data.is_removed() {
             let removed = "corelane's files were removed while they were being read";
-            return (Some(Err(removed.to_owned())), Ok(Vec::new()));
+            return (
+                Some(Err(Unread::Unknown(removed.to_owned()))),
+                Ok(Vec::new()),
+            );
         }
         (Some(on_record), lately)
     }
@@ -390,15 +420,16 @@ mod windows {
     /// changed, or had begun to change, and has not put back. That is what
     /// corelane works from; it is not looked up on the programs
     /// themselves.
-    fn on_record(data: &Located) -> Result<Vec<String>, String> {
+    fn on_record(data: &Located) -> Result<Vec<String>, Unread> {
         let changes = Journal::peek(|name| data.open(name))
-            .map_err(|error| error.to_string())?
-            .map_err(|problem| format!("the record makes no sense ({problem})"))?;
+            .map_err(|error| Unread::Unknown(error.to_string()))?
+            .map_err(|problem| Unread::Damaged(format!("the record makes no sense ({problem})")))?;
         if changes.is_empty() {
             return Ok(Vec::new());
         }
-        let topology = topology::detect()
-            .map_err(|error| format!("the processor could not be read: {error}"))?;
+        let topology = topology::detect().map_err(|error| {
+            Unread::Unknown(format!("the processor could not be read: {error}"))
+        })?;
         Ok(changes
             .iter()
             .map(|(process, _, change)| {
@@ -569,7 +600,7 @@ mod tests {
         ));
 
         let unread = Seen {
-            on_record: Some(Err("it is in use".to_owned())),
+            on_record: Some(Err(Unread::Unknown("it is in use".to_owned()))),
             lately: Err("access is denied".to_owned()),
             ..seen()
         };

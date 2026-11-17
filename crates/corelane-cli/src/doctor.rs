@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 
-use crate::status::{self, Configured, Programs, Seen};
+use crate::status::{self, Configured, Programs, Seen, Unread};
 
 /// What a processor has for corelane to tell apart.
 #[derive(Debug)]
@@ -21,12 +21,12 @@ pub(crate) struct Processor {
     pub(crate) hybrid: Option<(String, String)>,
 }
 
-/// Whether Game Mode is on for the account.
+/// Whether Game Mode is on for the account this runs as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GameMode {
     On,
     Off,
-    /// Never switched either way, which leaves it on.
+    /// The account has no setting of its own, which leaves it on.
     Unset,
 }
 
@@ -102,11 +102,11 @@ const OPTIMIZER: &str = "AMD 3D V-Cache Performance Optimizer";
 fn parking(found: &Found) -> String {
     let mut out = String::new();
     out.push_str(match &found.game_mode {
-        Ok(GameMode::On) => "Game Mode is on for this account.\n",
-        Ok(GameMode::Off) => "Game Mode is off for this account.\n",
+        Ok(GameMode::On) => "Game Mode is on for the account this runs as.\n",
+        Ok(GameMode::Off) => "Game Mode is off for the account this runs as.\n",
         Ok(GameMode::Unset) => {
-            "Game Mode has not been switched off for this account, and Windows has it on \
-             until it is.\n"
+            "Game Mode has no setting of its own for the account this runs as, and Windows \
+             has it on by default.\n"
         }
         Err(_) => "",
     });
@@ -152,11 +152,10 @@ fn record(seen: &Seen) -> String {
         None => "What corelane has on record as changed and not put back can only be told \
                  from an elevated terminal."
             .to_owned(),
-        Some(Err(why)) => {
-            format!(
-                "What corelane has on record as changed and not put back could not be read: {why}"
-            )
-        }
+        Some(Err(unread)) => format!(
+            "What corelane has on record as changed and not put back could not be read: {}",
+            unread.why()
+        ),
         Some(Ok(lines)) if lines.is_empty() => {
             "Nothing is on record as changed by corelane and not put back.".to_owned()
         }
@@ -180,13 +179,16 @@ fn problems(found: &Found) -> Vec<String> {
         );
     }
     match &seen.configuration {
+        // The file corelane takes when it is not given one. What a
+        // corelane that runs was started with is another matter.
         Configured::Nowhere(_) | Configured::Unreadable(_) => problems.push(
-            "The configuration could not be read, and corelane does not start without one."
+            "The configuration where corelane looks for one could not be read, and corelane \
+             does not start with one it cannot read."
                 .to_owned(),
         ),
         Configured::Invalid(_) => problems.push(
-            "The configuration has problems, and corelane does not start with one that has: \
-             `corelane validate` lists them."
+            "The configuration where corelane looks for one has problems, and corelane does \
+             not start with it: `corelane validate` lists them."
                 .to_owned(),
         ),
         Configured::Missing(_) | Configured::Valid(..) => {}
@@ -210,11 +212,19 @@ fn problems(found: &Found) -> Vec<String> {
                 ));
             }
         }
-        Some(Err(_)) => problems.push(
-            "What corelane has on record could not be read, so whether anything is left to \
-             put back is not known."
+        Some(Err(Unread::Refused(_))) => problems.push(
+            "corelane does not use a data directory that is not protected the way it leaves \
+             one, and does not start while that is in its place: deleting it from an elevated \
+             terminal lets corelane make a new one."
                 .to_owned(),
         ),
+        Some(Err(Unread::Damaged(_))) => problems.push(
+            "What corelane has on record makes no sense, so nothing can be put back from it. \
+             The next corelane to start, or `corelane reset`, sets the record aside as \
+             `journal.damaged` and says so."
+                .to_owned(),
+        ),
+        // Not read is not known: there is nothing to put right in that.
         _ => {}
     }
     problems
@@ -226,8 +236,9 @@ fn notes(found: &Found) -> Vec<String> {
     let mut notes = Vec::new();
     if matches!(seen.configuration, Configured::Missing(_)) {
         notes.push(
-            "There is no configuration, so corelane has nothing to place: `corelane init` \
-             creates one to start from."
+            "There is no configuration where corelane looks for one when it is not given a \
+             file: `corelane init` creates one there to start from. What a corelane that is \
+             running was started with is not known here."
                 .to_owned(),
         );
     }
@@ -453,7 +464,7 @@ mod tests {
              (C:\\Program Files\\corelane\\corelane-tray.exe).\n\
              Its programs are in C:\\Program Files\\corelane. Windows has an entry for a task \
              named corelane.\n\
-             Game Mode is off for this account.\n\
+             Game Mode is off for the account this runs as.\n\
              AMD 3D V-Cache Performance Optimizer is running.\n\
              No CPUs were parked when Windows was asked.\n\
              On record as changed by corelane and not put back: 1 setting, which `corelane \
@@ -483,8 +494,8 @@ mod tests {
         assert_eq!(
             after,
             "\nTo put right:\n\
-             \n  - The configuration has problems, and corelane does not start with one that \
-             has: `corelane validate` lists them.\n\
+             \n  - The configuration where corelane looks for one has problems, and corelane \
+             does not start with it: `corelane validate` lists them.\n\
              \nWorth knowing:\n\
              \n  - Game Mode is on and AMD 3D V-Cache Performance Optimizer is running. \
              Together they are made to park the cores with less cache while a game runs, which \
@@ -575,8 +586,8 @@ mod tests {
                 parked: Ok(Some("16-31".to_owned())),
                 ..with(Ok(GameMode::Unset), Ok(Optimizer::Absent))
             }),
-            "Game Mode has not been switched off for this account, and Windows has it on \
-             until it is.\n\
+            "Game Mode has no setting of its own for the account this runs as, and Windows \
+             has it on by default.\n\
              AMD 3D V-Cache Performance Optimizer is not installed.\n\
              CPUs 16-31 were parked when Windows was asked: it keeps work off them while it \
              can.\n"
@@ -586,7 +597,7 @@ mod tests {
                 parked: Err("Windows would not say".to_owned()),
                 ..with(Ok(GameMode::On), Ok(Optimizer::Stopped))
             }),
-            "Game Mode is on for this account.\n\
+            "Game Mode is on for the account this runs as.\n\
              AMD 3D V-Cache Performance Optimizer is installed, and not running.\n\
              Which CPUs are parked could not be told (Windows would not say).\n"
         );
@@ -665,22 +676,61 @@ mod tests {
             "What corelane has on record as changed and not put back can only be told from an \
              elevated terminal."
         );
-        let unread = with(Seen {
-            on_record: Some(Err("it is in use".to_owned())),
+    }
+
+    #[test]
+    fn a_record_that_was_not_read_is_not_one_that_is_wrong() {
+        let with = |seen: Seen| Found { seen, ..found() };
+
+        // Not read is not known, whether a corelane runs or not: it is
+        // said, and is nothing to put right.
+        for trays in [found().seen.trays, Vec::new()] {
+            let unread = with(Seen {
+                trays,
+                on_record: Some(Err(Unread::Unknown(
+                    "corelane's files were removed while they were being read".to_owned(),
+                ))),
+                ..found().seen
+            });
+            assert_eq!(advice(&unread), (vec![], vec![]));
+            assert_eq!(report(&unread).problems, 0);
+            assert_eq!(
+                record(&unread.seen),
+                "What corelane has on record as changed and not put back could not be read: \
+                 corelane's files were removed while they were being read"
+            );
+        }
+
+        // What was read and is wrong is.
+        let damaged = with(Seen {
+            on_record: Some(Err(Unread::Damaged(
+                "the record makes no sense (line 3)".to_owned(),
+            ))),
             ..found().seen
         });
         assert_eq!(
-            problems(&unread),
+            problems(&damaged),
             [
-                "What corelane has on record could not be read, so whether anything is left to \
-              put back is not known."
+                "What corelane has on record makes no sense, so nothing can be put back from it. \
+                 The next corelane to start, or `corelane reset`, sets the record aside as \
+                 `journal.damaged` and says so."
             ]
         );
+        let refused = with(Seen {
+            on_record: Some(Err(Unread::Refused(
+                "it belongs to someone else".to_owned(),
+            ))),
+            ..found().seen
+        });
         assert_eq!(
-            record(&unread.seen),
-            "What corelane has on record as changed and not put back could not be read: it is \
-             in use"
+            problems(&refused),
+            [
+                "corelane does not use a data directory that is not protected the way it leaves \
+                 one, and does not start while that is in its place: deleting it from an \
+                 elevated terminal lets corelane make a new one."
+            ]
         );
+        assert_eq!(report(&refused).problems, 1);
     }
 
     #[test]
@@ -692,17 +742,27 @@ mod tests {
             },
             ..found()
         };
+        // The file corelane takes when it is given none. A corelane that
+        // runs may have been given one: nothing is said about what it
+        // places.
+        let missing = "There is no configuration where corelane looks for one when it is not \
+                       given a file: `corelane init` creates one there to start from. What a \
+                       corelane that is running was started with is not known here.";
         assert_eq!(
             advice(&with(Configured::Missing("config.toml".to_owned()))),
-            (
-                vec![],
-                vec![
-                    "There is no configuration, so corelane has nothing to place: `corelane \
-                     init` creates one to start from."
-                        .to_owned()
-                ]
-            )
+            (vec![], vec![missing.to_owned()])
         );
+        let in_a_terminal = Found {
+            seen: Seen {
+                trays: Vec::new(),
+                terminals: vec![4242],
+                configuration: Configured::Missing("config.toml".to_owned()),
+                ..found().seen
+            },
+            ..found()
+        };
+        assert_eq!(advice(&in_a_terminal), (vec![], vec![missing.to_owned()]));
+        assert!(!report(&in_a_terminal).text.contains("nothing to place"));
         for unread in [
             Configured::Nowhere(5),
             Configured::Unreadable("config.toml could not be read".to_owned()),
@@ -711,8 +771,8 @@ mod tests {
                 advice(&with(unread)),
                 (
                     vec![
-                        "The configuration could not be read, and corelane does not start \
-                         without one."
+                        "The configuration where corelane looks for one could not be read, \
+                         and corelane does not start with one it cannot read."
                             .to_owned()
                     ],
                     vec![]
