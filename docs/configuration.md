@@ -85,10 +85,19 @@ starts the real executable.
 ### `mode`
 
 `"cpu-sets"` uses Windows CPU Sets: the scheduler keeps the program on the
-chosen cores but may still use others when it has to. `"affinity"` sets a hard
-affinity mask instead: the program cannot run anywhere else, and every process
-it starts inherits the mask. Some programs refuse an affinity change or behave
-badly under one, so prefer the default unless you know you need the hard limit.
+chosen cores but may still use others when it has to. corelane can take a CPU
+Set back completely, which is why it is the default.
+
+`"affinity"` asks for a hard affinity mask instead: the program cannot run
+anywhere else, and every process it starts inherits the mask. It is accepted
+in a configuration but not acted on yet, because it cannot be undone in full:
+changing a program's affinity also resets the affinity of each of its threads,
+and a program that had pinned its own threads does not get that back when the
+rule stops applying. Some programs also refuse an affinity change or behave
+badly under one.
+
+Until that is settled, a rule with `mode = "affinity"` gives no hard limit.
+If you need one today, corelane cannot provide it.
 
 ### `priority`
 
