@@ -187,7 +187,7 @@ fn moved(report: &Report, process: ProcessKey) -> Option<()> {
 
 /// Asks for a stop when it goes out of scope, so that a test that fails
 /// does not leave the loop running, and the test waiting for it for ever.
-struct StopAtTheEnd(Stopper);
+struct StopAtTheEnd(Remote);
 
 impl Drop for StopAtTheEnd {
     fn drop(&mut self) {
@@ -227,7 +227,7 @@ fn pumping(
 ) -> Result<(), RunError> {
     let dir = TempDir::new("run-pump");
     let inbox = Inbox::new();
-    let (sender, stopper) = (inbox.sender.clone(), inbox.stopper());
+    let (sender, stopper) = (inbox.sender.clone(), inbox.remote());
     let (told, reports) = mpsc::channel();
     thread::scope(|scope| {
         let pumping = scope.spawn(move || {
@@ -236,12 +236,20 @@ fn pumping(
                 session: SESSION,
                 windows: r"C:\Windows".to_owned(),
             };
-            let setup = Setup::new(Config::parse(CONFIG).unwrap(), &ryzen_9950x3d(), host).unwrap();
+            let prepare = |config: Config| Setup::new(config, &ryzen_9950x3d(), host.clone());
+            let setup = prepare(Config::parse(CONFIG).unwrap()).unwrap();
             let (journal, _) = Journal::open(dir.path()).unwrap();
             let (mut engine, _) = Engine::new(setup, Applier::new(&world.fake, journal)).unwrap();
-            let served = pump(&mut engine, world, &inbox, look_again, &mut |report| {
-                let _ = told.send(report);
-            });
+            let served = pump(
+                &mut engine,
+                world,
+                &inbox,
+                look_again,
+                &prepare,
+                &mut |report| {
+                    let _ = told.send(report);
+                },
+            );
             engine.stop().unwrap();
             served
         });
@@ -500,7 +508,7 @@ fn the_host_is_this_process_on_this_windows() {
 #[test]
 fn a_stopper_wakes_the_engine_and_learns_when_serving_has_ended() {
     let inbox = Inbox::new();
-    let stopper = inbox.stopper();
+    let stopper = inbox.remote();
 
     // Nobody serves, so nothing ends; but the request is there to be seen.
     assert!(!stopper.stop_and_wait(Duration::from_millis(10)));
@@ -515,7 +523,7 @@ fn a_stopper_wakes_the_engine_and_learns_when_serving_has_ended() {
 fn a_stop_asked_for_beforehand_ends_serving_before_it_begins_to_wait() {
     let dir = TempDir::new("run-stopped");
     let inbox = Inbox::new();
-    let stopper = inbox.stopper();
+    let stopper = inbox.remote();
     stopper.stop();
     // No rules, so no process is changed even where serving is possible.
     let config = Config::parse("").unwrap();
@@ -541,7 +549,7 @@ fn a_stop_asked_for_beforehand_ends_serving_before_it_begins_to_wait() {
 /// serving is stopped and waited for, and its session is stopped if it is
 /// still going.
 struct Serving {
-    stopper: Stopper,
+    stopper: Remote,
     thread: Option<JoinHandle<Result<(), RunError>>>,
     dir: TempDir,
     session: String,
@@ -586,7 +594,7 @@ fn elevated_serving_places_programs_and_puts_them_back() {
     let (told, reports) = mpsc::channel();
     let dir = TempDir::new("run-serve");
     let mut serving = Serving {
-        stopper: inbox.stopper(),
+        stopper: inbox.remote(),
         thread: None,
         session: session("serve"),
         dir,
@@ -639,4 +647,204 @@ fn elevated_serving_places_programs_and_puts_them_back() {
         Watcher::stop_leftover_named(serving.dir.path(), &serving.session).ok(),
         Some(false)
     );
+}
+
+fn is(report: &Report, wanted: fn(&Report) -> bool) -> Option<()> {
+    wanted(report).then_some(())
+}
+
+#[test]
+fn a_pause_puts_everything_back_until_placing_goes_on() {
+    let world = World::default();
+    let browser = world.start(100, "browser.exe");
+    let game = world.start(200, "game.exe");
+
+    // A look that comes often, to show that it places nothing meanwhile.
+    pumping(&world, Duration::from_millis(50), |inbox, reports| {
+        wait_for(reports, ready);
+        assert_eq!(world.fake.cores(game.process), sets("cache"));
+
+        inbox.send(Input::Pause).unwrap();
+        wait_for(reports, |report| {
+            is(report, |report| matches!(report, Report::Paused))
+        });
+        // Both are put back, in the order the engine knows them.
+        wait_for(reports, |report| {
+            is(report, |report| {
+                matches!(report, Report::Notice(Notice::Released { release, .. }) if release.process.pid == 200)
+            })
+        });
+        assert_eq!(world.fake.cores(game.process), Value::cpu_sets([]));
+        assert_eq!(world.fake.cores(browser.process), Value::cpu_sets([]));
+
+        // Neither a report of a start nor the look places anything now.
+        let editor = world.start(300, "editor.exe");
+        let started = ProcessEvent::Started {
+            process: Subject {
+                pid: 300,
+                created: Some(300),
+            },
+            parent: None,
+        };
+        inbox.send(Input::Event(started)).unwrap();
+        inbox.send(Input::Pause).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(world.fake.cores(game.process), Value::cpu_sets([]));
+        assert_eq!(world.fake.cores(editor.process), Value::cpu_sets([]));
+
+        // Going on places everything again, the newcomer included.
+        inbox.send(Input::Resume).unwrap();
+        wait_for(reports, |report| {
+            is(report, |report| matches!(report, Report::Resumed))
+        });
+        wait_for(reports, |report| moved(report, editor.process));
+        assert_eq!(world.fake.cores(game.process), sets("cache"));
+        assert_eq!(world.fake.cores(browser.process), sets("freq"));
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_new_configuration_takes_effect_at_once() {
+    let world = World::default();
+    let browser = world.start(100, "browser.exe");
+    let game = world.start(200, "game.exe");
+
+    pumping(&world, Duration::from_secs(60), |inbox, reports| {
+        wait_for(reports, ready);
+        assert_eq!(world.fake.cores(game.process), sets("cache"));
+
+        // The game goes to other cores, and nothing is said about the
+        // background any more.
+        let changed = "[[rule]]\nname = \"game.exe\"\ncores = \"ccd1\"\n";
+        inbox
+            .send(Input::Reload(Box::new(Config::parse(changed).unwrap())))
+            .unwrap();
+        wait_for(reports, |report| {
+            is(report, |report| matches!(report, Report::Reloaded))
+        });
+        wait_for(reports, |report| {
+            is(report, |report| {
+                matches!(report, Report::Notice(Notice::Released { release, .. }) if release.process.pid == 100)
+            })
+        });
+        assert_eq!(world.fake.cores(game.process), sets("ccd1"));
+        assert_eq!(world.fake.cores(browser.process), Value::cpu_sets([]));
+    })
+    .unwrap();
+
+    // A stop still puts back what the game had before any of it.
+    assert_eq!(world.fake.cores(game.process), Value::cpu_sets([]));
+}
+
+#[test]
+fn a_configuration_that_comes_in_while_paused_waits_for_placing_to_go_on() {
+    let world = World::default();
+    let game = world.start(200, "game.exe");
+
+    pumping(&world, Duration::from_secs(60), |inbox, reports| {
+        wait_for(reports, ready);
+        inbox.send(Input::Pause).unwrap();
+        wait_for(reports, |report| {
+            is(report, |report| matches!(report, Report::Paused))
+        });
+
+        let changed = "[[rule]]\nname = \"game.exe\"\ncores = \"ccd1\"\n";
+        inbox
+            .send(Input::Reload(Box::new(Config::parse(changed).unwrap())))
+            .unwrap();
+        wait_for(reports, |report| {
+            is(report, |report| matches!(report, Report::Reloaded))
+        });
+        assert_eq!(world.fake.cores(game.process), Value::cpu_sets([]));
+
+        inbox.send(Input::Resume).unwrap();
+        wait_for(reports, |report| {
+            is(report, |report| {
+                matches!(report, Report::Notice(Notice::Placed { process, .. }) if process.pid == 200)
+            })
+        });
+        assert_eq!(world.fake.cores(game.process), sets("ccd1"));
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_remote_asks_without_waiting() {
+    let inbox = Inbox::new();
+    let remote = inbox.remote();
+
+    assert!(remote.pause());
+    assert!(remote.resume());
+    assert!(remote.reload(Config::parse("").unwrap()));
+    assert!(matches!(inbox.receiver.try_recv(), Ok(Input::Pause)));
+    assert!(matches!(inbox.receiver.try_recv(), Ok(Input::Resume)));
+    assert!(matches!(inbox.receiver.try_recv(), Ok(Input::Reload(_))));
+
+    // An inbox that is full turns a request down instead of holding up
+    // whoever makes it; a stop is heard all the same.
+    while inbox.sender.try_send(idle_report()).is_ok() {}
+    assert!(!remote.pause());
+    assert!(!remote.reload(Config::parse("").unwrap()));
+    remote.stop();
+    assert!(inbox.stop.load(Ordering::Relaxed));
+}
+
+#[test]
+fn a_remote_is_turned_down_once_nobody_will_read_what_it_asks() {
+    // After a stop was asked for.
+    let inbox = Inbox::new();
+    let remote = inbox.remote();
+    remote.stop();
+    assert!(!remote.pause());
+    assert!(!remote.resume());
+    assert!(!remote.reload(Config::parse("").unwrap()));
+
+    // After serving has ended, by itself.
+    let inbox = Inbox::new();
+    let remote = inbox.remote();
+    drop(Ending(Arc::clone(&inbox.ended)));
+    assert!(!remote.pause());
+    assert!(!remote.resume());
+    assert!(!remote.reload(Config::parse("").unwrap()));
+    assert!(inbox.receiver.try_recv().is_err());
+}
+
+#[test]
+fn nothing_is_said_to_apply_while_paused() {
+    let world = World::default();
+    let browser = world.start(100, "browser.exe");
+
+    pumping(&world, Duration::from_secs(60), |inbox, reports| {
+        wait_for(reports, ready);
+        inbox.send(Input::Pause).unwrap();
+        wait_for(reports, |report| {
+            is(report, |report| matches!(report, Report::Paused))
+        });
+
+        // A configuration whose background applies at all times, which it
+        // cannot do while nothing is placed.
+        let always = "[background]\ncores = \"freq\"\nwhen = \"always\"\n";
+        inbox
+            .send(Input::Reload(Box::new(Config::parse(always).unwrap())))
+            .unwrap();
+        inbox.send(Input::Resume).unwrap();
+
+        // Until placing goes on, nothing is said about the background...
+        let mut said_early = false;
+        wait_for(reports, |report| {
+            said_early |= matches!(report, Report::Notice(Notice::BackgroundOn));
+            is(report, |report| matches!(report, Report::Resumed))
+        });
+        assert!(!said_early);
+        // ...and then it is, before the browser is moved.
+        wait_for(reports, |report| {
+            is(report, |report| {
+                matches!(report, Report::Notice(Notice::BackgroundOn))
+            })
+        });
+        wait_for(reports, |report| moved(report, browser.process));
+        assert_eq!(world.fake.cores(browser.process), sets("freq"));
+    })
+    .unwrap();
 }

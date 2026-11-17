@@ -1981,3 +1981,320 @@ fn a_game_that_cannot_be_looked_at_but_is_listed_still_counts() {
     assert!(engine.background_applies());
     assert_eq!(machine.cores(100), sets("freq"));
 }
+
+/// [`CONFIG`] with the game on other cores, without a priority, and the
+/// encoder left out.
+const CHANGED: &str = r#"
+[[rule]]
+name = "game.exe"
+cores = "ccd1"
+game = true
+
+[background]
+cores = "freq"
+"#;
+
+#[test]
+fn a_new_configuration_changes_only_what_differs() {
+    let machine = Machine::new("engine-reconfigure");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    let game = program(200, "game.exe");
+    let encoder = program(300, "encoder.exe");
+    for facts in [&browser, &game, &encoder] {
+        run(&machine, &mut engine, facts.clone());
+    }
+
+    let notices = engine
+        .reconfigure(setup(CHANGED, &ryzen_9950x3d()))
+        .unwrap();
+
+    assert_eq!(
+        notices,
+        [
+            // The game moves, and gives back the priority it is no longer
+            // to have.
+            placed(
+                &game,
+                Source::Rule { line: 2 },
+                sets("ccd1"),
+                Ok(Applied::Changed)
+            ),
+            released(&game, Property::Priority, Released::Restored),
+            // The encoder, which nothing is said about any more, is now
+            // one more program that makes room.
+            placed(
+                &encoder,
+                Source::Background,
+                sets("freq"),
+                Ok(Applied::Changed)
+            ),
+        ]
+    );
+    // The browser has what it should have and is not touched, and nobody
+    // was forgotten.
+    assert_eq!(machine.cores(100), sets("freq"));
+    assert_eq!(machine.priority(200), NORMAL);
+    assert_eq!(engine.known(), 3);
+    assert!(engine.background_applies());
+
+    // What everything goes back to is still what it had before corelane.
+    engine.stop().unwrap();
+    for pid in [100, 200, 300] {
+        assert_eq!(machine.cores(pid), anywhere(), "process {pid}");
+    }
+}
+
+#[test]
+fn the_same_configuration_again_changes_nothing() {
+    let machine = Machine::new("engine-reconfigure-same");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    let game = program(200, "game.exe");
+    run(&machine, &mut engine, browser.clone());
+    run(&machine, &mut engine, game.clone());
+    // The user decides otherwise about the browser.
+    machine.fake.set(100, sets("ccd0"));
+
+    let notices = engine.reconfigure(setup(CONFIG, &ryzen_9950x3d())).unwrap();
+
+    assert_eq!(notices, []);
+    assert_eq!(machine.cores(100), sets("ccd0"));
+    assert_eq!(machine.cores(200), sets("cache"));
+    // Nor does going over everything afterwards.
+    assert_eq!(engine.sync(vec![browser, game]).unwrap(), []);
+    assert_eq!(machine.cores(100), sets("ccd0"));
+}
+
+#[test]
+fn a_value_a_program_had_already_is_not_asked_for_again_by_a_reload() {
+    let machine = Machine::new("engine-reconfigure-already");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    run(&machine, &mut engine, browser.clone());
+    // Someone put the browser on the cores the background goes to, so
+    // there is nothing for corelane to change, and nothing on record.
+    machine.fake.set(100, sets("freq"));
+    let game = program(200, "game.exe");
+    run(&machine, &mut engine, game.clone());
+    // Then the user moves it elsewhere.
+    machine.fake.set(100, sets("ccd0"));
+
+    // The same configuration, and one that differs only for the game.
+    for config in [CONFIG, CHANGED] {
+        engine.reconfigure(setup(config, &ryzen_9950x3d())).unwrap();
+        assert_eq!(machine.cores(100), sets("ccd0"), "{config}");
+        engine.sync(vec![browser.clone(), game.clone()]).unwrap();
+        assert_eq!(machine.cores(100), sets("ccd0"), "{config}");
+    }
+}
+
+#[test]
+fn a_value_a_program_refused_is_not_asked_for_again_by_a_reload() {
+    let machine = Machine::new("engine-reconfigure-refused");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    run(&machine, &mut engine, browser.clone());
+    machine.fake.refusing.borrow_mut().insert(100);
+    run(&machine, &mut engine, program(200, "game.exe"));
+    machine.fake.refusing.borrow_mut().clear();
+
+    let notices = engine.reconfigure(setup(CONFIG, &ryzen_9950x3d())).unwrap();
+
+    assert_eq!(notices, []);
+    assert_eq!(machine.cores(100), anywhere());
+}
+
+#[test]
+fn a_configuration_without_rules_takes_everything_back() {
+    let machine = Machine::new("engine-reconfigure-empty");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    let game = program(200, "game.exe");
+    run(&machine, &mut engine, browser.clone());
+    run(&machine, &mut engine, game.clone());
+
+    let notices = engine.reconfigure(setup("", &ryzen_9950x3d())).unwrap();
+
+    assert_eq!(
+        notices,
+        [
+            Notice::BackgroundOff,
+            released(&browser, Property::CpuSets, Released::Restored),
+            released(&game, Property::CpuSets, Released::Restored),
+            released(&game, Property::Priority, Released::Restored),
+        ]
+    );
+    // Nothing is left on record.
+    drop(engine);
+    assert!(machine.applier().journal().is_empty());
+}
+
+#[test]
+fn a_games_child_stays_the_games_through_a_reload_while_the_game_runs() {
+    let machine = Machine::new("engine-reconfigure-child");
+    let mut engine = machine.engine();
+    run(&machine, &mut engine, program(200, "game.exe"));
+    run(
+        &machine,
+        &mut engine,
+        child_of(200, program(210, "helper.exe")),
+    );
+    assert_eq!(machine.cores(210), sets("cache"));
+
+    // The game is on other cores in the new configuration, and so is what
+    // it started.
+    engine
+        .reconfigure(setup(CHANGED, &ryzen_9950x3d()))
+        .unwrap();
+    assert_eq!(machine.cores(200), sets("ccd1"));
+    assert_eq!(machine.cores(210), sets("ccd1"));
+    assert_eq!(machine.priority(210), NORMAL);
+
+    // Once the game is gone, a reload has nothing to tell that the helper
+    // was the game's, and it is a program like any other.
+    end(&machine, &mut engine, 200);
+    engine.reconfigure(setup(CONFIG, &ryzen_9950x3d())).unwrap();
+    assert_eq!(machine.cores(210), anywhere());
+    assert!(!engine.background_applies());
+}
+
+#[test]
+fn releasing_puts_everything_back_and_leaves_the_engine_usable() {
+    let machine = Machine::new("engine-release");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    let game = program(200, "game.exe");
+    run(&machine, &mut engine, browser.clone());
+    run(&machine, &mut engine, game.clone());
+
+    let notices = engine.release().unwrap();
+
+    assert_eq!(notices.len(), 3, "{notices:?}");
+    assert_eq!(engine.known(), 0);
+    assert!(!engine.background_applies());
+    assert_eq!(machine.cores(100), anywhere());
+    assert_eq!(machine.cores(200), anywhere());
+    assert_eq!(machine.priority(200), NORMAL);
+
+    // Looking at the processes again places them again.
+    engine.sync(vec![browser, game]).unwrap();
+    assert_eq!(machine.cores(100), sets("freq"));
+    assert_eq!(machine.cores(200), sets("cache"));
+    assert_eq!(machine.priority(200), ABOVE);
+}
+
+#[test]
+fn what_would_not_go_back_on_release_goes_back_later() {
+    let machine = Machine::new("engine-release-stuck");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    let game = program(200, "game.exe");
+    run(&machine, &mut engine, browser.clone());
+    run(&machine, &mut engine, game.clone());
+    machine.fake.refusing.borrow_mut().insert(100);
+    engine.release().unwrap();
+    assert_eq!(machine.cores(100), sets("freq"));
+    machine.fake.refusing.borrow_mut().clear();
+    // The game has exited meanwhile, so nothing asks for the browser to be
+    // out of the way.
+    machine.fake.exit(200);
+
+    assert_eq!(
+        engine.sync(vec![browser.clone()]).unwrap(),
+        [released(&browser, Property::CpuSets, Released::Restored)]
+    );
+    assert_eq!(machine.cores(100), anywhere());
+}
+
+#[test]
+fn what_a_pause_left_on_a_program_that_exits_is_dropped() {
+    let machine = Machine::new("engine-stray-gone");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    run(&machine, &mut engine, browser.clone());
+    run(&machine, &mut engine, program(200, "game.exe"));
+    // The browser would not go back when placing was paused, and then
+    // exits without ever being in a list again.
+    machine.fake.refusing.borrow_mut().insert(100);
+    engine.release().unwrap();
+    machine.fake.exit(100);
+    machine.fake.exit(200);
+
+    assert_eq!(
+        engine.sync(Vec::new()).unwrap(),
+        [Notice::Released {
+            release: Release {
+                process: browser.process,
+                property: Property::CpuSets,
+                outcome: Ok(Released::Gone),
+            },
+            image: None,
+        }]
+    );
+
+    // Nothing is left on record to fill the journal.
+    drop(engine);
+    assert!(machine.applier().journal().is_empty());
+}
+
+#[test]
+fn what_is_on_record_for_a_program_no_list_has_is_taken_back() {
+    let machine = Machine::new("engine-stray-alive");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    run(&machine, &mut engine, browser.clone());
+    run(&machine, &mut engine, program(200, "game.exe"));
+    machine.fake.refusing.borrow_mut().insert(100);
+    engine.release().unwrap();
+    machine.fake.exit(200);
+    assert_eq!(machine.cores(100), sets("freq"));
+    let stray = |outcome| Notice::Released {
+        release: Release {
+            process: browser.process,
+            property: Property::CpuSets,
+            outcome,
+        },
+        image: None,
+    };
+
+    // It still refuses: tried every time, said once.
+    assert_eq!(
+        engine.sync(Vec::new()).unwrap(),
+        [stray(Err(ProcessError::Denied))]
+    );
+    assert_eq!(engine.sync(Vec::new()).unwrap(), []);
+    assert_eq!(engine.sync(Vec::new()).unwrap(), []);
+    assert_eq!(engine.known(), 0);
+
+    // Once it lets itself be changed, it gets back what it had.
+    machine.fake.refusing.borrow_mut().clear();
+    assert_eq!(
+        engine.sync(Vec::new()).unwrap(),
+        [stray(Ok(Released::Restored))]
+    );
+    assert_eq!(machine.cores(100), anywhere());
+    assert_eq!(engine.sync(Vec::new()).unwrap(), []);
+}
+
+#[test]
+fn what_a_dead_run_left_on_a_program_that_is_gone_is_dropped() {
+    let machine = Machine::new("engine-stray-recovery");
+    let browser = program(100, "browser.exe");
+    {
+        let mut engine = machine.engine();
+        run(&machine, &mut engine, browser.clone());
+        run(&machine, &mut engine, program(200, "game.exe"));
+    }
+    // The new run cannot put the browser back, and the browser is gone
+    // before it is ever listed.
+    machine.fake.exit(200);
+    machine.fake.refusing.borrow_mut().insert(100);
+    let (mut engine, _) = Engine::new(setup(CONFIG, &ryzen_9950x3d()), machine.applier()).unwrap();
+    machine.fake.exit(100);
+
+    engine.sync(Vec::new()).unwrap();
+
+    drop(engine);
+    assert!(machine.applier().journal().is_empty());
+}
