@@ -29,7 +29,7 @@ const GROUP_SIZE: u8 = 64;
 
 /// Most logical processors a topology may have: 64 groups of 64, which is
 /// what Windows supports. The bound keeps untrusted dumps small.
-pub(crate) const MAX_PROCESSORS: usize = 4096;
+const MAX_PROCESSORS: usize = 4096;
 
 /// Longest processor name that is kept, in characters. Brand strings are at
 /// most 48.

@@ -6,6 +6,7 @@
 //! change, and how to undo it, can be tested against a stand-in.
 
 use std::fmt;
+use std::num::NonZeroU64;
 
 #[cfg(windows)]
 mod windows;
@@ -44,28 +45,55 @@ pub enum Property {
     Priority,
 }
 
+/// CPU Set identifiers in ascending order without repeats, so that two
+/// lists naming the same sets are equal. An empty list means the process
+/// has no CPU Sets of its own and runs anywhere.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CpuSetIds(Vec<u32>);
+
+impl CpuSetIds {
+    /// Takes identifiers in any order, with or without repeats.
+    #[must_use]
+    pub fn new(ids: impl IntoIterator<Item = u32>) -> Self {
+        let mut ids: Vec<u32> = ids.into_iter().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        Self(ids)
+    }
+
+    /// The identifiers, ascending.
+    #[must_use]
+    pub fn ids(&self) -> &[u32] {
+        &self.0
+    }
+}
+
 /// The value of a [`Property`].
+///
+/// Every value that can be built is one a process can have, which is what
+/// lets the journal promise to read back whatever it wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
-    /// CPU Set identifiers. Build it with [`Value::cpu_sets`], which keeps
-    /// the list in one canonical order; an empty list means the process has
-    /// no CPU Sets of its own and runs anywhere.
-    CpuSets(Vec<u32>),
-    /// One bit per logical processor of the process's processor group.
-    Affinity(u64),
+    /// Default CPU Sets.
+    CpuSets(CpuSetIds),
+    /// One bit per logical processor of the machine's only processor group.
+    /// Never zero: a process cannot be barred from every processor.
+    Affinity(NonZeroU64),
     /// The priority class.
     Priority(PriorityClass),
 }
 
 impl Value {
-    /// CPU Sets from identifiers in any order, with repeats dropped, so that
-    /// two values naming the same sets compare equal.
+    /// CPU Sets from identifiers in any order.
     #[must_use]
     pub fn cpu_sets(ids: impl IntoIterator<Item = u32>) -> Self {
-        let mut ids: Vec<u32> = ids.into_iter().collect();
-        ids.sort_unstable();
-        ids.dedup();
-        Self::CpuSets(ids)
+        Self::CpuSets(CpuSetIds::new(ids))
+    }
+
+    /// An affinity mask, unless it names no processor.
+    #[must_use]
+    pub fn affinity(mask: u64) -> Option<Self> {
+        NonZeroU64::new(mask).map(Self::Affinity)
     }
 
     /// Which property this is a value of.
@@ -150,8 +178,9 @@ pub enum ProcessError {
     /// such as an anti-cheat driver, or corelane lacks the rights.
     Denied,
     /// The value has no meaning on this machine: a hard affinity mask on a
-    /// machine with more than one processor group, or one that names
-    /// processors the machine does not have.
+    /// machine with more than one processor group, where one mask cannot
+    /// say where a process runs, or one that names processors the machine
+    /// does not have.
     Unsupported,
     /// Anything else, with the Windows error code.
     Os(u32),
@@ -170,6 +199,16 @@ impl fmt::Display for ProcessError {
 
 impl std::error::Error for ProcessError {}
 
+/// What came of [`Processes::replace`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Replaced {
+    /// The process had one of the expected values and has the new one now.
+    Done,
+    /// The process had this value, which was not expected, and was left
+    /// alone.
+    Found(Value),
+}
+
 /// The operating system's view of processes.
 ///
 /// Every call names the process by its [`ProcessKey`] and fails with
@@ -184,13 +223,38 @@ pub trait Processes {
     /// read.
     fn read(&self, process: ProcessKey, property: Property) -> Result<Value, ProcessError>;
 
-    /// Sets the property `value` belongs to.
+    /// Sets the property `value` belongs to, whatever it was.
     ///
     /// # Errors
     ///
     /// Returns a [`ProcessError`] when the process is gone, refuses the
     /// change, or cannot take this value.
     fn write(&self, process: ProcessKey, value: &Value) -> Result<(), ProcessError>;
+
+    /// Sets the property `value` belongs to, but only if the process has
+    /// one of the `expected` values.
+    ///
+    /// The look and the change happen as close together as the operating
+    /// system allows, which is not at once: Windows cannot compare and set
+    /// in one step. A change another program makes in the instant between
+    /// the two is overwritten, and nothing done from here can prevent it.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Processes::read`] and [`Processes::write`].
+    fn replace(
+        &self,
+        process: ProcessKey,
+        expected: &[&Value],
+        value: &Value,
+    ) -> Result<Replaced, ProcessError> {
+        let current = self.read(process, value.property())?;
+        if !expected.contains(&&current) {
+            return Ok(Replaced::Found(current));
+        }
+        self.write(process, value)?;
+        Ok(Replaced::Done)
+    }
 }
 
 impl<P: Processes + ?Sized> Processes for &P {
@@ -200,6 +264,15 @@ impl<P: Processes + ?Sized> Processes for &P {
 
     fn write(&self, process: ProcessKey, value: &Value) -> Result<(), ProcessError> {
         (**self).write(process, value)
+    }
+
+    fn replace(
+        &self,
+        process: ProcessKey,
+        expected: &[&Value],
+        value: &Value,
+    ) -> Result<Replaced, ProcessError> {
+        (**self).replace(process, expected, value)
     }
 }
 
@@ -211,15 +284,24 @@ mod tests {
     fn cpu_sets_compare_equal_whatever_order_they_were_given_in() {
         assert_eq!(
             Value::cpu_sets([258, 256, 257, 256]),
-            Value::CpuSets(vec![256, 257, 258])
+            Value::cpu_sets([256, 257, 258])
         );
-        assert_eq!(Value::cpu_sets([]), Value::CpuSets(Vec::new()));
+        assert_eq!(CpuSetIds::new([258, 256, 257, 256]).ids(), [256, 257, 258]);
+        assert_eq!(Value::cpu_sets([]), Value::CpuSets(CpuSetIds::default()));
+        assert_eq!(CpuSetIds::default().ids(), [0u32; 0]);
+    }
+
+    #[test]
+    fn an_affinity_mask_must_name_a_processor() {
+        assert_eq!(Value::affinity(0), None);
+        let mask = Value::affinity(0b101).unwrap();
+        assert_eq!(mask, Value::Affinity(NonZeroU64::new(5).unwrap()));
     }
 
     #[test]
     fn every_value_knows_its_property() {
         assert_eq!(Value::cpu_sets([1]).property(), Property::CpuSets);
-        assert_eq!(Value::Affinity(1).property(), Property::Affinity);
+        assert_eq!(Value::affinity(1).unwrap().property(), Property::Affinity);
         assert_eq!(
             Value::Priority(PriorityClass::Normal).property(),
             Property::Priority

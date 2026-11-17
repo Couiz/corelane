@@ -59,9 +59,18 @@ mod child {
 
     impl Target {
         pub(crate) fn start() -> Self {
+            Self::start_as("wait")
+        }
+
+        /// A process that exits with `code` once [`Target::finish`] lets it.
+        pub(crate) fn start_exiting_with(code: i32) -> Self {
+            Self::start_as(&format!("exit:{code}"))
+        }
+
+        fn start_as(mode: &str) -> Self {
             let child = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", WAITING_TEST])
-                .env(CHILD, "1")
+                .env(CHILD, mode)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -69,6 +78,13 @@ mod child {
                 .unwrap();
             let key = System.key(child.id()).unwrap();
             Self { child, key }
+        }
+
+        /// Lets the process end by itself and returns its exit code. The
+        /// handle to it stays open, as it would in any parent.
+        pub(crate) fn finish(&mut self) -> Option<i32> {
+            drop(self.child.stdin.take());
+            self.child.wait().unwrap().code()
         }
     }
 
@@ -82,7 +98,7 @@ mod child {
     /// The CPU Sets of two processors of this machine and the affinity mask
     /// of one: values that a process does not have by default on any
     /// machine with more than one processor.
-    pub(crate) fn some_processors() -> (Vec<u32>, u64) {
+    pub(crate) fn some_processors() -> (Value, Value) {
         let topology = topology::detect().unwrap();
         let processors: Vec<_> = topology
             .processors()
@@ -90,8 +106,9 @@ mod child {
             .filter(|p| p.group == 0)
             .take(2)
             .collect();
-        let ids = processors.iter().map(|p| p.id.0).collect();
-        (ids, 1u64 << processors[0].index)
+        let sets = Value::cpu_sets(processors.iter().map(|p| p.id.0));
+        let mask = Value::affinity(1u64 << processors[0].index).unwrap();
+        (sets, mask)
     }
 
     /// A priority class other than the one a process has. What a new

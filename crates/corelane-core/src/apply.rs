@@ -4,20 +4,26 @@
 //! follows three rules:
 //!
 //! 1. **Write down, then change.** Before a process is touched, the journal
-//!    on disk says what the value was and what it is about to become. If
-//!    corelane dies at any point, the next run finds every change it could
-//!    have made.
-//! 2. **Undo only what is still ours.** A value is put back only while the
+//!    on disk says what the value was and what it is about to become. When
+//!    a value corelane set is replaced by another, the journal names both
+//!    until the replacement is settled. If corelane dies at any point, the
+//!    next run finds every value it could have left behind.
+//! 2. **Undo only what is still ours.** A value is put back only if the
 //!    process has exactly what corelane gave it. If the user or another
 //!    program changed it since, it is theirs and stays as it is.
 //! 3. **Remember the original.** When corelane changes a value it had set
 //!    before, what gets put back in the end is still the value from before
 //!    corelane's first change.
+//!
+//! The second rule holds as far as Windows lets it. Whether a value is
+//! still corelane's is looked at immediately before it is changed, but
+//! Windows cannot compare and change in one step: a change another program
+//! makes in the instant between the look and the change is overwritten.
 
 use std::collections::BTreeSet;
 
 use crate::journal::{Change, Journal, JournalError};
-use crate::process::{ProcessError, ProcessKey, Processes, Property, Value};
+use crate::process::{ProcessError, ProcessKey, Processes, Property, Replaced, Value};
 
 /// What came of asking for a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +49,9 @@ pub enum ApplyError {
     /// The same property of the same process was asked for earlier in the
     /// same call.
     Repeated,
+    /// Someone else changed the value while corelane was getting ready to.
+    /// It was left as they set it.
+    Interfered,
 }
 
 /// What came of undoing a change.
@@ -77,12 +86,24 @@ pub struct Applier<P> {
 }
 
 /// A change that is in the journal and still has to be made.
-struct Pending {
+struct Step {
     /// Position of the request in the caller's list.
     at: usize,
-    /// What the journal said before this request, to return to if the
-    /// change cannot be made.
+    /// What the process had when the change was planned.
+    found: Value,
+    /// The change corelane already had in place, if this replaces one.
     earlier: Option<Change>,
+}
+
+/// What one request comes to.
+enum Plan {
+    /// The process is not touched.
+    Nothing(Applied),
+    /// The process is changed.
+    Change {
+        found: Value,
+        earlier: Option<Change>,
+    },
 }
 
 impl<P: Processes> Applier<P> {
@@ -114,58 +135,55 @@ impl<P: Processes> Applier<P> {
         wanted: &[(ProcessKey, Value)],
     ) -> Result<Vec<Result<Applied, ApplyError>>, JournalError> {
         let mut outcomes = Vec::with_capacity(wanted.len());
-        let mut pending = Vec::new();
+        let mut steps = Vec::new();
         let mut seen = BTreeSet::new();
 
         for (at, (process, value)) in wanted.iter().enumerate() {
-            let property = value.property();
-            outcomes.push(if seen.insert((*process, property)) {
-                self.plan(*process, value).map(|earlier| match earlier {
-                    Plan::Nothing(applied) => applied,
-                    Plan::Change(earlier) => {
-                        pending.push(Pending { at, earlier });
-                        Applied::Changed
+            let outcome = if seen.insert((*process, value.property())) {
+                match self.plan(*process, value) {
+                    Ok(Plan::Nothing(applied)) => Ok(applied),
+                    Ok(Plan::Change { found, earlier }) => {
+                        steps.push(Step { at, found, earlier });
+                        Ok(Applied::Changed)
                     }
-                })
+                    Err(error) => Err(error),
+                }
             } else {
                 Err(ApplyError::Repeated)
-            });
+            };
+            outcomes.push(outcome);
         }
 
         if let Err(error) = self.journal.save() {
             // Nothing was changed, so the journal must not claim otherwise.
-            for step in pending {
+            for step in steps {
                 let (process, value) = &wanted[step.at];
                 self.put_back(*process, value.property(), step.earlier);
             }
             return Err(error);
         }
 
-        for step in pending {
+        for step in steps {
             let (process, value) = &wanted[step.at];
-            let property = value.property();
-            match self.processes.write(*process, value) {
-                // Asking for the original value again is a way of undoing
-                // the change; there is nothing left to remember then.
-                Ok(()) => {
-                    let undone = self
-                        .journal
-                        .get(*process, property)
-                        .is_some_and(|change| change.before == change.applied);
-                    if undone {
-                        self.journal.forget(*process, property);
-                    }
+            match self.processes.replace(*process, &[&step.found], value) {
+                Ok(Replaced::Done) => self.settle(*process, value, step.earlier),
+                Ok(Replaced::Found(_)) => {
+                    self.put_back(*process, value.property(), step.earlier);
+                    outcomes[step.at] = Err(ApplyError::Interfered);
                 }
                 Err(error) => {
-                    self.put_back(*process, property, step.earlier);
+                    self.put_back(*process, value.property(), step.earlier);
                     outcomes[step.at] = Err(ApplyError::Process(error));
                 }
             }
         }
 
-        // Tidies away what came to nothing. If this fails the journal on
-        // disk lists changes that were never made, which is harmless: a
-        // change is only undone while the process has the value it names.
+        // Brings the journal on disk up to date with how things turned out.
+        // If this fails, the journal still describes every change as it was
+        // before it was made: a first change by the value it was to set,
+        // which is undone only if the process has it, and a replacement by
+        // both the old value and the new. Either way nothing is lost, and
+        // the next save catches up.
         let _ = self.journal.save();
         Ok(outcomes)
     }
@@ -179,49 +197,78 @@ impl<P: Processes> Applier<P> {
             .read(process, property)
             .map_err(ApplyError::Process)?;
 
-        // A change in the journal is only still ours while the process has
-        // the value it names.
+        // A change in the journal is still ours while the process has a
+        // value corelane gave it. Whatever was pending, what the process
+        // has now is what was applied. A change whose original value is
+        // back in place has nothing left to undo.
         let ours = self
             .journal
             .get(process, property)
-            .filter(|change| change.applied == current)
-            .cloned();
-        if let Some(earlier) = ours {
-            if *value == current {
-                return Ok(Plan::Nothing(Applied::Kept));
-            }
-            let change = Change {
-                before: earlier.before.clone(),
-                applied: value.clone(),
-            };
-            // Replacing a change never makes the journal longer.
-            let _ = self.journal.record(process, change);
-            return Ok(Plan::Change(Some(earlier)));
-        }
+            .filter(|change| change.is_ours(&current) && change.before != current)
+            .map(|change| Change::new(change.before.clone(), current.clone()));
 
-        // Whatever the journal may say was overridden by someone else, and
-        // what the process has now is what to go back to.
-        self.journal.forget(process, property);
-        if *value == current {
-            return Ok(Plan::Nothing(Applied::AlreadySet));
-        }
-        let change = Change {
-            before: current,
-            applied: value.clone(),
+        let Some(settled) = ours else {
+            // Whatever the journal may say was overridden by someone else,
+            // and what the process has now is what to go back to.
+            self.journal.forget(process, property);
+            if *value == current {
+                return Ok(Plan::Nothing(Applied::AlreadySet));
+            }
+            let change = Change::new(current.clone(), value.clone());
+            return match self.journal.record(process, change) {
+                Ok(_) => Ok(Plan::Change {
+                    found: current,
+                    earlier: None,
+                }),
+                Err(_) => Err(ApplyError::JournalFull),
+            };
         };
-        match self.journal.record(process, change) {
-            Ok(_) => Ok(Plan::Change(None)),
-            Err(_) => Err(ApplyError::JournalFull),
+
+        if *value == current {
+            self.note(process, settled);
+            return Ok(Plan::Nothing(Applied::Kept));
+        }
+        // Until the new value is in place the process may have either, so
+        // the journal names both.
+        let replacing = Change {
+            pending: Some(value.clone()),
+            ..settled.clone()
+        };
+        self.note(process, replacing);
+        Ok(Plan::Change {
+            found: current,
+            earlier: Some(settled),
+        })
+    }
+
+    /// Puts `change` in the journal in memory unless it is there already,
+    /// so that nothing is written to disk for nothing. Only used for a
+    /// property that has an entry, which never makes the journal longer.
+    fn note(&mut self, process: ProcessKey, change: Change) {
+        if self.journal.get(process, change.before.property()) != Some(&change) {
+            let _ = self.journal.record(process, change);
         }
     }
 
-    /// Returns the journal in memory to what it said before a request.
+    /// Notes that a planned change was made.
+    fn settle(&mut self, process: ProcessKey, value: &Value, earlier: Option<Change>) {
+        // A first change is in the journal just as it turned out.
+        let Some(earlier) = earlier else {
+            return;
+        };
+        if earlier.before == *value {
+            // Going back to the original is the end of corelane's change.
+            self.journal.forget(process, value.property());
+        } else {
+            self.note(process, Change::new(earlier.before, value.clone()));
+        }
+    }
+
+    /// Returns the journal in memory to what it said before a request that
+    /// came to nothing.
     fn put_back(&mut self, process: ProcessKey, property: Property, earlier: Option<Change>) {
         match earlier {
-            // The process still has the value of the earlier change.
-            Some(change) => {
-                let _ = self.journal.record(process, change);
-            }
+            Some(change) => self.note(process, change),
             None => {
                 self.journal.forget(process, property);
             }
@@ -234,9 +281,24 @@ impl<P: Processes> Applier<P> {
     ///
     /// Returns a [`JournalError`] when the journal cannot be written. The
     /// processes have been dealt with all the same, and the journal on disk
-    /// lists changes that are no longer in place, which is harmless.
+    /// lists changes that are no longer in place, which is harmless: they
+    /// are found not to be corelane's when they are next looked at.
     pub fn release(&mut self, processes: &[ProcessKey]) -> Result<Vec<Release>, JournalError> {
-        self.release_where(|process| processes.contains(&process))
+        self.release_where(|process, _| processes.contains(&process))
+    }
+
+    /// Undoes the changes to one property of the given processes, and
+    /// leaves corelane's other changes to them in place.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Applier::release`].
+    pub fn release_property(
+        &mut self,
+        processes: &[ProcessKey],
+        property: Property,
+    ) -> Result<Vec<Release>, JournalError> {
+        self.release_where(|process, changed| changed == property && processes.contains(&process))
     }
 
     /// Undoes every change in the journal: what corelane does when it stops,
@@ -247,17 +309,17 @@ impl<P: Processes> Applier<P> {
     ///
     /// As for [`Applier::release`].
     pub fn release_all(&mut self) -> Result<Vec<Release>, JournalError> {
-        self.release_where(|_| true)
+        self.release_where(|_, _| true)
     }
 
     fn release_where(
         &mut self,
-        chosen: impl Fn(ProcessKey) -> bool,
+        chosen: impl Fn(ProcessKey, Property) -> bool,
     ) -> Result<Vec<Release>, JournalError> {
         let changes: Vec<(ProcessKey, Property, Change)> = self
             .journal
             .changes()
-            .filter(|(process, _, _)| chosen(*process))
+            .filter(|(process, property, _)| chosen(*process, *property))
             .map(|(process, property, change)| (process, property, change.clone()))
             .collect();
 
@@ -278,20 +340,15 @@ impl<P: Processes> Applier<P> {
     }
 
     fn restore(&self, process: ProcessKey, change: &Change) -> Result<Released, ProcessError> {
-        let gone = |error| match error {
-            ProcessError::Gone => Ok(Released::Gone),
-            error => Err(error),
-        };
-        let current = match self.processes.read(process, change.applied.property()) {
-            Ok(current) => current,
-            Err(error) => return gone(error),
-        };
-        if current != change.applied {
-            return Ok(Released::Foreign);
-        }
-        match self.processes.write(process, &change.before) {
-            Ok(()) => Ok(Released::Restored),
-            Err(error) => gone(error),
+        // The process may have the value that was applied, or the one that
+        // was about to take its place when a run died.
+        let mut ours = vec![&change.applied];
+        ours.extend(&change.pending);
+        match self.processes.replace(process, &ours, &change.before) {
+            Ok(Replaced::Done) => Ok(Released::Restored),
+            Ok(Replaced::Found(_)) => Ok(Released::Foreign),
+            Err(ProcessError::Gone) => Ok(Released::Gone),
+            Err(error) => Err(error),
         }
     }
 
@@ -333,690 +390,5 @@ impl<P: Processes> Applier<P> {
     }
 }
 
-/// What one request comes to.
-enum Plan {
-    /// The process is not touched.
-    Nothing(Applied),
-    /// The process is changed; holds what the journal said before.
-    Change(Option<Change>),
-}
-
 #[cfg(test)]
-mod tests {
-    use std::cell::RefCell;
-    use std::collections::BTreeMap;
-    use std::fs;
-    use std::path::Path;
-
-    use super::*;
-    use crate::journal::MAX_CHANGES;
-    use crate::process::PriorityClass;
-    use crate::testing::TempDir;
-
-    /// Processes that exist only in memory, with ways to make them fail.
-    #[derive(Default)]
-    struct Fake {
-        values: RefCell<BTreeMap<(ProcessKey, Property), Value>>,
-        /// Properties whose writes are refused.
-        refused: RefCell<BTreeSet<(ProcessKey, Property)>>,
-        /// Properties whose reads fail with something other than "gone".
-        unreadable: RefCell<BTreeSet<(ProcessKey, Property)>>,
-        /// Every write that was attempted, in order.
-        writes: RefCell<Vec<(u32, Value)>>,
-        /// The journal file, to look at from inside a write.
-        journal: RefCell<Option<std::path::PathBuf>>,
-        /// What the journal on disk said at the time of the latest write.
-        journal_at_write: RefCell<String>,
-    }
-
-    fn key(pid: u32) -> ProcessKey {
-        ProcessKey { pid, created: 77 }
-    }
-
-    fn sets(ids: &[u32]) -> Value {
-        Value::cpu_sets(ids.iter().copied())
-    }
-
-    const NORMAL: Value = Value::Priority(PriorityClass::Normal);
-    const ABOVE: Value = Value::Priority(PriorityClass::AboveNormal);
-    const BELOW: Value = Value::Priority(PriorityClass::BelowNormal);
-
-    impl Fake {
-        /// A process as Windows starts it: no CPU Sets, every processor,
-        /// normal priority.
-        fn start(&self, pid: u32) -> ProcessKey {
-            for value in [sets(&[]), Value::Affinity(0xffff), NORMAL] {
-                self.set(pid, value);
-            }
-            key(pid)
-        }
-
-        /// Changes a value the way the user or another program would.
-        fn set(&self, pid: u32, value: Value) {
-            self.values
-                .borrow_mut()
-                .insert((key(pid), value.property()), value);
-        }
-
-        fn get(&self, pid: u32, property: Property) -> Value {
-            self.values.borrow()[&(key(pid), property)].clone()
-        }
-
-        fn exit(&self, pid: u32) {
-            self.values
-                .borrow_mut()
-                .retain(|(process, _), _| process.pid != pid);
-        }
-
-        fn refuse(&self, pid: u32, property: Property) {
-            self.refused.borrow_mut().insert((key(pid), property));
-        }
-
-        fn allow(&self, pid: u32, property: Property) {
-            self.refused.borrow_mut().remove(&(key(pid), property));
-        }
-    }
-
-    impl Processes for Fake {
-        fn read(&self, process: ProcessKey, property: Property) -> Result<Value, ProcessError> {
-            if self.unreadable.borrow().contains(&(process, property)) {
-                return Err(ProcessError::Denied);
-            }
-            self.values
-                .borrow()
-                .get(&(process, property))
-                .cloned()
-                .ok_or(ProcessError::Gone)
-        }
-
-        fn write(&self, process: ProcessKey, value: &Value) -> Result<(), ProcessError> {
-            self.writes.borrow_mut().push((process.pid, value.clone()));
-            if let Some(path) = self.journal.borrow().as_deref() {
-                *self.journal_at_write.borrow_mut() = fs::read_to_string(path).unwrap_or_default();
-            }
-            let key = (process, value.property());
-            if self.refused.borrow().contains(&key) {
-                return Err(ProcessError::Denied);
-            }
-            match self.values.borrow_mut().get_mut(&key) {
-                Some(slot) => {
-                    *slot = value.clone();
-                    Ok(())
-                }
-                None => Err(ProcessError::Gone),
-            }
-        }
-    }
-
-    fn applier<'f>(fake: &'f Fake, dir: &Path) -> Applier<&'f Fake> {
-        let (journal, problem) = Journal::open(dir).unwrap();
-        assert_eq!(problem, None);
-        *fake.journal.borrow_mut() = Some(dir.join("journal"));
-        Applier::new(fake, journal)
-    }
-
-    /// The journal on disk, without its two header lines.
-    fn on_disk(dir: &Path) -> Vec<String> {
-        fs::read_to_string(dir.join("journal"))
-            .unwrap_or_default()
-            .lines()
-            .skip(2)
-            .map(str::to_owned)
-            .collect()
-    }
-
-    fn released(report: &[Release]) -> Vec<(u32, Property, Result<Released, ProcessError>)> {
-        report
-            .iter()
-            .map(|release| (release.process.pid, release.property, release.outcome))
-            .collect()
-    }
-
-    #[test]
-    fn a_change_is_made_and_undone() {
-        let dir = TempDir::new("apply-basic");
-        let fake = Fake::default();
-        let game = fake.start(1);
-        let mut applier = applier(&fake, dir.path());
-
-        let outcome = applier
-            .apply(&[(game, sets(&[256, 257])), (game, ABOVE)])
-            .unwrap();
-        assert_eq!(outcome, [Ok(Applied::Changed), Ok(Applied::Changed)]);
-        assert_eq!(fake.get(1, Property::CpuSets), sets(&[256, 257]));
-        assert_eq!(fake.get(1, Property::Priority), ABOVE);
-        assert_eq!(
-            on_disk(dir.path()),
-            [
-                "1 77 cpu-sets - 256,257",
-                "1 77 priority normal above-normal"
-            ]
-        );
-
-        let report = applier.release_all().unwrap();
-        assert_eq!(
-            released(&report),
-            [
-                (1, Property::CpuSets, Ok(Released::Restored)),
-                (1, Property::Priority, Ok(Released::Restored)),
-            ]
-        );
-        assert_eq!(fake.get(1, Property::CpuSets), sets(&[]));
-        assert_eq!(fake.get(1, Property::Priority), NORMAL);
-        assert!(applier.journal().is_empty());
-        assert_eq!(on_disk(dir.path()), [""; 0]);
-    }
-
-    #[test]
-    fn the_journal_is_on_disk_before_the_process_is_touched() {
-        let dir = TempDir::new("apply-write-ahead");
-        let fake = Fake::default();
-        let first = fake.start(1);
-        let second = fake.start(2);
-        let mut applier = applier(&fake, dir.path());
-
-        applier
-            .apply(&[(first, sets(&[256])), (second, sets(&[257]))])
-            .unwrap();
-        // Seen from inside the very last write: both changes were already
-        // written down, including the one that had not been made yet.
-        assert_eq!(
-            fake.journal_at_write
-                .borrow()
-                .lines()
-                .skip(2)
-                .collect::<Vec<_>>(),
-            ["1 77 cpu-sets - 256", "2 77 cpu-sets - 257"]
-        );
-        assert_eq!(fake.writes.borrow().len(), 2);
-    }
-
-    #[test]
-    fn a_value_that_is_already_there_is_not_corelanes_to_undo() {
-        let dir = TempDir::new("apply-already");
-        let fake = Fake::default();
-        let game = fake.start(1);
-        fake.set(1, sets(&[256]));
-        let mut applier = applier(&fake, dir.path());
-
-        assert_eq!(
-            applier.apply(&[(game, sets(&[256]))]).unwrap(),
-            [Ok(Applied::AlreadySet)]
-        );
-        assert!(applier.journal().is_empty());
-        assert!(fake.writes.borrow().is_empty());
-        assert_eq!(applier.release_all().unwrap(), []);
-        assert_eq!(fake.get(1, Property::CpuSets), sets(&[256]));
-    }
-
-    #[test]
-    fn asking_again_for_the_same_value_changes_nothing() {
-        let dir = TempDir::new("apply-kept");
-        let fake = Fake::default();
-        let game = fake.start(1);
-        let mut applier = applier(&fake, dir.path());
-
-        applier.apply(&[(game, sets(&[256]))]).unwrap();
-        assert_eq!(
-            applier.apply(&[(game, sets(&[256]))]).unwrap(),
-            [Ok(Applied::Kept)]
-        );
-        assert_eq!(fake.writes.borrow().len(), 1);
-        assert_eq!(on_disk(dir.path()), ["1 77 cpu-sets - 256"]);
-    }
-
-    #[test]
-    fn a_second_change_still_goes_back_to_the_original() {
-        let dir = TempDir::new("apply-original");
-        let fake = Fake::default();
-        let game = fake.start(1);
-        fake.set(1, sets(&[300]));
-        let mut applier = applier(&fake, dir.path());
-
-        applier.apply(&[(game, sets(&[256]))]).unwrap();
-        applier.apply(&[(game, sets(&[257]))]).unwrap();
-        assert_eq!(on_disk(dir.path()), ["1 77 cpu-sets 300 257"]);
-
-        applier.release(&[game]).unwrap();
-        assert_eq!(fake.get(1, Property::CpuSets), sets(&[300]));
-    }
-
-    #[test]
-    fn asking_for_the_original_value_undoes_the_change() {
-        let dir = TempDir::new("apply-back");
-        let fake = Fake::default();
-        let game = fake.start(1);
-        let mut applier = applier(&fake, dir.path());
-
-        applier.apply(&[(game, ABOVE)]).unwrap();
-        assert_eq!(
-            applier.apply(&[(game, NORMAL)]).unwrap(),
-            [Ok(Applied::Changed)]
-        );
-        assert_eq!(fake.get(1, Property::Priority), NORMAL);
-        assert!(applier.journal().is_empty());
-        assert_eq!(on_disk(dir.path()), [""; 0]);
-    }
-
-    #[test]
-    fn a_value_someone_else_changed_is_left_alone() {
-        let dir = TempDir::new("apply-foreign");
-        let fake = Fake::default();
-        let game = fake.start(1);
-        let mut applier = applier(&fake, dir.path());
-
-        applier
-            .apply(&[(game, sets(&[256])), (game, ABOVE)])
-            .unwrap();
-        // The user moves the game elsewhere by hand.
-        fake.set(1, sets(&[400]));
-
-        let report = applier.release_all().unwrap();
-        assert_eq!(
-            released(&report),
-            [
-                (1, Property::CpuSets, Ok(Released::Foreign)),
-                (1, Property::Priority, Ok(Released::Restored)),
-            ]
-        );
-        assert_eq!(fake.get(1, Property::CpuSets), sets(&[400]));
-        assert_eq!(fake.get(1, Property::Priority), NORMAL);
-        assert!(applier.journal().is_empty());
-    }
-
-    #[test]
-    fn changing_a_value_someone_else_changed_goes_back_to_theirs() {
-        let dir = TempDir::new("apply-retake");
-        let fake = Fake::default();
-        let game = fake.start(1);
-        let mut applier = applier(&fake, dir.path());
-
-        applier.apply(&[(game, sets(&[256]))]).unwrap();
-        fake.set(1, sets(&[400]));
-        assert_eq!(
-            applier.apply(&[(game, sets(&[257]))]).unwrap(),
-            [Ok(Applied::Changed)]
-        );
-        assert_eq!(on_disk(dir.path()), ["1 77 cpu-sets 400 257"]);
-
-        applier.release_all().unwrap();
-        assert_eq!(fake.get(1, Property::CpuSets), sets(&[400]));
-    }
-
-    #[test]
-    fn someone_else_setting_the_wanted_value_ends_corelanes_claim() {
-        let dir = TempDir::new("apply-disown");
-        let fake = Fake::default();
-        let game = fake.start(1);
-        let mut applier = applier(&fake, dir.path());
-
-        applier.apply(&[(game, sets(&[256]))]).unwrap();
-        fake.set(1, sets(&[257]));
-        assert_eq!(
-            applier.apply(&[(game, sets(&[257]))]).unwrap(),
-            [Ok(Applied::AlreadySet)]
-        );
-        assert!(applier.journal().is_empty());
-        assert_eq!(on_disk(dir.path()), [""; 0]);
-    }
-
-    #[test]
-    fn a_refused_change_leaves_no_trace() {
-        let dir = TempDir::new("apply-refused");
-        let fake = Fake::default();
-        let game = fake.start(1);
-        let other = fake.start(2);
-        fake.refuse(1, Property::CpuSets);
-        let mut applier = applier(&fake, dir.path());
-
-        let outcome = applier
-            .apply(&[(game, sets(&[256])), (other, sets(&[256]))])
-            .unwrap();
-        assert_eq!(
-            outcome,
-            [
-                Err(ApplyError::Process(ProcessError::Denied)),
-                Ok(Applied::Changed)
-            ]
-        );
-        assert_eq!(fake.get(1, Property::CpuSets), sets(&[]));
-        assert_eq!(on_disk(dir.path()), ["2 77 cpu-sets - 256"]);
-    }
-
-    #[test]
-    fn a_refused_second_change_keeps_the_first_one_undoable() {
-        let dir = TempDir::new("apply-refused-second");
-        let fake = Fake::default();
-        let game = fake.start(1);
-        let mut applier = applier(&fake, dir.path());
-
-        applier.apply(&[(game, sets(&[256]))]).unwrap();
-        fake.refuse(1, Property::CpuSets);
-        assert_eq!(
-            applier.apply(&[(game, sets(&[257]))]).unwrap(),
-            [Err(ApplyError::Process(ProcessError::Denied))]
-        );
-        // The process still has the first value, and the journal says so.
-        assert_eq!(fake.get(1, Property::CpuSets), sets(&[256]));
-        assert_eq!(on_disk(dir.path()), ["1 77 cpu-sets - 256"]);
-
-        fake.allow(1, Property::CpuSets);
-        applier.release_all().unwrap();
-        assert_eq!(fake.get(1, Property::CpuSets), sets(&[]));
-    }
-
-    #[test]
-    fn a_process_that_cannot_be_read_is_not_touched() {
-        let dir = TempDir::new("apply-unreadable");
-        let fake = Fake::default();
-        let game = fake.start(1);
-        fake.unreadable
-            .borrow_mut()
-            .insert((game, Property::CpuSets));
-        let mut applier = applier(&fake, dir.path());
-
-        assert_eq!(
-            applier
-                .apply(&[(game, sets(&[256])), (key(9), ABOVE)])
-                .unwrap(),
-            [
-                Err(ApplyError::Process(ProcessError::Denied)),
-                Err(ApplyError::Process(ProcessError::Gone))
-            ]
-        );
-        assert!(fake.writes.borrow().is_empty());
-        assert!(applier.journal().is_empty());
-    }
-
-    #[test]
-    fn the_same_property_twice_in_one_call_is_refused_the_second_time() {
-        let dir = TempDir::new("apply-repeated");
-        let fake = Fake::default();
-        let game = fake.start(1);
-        let mut applier = applier(&fake, dir.path());
-
-        assert_eq!(
-            applier
-                .apply(&[(game, sets(&[256])), (game, ABOVE), (game, sets(&[257]))])
-                .unwrap(),
-            [
-                Ok(Applied::Changed),
-                Ok(Applied::Changed),
-                Err(ApplyError::Repeated)
-            ]
-        );
-        assert_eq!(fake.get(1, Property::CpuSets), sets(&[256]));
-    }
-
-    #[test]
-    fn changes_left_by_a_run_that_died_are_undone_by_the_next() {
-        let dir = TempDir::new("apply-crash");
-        let fake = Fake::default();
-        let game = fake.start(1);
-        let background = fake.start(2);
-        let mut first = applier(&fake, dir.path());
-        first
-            .apply(&[
-                (game, sets(&[256])),
-                (game, ABOVE),
-                (background, sets(&[272])),
-            ])
-            .unwrap();
-        // The run ends without undoing anything.
-        drop(first);
-
-        let mut second = applier(&fake, dir.path());
-        assert_eq!(second.journal().len(), 3);
-        let report = second.release_all().unwrap();
-        assert!(report.iter().all(|r| r.outcome == Ok(Released::Restored)));
-        for pid in [1, 2] {
-            assert_eq!(fake.get(pid, Property::CpuSets), sets(&[]));
-        }
-        assert_eq!(fake.get(1, Property::Priority), NORMAL);
-        assert_eq!(on_disk(dir.path()), [""; 0]);
-    }
-
-    #[test]
-    fn a_run_that_died_between_writing_down_and_changing_undoes_nothing() {
-        let dir = TempDir::new("apply-crash-early");
-        let fake = Fake::default();
-        let game = fake.start(1);
-        let mut first = applier(&fake, dir.path());
-        first.apply(&[(game, sets(&[256]))]).unwrap();
-        drop(first);
-        // The journal as it was when the change had been written down but
-        // not made, and a process to match.
-        fake.set(1, sets(&[]));
-
-        let mut second = applier(&fake, dir.path());
-        assert_eq!(
-            released(&second.release_all().unwrap()),
-            [(1, Property::CpuSets, Ok(Released::Foreign))]
-        );
-        assert_eq!(fake.writes.borrow().len(), 1);
-        assert!(second.journal().is_empty());
-    }
-
-    #[test]
-    fn processes_that_are_gone_are_dropped_from_the_journal() {
-        let dir = TempDir::new("apply-gone");
-        let fake = Fake::default();
-        let game = fake.start(1);
-        let other = fake.start(2);
-        let mut applier = applier(&fake, dir.path());
-        applier
-            .apply(&[(game, sets(&[256])), (game, ABOVE), (other, sets(&[256]))])
-            .unwrap();
-        fake.exit(1);
-
-        assert_eq!(applier.prune().unwrap(), 1);
-        assert_eq!(on_disk(dir.path()), ["2 77 cpu-sets - 256"]);
-
-        fake.exit(2);
-        assert_eq!(
-            released(&applier.release_all().unwrap()),
-            [(2, Property::CpuSets, Ok(Released::Gone))]
-        );
-        assert!(applier.journal().is_empty());
-    }
-
-    #[test]
-    fn an_id_reused_by_another_process_is_not_touched() {
-        let dir = TempDir::new("apply-reuse");
-        let fake = Fake::default();
-        let game = fake.start(1);
-        let mut applier = applier(&fake, dir.path());
-        applier.apply(&[(game, sets(&[256]))]).unwrap();
-
-        // The game exits and a new process gets its id, with the very value
-        // corelane had given the game.
-        fake.exit(1);
-        let newcomer = ProcessKey {
-            pid: 1,
-            created: 78,
-        };
-        fake.values
-            .borrow_mut()
-            .insert((newcomer, Property::CpuSets), sets(&[256]));
-
-        assert_eq!(
-            released(&applier.release_all().unwrap()),
-            [(1, Property::CpuSets, Ok(Released::Gone))]
-        );
-        assert_eq!(
-            fake.values.borrow()[&(newcomer, Property::CpuSets)],
-            sets(&[256])
-        );
-    }
-
-    #[test]
-    fn a_change_that_cannot_be_undone_now_is_kept_for_later() {
-        let dir = TempDir::new("apply-retry");
-        let fake = Fake::default();
-        let game = fake.start(1);
-        let mut applier = applier(&fake, dir.path());
-        applier
-            .apply(&[(game, sets(&[256])), (game, ABOVE)])
-            .unwrap();
-        fake.refuse(1, Property::CpuSets);
-
-        assert_eq!(
-            released(&applier.release_all().unwrap()),
-            [
-                (1, Property::CpuSets, Err(ProcessError::Denied)),
-                (1, Property::Priority, Ok(Released::Restored)),
-            ]
-        );
-        assert_eq!(on_disk(dir.path()), ["1 77 cpu-sets - 256"]);
-
-        fake.allow(1, Property::CpuSets);
-        assert_eq!(
-            released(&applier.release_all().unwrap()),
-            [(1, Property::CpuSets, Ok(Released::Restored))]
-        );
-        assert_eq!(fake.get(1, Property::CpuSets), sets(&[]));
-    }
-
-    #[test]
-    fn only_the_named_processes_are_released() {
-        let dir = TempDir::new("apply-release-some");
-        let fake = Fake::default();
-        let game = fake.start(1);
-        let background = fake.start(2);
-        let mut applier = applier(&fake, dir.path());
-        applier
-            .apply(&[
-                (game, sets(&[256])),
-                (background, sets(&[272])),
-                (background, BELOW),
-            ])
-            .unwrap();
-
-        let report = applier.release(&[background]).unwrap();
-        assert_eq!(report.len(), 2);
-        assert_eq!(fake.get(2, Property::CpuSets), sets(&[]));
-        assert_eq!(fake.get(2, Property::Priority), NORMAL);
-        assert_eq!(fake.get(1, Property::CpuSets), sets(&[256]));
-        assert_eq!(on_disk(dir.path()), ["1 77 cpu-sets - 256"]);
-    }
-
-    #[test]
-    fn a_process_known_to_have_exited_is_forgotten_without_a_look() {
-        let dir = TempDir::new("apply-forget");
-        let fake = Fake::default();
-        let game = fake.start(1);
-        let mut applier = applier(&fake, dir.path());
-        applier
-            .apply(&[(game, sets(&[256])), (game, ABOVE)])
-            .unwrap();
-        let writes = fake.writes.borrow().len();
-
-        applier.forget_exited(game);
-        assert!(applier.journal().is_empty());
-        assert_eq!(fake.writes.borrow().len(), writes);
-        // The file follows with the next change.
-        assert_eq!(on_disk(dir.path()).len(), 2);
-        applier.apply(&[(fake.start(2), ABOVE)]).unwrap();
-        assert_eq!(on_disk(dir.path()), ["2 77 priority normal above-normal"]);
-    }
-
-    #[test]
-    fn nothing_is_changed_that_the_journal_has_no_room_for() {
-        let dir = TempDir::new("apply-full");
-        let fake = Fake::default();
-        let mut wanted = Vec::new();
-        for pid in 0..=MAX_CHANGES {
-            let pid = u32::try_from(pid).unwrap();
-            wanted.push((fake.start(pid), ABOVE));
-        }
-        let mut applier = applier(&fake, dir.path());
-
-        let outcome = applier.apply(&wanted).unwrap();
-        assert!(
-            outcome[..MAX_CHANGES]
-                .iter()
-                .all(|o| *o == Ok(Applied::Changed))
-        );
-        assert_eq!(outcome[MAX_CHANGES], Err(ApplyError::JournalFull));
-        let last = u32::try_from(MAX_CHANGES).unwrap();
-        assert_eq!(fake.get(last, Property::Priority), NORMAL);
-        assert_eq!(fake.writes.borrow().len(), MAX_CHANGES);
-    }
-
-    #[test]
-    fn nothing_is_changed_when_the_journal_cannot_be_written() {
-        let dir = TempDir::new("apply-unwritable");
-        let fake = Fake::default();
-        let game = fake.start(1);
-        let mut applier = applier(&fake, dir.path());
-        applier.apply(&[(game, sets(&[256]))]).unwrap();
-
-        // A folder where the scratch file belongs makes every save fail.
-        fs::create_dir(dir.path().join("journal.new")).unwrap();
-        let writes = fake.writes.borrow().len();
-        assert!(
-            applier
-                .apply(&[(game, sets(&[257])), (game, ABOVE)])
-                .is_err()
-        );
-        assert_eq!(fake.writes.borrow().len(), writes);
-        assert_eq!(fake.get(1, Property::CpuSets), sets(&[256]));
-        assert_eq!(fake.get(1, Property::Priority), NORMAL);
-
-        // The first change is still known and can still be undone.
-        fs::remove_dir(dir.path().join("journal.new")).unwrap();
-        assert_eq!(
-            released(&applier.release_all().unwrap()),
-            [(1, Property::CpuSets, Ok(Released::Restored))]
-        );
-        assert_eq!(fake.get(1, Property::CpuSets), sets(&[]));
-    }
-
-    /// The whole path on a real process of our own: change it, die without
-    /// undoing anything, and let the next run find and undo the changes.
-    #[cfg(windows)]
-    #[test]
-    fn a_real_process_is_changed_and_put_back_by_a_later_run() {
-        use crate::process::System;
-        use crate::testing::{Target, another_priority, some_processors};
-
-        let dir = TempDir::new("apply-real");
-        let target = Target::start();
-        let (ids, mask) = some_processors();
-        let before = [Property::CpuSets, Property::Affinity, Property::Priority]
-            .map(|property| System.read(target.key, property).unwrap());
-        let wanted = [
-            (target.key, Value::cpu_sets(ids)),
-            (target.key, Value::Affinity(mask)),
-            (target.key, another_priority(&before[2])),
-        ];
-
-        let (journal, problem) = Journal::open(dir.path()).unwrap();
-        assert_eq!(problem, None);
-        let mut first = Applier::new(System, journal);
-        assert_eq!(first.apply(&wanted).unwrap(), [Ok(Applied::Changed); 3]);
-        for (_, value) in &wanted {
-            assert_eq!(
-                System.read(target.key, value.property()).as_ref(),
-                Ok(value)
-            );
-        }
-        assert_eq!(first.apply(&wanted).unwrap(), [Ok(Applied::Kept); 3]);
-        drop(first);
-
-        let (journal, problem) = Journal::open(dir.path()).unwrap();
-        assert_eq!(problem, None);
-        assert_eq!(journal.len(), 3);
-        let mut second = Applier::new(System, journal);
-        let report = second.release_all().unwrap();
-        assert_eq!(report.len(), 3);
-        assert!(report.iter().all(|r| r.outcome == Ok(Released::Restored)));
-        for value in &before {
-            assert_eq!(
-                System.read(target.key, value.property()).as_ref(),
-                Ok(value)
-            );
-        }
-        assert!(second.journal().is_empty());
-    }
-}
+mod tests;

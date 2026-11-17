@@ -6,15 +6,19 @@
 //!
 //! ```text
 //! corelane-journal 1
-//! # <pid> <created> <property> <before> <applied>
+//! # <pid> <created> <property> <before> <applied> [<pending>]
 //! 4242 133760000000000000 cpu-sets - 256,257
-//! 4242 133760000000000000 priority normal above-normal
+//! 4242 133760000000000000 priority normal below-normal above-normal
 //! 5150 133760000012345678 affinity ffff ff
 //! ```
 //!
 //! Knowing both is what lets a later run tell its own changes from someone
 //! else's: a value is only put back while the process still has exactly what
 //! corelane gave it.
+//!
+//! A third value is one corelane is in the middle of putting in place of
+//! the second. Until that is settled the process may have either, and a run
+//! that dies in between leaves a journal that says so.
 //!
 //! The file is replaced as a whole, through a scratch file that is flushed
 //! and then renamed over it, so a reader finds either the old journal or the
@@ -33,7 +37,6 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use crate::process::{PriorityClass, ProcessKey, Property, Value};
-use crate::topology::MAX_PROCESSORS;
 
 const HEADER: &str = "corelane-journal";
 const VERSION: &str = "1";
@@ -48,9 +51,6 @@ const DAMAGED: &str = "journal.damaged";
 /// Held open and locked for as long as a [`Journal`] lives.
 const LOCK: &str = "lock";
 
-/// Number of fields on a line.
-const FIELDS: usize = 5;
-
 /// Most changes a journal holds. A machine runs a few hundred processes and
 /// corelane changes at most three things about each.
 pub const MAX_CHANGES: usize = 8192;
@@ -59,12 +59,35 @@ pub const MAX_CHANGES: usize = 8192;
 const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 
 /// One change corelane made: what a property was and what it was set to.
+/// All values of a change are of the same property.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
     /// The value the process had before corelane touched it.
     pub before: Value,
-    /// The value corelane gave it. Always of the same property as `before`.
+    /// The value corelane gave it.
     pub applied: Value,
+    /// A value corelane is about to put in place of `applied`. While this
+    /// is set, the process has `applied` or this, and both are corelane's.
+    pub pending: Option<Value>,
+}
+
+impl Change {
+    /// A change that is not in the middle of being replaced.
+    #[must_use]
+    pub fn new(before: Value, applied: Value) -> Self {
+        Self {
+            before,
+            applied,
+            pending: None,
+        }
+    }
+
+    /// Whether `value` is one corelane gave the process: the applied one,
+    /// or the one that may have replaced it.
+    #[must_use]
+    pub fn is_ours(&self, value: &Value) -> bool {
+        self.applied == *value || self.pending.as_ref() == Some(value)
+    }
 }
 
 /// Why the journal could not be used.
@@ -114,7 +137,7 @@ pub enum FormatErrorKind {
     MissingHeader,
     /// The journal was written in a format this build cannot read.
     UnsupportedVersion(String),
-    /// A line does not have exactly five fields.
+    /// A line has fewer than five fields or more than six.
     WrongFieldCount(usize),
     /// The process id or start time is not a number in range.
     InvalidNumber(String),
@@ -141,7 +164,7 @@ impl fmt::Display for FormatError {
                 write!(f, "journal version {version:?} is not supported")
             }
             FormatErrorKind::WrongFieldCount(count) => {
-                write!(f, "{count} fields where {FIELDS} belong")
+                write!(f, "{count} fields where five or six belong")
             }
             FormatErrorKind::InvalidNumber(text) => write!(f, "{text:?} is not a number in range"),
             FormatErrorKind::UnknownProperty(text) => write!(f, "{text:?} is not a property"),
@@ -166,9 +189,9 @@ fn property_word(property: Property) -> &'static str {
 
 fn write_value(out: &mut String, value: &Value) {
     match value {
-        Value::CpuSets(ids) if ids.is_empty() => out.push_str(NO_SETS),
-        Value::CpuSets(ids) => {
-            for (at, id) in ids.iter().enumerate() {
+        Value::CpuSets(sets) if sets.ids().is_empty() => out.push_str(NO_SETS),
+        Value::CpuSets(sets) => {
+            for (at, id) in sets.ids().iter().enumerate() {
                 let comma = if at == 0 { "" } else { "," };
                 let _ = write!(out, "{comma}{id}");
             }
@@ -181,25 +204,20 @@ fn write_value(out: &mut String, value: &Value) {
 }
 
 /// Reads a value of `property`. Only the spelling [`write_value`] produces
-/// is accepted, so that every value has exactly one.
+/// is accepted, so that every value has exactly one; and since every
+/// [`Value`] that can be built can be written, whatever was written can be
+/// read.
 fn read_value(property: Property, text: &str) -> Option<Value> {
     let value = match property {
-        Property::CpuSets if text == NO_SETS => Value::CpuSets(Vec::new()),
+        Property::CpuSets if text == NO_SETS => Value::cpu_sets([]),
         Property::CpuSets => {
             let ids = text
                 .split(',')
                 .map(|id| id.parse().ok())
                 .collect::<Option<Vec<u32>>>()?;
-            if ids.len() > MAX_PROCESSORS || !ids.is_sorted_by(|a, b| a < b) {
-                return None;
-            }
-            Value::CpuSets(ids)
+            Value::cpu_sets(ids)
         }
-        // A mask without processors is not something a process can have.
-        Property::Affinity => match u64::from_str_radix(text, 16).ok()? {
-            0 => return None,
-            mask => Value::Affinity(mask),
-        },
+        Property::Affinity => Value::affinity(u64::from_str_radix(text, 16).ok()?)?,
         Property::Priority => Value::Priority(PriorityClass::from_word(text)?),
     };
     let mut canonical = String::new();
@@ -218,7 +236,9 @@ fn number<T: FromStr + ToString>(text: &str) -> Option<T> {
 type Changes = BTreeMap<(ProcessKey, Property), Change>;
 
 fn to_text(changes: &Changes) -> String {
-    let mut out = format!("{HEADER} {VERSION}\n# <pid> <created> <property> <before> <applied>\n");
+    let mut out = format!(
+        "{HEADER} {VERSION}\n# <pid> <created> <property> <before> <applied> [<pending>]\n"
+    );
     for ((process, property), change) in changes {
         let _ = write!(
             out,
@@ -230,6 +250,10 @@ fn to_text(changes: &Changes) -> String {
         write_value(&mut out, &change.before);
         out.push(' ');
         write_value(&mut out, &change.applied);
+        if let Some(pending) = &change.pending {
+            out.push(' ');
+            write_value(&mut out, pending);
+        }
         out.push('\n');
     }
     out
@@ -260,10 +284,25 @@ fn from_text(text: &str) -> Result<Changes, FormatError> {
 
     let mut changes = Changes::new();
     for (line, text) in lines {
-        let fields: Vec<&str> = text.split(' ').collect();
-        let &[pid, created, property, before, applied] = fields.as_slice() else {
-            return fail(line, FormatErrorKind::WrongFieldCount(fields.len()));
+        // Taken one by one rather than collected: a line may be megabytes
+        // of separators.
+        let mut fields = text.split(' ');
+        let mut next = || fields.next();
+        let (Some(pid), Some(created), Some(property), Some(before), Some(applied)) =
+            (next(), next(), next(), next(), next())
+        else {
+            return fail(
+                line,
+                FormatErrorKind::WrongFieldCount(text.split(' ').count()),
+            );
         };
+        let pending = next();
+        if next().is_some() {
+            return fail(
+                line,
+                FormatErrorKind::WrongFieldCount(text.split(' ').count()),
+            );
+        }
         let invalid = |text: &str| FormatErrorKind::InvalidNumber(text.to_owned());
         let Some(pid) = number::<u32>(pid) else {
             return fail(line, invalid(pid));
@@ -286,6 +325,7 @@ fn from_text(text: &str) -> Result<Changes, FormatError> {
         let change = Change {
             before: value(before)?,
             applied: value(applied)?,
+            pending: pending.map(value).transpose()?,
         };
         if changes.len() == MAX_CHANGES {
             return fail(line, FormatErrorKind::TooManyChanges);
@@ -432,9 +472,12 @@ impl Journal {
         change: Change,
     ) -> Result<Option<Change>, JournalError> {
         let property = change.before.property();
-        assert_eq!(
-            property,
-            change.applied.property(),
+        let others = [Some(&change.applied), change.pending.as_ref()];
+        assert!(
+            others
+                .iter()
+                .flatten()
+                .all(|value| value.property() == property),
             "one change, one property"
         );
         let key = (process, property);
@@ -495,17 +538,18 @@ mod tests {
     }
 
     fn sets(before: &[u32], applied: &[u32]) -> Change {
-        Change {
-            before: Value::cpu_sets(before.iter().copied()),
-            applied: Value::cpu_sets(applied.iter().copied()),
-        }
+        Change::new(
+            Value::cpu_sets(before.iter().copied()),
+            Value::cpu_sets(applied.iter().copied()),
+        )
     }
 
     fn priority(before: PriorityClass, applied: PriorityClass) -> Change {
-        Change {
-            before: Value::Priority(before),
-            applied: Value::Priority(applied),
-        }
+        Change::new(Value::Priority(before), Value::Priority(applied))
+    }
+
+    fn mask(bits: u64) -> Value {
+        Value::affinity(bits).unwrap()
     }
 
     fn open(dir: &TempDir) -> Journal {
@@ -516,29 +560,45 @@ mod tests {
 
     const EXAMPLE: &str = "\
 corelane-journal 1
-# <pid> <created> <property> <before> <applied>
+# <pid> <created> <property> <before> <applied> [<pending>]
 1 1000 cpu-sets - 256,257
 1 1000 affinity ffff ff
-1 1000 priority normal above-normal
+1 1000 priority normal below-normal above-normal
 2 2000 cpu-sets 256,257,258 -
 ";
 
     fn example() -> Vec<(ProcessKey, Change)> {
         vec![
             (key(1), sets(&[], &[256, 257])),
+            (key(1), Change::new(mask(0xffff), mask(0xff))),
             (
                 key(1),
                 Change {
-                    before: Value::Affinity(0xffff),
-                    applied: Value::Affinity(0xff),
+                    pending: Some(Value::Priority(PriorityClass::AboveNormal)),
+                    ..priority(PriorityClass::Normal, PriorityClass::BelowNormal)
                 },
-            ),
-            (
-                key(1),
-                priority(PriorityClass::Normal, PriorityClass::AboveNormal),
             ),
             (key(2), sets(&[256, 257, 258], &[])),
         ]
+    }
+
+    #[test]
+    fn a_value_is_ours_when_it_is_the_applied_or_the_pending_one() {
+        let normal = Value::Priority(PriorityClass::Normal);
+        let lower = Value::Priority(PriorityClass::BelowNormal);
+        let higher = Value::Priority(PriorityClass::AboveNormal);
+        let settled = Change::new(normal.clone(), lower.clone());
+        assert!(settled.is_ours(&lower));
+        assert!(!settled.is_ours(&normal));
+        assert!(!settled.is_ours(&higher));
+
+        let replacing = Change {
+            pending: Some(higher.clone()),
+            ..settled
+        };
+        assert!(replacing.is_ours(&lower));
+        assert!(replacing.is_ours(&higher));
+        assert!(!replacing.is_ours(&normal));
     }
 
     #[test]
@@ -734,9 +794,18 @@ corelane-journal 1
     fn a_change_cannot_mix_properties() {
         let dir = TempDir::new("journal-mixed");
         let mut journal = open(&dir);
+        let mixed = Change::new(Value::cpu_sets([]), mask(1));
+        let _ = journal.record(key(1), mixed);
+    }
+
+    #[test]
+    #[should_panic(expected = "one change, one property")]
+    fn a_pending_value_cannot_be_of_another_property() {
+        let dir = TempDir::new("journal-mixed-pending");
+        let mut journal = open(&dir);
         let mixed = Change {
-            before: Value::cpu_sets([]),
-            applied: Value::Affinity(1),
+            pending: Some(mask(1)),
+            ..sets(&[], &[256])
         };
         let _ = journal.record(key(1), mixed);
     }
@@ -802,13 +871,25 @@ corelane-journal 1
             line("1 1000 priority idle"),
             (2, FormatErrorKind::WrongFieldCount(4))
         );
+        // A sixth field is a pending value, and must be one.
         assert_eq!(
             line("1 1000 priority idle high extra"),
-            (2, FormatErrorKind::WrongFieldCount(6))
+            (2, FormatErrorKind::InvalidValue("extra".to_owned()))
         );
         assert_eq!(
+            line("1 1000 priority idle high normal extra"),
+            (2, FormatErrorKind::WrongFieldCount(7))
+        );
+        // Two separators in a row make an empty field, not a wider gap.
+        assert_eq!(
             line("1  1000 priority idle high"),
-            (2, FormatErrorKind::WrongFieldCount(6))
+            (2, FormatErrorKind::InvalidNumber(String::new()))
+        );
+        // A line that is mostly separators is counted, never collected.
+        let gaps = format!("1{}2", " ".repeat(2_000_000));
+        assert_eq!(
+            line(&gaps),
+            (2, FormatErrorKind::WrongFieldCount(2_000_001))
         );
         for bad in ["-1", "4294967296", "x", "+1", ""] {
             let text = format!("{bad} 1000 priority idle high");
