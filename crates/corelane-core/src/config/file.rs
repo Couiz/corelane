@@ -75,6 +75,13 @@ pub fn read(path: &Path) -> Result<String, ReadError> {
 /// outright is not held to this: whoever names it with administrator
 /// rights at hand means that file.
 ///
+/// What is put to the test is the protection of the file itself: who its
+/// access list lets read it, and the integrity level it asks of its
+/// readers. That is not everything an open without administrator rights
+/// would go through. The folders on the way to the file are not looked
+/// at, nor the rules a network share or an organisation's central policy
+/// may add.
+///
 /// # Errors
 ///
 /// As for [`read`], and [`ReadError::Protected`] when the file is beyond
@@ -168,7 +175,8 @@ fn readable_without_elevation(file: &File) -> io::Result<bool> {
     use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
         AccessCheck, DACL_SECURITY_INFORMATION, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION,
-        OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, PSECURITY_DESCRIPTOR,
+        LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET,
+        PSECURITY_DESCRIPTOR,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
@@ -195,15 +203,23 @@ fn readable_without_elevation(file: &File) -> io::Result<bool> {
         return Ok(true);
     };
     let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // The access list says who may read the file, and the label which
+    // integrity level a reader must have: a file can let an account in by
+    // the first and keep its unelevated processes out by the second. The
+    // owner and the group are asked for because the check below needs
+    // them to be there.
+    let wanted = OWNER_SECURITY_INFORMATION
+        | GROUP_SECURITY_INFORMATION
+        | DACL_SECURITY_INFORMATION
+        | LABEL_SECURITY_INFORMATION;
     // SAFETY: the handle is open with the right to read the protection,
     // and the last argument is where the function leaves the descriptor it
-    // allocated. The owner and the group are asked for because the check
-    // below needs them to be there.
+    // allocated.
     let code = unsafe {
         GetSecurityInfo(
             file.as_raw_handle(),
             SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            wanted,
             null_mut(),
             null_mut(),
             null_mut(),
@@ -449,6 +465,84 @@ mod tests {
         assert!(matches!(read_own(&file), Err(ReadError::Protected)));
         // Named outright, it is read: whoever names it with administrator
         // rights at hand means that file.
+        assert_eq!(read(&file).unwrap(), "schema = 1\n");
+    }
+
+    /// Gives a file a label that keeps processes below high integrity
+    /// from reading it, whatever its access list says.
+    #[cfg(windows)]
+    fn keep_lower_integrity_from_reading(file: &Path) {
+        use std::os::windows::ffi::OsStrExt as _;
+        use std::ptr::null_mut;
+
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
+            SetNamedSecurityInfoW,
+        };
+        use windows_sys::Win32::Security::{GetSecurityDescriptorSacl, LABEL_SECURITY_INFORMATION};
+
+        let wide = |text: &std::ffi::OsStr| -> Vec<u16> { text.encode_wide().chain([0]).collect() };
+        // A mandatory label: no reading from below high integrity.
+        let label = wide(std::ffi::OsStr::new("S:(ML;;NR;;;HI)"));
+        let path = wide(file.as_os_str());
+        let mut descriptor = null_mut();
+        // SAFETY: the text is terminated, and the third argument is where
+        // the function leaves the descriptor it allocated.
+        let converted = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                label.as_ptr(),
+                SDDL_REVISION_1,
+                &raw mut descriptor,
+                null_mut(),
+            )
+        };
+        assert_ne!(converted, 0);
+        let (mut present, mut list, mut defaulted) = (0, null_mut(), 0);
+        // SAFETY: the descriptor is the one just made, and the other
+        // arguments are where the function leaves its answers.
+        let found = unsafe {
+            GetSecurityDescriptorSacl(
+                descriptor,
+                &raw mut present,
+                &raw mut list,
+                &raw mut defaulted,
+            )
+        };
+        assert!(found != 0 && present != 0);
+        // SAFETY: the path is terminated, and the list points into the
+        // descriptor, which is still allocated.
+        let set = unsafe {
+            SetNamedSecurityInfoW(
+                path.as_ptr(),
+                SE_FILE_OBJECT,
+                LABEL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                list,
+            )
+        };
+        // SAFETY: the descriptor came from a function that documents
+        // `LocalFree` as the way to release it, and is released once.
+        unsafe { LocalFree(descriptor) };
+        assert_eq!(set, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs administrator rights"]
+    fn elevated_a_file_that_asks_for_more_integrity_than_the_account_has_is_refused() {
+        let dir = TempDir::new("config-labelled");
+        let file = dir.path().join("config.toml");
+        fs::write(&file, "schema = 1\n").unwrap();
+        assert_eq!(read_own(&file).unwrap(), "schema = 1\n");
+
+        // Its access list still lets the account read it. Its label does
+        // not let a process read it that runs without elevation.
+        keep_lower_integrity_from_reading(&file);
+
+        assert!(matches!(read_own(&file), Err(ReadError::Protected)));
         assert_eq!(read(&file).unwrap(), "schema = 1\n");
     }
 
