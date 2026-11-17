@@ -9,6 +9,7 @@
 //! so that it can be tested anywhere; Windows API access lives behind
 //! `cfg(windows)`.
 
+pub mod config;
 pub mod topology;
 
 /// Version of the corelane release this library was built for.

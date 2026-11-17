@@ -64,24 +64,38 @@ pub(crate) fn render(topology: &Topology) -> String {
         .collect();
     table(&mut out, &rows);
 
-    // Show the modifier only where it changes something, on a group that
+    // Show a modifier only where it changes something, on a group that
     // exists here.
-    let example = [Group::Cache, Group::PCores, Group::All]
-        .into_iter()
-        .find_map(|group| {
-            let whole = topology.resolve(group.into()).ok()?;
-            let expr = GroupExpr {
-                group,
-                no_smt: true,
-            };
-            let reduced = topology.resolve(expr).ok()?;
-            (reduced.processors().len() < whole.processors().len())
-                .then(|| (expr, list(reduced.processors())))
-        });
-    if let Some((expr, members)) = example {
+    let example = |modified: fn(Group) -> GroupExpr| {
+        [Group::Cache, Group::PCores, Group::All]
+            .into_iter()
+            .find_map(|group| {
+                let whole = topology.resolve(group.into()).ok()?;
+                let expr = modified(group);
+                let reduced = topology.resolve(expr).ok()?;
+                (reduced.processors().len() < whole.processors().len())
+                    .then(|| (expr, list(reduced.processors())))
+            })
+    };
+    let no_smt = |group: Group| GroupExpr {
+        no_smt: true,
+        ..group.into()
+    };
+    if let Some((expr, members)) = example(no_smt) {
         let _ = write!(
             out,
             "\nAppend :no-smt to a group for one logical processor per core,\n\
+             for example {expr} is {members}.\n"
+        );
+    }
+    let no_core0 = |group: Group| GroupExpr {
+        no_core0: true,
+        ..group.into()
+    };
+    if let Some((expr, members)) = example(no_core0) {
+        let _ = write!(
+            out,
+            "\nAppend :no-core0 to a group to leave out the first core,\n\
              for example {expr} is {members}.\n"
         );
     }
@@ -89,7 +103,7 @@ pub(crate) fn render(topology: &Topology) -> String {
 }
 
 /// Appends `rows` as left-aligned columns, indented by two spaces.
-fn table<const N: usize>(out: &mut String, rows: &[[String; N]]) {
+pub(crate) fn table<const N: usize>(out: &mut String, rows: &[[String; N]]) {
     let mut widths = [0; N];
     for row in rows {
         for (width, cell) in widths.iter_mut().zip(row) {
@@ -120,7 +134,7 @@ fn size_text(kib: u32) -> String {
 /// The numbers are the ones Task Manager shows. With more than one processor
 /// group each group's processors are prefixed with it, for example
 /// `g0:0-63 g1:0-15`.
-fn cpu_list(processors: &[&LogicalProcessor], multi_group: bool) -> String {
+pub(crate) fn cpu_list(processors: &[&LogicalProcessor], multi_group: bool) -> String {
     let mut out = String::new();
     let mut previous_group = None;
     let mut rest = processors;
@@ -185,6 +199,9 @@ Core groups
 
 Append :no-smt to a group for one logical processor per core,
 for example cache:no-smt is 0,2,4,6,8,10,12,14.
+
+Append :no-core0 to a group to leave out the first core,
+for example cache:no-core0 is 2-15.
 ";
         assert_eq!(render(&topology(RYZEN_9950X3D)), expected);
     }
@@ -218,6 +235,9 @@ Core groups
 
 Append :no-smt to a group for one logical processor per core,
 for example cache:no-smt is 0,2.
+
+Append :no-core0 to a group to leave out the first core,
+for example cache:no-core0 is 2-3.
 ";
         assert_eq!(render(&topology(dump)), expected);
     }
@@ -248,6 +268,9 @@ Core groups
   ccd1     g1:0,2
   p-cores  unavailable: every core has the same efficiency class
   e-cores  unavailable: every core has the same efficiency class
+
+Append :no-core0 to a group to leave out the first core,
+for example all:no-core0 is g0:1 g1:0,2.
 ";
         assert_eq!(render(&topology(dump)), expected);
     }

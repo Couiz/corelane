@@ -2,9 +2,14 @@
 
 use std::ffi::OsString;
 use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use corelane_core::config::Config;
+use corelane_core::topology::Topology;
+
 mod topology;
+mod validate;
 
 const USAGE: &str = "\
 Keep games and background work on separate CPU cores.
@@ -13,10 +18,22 @@ Usage: corelane <COMMAND>
 
 Commands:
   topology  Show this processor's layout and the core groups it provides
+  validate  Check a configuration file and show what it does on this processor
 
 Options:
   -h, --help     Print this help
   -V, --version  Print the version
+";
+
+const VALIDATE_USAGE: &str = "\
+Check a configuration file and show what it does on this processor.
+
+Nothing is changed: the file is only read.
+
+Usage: corelane validate <FILE>
+
+Options:
+  -h, --help  Print this help
 ";
 
 const TOPOLOGY_USAGE: &str = "\
@@ -36,12 +53,16 @@ enum Command {
     Version,
     TopologyHelp,
     Topology { dump: bool },
+    ValidateHelp,
+    Validate { file: PathBuf },
 }
 
 /// A command line that could not be understood.
 #[derive(Debug, PartialEq, Eq)]
 enum UsageError {
     UnknownArgument(String),
+    /// `validate` was not told which file to check.
+    MissingFile,
 }
 
 /// Parses the arguments that follow the program name.
@@ -58,10 +79,29 @@ where
             // A command takes every argument after it, so an option that
             // came before it would be silently dropped.
             Some("topology") if command == Command::Help => return parse_topology(args),
+            Some("validate") if command == Command::Help => return parse_validate(args),
             _ => return Err(unknown(&arg)),
         }
     }
     Ok(command)
+}
+
+/// Parses the arguments that follow `validate`: one file.
+fn parse_validate<I>(args: I) -> Result<Command, UsageError>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut file = None;
+    for arg in args {
+        match arg.to_str() {
+            Some("-h" | "--help") => return Ok(Command::ValidateHelp),
+            Some(option) if option.starts_with('-') => return Err(unknown(&arg)),
+            _ if file.is_some() => return Err(unknown(&arg)),
+            _ => file = Some(PathBuf::from(arg)),
+        }
+    }
+    file.map(|file| Command::Validate { file })
+        .ok_or(UsageError::MissingFile)
 }
 
 /// Parses the arguments that follow `topology`.
@@ -84,11 +124,22 @@ fn unknown(arg: &OsString) -> UsageError {
     UsageError::UnknownArgument(arg.to_string_lossy().into_owned())
 }
 
-/// Reads this machine's topology and renders it.
+/// Reads this machine's topology.
 #[cfg(windows)]
+fn detect() -> Result<Topology, String> {
+    corelane_core::topology::detect()
+        .map_err(|error| format!("could not read the processor topology: {error}"))
+}
+
+/// Reads this machine's topology.
+#[cfg(not(windows))]
+fn detect() -> Result<Topology, String> {
+    Err("reading the processor topology is only supported on Windows".to_owned())
+}
+
+/// Reads this machine's topology and renders it.
 fn topology_text(dump: bool) -> Result<String, String> {
-    let topology = corelane_core::topology::detect()
-        .map_err(|error| format!("could not read the processor topology: {error}"))?;
+    let topology = detect()?;
     Ok(if dump {
         topology.to_dump()
     } else {
@@ -96,10 +147,28 @@ fn topology_text(dump: bool) -> Result<String, String> {
     })
 }
 
-/// Reads this machine's topology and renders it.
-#[cfg(not(windows))]
-fn topology_text(_dump: bool) -> Result<String, String> {
-    Err("reading the processor topology is only supported on Windows".to_owned())
+/// Checks a configuration file. The report goes to standard output and
+/// problems go to standard error, so a script can tell them apart.
+fn validate(file: &Path) -> ExitCode {
+    let name = file.display().to_string();
+    let text = match validate::read(file) {
+        Ok(text) => text,
+        Err(message) => {
+            eprintln!("error: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match Config::parse(&text) {
+        Ok(config) => {
+            let topology = detect();
+            let topology = topology.as_ref().map_err(String::as_str);
+            print(&validate::report(&name, &config, topology))
+        }
+        Err(errors) => {
+            eprint!("{}", validate::problems(&name, &errors));
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Writes to standard output. A reader that went away, as in
@@ -123,8 +192,14 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Ok(Command::ValidateHelp) => print(VALIDATE_USAGE),
+        Ok(Command::Validate { file }) => validate(&file),
         Err(UsageError::UnknownArgument(arg)) => {
             eprintln!("error: unknown argument '{arg}'\n\n{USAGE}");
+            ExitCode::from(2)
+        }
+        Err(UsageError::MissingFile) => {
+            eprintln!("error: validate needs a configuration file\n\n{VALIDATE_USAGE}");
             ExitCode::from(2)
         }
     }
@@ -193,6 +268,29 @@ mod tests {
             unknown_argument("--json")
         );
         assert_eq!(parse_strs(&["topology", "-V"]), unknown_argument("-V"));
+    }
+
+    #[test]
+    fn validate_takes_one_file() {
+        assert_eq!(
+            parse_strs(&["validate", "my config.toml"]),
+            Ok(Command::Validate {
+                file: PathBuf::from("my config.toml")
+            })
+        );
+        assert_eq!(
+            parse_strs(&["validate", "a.toml", "--help"]),
+            Ok(Command::ValidateHelp)
+        );
+        assert_eq!(parse_strs(&["validate"]), Err(UsageError::MissingFile));
+        assert_eq!(
+            parse_strs(&["validate", "a.toml", "b.toml"]),
+            unknown_argument("b.toml")
+        );
+        assert_eq!(
+            parse_strs(&["validate", "--strict", "a.toml"]),
+            unknown_argument("--strict")
+        );
     }
 
     #[test]

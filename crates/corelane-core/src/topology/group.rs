@@ -18,6 +18,7 @@ use std::str::FromStr;
 use super::{CpuSetId, LogicalProcessor, Topology};
 
 const NO_SMT: &str = "no-smt";
+const NO_CORE0: &str = "no-core0";
 
 /// A named set of cores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,13 +46,19 @@ pub enum Group {
 /// A core group with optional modifiers, as written in a configuration.
 ///
 /// The text form is the group name followed by `:modifier` for each
-/// modifier, for example `cache` or `cache:no-smt`.
+/// modifier, in any order, for example `cache`, `cache:no-smt` or
+/// `cache:no-smt:no-core0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupExpr {
     /// The group to select.
     pub group: Group,
     /// Keep one logical processor per physical core (`:no-smt`).
     pub no_smt: bool,
+    /// Leave out the first physical core of the machine (`:no-core0`): the
+    /// core that holds logical processor 0, whichever group it is in. Some
+    /// people keep demanding programs off it because a lot of system work
+    /// tends to land there.
+    pub no_core0: bool,
 }
 
 impl From<Group> for GroupExpr {
@@ -59,6 +66,7 @@ impl From<Group> for GroupExpr {
         Self {
             group,
             no_smt: false,
+            no_core0: false,
         }
     }
 }
@@ -75,6 +83,9 @@ impl fmt::Display for GroupExpr {
         }
         if self.no_smt {
             write!(f, ":{NO_SMT}")?;
+        }
+        if self.no_core0 {
+            write!(f, ":{NO_CORE0}")?;
         }
         Ok(())
     }
@@ -100,7 +111,10 @@ impl fmt::Display for ParseGroupError {
                  p-cores or e-cores)"
             ),
             Self::UnknownModifier(name) => {
-                write!(f, "unknown modifier '{name}' (expected {NO_SMT})")
+                write!(
+                    f,
+                    "unknown modifier '{name}' (expected {NO_SMT} or {NO_CORE0})"
+                )
             }
             Self::DuplicateModifier(name) => write!(f, "modifier '{name}' is given twice"),
         }
@@ -124,17 +138,19 @@ impl FromStr for GroupExpr {
             _ => parse_ccd(name).ok_or_else(|| ParseGroupError::UnknownGroup(name.to_owned()))?,
         };
 
-        let mut no_smt = false;
+        let mut expr = Self::from(group);
         for modifier in parts {
-            if modifier != NO_SMT {
-                return Err(ParseGroupError::UnknownModifier(modifier.to_owned()));
-            }
-            if no_smt {
+            let flag = match modifier {
+                NO_SMT => &mut expr.no_smt,
+                NO_CORE0 => &mut expr.no_core0,
+                _ => return Err(ParseGroupError::UnknownModifier(modifier.to_owned())),
+            };
+            if *flag {
                 return Err(ParseGroupError::DuplicateModifier(modifier.to_owned()));
             }
-            no_smt = true;
+            *flag = true;
         }
-        Ok(Self { group, no_smt })
+        Ok(expr)
     }
 }
 
@@ -163,6 +179,8 @@ pub enum Unavailable {
         /// How many L3 domains the processor has.
         available: u16,
     },
+    /// `:no-core0` removed every processor the group had.
+    OnlyFirstCore,
 }
 
 impl fmt::Display for Unavailable {
@@ -177,6 +195,7 @@ impl fmt::Display for Unavailable {
                 f,
                 "there is no L3 domain {requested}; this processor has {available}"
             ),
+            Self::OnlyFirstCore => f.write_str("the group holds nothing but the first core"),
         }
     }
 }
@@ -252,6 +271,15 @@ impl Topology {
             }
         };
 
+        if expr.no_core0 {
+            // Processors are ordered by group and index, so the first one is
+            // logical processor 0 and its core is the machine's first core.
+            let first = all.first().map(|p| (p.group, p.core));
+            processors.retain(|p| Some((p.group, p.core)) != first);
+            if processors.is_empty() {
+                return Err(Unavailable::OnlyFirstCore);
+            }
+        }
         if expr.no_smt {
             // Processors are ordered by group and index, so the first one
             // seen for a core is its lowest-numbered logical processor.
@@ -301,10 +329,29 @@ mod tests {
         assert_eq!(
             parse("cache:no-smt"),
             Ok(GroupExpr {
-                group: Group::Cache,
-                no_smt: true
+                no_smt: true,
+                ..Group::Cache.into()
             })
         );
+    }
+
+    #[test]
+    fn parses_the_no_core0_modifier_in_any_order() {
+        let both = GroupExpr {
+            no_smt: true,
+            no_core0: true,
+            ..Group::Cache.into()
+        };
+        assert_eq!(
+            parse("cache:no-core0"),
+            Ok(GroupExpr {
+                no_core0: true,
+                ..Group::Cache.into()
+            })
+        );
+        assert_eq!(parse("cache:no-smt:no-core0"), Ok(both));
+        assert_eq!(parse("cache:no-core0:no-smt"), Ok(both));
+        assert_eq!(both.to_string(), "cache:no-smt:no-core0");
     }
 
     #[test]
@@ -335,6 +382,14 @@ mod tests {
             parse("cache:no-smt:no-smt"),
             Err(ParseGroupError::DuplicateModifier("no-smt".to_owned()))
         );
+        assert_eq!(
+            parse("cache:no-core0:no-smt:no-core0"),
+            Err(ParseGroupError::DuplicateModifier("no-core0".to_owned()))
+        );
+        assert_eq!(
+            parse("cache:no-core1"),
+            Err(ParseGroupError::UnknownModifier("no-core1".to_owned()))
+        );
     }
 
     #[test]
@@ -348,6 +403,8 @@ mod tests {
             "p-cores",
             "e-cores",
             "freq:no-smt",
+            "cache:no-core0",
+            "all:no-smt:no-core0",
         ] {
             assert_eq!(parse(text).unwrap().to_string(), text);
         }
@@ -461,6 +518,54 @@ mod tests {
     }
 
     #[test]
+    fn no_core0_drops_the_first_core_of_the_machine() {
+        let topology = testing::ryzen_9950x3d();
+        assert_eq!(indices(&topology, "cache:no-core0"), Ok(range(2..16)));
+        assert_eq!(indices(&topology, "all:no-core0"), Ok(range(2..32)));
+        assert_eq!(
+            indices(&topology, "cache:no-smt:no-core0"),
+            Ok(evens(2..16))
+        );
+        // The first core is not in `freq`, so there is nothing to drop.
+        assert_eq!(indices(&topology, "freq:no-core0"), Ok(range(16..32)));
+    }
+
+    #[test]
+    fn no_core0_leaves_the_first_core_of_other_groups_alone() {
+        let topology = testing::two_groups();
+        let selection = topology.resolve(parse("all:no-core0").unwrap()).unwrap();
+        let positions: Vec<_> = selection
+            .processors()
+            .iter()
+            .map(|p| (p.group, p.index))
+            .collect();
+        let expected: Vec<_> = (2..8)
+            .map(|index| (0, index))
+            .chain((0..8).map(|index| (1, index)))
+            .collect();
+        assert_eq!(positions, expected);
+    }
+
+    #[test]
+    fn a_group_that_is_only_the_first_core_is_unavailable_without_it() {
+        let topology = Topology::new(
+            "Model: one core per L3 domain",
+            vec![
+                testing::lp(256, 0, 0, 0, 0, Some((0, 1024))),
+                testing::lp(257, 0, 1, 0, 0, Some((0, 1024))),
+                testing::lp(258, 0, 2, 2, 0, Some((1, 1024))),
+                testing::lp(259, 0, 3, 2, 0, Some((1, 1024))),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            indices(&topology, "ccd0:no-core0"),
+            Err(Unavailable::OnlyFirstCore)
+        );
+        assert_eq!(indices(&topology, "ccd1:no-core0"), Ok(range(2..4)));
+    }
+
+    #[test]
     fn selection_reports_cpu_set_identifiers() {
         let topology = testing::ryzen_9950x3d();
         let selection = topology.resolve(parse("ccd1:no-smt").unwrap()).unwrap();
@@ -475,7 +580,7 @@ mod tests {
         ];
         for topology in testing::all() {
             for group in groups {
-                for suffix in ["", ":no-smt"] {
+                for suffix in ["", ":no-smt", ":no-core0", ":no-smt:no-core0"] {
                     let text = format!("{group}{suffix}");
                     if let Ok(found) = indices(&topology, &text) {
                         assert_ne!(found, [], "{text} on {}", topology.name());
