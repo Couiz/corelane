@@ -48,6 +48,10 @@ struct Fake {
     /// How many of the next changes are refused, whichever process they
     /// are for.
     refuse_next: Cell<u32>,
+    /// Ids that belong to something that cannot be looked at: every read
+    /// of a process with such an id is denied, whether or not the process
+    /// is still there.
+    closed: RefCell<BTreeSet<u32>>,
 }
 
 impl Fake {
@@ -71,6 +75,9 @@ impl Fake {
 
 impl Processes for Fake {
     fn read(&self, process: ProcessKey, property: Property) -> Result<Value, ProcessError> {
+        if self.closed.borrow().contains(&process.pid) {
+            return Err(ProcessError::Denied);
+        }
         self.values
             .borrow()
             .get(&(process, property))
@@ -1243,9 +1250,13 @@ fn a_list_that_lacks_a_live_process_does_not_make_it_forgotten() {
     run(&machine, &mut engine, program(200, "game.exe"));
 
     // A list taken too early to have the game in it.
-    assert_eq!(engine.sync(Vec::new()).unwrap(), []);
-
+    let game = program(200, "game.exe");
+    assert_eq!(engine.sync(Vec::new()).unwrap(), [Notice::BackgroundOff]);
+    // Its record is kept, though it no longer counts as running...
     assert_eq!(engine.known(), 1);
+    assert!(!engine.background_applies());
+    // ...until a list has it again.
+    assert_eq!(engine.sync(vec![game]).unwrap(), [Notice::BackgroundOn]);
     assert!(engine.background_applies());
     engine.stop().unwrap();
     assert_eq!(machine.cores(200), anywhere());
@@ -1912,4 +1923,61 @@ fn reports_about_another_holder_of_an_id_cost_a_live_process_nothing() {
     engine.stop().unwrap();
     assert_eq!(machine.cores(200), anywhere());
     assert_eq!(machine.priority(200), NORMAL);
+}
+
+#[test]
+fn a_game_whose_exit_cannot_be_confirmed_does_not_keep_the_background_away() {
+    let machine = Machine::new("engine-unconfirmed-exit");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    run(&machine, &mut engine, browser.clone());
+    run(&machine, &mut engine, program(200, "game.exe"));
+    assert_eq!(machine.cores(100), sets("freq"));
+
+    // The game exits unreported, and its id goes to a process that cannot
+    // be looked at: whether the game is gone cannot be told, and the
+    // process that has its id is in no list.
+    machine.fake.exit(200);
+    machine.fake.closed.borrow_mut().insert(200);
+
+    let notices = engine.sync(vec![browser.clone()]).unwrap();
+
+    // The browser gets its cores back all the same.
+    assert_eq!(
+        notices,
+        [
+            Notice::BackgroundOff,
+            released(&browser, Property::CpuSets, Released::Restored),
+        ]
+    );
+    assert!(!engine.background_applies());
+    // What the game had stays on record for as long as nothing shows that
+    // it is gone, and nothing more is made of it.
+    assert_eq!(engine.known(), 2);
+    assert_eq!(engine.sync(vec![browser.clone()]).unwrap(), []);
+    assert_eq!(run(&machine, &mut engine, program(300, "editor.exe")), []);
+
+    // Once the id is free again, the game is seen to be gone.
+    machine.fake.closed.borrow_mut().clear();
+    let editor = program(300, "editor.exe");
+    assert_eq!(engine.sync(vec![browser, editor]).unwrap(), []);
+    assert_eq!(engine.known(), 2);
+}
+
+#[test]
+fn a_game_that_cannot_be_looked_at_but_is_listed_still_counts() {
+    let machine = Machine::new("engine-closed-but-listed");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    let game = program(200, "game.exe");
+    run(&machine, &mut engine, browser.clone());
+    run(&machine, &mut engine, game.clone());
+
+    // The game stops letting itself be looked at, but whoever lists the
+    // processes still finds it.
+    machine.fake.closed.borrow_mut().insert(200);
+
+    assert_eq!(engine.sync(vec![browser, game]).unwrap(), []);
+    assert!(engine.background_applies());
+    assert_eq!(machine.cores(100), sets("freq"));
 }
