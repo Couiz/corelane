@@ -673,8 +673,23 @@ mod tests {
         assert!(made.status.success(), "{made:?}");
     }
 
-    /// The protection corelane gives, as read back from a directory
-    /// (`passed_on`) or from a file that got it from one.
+    /// Checks that this process is one corelane would let use the data
+    /// directory, which the tests named `elevated` take for granted: they
+    /// make files in a directory the way corelane does, and those belong to
+    /// whoever this returns.
+    fn admitted() -> Trustee {
+        assert!(is_administrator(), "run this from an elevated terminal");
+        let creates_as = default_owner().unwrap();
+        assert_eq!(
+            admit(true, creates_as),
+            Ok(()),
+            "corelane itself would refuse to run like this"
+        );
+        creates_as
+    }
+
+    /// The protection corelane gives, as read back from the directory it
+    /// created (`passed_on`) or from a file that got it from one.
     fn ours(passed_on: bool) -> Protection {
         let grant = |trustee| Entry {
             trustee,
@@ -834,7 +849,7 @@ mod tests {
     #[test]
     #[ignore = "needs administrator rights"]
     fn elevated_creates_a_directory_only_administrators_can_write_to() {
-        assert!(is_administrator());
+        let creates_as = admitted();
         let temp = TempDir::new("datadir-created");
         let path = temp.path().join("data");
 
@@ -849,9 +864,16 @@ mod tests {
         assert!(problem.is_none());
         drop(journal);
 
-        // What the journal put there has the directory's protection.
+        // What the journal put there has the directory's protection, and
+        // belongs to whoever this process creates files as.
         let lock = look_at(&path.join("lock")).unwrap();
-        assert_eq!(protection_of(&lock), Ok(ours(false)));
+        assert_eq!(
+            protection_of(&lock),
+            Ok(Protection {
+                owner: creates_as,
+                ..ours(false)
+            })
+        );
         drop(lock);
 
         // One that is already there, with what corelane left in it, is
@@ -866,7 +888,7 @@ mod tests {
     #[test]
     #[ignore = "needs administrator rights"]
     fn elevated_refuses_a_directory_that_lets_others_in() {
-        assert!(is_administrator());
+        admitted();
         let temp = TempDir::new("datadir-open");
 
         // Administrators own it, but ordinary users may write to it.
@@ -898,7 +920,7 @@ mod tests {
     #[test]
     #[ignore = "needs administrator rights"]
     fn elevated_refuses_a_directory_that_holds_what_others_can_write() {
-        assert!(is_administrator());
+        admitted();
         let temp = TempDir::new("datadir-holds");
         let path = temp.path().join("data");
         drop(DataDir::open_at(&path).unwrap());
