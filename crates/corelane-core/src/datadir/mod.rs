@@ -38,7 +38,7 @@ use std::path::PathBuf;
 mod windows;
 
 #[cfg(windows)]
-pub use windows::{DataDir, is_administrator};
+pub use windows::{DataDir, Located, is_administrator};
 #[cfg(windows)]
 pub(crate) use windows::{inspect, make};
 

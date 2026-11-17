@@ -129,6 +129,32 @@ files in `%ProgramData%\corelane`. Those files are kept, and it says so, if
 they record changes that were not put back. Your configuration stays where
 it is.
 
+## Seeing how it is doing
+
+`corelane status` says whether a corelane is running, whether its programs
+and a task by its name are where `corelane install` puts them, and whether
+your configuration is valid. From an elevated terminal it also lists what
+corelane has on record as changed and not put back, which is what it works
+from, and the last lines of its log:
+
+```console
+> corelane status
+corelane-tray.exe, which puts corelane in the notification area, is running (C:\Program Files\corelane\corelane-tray.exe).
+Its programs are in C:\Program Files\corelane. Windows has an entry for a task named corelane.
+Configuration: C:\Users\you\AppData\Roaming\corelane\config.toml is valid: 4 rules and a background rule.
+
+On record as changed by corelane and not put back:
+
+  browser.exe (9120): CPUs 16-31
+  game.exe (25116): CPUs 0-15
+  game.exe (25116): priority above-normal
+```
+
+It also says so when another program that may set cores on programs, such
+as CPU Set Setter or Process Lasso, is running as well: two of them working
+on the same programs undo each other's work. It only looks, and says that it
+could not tell where it could not.
+
 ## Undoing what corelane changed
 
 Before corelane changes a program, it writes down what the program had.

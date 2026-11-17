@@ -1,0 +1,643 @@
+//! The `corelane status` command.
+//!
+//! It only looks, and says no more than it saw. Nothing is held while it
+//! looks, so asking how corelane is doing never gets in the way of a
+//! corelane that is starting, working, or being removed. And what could
+//! not be found out is said to be unknown, not taken for a "no".
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+/// How much of corelane's programs is where they are installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Programs {
+    All,
+    /// Some and not others.
+    Part,
+    Missing,
+}
+
+/// What was found out about corelane on this machine.
+#[derive(Debug)]
+pub(crate) struct Seen {
+    /// Whether the look was taken with administrator rights.
+    pub(crate) elevated: bool,
+    /// Why the processes of the machine could not be listed, if they
+    /// could not.
+    pub(crate) unlisted: Option<String>,
+    /// Where each `corelane-tray.exe` that runs was started from.
+    pub(crate) trays: Vec<String>,
+    /// The ids of other `corelane.exe` processes.
+    pub(crate) terminals: Vec<u32>,
+    /// Other programs that are running and may set cores on programs
+    /// too, by the names people know them by.
+    pub(crate) rivals: Vec<&'static str>,
+    /// The folder corelane's programs are installed in, if Windows says
+    /// where programs go.
+    pub(crate) folder: Option<PathBuf>,
+    /// How much of the programs is in it; `None` when that could not be
+    /// told.
+    pub(crate) programs: Option<Programs>,
+    /// Whether Windows keeps a task by corelane's name; `None` when that
+    /// could not be told. It is not known what such a task starts.
+    pub(crate) task: Option<bool>,
+    /// What there is to say about the configuration, in a sentence.
+    pub(crate) configuration: String,
+    /// What corelane has on record as changed and not put back, a line
+    /// for each setting, or why that could not be read; `None` when only
+    /// an administrator can tell.
+    pub(crate) on_record: Option<Result<Vec<String>, String>>,
+    /// The last lines of the log, oldest first, or why they could not be
+    /// read.
+    pub(crate) lately: Result<Vec<String>, String>,
+}
+
+impl Default for Seen {
+    fn default() -> Self {
+        Self {
+            elevated: false,
+            unlisted: None,
+            trays: Vec::new(),
+            terminals: Vec::new(),
+            rivals: Vec::new(),
+            folder: None,
+            programs: None,
+            task: None,
+            configuration: String::new(),
+            on_record: None,
+            lately: Ok(Vec::new()),
+        }
+    }
+}
+
+/// `a`, `a and b`, or `a, b and c`.
+fn listed(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// What is said about the installation: what is where `corelane install`
+/// puts it, and no more. Whether anything starts corelane at sign-in is
+/// not something this can tell.
+fn installation(seen: &Seen) -> String {
+    let Some(folder) = &seen.folder else {
+        return "Whether it is installed could not be told: Windows would not say where \
+                programs are installed."
+            .to_owned();
+    };
+    let folder = folder.display();
+    let mut line = match seen.programs {
+        None => format!("Whether its programs are in {folder} could not be told."),
+        Some(Programs::All) => format!("Its programs are in {folder}."),
+        Some(Programs::Part) => format!("Not all of its programs are in {folder}."),
+        Some(Programs::Missing) => format!("Its programs are not in {folder}."),
+    };
+    line.push_str(match (seen.task, seen.elevated) {
+        (Some(true), _) => " Windows has an entry for a task named corelane.",
+        (Some(false), _) => " Windows has no entry for a task named corelane.",
+        (None, true) => {
+            " Whether Windows has an entry for a task named corelane could not be told."
+        }
+        (None, false) => {
+            " Whether Windows has an entry for a task named corelane could not be told \
+             without administrator rights."
+        }
+    });
+    let lacking = matches!(seen.programs, Some(Programs::Part | Programs::Missing))
+        || seen.task == Some(false);
+    if lacking {
+        line.push_str(" `corelane install` puts both there.");
+    }
+    line
+}
+
+/// Says what was found, for a person.
+pub(crate) fn report(seen: &Seen) -> String {
+    let mut out = String::new();
+    if let Some(why) = &seen.unlisted {
+        let _ = writeln!(out, "Whether corelane is running could not be told: {why}.");
+    } else if seen.trays.is_empty() && seen.terminals.is_empty() {
+        out.push_str("No corelane was seen running.\n");
+    }
+    for from in &seen.trays {
+        let _ = writeln!(
+            out,
+            "corelane-tray.exe, which puts corelane in the notification area, is running \
+             ({from})."
+        );
+    }
+    for process in &seen.terminals {
+        let _ = writeln!(
+            out,
+            "Another corelane.exe is running (process {process}). It may be `corelane run`."
+        );
+    }
+    let _ = writeln!(out, "{}", installation(seen));
+    let _ = writeln!(out, "Configuration: {}", seen.configuration);
+
+    out.push('\n');
+    match &seen.on_record {
+        None => out.push_str(
+            "What corelane has changed and not put back can only be told from an elevated \
+             terminal.\n",
+        ),
+        Some(Err(why)) => {
+            let _ = writeln!(
+                out,
+                "What corelane has changed and not put back could not be read: {why}"
+            );
+        }
+        Some(Ok(lines)) if lines.is_empty() => {
+            out.push_str("Nothing is on record as changed by corelane and not put back.\n");
+        }
+        Some(Ok(lines)) => {
+            out.push_str("On record as changed by corelane and not put back:\n\n");
+            for line in lines {
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+    }
+    match &seen.lately {
+        Ok(lines) if lines.is_empty() => {}
+        Ok(lines) => {
+            out.push_str("\nLately, from its log:\n\n");
+            for line in lines {
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+        Err(why) => {
+            let _ = writeln!(out, "\nIts log could not be read: {why}");
+        }
+    }
+    if !seen.rivals.is_empty() {
+        let (verb, it) = match seen.rivals.len() {
+            1 => ("is", "it sets"),
+            _ => ("are", "they set"),
+        };
+        let _ = writeln!(
+            out,
+            "\n{} {verb} running as well. If {it} cores on the same programs, corelane and \
+             such a program undo each other's work: use one at a time.",
+            listed(&seen.rivals)
+        );
+    }
+    // Names of programs and lines of the log are not corelane's own words,
+    // and go to a terminal.
+    out.chars()
+        .map(|character| match character {
+            '\n' => '\n',
+            other if other.is_control() => '\u{fffd}',
+            other => other,
+        })
+        .collect()
+}
+
+/// The program people know a running executable by, if it is one that
+/// sets cores on other programs. `name` is the file name in lower case.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn rival(name: &str) -> Option<&'static str> {
+    match name {
+        "cpusetsetter.exe" => Some("CPU Set Setter"),
+        "processlasso.exe" | "processgovernor.exe" => Some("Process Lasso"),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use windows::look;
+
+#[cfg(windows)]
+mod windows {
+    use corelane_core::config::{self, Config, ReadError};
+    use corelane_core::datadir::{DataDir, Located, is_administrator};
+    use corelane_core::journal::Journal;
+    use corelane_core::process::System;
+    use corelane_core::text::Sighting;
+    use corelane_core::{install, logfile, paths, text, topology};
+
+    use super::{Programs, Seen, rival};
+    use crate::validate;
+
+    /// How many lines of the log are shown.
+    const LATELY: usize = 5;
+
+    /// Looks at this machine. Nothing is changed and nothing is held.
+    pub(crate) fn look() -> Seen {
+        let mut seen = Seen {
+            elevated: is_administrator(),
+            ..Seen::default()
+        };
+        match System.list() {
+            Ok(processes) => running(&processes, &mut seen),
+            Err(error) => seen.unlisted = Some(error.to_string()),
+        }
+
+        if let Some(installation) = install::installation() {
+            seen.folder = Some(installation.folder);
+            seen.programs = installation.programs.map(|programs| match programs {
+                install::Programs::All => Programs::All,
+                install::Programs::Part => Programs::Part,
+                install::Programs::Missing => Programs::Missing,
+            });
+            seen.task = installation.task;
+        }
+        seen.configuration = configuration();
+
+        // The rest is in a directory only administrators can read.
+        if seen.elevated {
+            match DataDir::locate() {
+                Ok(Some(data)) => (seen.on_record, seen.lately) = records(&data),
+                // corelane has not run here, or has been removed.
+                Ok(None) => seen.on_record = Some(Ok(Vec::new())),
+                Err(error) => seen.on_record = Some(Err(error.to_string())),
+            }
+        }
+        seen
+    }
+
+    /// Notes which of the processes that run are corelane's, or of a
+    /// program that does what corelane does. A process that cannot be
+    /// looked at is none of them as far as this can tell: they are
+    /// programs of the same account, which can be.
+    fn running(processes: &[u32], seen: &mut Seen) {
+        let this = std::process::id();
+        for &pid in processes {
+            let Some(image) = System.details(pid).ok().and_then(|details| details.image) else {
+                continue;
+            };
+            let name = image
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            match name.as_str() {
+                "corelane-tray.exe" => seen.trays.push(image),
+                "corelane.exe" if pid != this => seen.terminals.push(pid),
+                other => {
+                    if let Some(rival) = rival(other)
+                        && !seen.rivals.contains(&rival)
+                    {
+                        seen.rivals.push(rival);
+                    }
+                }
+            }
+        }
+    }
+
+    /// What there is to say about the account's configuration.
+    fn configuration() -> String {
+        let file = match paths::config_file() {
+            Ok(file) => file,
+            Err(code) => {
+                return format!(
+                    "Windows would not say where your application settings are (error \
+                     {code:#010x})."
+                );
+            }
+        };
+        let name = file.display().to_string();
+        match config::read_own(&file) {
+            Err(ReadError::NotFound) => {
+                format!("there is none yet. `corelane init` creates one, as {name}.")
+            }
+            Err(error) => format!("{}.", text::unreadable(&file, &error)),
+            Ok(text) => match Config::parse(&text) {
+                Ok(config) => validate::summary(&name, &config),
+                // What a corelane that runs is using is not known here:
+                // only what the file is like now.
+                Err(_) => format!(
+                    "{name} has problems, which `corelane validate` lists. A corelane that \
+                     is running keeps the configuration it has."
+                ),
+            },
+        }
+    }
+
+    /// What corelane keeps in its data directory: what it has on record,
+    /// and the last lines of its log.
+    ///
+    /// The directory is not kept in place while it is read, so that
+    /// whoever removes corelane meanwhile can remove it; and once it is
+    /// removed, anyone can make another by its name. So each file is
+    /// opened in the directory that was judged and not by a path, and is
+    /// read from there or not at all.
+    fn records(data: &Located) -> (Option<Result<Vec<String>, String>>, Lately) {
+        let on_record = on_record(data);
+        let lately =
+            logfile::tail_with(|name| data.open(name), LATELY).map_err(|error| error.to_string());
+        // What Windows says of a file in a directory that is gone is not
+        // what went wrong.
+        if (on_record.is_err() || lately.is_err()) && data.is_removed() {
+            let removed = "corelane's files were removed while they were being read";
+            return (Some(Err(removed.to_owned())), Ok(Vec::new()));
+        }
+        (Some(on_record), lately)
+    }
+
+    /// The last lines of the log, or why they could not be read.
+    type Lately = Result<Vec<String>, String>;
+
+    /// What the journal lists, a line for each setting: what corelane
+    /// changed, or had begun to change, and has not put back. That is what
+    /// corelane works from; it is not looked up on the programs
+    /// themselves.
+    fn on_record(data: &Located) -> Result<Vec<String>, String> {
+        let changes = Journal::peek(|name| data.open(name))
+            .map_err(|error| error.to_string())?
+            .map_err(|problem| format!("the record makes no sense ({problem})"))?;
+        if changes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let topology = topology::detect()
+            .map_err(|error| format!("the processor could not be read: {error}"))?;
+        Ok(changes
+            .iter()
+            .map(|(process, _, change)| {
+                // Only a process that is the one the record means was
+                // seen: another may have its number by now.
+                let details = System
+                    .details(process.pid)
+                    .ok()
+                    .filter(|details| details.process == *process);
+                let seen = match &details {
+                    Some(details) => Sighting::Running(details.image.as_deref()),
+                    None => Sighting::NotSeen,
+                };
+                text::on_record(*process, seen, change, &topology)
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder() -> PathBuf {
+        PathBuf::from(r"C:\Program Files\corelane")
+    }
+
+    fn seen() -> Seen {
+        Seen {
+            folder: Some(folder()),
+            programs: Some(Programs::Missing),
+            configuration: "config.toml is valid: 2 rules.".to_owned(),
+            ..Seen::default()
+        }
+    }
+
+    #[test]
+    fn a_machine_corelane_was_never_on() {
+        assert_eq!(
+            report(&seen()),
+            "No corelane was seen running.\n\
+             Its programs are not in C:\\Program Files\\corelane. Whether Windows has an entry \
+             for a task named corelane could not be told without administrator rights. \
+             `corelane install` puts both there.\n\
+             Configuration: config.toml is valid: 2 rules.\n\
+             \n\
+             What corelane has changed and not put back can only be told from an elevated \
+             terminal.\n"
+        );
+        let elevated = Seen {
+            elevated: true,
+            task: Some(false),
+            on_record: Some(Ok(vec![])),
+            ..seen()
+        };
+        assert_eq!(
+            report(&elevated),
+            "No corelane was seen running.\n\
+             Its programs are not in C:\\Program Files\\corelane. Windows has no entry for a \
+             task named corelane. `corelane install` puts both there.\n\
+             Configuration: config.toml is valid: 2 rules.\n\
+             \n\
+             Nothing is on record as changed by corelane and not put back.\n"
+        );
+    }
+
+    #[test]
+    fn an_installed_corelane_at_work() {
+        let found = Seen {
+            elevated: true,
+            trays: vec![r"C:\Program Files\corelane\corelane-tray.exe".to_owned()],
+            programs: Some(Programs::All),
+            task: Some(true),
+            on_record: Some(Ok(vec![
+                "game.exe (1234): CPUs 2-15".to_owned(),
+                "game.exe (1234): priority above-normal".to_owned(),
+            ])),
+            lately: Ok(vec![
+                "2026-11-17 14:03:22 game.exe (1234): CPUs 2-15".to_owned(),
+            ]),
+            ..seen()
+        };
+        assert_eq!(
+            report(&found),
+            "corelane-tray.exe, which puts corelane in the notification area, is running \
+             (C:\\Program Files\\corelane\\corelane-tray.exe).\n\
+             Its programs are in C:\\Program Files\\corelane. Windows has an entry for a task \
+             named corelane.\n\
+             Configuration: config.toml is valid: 2 rules.\n\
+             \n\
+             On record as changed by corelane and not put back:\n\
+             \n  game.exe (1234): CPUs 2-15\n  game.exe (1234): priority above-normal\n\
+             \nLately, from its log:\n\
+             \n  2026-11-17 14:03:22 game.exe (1234): CPUs 2-15\n"
+        );
+    }
+
+    #[test]
+    fn what_could_not_be_found_out_is_not_taken_for_a_no() {
+        let unlisted = Seen {
+            unlisted: Some("access is denied".to_owned()),
+            ..seen()
+        };
+        assert!(
+            report(&unlisted)
+                .starts_with("Whether corelane is running could not be told: access is denied.\n")
+        );
+
+        let nowhere = Seen {
+            folder: None,
+            programs: None,
+            ..seen()
+        };
+        assert!(report(&nowhere).contains(
+            "\nWhether it is installed could not be told: Windows would not say where programs \
+             are installed.\n"
+        ));
+        let unseen = Seen {
+            programs: None,
+            task: Some(true),
+            ..seen()
+        };
+        assert!(report(&unseen).contains(
+            "\nWhether its programs are in C:\\Program Files\\corelane could not be told. \
+             Windows has an entry for a task named corelane.\n"
+        ));
+
+        let unread = Seen {
+            on_record: Some(Err("it is in use".to_owned())),
+            lately: Err("access is denied".to_owned()),
+            ..seen()
+        };
+        let text = report(&unread);
+        assert!(text.contains(
+            "\nWhat corelane has changed and not put back could not be read: it is in use\n"
+        ));
+        assert!(text.ends_with("\nIts log could not be read: access is denied\n"));
+    }
+
+    #[test]
+    fn what_is_running_is_said_whichever_way_it_runs() {
+        // A corelane in a terminal is a corelane: it is not said that none
+        // was seen, nor what it is doing, which is not known.
+        let terminal = Seen {
+            terminals: vec![4242],
+            ..seen()
+        };
+        let text = report(&terminal);
+        assert!(
+            text.starts_with(
+                "Another corelane.exe is running (process 4242). It may be `corelane run`.\n\
+                 Its programs are not in"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("No corelane was seen running"));
+
+        let two = Seen {
+            trays: vec![
+                r"C:\a\corelane-tray.exe".to_owned(),
+                r"D:\b\corelane-tray.exe".to_owned(),
+            ],
+            terminals: vec![4242],
+            ..seen()
+        };
+        let text = report(&two);
+        assert!(text.contains(r"is running (C:\a\corelane-tray.exe)."));
+        assert!(text.contains(r"is running (D:\b\corelane-tray.exe)."));
+        assert!(text.contains("Another corelane.exe is running (process 4242)."));
+        assert!(!text.contains("No corelane was seen running"));
+
+        // What could not be listed is not added to by a "no".
+        let unlisted = Seen {
+            unlisted: Some("access is denied".to_owned()),
+            ..seen()
+        };
+        assert!(!report(&unlisted).contains("No corelane was seen running"));
+    }
+
+    #[test]
+    fn what_is_there_of_an_installation_is_said_and_no_more() {
+        const FOLDER: &str = r"C:\Program Files\corelane";
+        const ENTRY: &str = "Windows has an entry for a task named corelane.";
+        const NO_ENTRY: &str = "Windows has no entry for a task named corelane.";
+        const BOTH: &str = "`corelane install` puts both there.";
+        const UNTOLD: &str =
+            "Whether Windows has an entry for a task named corelane could not be told";
+        let line = |programs, task, elevated| {
+            let found = Seen {
+                elevated,
+                programs,
+                task,
+                ..seen()
+            };
+            installation(&found)
+        };
+
+        assert_eq!(
+            line(Some(Programs::All), Some(true), true),
+            format!("Its programs are in {FOLDER}. {ENTRY}")
+        );
+        assert_eq!(
+            line(Some(Programs::All), Some(false), true),
+            format!("Its programs are in {FOLDER}. {NO_ENTRY} {BOTH}")
+        );
+        assert_eq!(
+            line(Some(Programs::Part), Some(true), true),
+            format!("Not all of its programs are in {FOLDER}. {ENTRY} {BOTH}")
+        );
+        assert_eq!(
+            line(Some(Programs::Missing), Some(true), true),
+            format!("Its programs are not in {FOLDER}. {ENTRY} {BOTH}")
+        );
+        assert_eq!(
+            line(Some(Programs::Missing), Some(false), true),
+            format!("Its programs are not in {FOLDER}. {NO_ENTRY} {BOTH}")
+        );
+
+        // What could not be told is said so, and is nothing to put right;
+        // an elevated terminal is only pointed to where there was none.
+        assert_eq!(
+            line(Some(Programs::All), None, true),
+            format!("Its programs are in {FOLDER}. {UNTOLD}.")
+        );
+        assert_eq!(
+            line(Some(Programs::All), None, false),
+            format!("Its programs are in {FOLDER}. {UNTOLD} without administrator rights.")
+        );
+        assert_eq!(
+            line(None, Some(true), true),
+            format!("Whether its programs are in {FOLDER} could not be told. {ENTRY}")
+        );
+
+        // Nothing here says that corelane starts at sign-in, or does not.
+        for programs in [
+            None,
+            Some(Programs::All),
+            Some(Programs::Part),
+            Some(Programs::Missing),
+        ] {
+            for task in [None, Some(true), Some(false)] {
+                let said = line(programs, task, true);
+                assert!(!said.contains("sign"), "{said}");
+                assert!(!said.contains("registered"), "{said}");
+            }
+        }
+    }
+
+    #[test]
+    fn other_programs_that_may_set_cores_are_named() {
+        assert_eq!(rival("cpusetsetter.exe"), Some("CPU Set Setter"));
+        assert_eq!(rival("processlasso.exe"), Some("Process Lasso"));
+        assert_eq!(rival("processgovernor.exe"), Some("Process Lasso"));
+        assert_eq!(rival("corelane.exe"), None);
+
+        let one = Seen {
+            rivals: vec!["CPU Set Setter"],
+            ..seen()
+        };
+        assert!(report(&one).ends_with(
+            "\nCPU Set Setter is running as well. If it sets cores on the same programs, \
+             corelane and such a program undo each other's work: use one at a time.\n"
+        ));
+        let two = Seen {
+            rivals: vec!["CPU Set Setter", "Process Lasso"],
+            ..seen()
+        };
+        assert!(report(&two).contains(
+            "\nCPU Set Setter and Process Lasso are running as well. If they set cores on the \
+             same programs"
+        ));
+        assert_eq!(listed(&["a", "b", "c"]), "a, b and c");
+        assert_eq!(listed(&[]), "");
+    }
+
+    #[test]
+    fn what_others_wrote_cannot_take_over_the_terminal() {
+        let found = Seen {
+            trays: vec!["C:\\x\u{1b}[2J\\corelane-tray.exe".to_owned()],
+            lately: Ok(vec!["a line\u{7}with a bell\r".to_owned()]),
+            ..seen()
+        };
+        let text = report(&found);
+        assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
+        assert!(text.contains("C:\\x\u{fffd}[2J\\corelane-tray.exe"));
+        assert!(text.contains("a line\u{fffd}with a bell\u{fffd}\n"));
+    }
+}

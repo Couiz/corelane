@@ -94,6 +94,41 @@ fn value(value: &Value, topology: &Topology) -> String {
     }
 }
 
+/// What was seen of a process that corelane has on record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sighting<'a> {
+    /// It is running; its executable, if that could be read.
+    Running(Option<&'a str>),
+    /// No process was seen that is the one on record: it has exited, or
+    /// could not be looked at.
+    NotSeen,
+}
+
+/// What corelane has on record about a process, as a line: the program,
+/// the cores or the priority corelane gave it, and what it had begun to
+/// give it instead, if the record says so.
+#[must_use]
+pub fn on_record(
+    process: ProcessKey,
+    seen: Sighting<'_>,
+    change: &crate::journal::Change,
+    topology: &Topology,
+) -> String {
+    let mut line = match seen {
+        Sighting::Running(image) => program(process, image),
+        Sighting::NotSeen => format!("{process} (not seen running)"),
+    };
+    let _ = write!(line, ": {}", value(&change.applied, topology));
+    if let Some(pending) = &change.pending {
+        let _ = write!(
+            line,
+            ", with a change to {} begun",
+            value(pending, topology)
+        );
+    }
+    line
+}
+
 fn source(source: Source) -> String {
     match source {
         Source::Rule { line } => format!("rule on line {line}"),
@@ -530,6 +565,47 @@ mod tests {
             "{not_a_file}"
         );
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn what_is_on_record_about_a_process_is_a_line_of_its_own() {
+        use crate::journal::Change;
+
+        let topology = topology();
+        let cores = Change::new(Value::cpu_sets([]), cpus(&topology, 2, 15));
+        let running = Sighting::Running(Some(r"C:\Games\game.exe"));
+        assert_eq!(
+            on_record(process(1234), running, &cores, &topology),
+            "game.exe (1234): CPUs 2-15"
+        );
+        // Running, but its executable could not be read.
+        assert_eq!(
+            on_record(process(1234), Sighting::Running(None), &cores, &topology),
+            format!("{}: CPUs 2-15", process(1234))
+        );
+        // A process that was not seen is said not to have been, which is
+        // not to say that it has exited.
+        assert_eq!(
+            on_record(process(1234), Sighting::NotSeen, &cores, &topology),
+            format!("{} (not seen running): CPUs 2-15", process(1234))
+        );
+        // A change that the record says was begun.
+        let replacing = Change {
+            pending: Some(Value::Priority(PriorityClass::Normal)),
+            ..Change::new(
+                Value::Priority(PriorityClass::Normal),
+                Value::Priority(PriorityClass::AboveNormal),
+            )
+        };
+        assert_eq!(
+            on_record(
+                process(1234),
+                Sighting::Running(Some("game.exe")),
+                &replacing,
+                &topology
+            ),
+            "game.exe (1234): priority above-normal, with a change to priority normal begun"
+        );
     }
 
     #[test]

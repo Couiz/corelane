@@ -12,14 +12,8 @@ use crate::topology::table;
 /// the processor could not be read.
 pub(crate) fn report(name: &str, config: &Config, topology: Result<&Topology, &str>) -> String {
     let rules = config.rules().len();
-    let mut out = match (rules, config.background().is_some()) {
-        (0, false) => format!("{name} is valid, but it has no rules, so it places no programs.\n"),
-        (0, true) => format!("{name} is valid: a background rule.\n"),
-        (1, false) => format!("{name} is valid: 1 rule.\n"),
-        (1, true) => format!("{name} is valid: 1 rule and a background rule.\n"),
-        (_, false) => format!("{name} is valid: {rules} rules.\n"),
-        (_, true) => format!("{name} is valid: {rules} rules and a background rule.\n"),
-    };
+    let mut out = summary(name, config);
+    out.push('\n');
     out.push_str(&hotkeys(config));
     if rules == 0 && config.background().is_none() {
         return out;
@@ -77,6 +71,19 @@ pub(crate) fn report(name: &str, config: &Config, topology: Result<&Topology, &s
     }
     table(&mut out, &rows);
     out
+}
+
+/// That a configuration is valid and how much is in it, in a sentence.
+pub(crate) fn summary(name: &str, config: &Config) -> String {
+    let rules = config.rules().len();
+    match (rules, config.background().is_some()) {
+        (0, false) => format!("{name} is valid, but it has no rules, so it places no programs."),
+        (0, true) => format!("{name} is valid: a background rule."),
+        (1, false) => format!("{name} is valid: 1 rule."),
+        (1, true) => format!("{name} is valid: 1 rule and a background rule."),
+        (_, false) => format!("{name} is valid: {rules} rules."),
+        (_, true) => format!("{name} is valid: {rules} rules and a background rule."),
+    }
 }
 
 /// The key combinations a configuration asks for, and what each does.

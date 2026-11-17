@@ -167,15 +167,37 @@ impl Write for LogFile {
 ///
 /// Returns an error when a log file is there and cannot be read.
 pub fn tail(dir: &Path, count: usize) -> io::Result<Vec<String>> {
+    tail_with(
+        |name| match File::open(dir.join(name)) {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        },
+        count,
+    )
+}
+
+/// As [`tail`], for someone who has their own way of opening the files of
+/// the directory the log is kept in: `open` is given the name of a file
+/// there and opens it for reading, or says that there is no such file.
+///
+/// # Errors
+///
+/// Returns an error when a log file is there and cannot be read.
+pub fn tail_with(
+    mut open: impl FnMut(&str) -> io::Result<Option<File>>,
+    count: usize,
+) -> io::Result<Vec<String>> {
     let mut lines = Vec::new();
     // The current log first; the one before it only if that is not enough.
     for name in [CURRENT, PREVIOUS] {
         if lines.len() >= count {
             break;
         }
-        let Some(text) = end_of(&dir.join(name))? else {
+        let Some(file) = open(name)? else {
             continue;
         };
+        let text = end_of(file)?;
         let missing = count - lines.len();
         let mut older: Vec<String> = text
             .lines()
@@ -190,14 +212,8 @@ pub fn tail(dir: &Path, count: usize) -> io::Result<Vec<String>> {
     Ok(lines)
 }
 
-/// The whole lines among the last [`TAIL_BYTES`] of a file; `None` if
-/// there is no such file.
-fn end_of(path: &Path) -> io::Result<Option<String>> {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
+/// The whole lines among the last [`TAIL_BYTES`] of a file.
+fn end_of(mut file: File) -> io::Result<String> {
     let length = file.metadata()?.len();
     let from = length.saturating_sub(TAIL_BYTES);
     // One byte more than is looked at, the one in front of it: if that
@@ -214,7 +230,7 @@ fn end_of(path: &Path) -> io::Result<Option<String>> {
     } else {
         text.split_once('\n').map_or("", |(_, rest)| rest)
     };
-    Ok(Some(whole.to_owned()))
+    Ok(whole.to_owned())
 }
 
 /// The date and time of day on this machine's clock, as a log line begins
@@ -409,6 +425,17 @@ mod tests {
         assert_eq!(tail(dir.path(), 4).unwrap(), ["b", "c", "d", "e"]);
         assert_eq!(tail(dir.path(), 9).unwrap(), ["a", "b", "c", "d", "e"]);
         assert_eq!(tail(dir.path(), 0).unwrap(), Vec::<String>::new());
+
+        // With another way of opening the files: one that finds only the
+        // current log, and one that cannot open what is there.
+        let current = |name: &str| match name {
+            CURRENT => File::open(dir.path().join(name)).map(Some),
+            _ => Ok(None),
+        };
+        assert_eq!(tail_with(current, 9).unwrap(), ["d", "e"]);
+        let denied = |_: &str| Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(tail_with(denied, 9).is_err());
+        assert_eq!(tail_with(denied, 0).unwrap(), Vec::<String>::new());
     }
 
     #[test]

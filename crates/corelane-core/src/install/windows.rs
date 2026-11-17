@@ -90,6 +90,85 @@ pub struct Removed {
     pub data_kept: Option<(PathBuf, Kept)>,
 }
 
+/// How much of the programs is in their folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Programs {
+    /// All of them.
+    All,
+    /// Some and not others.
+    Part,
+    /// None, or there is no such folder.
+    Missing,
+}
+
+/// What is there of an installation, as far as this process can tell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installation {
+    /// The folder the programs belong in.
+    pub folder: PathBuf,
+    /// How much of the programs is there; `None` when that could not be
+    /// told.
+    pub programs: Option<Programs>,
+    /// Whether Windows keeps a task by corelane's name: a file where Task
+    /// Scheduler keeps its tasks. `None` when that could not be told.
+    /// That there is one does not say what the task starts, that it is
+    /// enabled, or which account it is for; that there is none does not
+    /// say that nothing starts corelane.
+    pub task: Option<bool>,
+}
+
+/// Looks for an installation without changing or holding anything.
+/// `None` when Windows will not say where programs are installed.
+#[must_use]
+pub fn installation() -> Option<Installation> {
+    let place = Place::usual().ok()?;
+    let task = task_file(&place.task).ok().and_then(|file| {
+        match fs::symlink_metadata(&file) {
+            // A folder by the name is not a task.
+            Ok(metadata) => Some(metadata.is_file()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(false),
+            Err(_) => None,
+        }
+    });
+    Some(Installation {
+        programs: programs_in(&place.folder),
+        folder: place.folder,
+        task,
+    })
+}
+
+/// How much of the programs is in `folder`; `None` when it could not be
+/// told.
+fn programs_in(folder: &Path) -> Option<Programs> {
+    match inspect(folder) {
+        Err(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => return Some(Programs::Missing),
+        Err(_) => return None,
+        // A link by the folder's name leads somewhere this does not go,
+        // and what is there is not looked at.
+        Ok((attributes, _)) if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 => return None,
+        // A file by the folder's name holds no programs.
+        Ok((attributes, _)) if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 => {
+            return Some(Programs::Missing);
+        }
+        Ok(_) => {}
+    }
+    let mut found = 0;
+    for name in PROGRAMS {
+        // A folder by a program's name is not the program.
+        match fs::symlink_metadata(folder.join(name)) {
+            Ok(metadata) if metadata.is_file() => found += 1,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    Some(match found {
+        0 => Programs::Missing,
+        count if count == PROGRAMS.len() => Programs::All,
+        _ => Programs::Part,
+    })
+}
+
 /// Where corelane is installed, and under which name Windows starts it.
 struct Place {
     folder: PathBuf,
@@ -766,6 +845,68 @@ mod tests {
             task: name,
             live: false,
         }
+    }
+
+    #[test]
+    fn an_installation_is_looked_for_without_administrator_rights() {
+        // Whatever is found, looking is not an error.
+        let found = installation().unwrap();
+        assert!(found.folder.ends_with("corelane"));
+        assert!(found.programs.is_some());
+        if is_elevated() {
+            assert!(found.task.is_some());
+        }
+    }
+
+    #[test]
+    fn programs_are_all_there_or_partly_or_not() {
+        let dir = TempDir::new("install-programs");
+        assert_eq!(programs_in(dir.path()), Some(Programs::Missing));
+        assert_eq!(
+            programs_in(&dir.path().join("missing")),
+            Some(Programs::Missing)
+        );
+
+        // Either of the two alone is part of them.
+        fs::write(dir.path().join(PROGRAMS[1]), "").unwrap();
+        assert_eq!(programs_in(dir.path()), Some(Programs::Part));
+        fs::remove_file(dir.path().join(PROGRAMS[1])).unwrap();
+        fs::write(dir.path().join(PROGRAMS[0]), "").unwrap();
+        assert_eq!(programs_in(dir.path()), Some(Programs::Part));
+        // A folder by the other program's name is not the program.
+        fs::create_dir(dir.path().join(PROGRAMS[1])).unwrap();
+        assert_eq!(programs_in(dir.path()), Some(Programs::Part));
+        fs::remove_dir(dir.path().join(PROGRAMS[1])).unwrap();
+        fs::write(dir.path().join(PROGRAMS[1]), "").unwrap();
+        assert_eq!(programs_in(dir.path()), Some(Programs::All));
+
+        // A file by the folder's name holds no programs.
+        assert_eq!(
+            programs_in(&dir.path().join(PROGRAMS[0])),
+            Some(Programs::Missing)
+        );
+    }
+
+    #[test]
+    fn what_a_link_by_the_folders_name_leads_to_is_not_looked_at() {
+        let dir = TempDir::new("install-programs-link");
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        for name in PROGRAMS {
+            fs::write(real.join(name), "").unwrap();
+        }
+        assert_eq!(programs_in(&real), Some(Programs::All));
+
+        // A junction, which takes no special rights to make.
+        let link = dir.path().join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&link, &real])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        // Neither there nor missing: it cannot be told.
+        assert_eq!(programs_in(&link), None);
     }
 
     #[test]
