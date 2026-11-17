@@ -495,6 +495,8 @@ mod tests {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
+    use windows_sys::Win32::System::Diagnostics::Etw::EVENT_TRACE_CONTROL_QUERY;
+
     use super::*;
     use crate::process::{ProcessKey, System};
     use crate::testing::{Target, TempDir};
@@ -549,6 +551,41 @@ mod tests {
     /// A session name no running corelane and no other test uses.
     fn test_session(test: &str) -> String {
         format!("corelane-test-{}-{test}", std::process::id())
+    }
+
+    /// The session name of one test, with a promise attached: whatever
+    /// becomes of the test, including a panic half-way, no session of that
+    /// name is left running when this goes out of scope. Declare it before
+    /// the watchers that use it, so that it goes last.
+    struct TestSession(String);
+
+    impl TestSession {
+        fn new(test: &str) -> Self {
+            Self(test_session(test))
+        }
+
+        /// Whether Windows has a session of this name right now.
+        fn exists(&self) -> bool {
+            let name = wide(&self.0);
+            let mut properties = Properties::new(false);
+            // SAFETY: `name` is NUL-terminated and `properties` is a buffer
+            // of the size it declares; both outlive the call.
+            let code = unsafe {
+                ControlTraceW(
+                    CONTROLTRACE_HANDLE { Value: 0 },
+                    name.as_ptr(),
+                    &raw mut properties.head,
+                    EVENT_TRACE_CONTROL_QUERY,
+                )
+            };
+            code == ERROR_SUCCESS
+        }
+    }
+
+    impl Drop for TestSession {
+        fn drop(&mut self) {
+            Session::stop_named(&wide(&self.0));
+        }
     }
 
     #[test]
@@ -611,7 +648,8 @@ mod tests {
         let dir = TempDir::new("watch-denied");
         // Without administrator rights starting is refused by Windows; with
         // them it works. Either way the lock must be free again afterwards.
-        match Watcher::start_named(dir.path(), &test_session("denied")) {
+        let session = TestSession::new("denied");
+        match Watcher::start_named(dir.path(), &session.0) {
             Ok(watcher) => drop(watcher),
             Err(WatchError::Os { code, .. }) => assert_eq!(code, ERROR_ACCESS_DENIED),
             Err(other) => panic!("{other}"),
@@ -639,8 +677,9 @@ mod tests {
     #[ignore = "needs administrator rights"]
     fn elevated_starts_and_exits_are_reported_with_the_process_identity() {
         let dir = TempDir::new("watch-identity");
-        let session = test_session("identity");
-        let (watcher, events) = Watcher::start_named(dir.path(), &session).unwrap();
+        let session = TestSession::new("identity");
+        let (watcher, events) = Watcher::start_named(dir.path(), &session.0).unwrap();
+        assert!(session.exists());
 
         let mut target = Target::start();
         let subject = wait_for(&events, started, target.key.pid);
@@ -656,35 +695,34 @@ mod tests {
         assert!(!watcher.has_stopped());
         assert!(!watcher.take_missed());
         assert!(matches!(
-            Watcher::start_named(dir.path(), &session),
+            Watcher::start_named(dir.path(), &session.0),
             Err(WatchError::InUse)
         ));
+
+        drop(watcher);
+        assert!(!session.exists());
     }
 
     #[test]
     #[ignore = "needs administrator rights"]
     fn elevated_a_session_left_by_a_dead_run_is_reclaimed() {
         let dir = TempDir::new("watch-reclaim");
-        let session = test_session("reclaim");
-        let (mut first, _events) = Watcher::start_named(dir.path(), &session).unwrap();
+        let session = TestSession::new("reclaim");
+        let (mut first, _events) = Watcher::start_named(dir.path(), &session.0).unwrap();
         // What a run that died leaves: its session still going, its lock
-        // released. Dropping a watcher that cannot stop its session must
-        // still end; an event a moment later gives Windows the occasion to
-        // let go, should it need one.
+        // released. From here on `session` is what keeps a failure of this
+        // test from leaving that session behind. Dropping a watcher that
+        // cannot stop its session must still end, and promptly.
         std::mem::forget(first.session.take());
-        let nudge = std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_millis(300));
-            drop(Target::start());
-        });
         let before = Instant::now();
         drop(first);
         println!(
             "dropping a watcher whose session goes on took {:?}",
             before.elapsed()
         );
-        nudge.join().unwrap();
+        assert!(session.exists());
 
-        let (second, events) = Watcher::start_named(dir.path(), &session).unwrap();
+        let (second, events) = Watcher::start_named(dir.path(), &session.0).unwrap();
         let target = Target::start();
         assert_eq!(
             wait_for(&events, started, target.key.pid).key(),
@@ -692,7 +730,7 @@ mod tests {
         );
 
         // Someone stops the session from outside; the watcher notices.
-        Session::stop_named(&wide(&session));
+        Session::stop_named(&wide(&session.0));
         let deadline = Instant::now() + Duration::from_secs(10);
         while !second.has_stopped() {
             assert!(Instant::now() < deadline, "the session never ended");
@@ -700,14 +738,20 @@ mod tests {
         }
         // Dropping it now must neither hang nor fail.
         drop(second);
-        let (_third, _events) = Watcher::start_named(dir.path(), &session).unwrap();
+        assert!(!session.exists());
+
+        let (third, _events) = Watcher::start_named(dir.path(), &session.0).unwrap();
+        assert!(session.exists());
+        drop(third);
+        assert!(!session.exists());
     }
 
     #[test]
     #[ignore = "needs administrator rights"]
     fn elevated_processes_that_exit_at_once_start_before_they_exit() {
         let dir = TempDir::new("watch-order");
-        let (_watcher, events) = Watcher::start_named(dir.path(), &test_session("order")).unwrap();
+        let session = TestSession::new("order");
+        let (_watcher, events) = Watcher::start_named(dir.path(), &session.0).unwrap();
 
         // This test program again, asked to run a test that does not
         // exist: it starts, finds nothing to do and exits. One after the
@@ -755,7 +799,8 @@ mod tests {
     #[ignore = "needs administrator rights"]
     fn elevated_report_how_quickly_a_start_is_reported() {
         let dir = TempDir::new("watch-delay");
-        let (_watcher, events) = Watcher::start_named(dir.path(), &test_session("delay")).unwrap();
+        let session = TestSession::new("delay");
+        let (_watcher, events) = Watcher::start_named(dir.path(), &session.0).unwrap();
         let mut delays = Vec::new();
         for _ in 0..40 {
             let before = Instant::now();
