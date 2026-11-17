@@ -211,9 +211,6 @@ fn validate(file: &Path) -> ExitCode {
 fn reset() -> ExitCode {
     match reset::run() {
         Ok(outcome) => {
-            if let Some(warning) = &outcome.warning {
-                eprintln!("warning: {warning}");
-            }
             let printed = print(&outcome.text);
             if outcome.complete {
                 printed

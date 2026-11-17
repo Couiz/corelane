@@ -17,8 +17,6 @@ const NOTHING: &str = "Nothing to put back: corelane has no changes in place.\n"
 pub(crate) struct Outcome {
     /// What to tell the user.
     pub(crate) text: String,
-    /// Something the user should know that is not part of the result.
-    pub(crate) warning: Option<String>,
     /// Whether every change was dealt with. If not, the ones that were not
     /// are still on record, and another reset tries them again.
     pub(crate) complete: bool,
@@ -29,7 +27,6 @@ impl Outcome {
     fn nothing() -> Self {
         Self {
             text: NOTHING.to_owned(),
-            warning: None,
             complete: true,
         }
     }
@@ -118,7 +115,6 @@ pub(crate) fn report(releases: &[Release]) -> Outcome {
     }
     Outcome {
         text,
-        warning: None,
         complete: failed.is_empty(),
     }
 }
@@ -163,6 +159,17 @@ mod windows {
             }
             Err(error) => return Err(error.to_string()),
         };
+        // Opening has set an unreadable record aside and started an empty
+        // one. Going on would report that there is nothing to put back,
+        // when the truth is that there is no telling.
+        if let Some(problem) = problem {
+            return Err(format!(
+                "the record of corelane's changes could not be read ({problem}), so nothing \
+                 could be put back. Whatever corelane had changed stays as it is until those \
+                 programs are restarted. The record was moved to {}",
+                dir.join("journal.damaged").display()
+            ));
+        }
         let releases = Applier::new(System, journal)
             .release_all()
             .map_err(|error| {
@@ -171,17 +178,7 @@ mod windows {
                      updated: {error}"
                 )
             })?;
-        Ok(Outcome {
-            warning: problem.map(|problem| {
-                format!(
-                    "the record of corelane's changes could not be read ({problem}) and was \
-                     moved to {}; what it listed cannot be put back, and stays as it is until \
-                     those programs exit",
-                    dir.join("journal.damaged").display()
-                )
-            }),
-            ..report(&releases)
-        })
+        Ok(report(&releases))
     }
 
     #[cfg(test)]
@@ -269,7 +266,6 @@ mod windows {
             let outcome = run_in(&temp.0).unwrap();
             assert_eq!(outcome.text, "Put back 1 setting of 1 program.\n");
             assert!(outcome.complete);
-            assert_eq!(outcome.warning, None);
             assert_eq!(System.read(process, Property::Priority), Ok(before));
 
             // Once is enough.
@@ -285,13 +281,18 @@ mod windows {
         }
 
         #[test]
-        fn a_record_that_cannot_be_read_is_reported_and_kept() {
+        fn a_record_that_cannot_be_read_is_a_failure_and_is_kept() {
             let temp = TempDir::new("damaged");
             std::fs::write(temp.0.join("journal"), "not a journal\n").unwrap();
-            let outcome = run_in(&temp.0).unwrap();
-            assert_eq!(outcome.text, NOTHING);
-            let warning = outcome.warning.unwrap();
-            assert!(warning.contains("journal.damaged"), "{warning}");
+            let error = run_in(&temp.0).unwrap_err();
+            assert!(
+                error.starts_with(
+                    "the record of corelane's changes could not be read (line 1: the journal \
+                     does not start with corelane-journal), so nothing could be put back."
+                ),
+                "{error}"
+            );
+            assert!(error.ends_with("journal.damaged"), "{error}");
             assert_eq!(
                 std::fs::read_to_string(temp.0.join("journal.damaged")).unwrap(),
                 "not a journal\n"
@@ -320,7 +321,6 @@ mod tests {
             report(&[]),
             Outcome {
                 text: NOTHING.to_owned(),
-                warning: None,
                 complete: true
             }
         );

@@ -58,9 +58,10 @@ A setting that something else has changed in the meantime is left as it is.
 
 That record is kept in `%ProgramData%\corelane`. What it says is acted on with
 administrator rights, so corelane creates the folder for Administrators and
-SYSTEM only, and refuses to use one that belongs to anyone else or lets anyone
-else in. Such a folder is never repaired, because there is no telling what was
-put in it; delete it from an elevated terminal and corelane makes a new one.
+SYSTEM only, and refuses to use one that belongs to anyone else, lets anyone
+else in, or holds a file that does. Such a folder is never repaired, because
+there is no telling what was put in it; delete it from an elevated terminal
+and corelane makes a new one.
 
 ## Configuration
 

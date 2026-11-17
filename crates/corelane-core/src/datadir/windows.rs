@@ -6,9 +6,15 @@
 //! handle is kept: for as long as a [`DataDir`] lives, the directory that
 //! was judged cannot be renamed or removed, so the path keeps leading to
 //! it.
+//!
+//! The files in it are then reached by that path, by code that knows
+//! nothing of all this. That is sound because of what was checked: nobody
+//! but an administrator can add, remove, rename or write to anything in a
+//! directory that passed, so what a path names in it cannot be changed by
+//! anyone the checks are there to keep out.
 
 use std::ffi::{OsStr, OsString, c_void};
-use std::fs::File;
+use std::fs::{self, File};
 use std::mem::{offset_of, size_of, zeroed};
 use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
@@ -34,12 +40,12 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath};
 
-use super::{DataDirError, Entry, Protection, Trustee, Unprotected, judge};
+use super::{DataDirError, Entry, Protection, Trustee, Unprotected, judge, judge_directory};
 
 /// Name of the directory, inside the machine's folder for program data.
 const NAME: &str = "corelane";
@@ -53,6 +59,10 @@ const CREATED_AS: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 /// `ACCESS_ALLOWED_ACE_TYPE`: an entry that grants access and does nothing
 /// else.
 const PLAIN_GRANT: u8 = 0;
+
+/// `OBJECT_INHERIT_ACE`: the flag of an entry that files created in the
+/// directory get too.
+const PASSED_ON_TO_FILES: u8 = 0x1;
 
 /// Where the trustee sits in an entry that is a plain grant.
 const TRUSTEE_AT: usize = offset_of!(ACCESS_ALLOWED_ACE, SidStart);
@@ -75,8 +85,10 @@ const LIST_SIZE_BYTES: u32 = size_of::<ACL_SIZE_INFORMATION>() as u32;
 
 /// corelane's data directory, checked and held.
 ///
-/// The directory is known to be writable by administrators and the system
-/// only, and stays in place for as long as this lives.
+/// The directory and what was in it when it was opened are known to be
+/// writable by administrators and the system only, files created in it
+/// from then on are protected the same way, and it stays in place for as
+/// long as this lives.
 #[derive(Debug)]
 pub struct DataDir {
     path: PathBuf,
@@ -92,8 +104,9 @@ impl DataDir {
     /// Returns [`DataDirError::NeedsAdministrator`] without looking any
     /// further when this process has no administrator rights, and
     /// [`DataDirError::Unprotected`] when a directory is there that others
-    /// could have written to. Such a directory is never repaired: corelane
-    /// cannot know what was put in it.
+    /// could have written to, or that holds something they still can. Such
+    /// a directory is never repaired: corelane cannot know what was put in
+    /// it.
     pub fn open() -> Result<Self, DataDirError> {
         require_administrator()?;
         Self::open_at(&location()?)
@@ -142,21 +155,18 @@ impl DataDir {
             path: path.to_owned(),
             why,
         };
-        let attributes = held
-            .metadata()
-            .map_err(|error| DataDirError::Os {
-                doing: "reading what the data directory is",
-                code: code_of(&error),
-            })?
-            .file_attributes();
-        // A link would have been opened itself rather than followed, and is
-        // refused: where it leads is up to whoever made it.
-        if attributes & FILE_ATTRIBUTE_DIRECTORY == 0
-            || attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        {
+        let attributes = attributes_of(&held)?;
+        // A link was opened itself rather than followed, and is refused:
+        // where it leads is up to whoever made it.
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(unprotected(Unprotected::Link));
+        }
+        if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
             return Err(unprotected(Unprotected::NotADirectory));
         }
-        judge(&protection_of(&held)?).map_err(unprotected)?;
+        judge_directory(&protection_of(&held)?).map_err(unprotected)?;
+        // Only now, when it is known that nobody else can add to it.
+        check_contents(path)?;
         Ok(Some(Self {
             path: path.to_owned(),
             _held: held,
@@ -330,27 +340,94 @@ fn create(path: &Path, sddl: &str) -> Result<(), DataDirError> {
     }
 }
 
-/// Opens what is at `path`, itself and not what it may link to, for
-/// reading its attributes and its protection. Others may go on using it,
-/// but nobody can rename or remove it until the handle is closed.
-fn hold(path: &Path) -> io::Result<File> {
+/// Opens what is at `path`, itself and not what it may link to, with the
+/// rights and the sharing given on top of reading its attributes and its
+/// protection.
+fn open(path: &Path, access: u32, sharing: u32) -> io::Result<File> {
     File::options()
-        // Listing the directory is asked for although nothing is listed:
-        // Windows only lets a handle stand in the way of a rename or a
-        // removal if it was opened for the contents, not just for the
-        // attributes and the protection.
-        .access_mode(FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .access_mode(access | READ_CONTROL | FILE_READ_ATTRIBUTES)
+        .share_mode(sharing)
         // The first flag is what lets a directory be opened at all.
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
 }
 
-/// Reads who owns an open directory and who its access list lets in.
+/// Opens the directory to judge it and to keep it in place. Others may go
+/// on using it, but nobody can rename or remove it until the handle is
+/// closed.
+fn hold(path: &Path) -> io::Result<File> {
+    // Listing the directory is asked for although nothing is listed
+    // through this handle: Windows only lets a handle stand in the way of a
+    // rename or a removal if it was opened for the contents, not just for
+    // the attributes and the protection.
+    open(
+        path,
+        FILE_LIST_DIRECTORY,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+    )
+}
+
+/// Opens something to judge it, without getting in anyone's way.
+fn look_at(path: &Path) -> io::Result<File> {
+    open(
+        path,
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    )
+}
+
+/// The attributes of what a handle is open on.
+fn attributes_of(opened: &File) -> Result<u32, DataDirError> {
+    opened
+        .metadata()
+        .map(|metadata| metadata.file_attributes())
+        .map_err(|error| DataDirError::Os {
+            doing: "reading what is in the place of the data directory",
+            code: code_of(&error),
+        })
+}
+
+/// Checks that everything in a directory that passed is as much out of
+/// reach as the directory: a file has a protection of its own, and keeps it
+/// when it is moved or when the directory around it is put right.
 ///
-/// Whether the list was set on the directory or inherited by it is not
-/// looked at. What it says now decides who can write now, and only someone
-/// it already lets in, or an administrator, can make it say something else.
+/// Folders in it are judged like files and not looked into. corelane puts
+/// none there and reads nothing from one.
+fn check_contents(dir: &Path) -> Result<(), DataDirError> {
+    const LISTING: &str = "listing the data directory";
+    let failed = |doing| {
+        move |error: io::Error| DataDirError::Os {
+            doing,
+            code: code_of(&error),
+        }
+    };
+    for entry in fs::read_dir(dir).map_err(failed(LISTING))? {
+        let path = entry.map_err(failed(LISTING))?.path();
+        let opened = match look_at(&path) {
+            Ok(opened) => opened,
+            Err(error) => match code_of(&error) {
+                // Gone since it was listed: a corelane that is running
+                // replaces its journal by renaming a file over it.
+                ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => continue,
+                _ => return Err(failed("opening what is in the data directory")(error)),
+            },
+        };
+        let judged = if attributes_of(&opened)? & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            Err(Unprotected::Link)
+        } else {
+            judge(&protection_of(&opened)?)
+        };
+        judged.map_err(|why| DataDirError::Unprotected { path, why })?;
+    }
+    Ok(())
+}
+
+/// Reads who owns what a handle is open on and who its access list lets
+/// in.
+///
+/// Whether the list was set on it or inherited by it is not looked at.
+/// What it says now decides who can write now, and only someone it already
+/// lets in, or an administrator, can make it say something else.
 fn protection_of(dir: &File) -> Result<Protection, DataDirError> {
     let mut owner: PSID = null_mut();
     let mut list: *mut ACL = null_mut();
@@ -372,7 +449,7 @@ fn protection_of(dir: &File) -> Result<Protection, DataDirError> {
     };
     if code != ERROR_SUCCESS {
         return Err(DataDirError::Os {
-            doing: "reading the data directory's protection",
+            doing: "reading how the data directory is protected",
             code,
         });
     }
@@ -422,6 +499,7 @@ unsafe fn entries(list: *const ACL) -> Result<Vec<Entry>, DataDirError> {
     const SOMETHING_ELSE: Entry = Entry {
         trustee: Trustee::Other,
         grants: false,
+        passed_on: false,
     };
 
     // SAFETY: all zeroes is a valid value of this plain structure.
@@ -473,6 +551,7 @@ unsafe fn entries(list: *const ACL) -> Result<Vec<Entry>, DataDirError> {
                 // SAFETY: the identifier lies within the entry in full.
                 trustee: unsafe { trustee(identifier) },
                 grants: true,
+                passed_on: header.AceFlags & PASSED_ON_TO_FILES != 0,
             })
         })
         .collect()
@@ -480,27 +559,63 @@ unsafe fn entries(list: *const ACL) -> Result<Vec<Entry>, DataDirError> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::process::Command;
 
     use super::*;
     use crate::journal::Journal;
     use crate::testing::TempDir;
 
-    fn refused(path: &Path) -> Unprotected {
+    /// A protection that is corelane's own but for a grant to ordinary
+    /// users. Without an owner named, it is whoever creates the directory.
+    const LETS_USERS_IN: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;BU)";
+
+    /// What was refused when looking for a data directory, and why.
+    fn refusal(path: &Path) -> (PathBuf, Unprotected) {
         match DataDir::find_at(path) {
-            Err(DataDirError::Unprotected { path: named, why }) => {
-                assert_eq!(named, path);
-                why
-            }
+            Err(DataDirError::Unprotected { path, why }) => (path, why),
             other => panic!("expected {} to be refused, got {other:?}", path.display()),
         }
     }
 
-    fn grant(trustee: Trustee) -> Entry {
-        Entry {
+    /// Why the thing at `path` itself was refused as a data directory.
+    fn refused(path: &Path) -> Unprotected {
+        let (named, why) = refusal(path);
+        assert_eq!(named, path);
+        why
+    }
+
+    /// What in `dir` was refused, and why.
+    fn refused_inside(dir: &Path) -> (PathBuf, Unprotected) {
+        match check_contents(dir) {
+            Err(DataDirError::Unprotected { path, why }) => (path, why),
+            other => panic!(
+                "expected something in {} to be refused, got {other:?}",
+                dir.display()
+            ),
+        }
+    }
+
+    /// A junction, which takes no special rights to make.
+    fn link(from: &Path, to: &Path) {
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([from, to])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    /// The protection corelane gives, as read back from a directory
+    /// (`passed_on`) or from a file that got it from one.
+    fn ours(passed_on: bool) -> Protection {
+        let grant = |trustee| Entry {
             trustee,
             grants: true,
+            passed_on,
+        };
+        Protection {
+            owner: Trustee::Administrators,
+            entries: Some(vec![grant(Trustee::System), grant(Trustee::Administrators)]),
         }
     }
 
@@ -526,19 +641,24 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_made_the_ordinary_way_is_refused() {
-        // A folder in the user's own temporary files: it is the user's, or,
-        // when the tests run elevated, it at least lets the user in.
-        let temp = TempDir::new("datadir-ordinary");
-        let why = refused(temp.path());
+    fn a_directory_that_lets_users_in_is_refused() {
+        let temp = TempDir::new("datadir-users");
+        let path = temp.path().join("data");
+        create(&path, LETS_USERS_IN).unwrap();
+        // It is the creator's. Without administrator rights that alone
+        // rules it out; with them, the grant does.
+        let why = refused(&path);
         if is_administrator() {
-            assert!(
-                matches!(why, Unprotected::Owner | Unprotected::AccessList),
-                "{why:?}"
-            );
+            assert_eq!(why, Unprotected::AccessList);
         } else {
             assert_eq!(why, Unprotected::Owner);
         }
+        // Opening does not repair it.
+        assert!(matches!(
+            DataDir::open_at(&path),
+            Err(DataDirError::Unprotected { .. })
+        ));
+        assert_eq!(refused(&path), why);
     }
 
     #[test]
@@ -562,16 +682,10 @@ mod tests {
     fn a_link_to_a_directory_is_refused() {
         let temp = TempDir::new("datadir-link");
         let target = temp.path().join("target");
-        let link = temp.path().join("link");
+        let from = temp.path().join("link");
         fs::create_dir(&target).unwrap();
-        // A junction, which takes no special rights to make.
-        let made = Command::new("cmd")
-            .args(["/c", "mklink", "/J"])
-            .args([&link, &target])
-            .output()
-            .unwrap();
-        assert!(made.status.success(), "{made:?}");
-        assert_eq!(refused(&link), Unprotected::NotADirectory);
+        link(&from, &target);
+        assert_eq!(refused(&from), Unprotected::Link);
     }
 
     #[test]
@@ -586,6 +700,35 @@ mod tests {
             })
         );
         assert!(!temp.path().join("data").exists());
+    }
+
+    #[test]
+    fn an_empty_directory_holds_nothing_to_refuse() {
+        let temp = TempDir::new("datadir-empty");
+        assert_eq!(check_contents(temp.path()), Ok(()));
+    }
+
+    #[test]
+    fn what_is_in_the_directory_is_judged_too() {
+        let temp = TempDir::new("datadir-contents");
+        let inside = temp.path().join("journal");
+        create(&inside, LETS_USERS_IN).unwrap();
+        let (path, why) = refused_inside(temp.path());
+        assert_eq!(path, inside);
+        if is_administrator() {
+            assert_eq!(why, Unprotected::AccessList);
+        } else {
+            assert_eq!(why, Unprotected::Owner);
+        }
+    }
+
+    #[test]
+    fn a_link_in_the_directory_is_refused() {
+        let temp = TempDir::new("datadir-link-inside");
+        let outside = TempDir::new("datadir-link-target");
+        let from = temp.path().join("journal");
+        link(&from, outside.path());
+        assert_eq!(refused_inside(temp.path()), (from, Unprotected::Link));
     }
 
     #[test]
@@ -622,13 +765,7 @@ mod tests {
 
         let dir = DataDir::open_at(&path).unwrap();
         assert_eq!(dir.path(), path);
-        assert_eq!(
-            protection_of(&hold(&path).unwrap()).unwrap(),
-            Protection {
-                owner: Trustee::Administrators,
-                entries: Some(vec![grant(Trustee::System), grant(Trustee::Administrators)]),
-            }
-        );
+        assert_eq!(protection_of(&look_at(&path).unwrap()), Ok(ours(true)));
 
         // While it is held it stays where it is, and can be used.
         let moved = temp.path().join("moved");
@@ -638,18 +775,12 @@ mod tests {
         drop(journal);
 
         // What the journal put there has the directory's protection.
-        let lock = hold(&path.join("lock")).unwrap();
-        assert_eq!(
-            protection_of(&lock).unwrap(),
-            Protection {
-                owner: Trustee::Administrators,
-                entries: Some(vec![grant(Trustee::System), grant(Trustee::Administrators)]),
-            }
-        );
+        let lock = look_at(&path.join("lock")).unwrap();
+        assert_eq!(protection_of(&lock), Ok(ours(false)));
         drop(lock);
 
-        // One that is already there is found and opened as it is, by any
-        // number of holders.
+        // One that is already there, with what corelane left in it, is
+        // found and opened as it is, by any number of holders.
         let found = DataDir::find_at(&path).unwrap().unwrap();
         let again = DataDir::open_at(&path).unwrap();
         assert_eq!(found.path(), again.path());
@@ -665,20 +796,7 @@ mod tests {
 
         // Administrators own it, but ordinary users may write to it.
         let shared = temp.path().join("shared");
-        create(
-            &shared,
-            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;BU)",
-        )
-        .unwrap();
-        assert_eq!(refused(&shared), Unprotected::AccessList);
-        // Opening does not repair it.
-        assert!(matches!(
-            DataDir::open_at(&shared),
-            Err(DataDirError::Unprotected {
-                why: Unprotected::AccessList,
-                ..
-            })
-        ));
+        create(&shared, &format!("O:BA{LETS_USERS_IN}")).unwrap();
         assert_eq!(refused(&shared), Unprotected::AccessList);
 
         // No access list at all.
@@ -694,5 +812,53 @@ mod tests {
         )
         .unwrap();
         assert_eq!(refused(&arranged), Unprotected::AccessList);
+
+        // The right grants, kept to the directory: a file created in it
+        // would not get them.
+        let kept = temp.path().join("kept");
+        create(&kept, "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)").unwrap();
+        assert_eq!(refused(&kept), Unprotected::NotPassedOn);
+    }
+
+    #[test]
+    #[ignore = "needs administrator rights"]
+    fn elevated_refuses_a_directory_that_holds_what_others_can_write() {
+        assert!(is_administrator());
+        let temp = TempDir::new("datadir-holds");
+        let path = temp.path().join("data");
+        drop(DataDir::open_at(&path).unwrap());
+
+        // A file made in it is protected by it.
+        let journal = path.join("journal");
+        fs::write(&journal, "").unwrap();
+        assert!(DataDir::find_at(&path).unwrap().is_some());
+
+        // The same file once ordinary users may write to it, as one moved
+        // in from elsewhere could be.
+        let granted = Command::new("icacls")
+            .arg(&journal)
+            .args(["/grant", "*S-1-5-32-545:(F)"])
+            .output()
+            .unwrap();
+        assert!(granted.status.success(), "{granted:?}");
+        assert_eq!(refusal(&path), (journal.clone(), Unprotected::AccessList));
+        assert!(matches!(
+            DataDir::open_at(&path),
+            Err(DataDirError::Unprotected { .. })
+        ));
+        fs::remove_file(&journal).unwrap();
+        assert!(DataDir::find_at(&path).unwrap().is_some());
+
+        // A folder that lets users in, and a link out of the directory.
+        let folder = path.join("folder");
+        create(&folder, &format!("O:BA{LETS_USERS_IN}")).unwrap();
+        assert_eq!(refusal(&path), (folder.clone(), Unprotected::AccessList));
+        fs::remove_dir(&folder).unwrap();
+
+        let from = path.join("link");
+        link(&from, temp.path());
+        assert_eq!(refusal(&path), (from.clone(), Unprotected::Link));
+        fs::remove_dir(&from).unwrap();
+        assert!(DataDir::find_at(&path).unwrap().is_some());
     }
 }
