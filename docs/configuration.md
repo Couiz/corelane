@@ -212,6 +212,10 @@ Cores are given as Windows CPU Sets: the scheduler keeps the program on the
 chosen cores but may still use others when it has to. corelane can take a CPU
 Set back completely.
 
+What corelane sets is the default for the whole program. A program that
+gives a thread of its own CPU Sets, or an affinity mask, has said where that
+thread runs, and Windows goes by that instead.
+
 There is no setting for a hard affinity mask, because one cannot be undone in
 full: changing a program's affinity also resets the affinity of each of its
 threads, and a program that had pinned its own threads would not get that
