@@ -103,8 +103,8 @@ The optional `[background]` table places every program that no rule matched.
 | `when`  | `"game-running"` or `"always"` | When programs are moved. Default `"game-running"`. |
 
 With `when = "game-running"`, background programs are only moved while a
-program matched by a `game = true` rule is running, and get the whole
-processor back afterwards. A configuration that asks for this but marks no
+program matched by a `game = true` rule is running, and get back the cores
+they had afterwards. A configuration that asks for this but marks no
 rule as a game is rejected, because the table would never do anything.
 
 Some programs are never moved by `[background]`, because moving them could
@@ -118,8 +118,9 @@ do more harm than good:
   and overlays of graphics drivers, by their file names;
 - programs Windows will not let corelane look at or change.
 
-A rule still applies to any of them: `[background]` is cautious on its own
-account, and a rule says what you want. To keep one more program out of the
+A rule still applies to them, as far as Windows lets corelane look at and
+change the program: `[background]` is cautious on its own account, and a rule
+says what you want. To keep one more program out of the
 background, give it a rule of its own with `cores = "all"`.
 
 ## Hotkeys
@@ -146,12 +147,13 @@ they are how people type:
 
 - a key with nothing but `Shift`, or nothing at all. A hotkey needs `Ctrl`,
   `Alt` or `Win`; only `F13` to `F24`, which keyboards with spare keys can
-  send, may stand alone.
+  send, may stand alone or with `Shift`.
 - `Ctrl` and `Alt` with a letter or a digit, unless `Win` is held too. To
   Windows that is the `AltGr` key, which types characters on many keyboards:
   `ą` on a Polish one, `@` on a German one.
 
-Everything else is yours to choose, so pick combinations nothing else needs.
+`pause` and `reload` cannot have the same combination. Everything else is
+yours to choose, so pick combinations nothing else needs.
 While a hotkey is corelane's, no program sees that combination any more, the
 one in front included: with `pause = "Ctrl+C"` you could no longer copy.
 
@@ -217,9 +219,11 @@ class. A list gives alternatives, tried in order:
 cores = ["cache", "p-cores"]
 ```
 
-If none of the groups exists, the rule does nothing on that processor, its
-`priority` included. corelane never substitutes other cores for a group it
-cannot find.
+If none of the groups exists, the rule changes nothing about the programs it
+matches on that processor, their `priority` included. corelane never
+substitutes other cores for a group it cannot find. A `game = true` rule
+still counts its programs as games there, so `[background]` moves the others
+while one runs.
 
 ### What a group means on another processor
 
@@ -232,7 +236,8 @@ for another one:
   whose efficiency cores have a smaller L3 or none.
 - `e-cores` is everything below the fastest class on a processor with more
   than two efficiency classes.
-- `ccdN` follows the order in which Windows lists the processors.
+- `ccdN` is counted in the order of the logical processors as Windows
+  numbers them: `ccd0` is the L3 domain of the first one.
 
 ### `all`
 

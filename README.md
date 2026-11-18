@@ -28,9 +28,10 @@ affinity masks.
 Its goals, in priority order:
 
 1. **Do no harm.** Every change is recorded so it can be undone, and
-   system-critical processes are left alone.
-2. **Stay light.** Event driven, no polling, a few megabytes of memory, no
-   runtime to install.
+   `[background]` leaves system-critical processes alone.
+2. **Stay light.** Event driven, with a look at every process each half
+   minute for events that were missed, a few megabytes of memory, no runtime
+   to install.
 3. **Portable configuration.** One TOML file names cores by role (`cache`,
    `freq`, ...) rather than by mask, so it works on a different processor and
    can be shared.
@@ -50,9 +51,9 @@ Its goals, in priority order:
    `%APPDATA%\corelane\config.toml`, with every kind of rule explained and
    none switched on.
 3. Edit that file and check it with `corelane validate`.
-4. In an elevated terminal, run `corelane install`. corelane now runs in the
-   [notification area](#in-the-notification-area) and starts whenever you
-   sign in.
+4. In an elevated terminal, run `corelane install`. corelane now starts in
+   the [notification area](#in-the-notification-area) whenever you sign in,
+   and `install` says whether it is running already.
 
 To try it without installing, use `corelane run` in an elevated terminal:
 
@@ -101,7 +102,7 @@ on the machine it runs on: `cache` is the cores with the largest L3 cache,
 | `corelane init` | Creates a configuration to start from. One that is there already is left as it is. | refused |
 | `corelane validate [FILE]` | Checks a configuration and shows the cores each rule gets. Changes nothing. | not needed |
 | `corelane run [FILE]` | Places programs as the configuration says until Ctrl+C, then puts everything back. | required |
-| `corelane status` | Says whether corelane is running and installed, and whether your configuration is valid. | shows more |
+| `corelane status` | Says whether corelane is running, whether its programs and a task by its name are in place, and whether your configuration is valid. | shows more |
 | `corelane doctor` | Looks for what keeps corelane from working, and says what to do about it. | shows more |
 | `corelane reset` | Puts back what a corelane that could not clean up left changed. | required |
 | `corelane install` | Installs corelane and starts it whenever you sign in. | required |
@@ -150,8 +151,8 @@ kept to about a megabyte, with the megabyte before that in `log.old.txt`.
 - It copies the two to a folder of their own among the programs of the
   computer, as a rule `C:\Program Files\corelane`, and registers a task that
   starts corelane in the notification area, with administrator rights,
-  whenever you sign in, without asking each time. It starts corelane right
-  away as well.
+  whenever you sign in, without asking each time. It asks for corelane to be
+  started right away as well, and says whether it saw it start.
 - That is why only administrators can change the folder: whoever could
   replace a program in it would have those rights at your next sign-in.
   corelane makes the folder that way, and refuses to install into one that is
@@ -165,6 +166,10 @@ puts everything back, and removes the task, the programs and corelane's own
 files in `%ProgramData%\corelane`. Those files are kept, and it says so, if
 they record changes that were not put back. Your configuration stays where it
 is.
+
+Both commands ask a corelane in the notification area to leave. They cannot
+ask a `corelane run` in a terminal, and refuse while one runs: stop it with
+Ctrl+C first.
 
 ## Checking a download
 
@@ -191,9 +196,9 @@ the same programs undo each other's work.
 decides where programs run: Game Mode, the service AMD installs for
 processors with 3D V-Cache, and the cores Windows has parked. Then it says
 what to do about what it found. What keeps corelane from working comes under
-"To put right" and makes the exit code 1: a configuration it cannot start
-with, a record of its changes that makes no sense, or changes left on record
-with no corelane running to put them back.
+"To put right" and makes the exit code 1: for example a configuration it
+cannot start with, a record of its changes that makes no sense, or changes
+left on record with no corelane running to put them back.
 
 Both only look. `status` says that it could not tell where it could not, and
 `doctor` gives no advice about what it could not find out.
@@ -202,9 +207,9 @@ Both only look. `status` says that it could not tell where it could not, and
 
 corelane changes two things about a program: its CPU Sets and, where a rule
 asks for it, its priority. Before it changes one, it writes down what the
-program had, and it puts everything back when it stops. If it was stopped
-without getting the chance, `corelane reset` does it, from an elevated
-terminal and with no corelane running:
+program had, and it puts that back when it is paused or stops. If it was
+stopped without getting the chance, `corelane reset` does it, from an
+elevated terminal and with no corelane running:
 
 ```console
 > corelane reset
@@ -212,6 +217,8 @@ Put back 3 settings of 2 programs.
 ```
 
 A setting that something else has changed in the meantime is left as it is.
+One that Windows would not let corelane put back stays on record: corelane
+says so, and `corelane reset` tries it again.
 
 That record is kept in `%ProgramData%\corelane`. What it says is acted on with
 administrator rights, so corelane creates the folder for Administrators and

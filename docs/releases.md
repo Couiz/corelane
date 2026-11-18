@@ -81,15 +81,18 @@ Get-Content corelane.manifest.sig | ForEach-Object {
 }
 ```
 
-Then, whether a file is the one the manifest names: compare the line of the
-file with its size and its SHA-256. The manifest is shown from the bytes
-whose signature was just checked, not read from the folder again, where it
-could be another by now.
+Then, whether each file is the one the manifest names. This prints the
+manifest, and under it the name, the size and the SHA-256 of both programs:
+each of those lines must be the `file` line of that program, without the
+word `file`. Check both, because `corelane install` installs both. The
+manifest is shown from the bytes whose signature was just checked, not read
+from the folder again, where it could be another by now.
 
 ```powershell
 [Text.Encoding]::ASCII.GetString($manifest)
-(Get-Item corelane.exe).Length
-(Get-FileHash corelane.exe -Algorithm SHA256).Hash.ToLower()
+Get-Item corelane.exe, corelane-tray.exe | ForEach-Object {
+    '{0} {1} {2}' -f $_.Name, $_.Length, (Get-FileHash $_ -Algorithm SHA256).Hash.ToLower()
+}
 ```
 
 ## The manifest
@@ -143,9 +146,12 @@ signature are done by Windows.
 - It is not an Authenticode signature. Windows does not know the key, so
   SmartScreen may still warn about a program it has not seen often, and the
   properties of the files show no signer.
-- What is signed is what the build produced. The signature says that a
-  release came out of the workflow below, on a commit of `main`; it cannot
-  say that nothing went wrong inside the build, in a dependency for example.
+- It says that the manifest was signed with the release key, and no more.
+  That a signed release came out of the workflow below, on a commit of
+  `main`, rests on how the key is kept: it is given only to what runs on
+  `main`, where that workflow is the one that asks for it.
+- What is signed is what the build produced. The signature cannot say that
+  nothing went wrong inside the build, in a dependency for example.
 
 ## How a release is made
 
