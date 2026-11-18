@@ -148,3 +148,22 @@ signature are done by Windows.
 It is not an Authenticode signature. Windows does not know the key, so
 SmartScreen may still warn about a program it has not seen often, and the
 properties of the files show no signer.
+
+## How a release is made
+
+Releases are built by GitHub Actions and by nothing else
+([`release.yml`](../.github/workflows/release.yml)):
+
+1. A maintainer puts a tag such as `v0.2.0` on a commit of `main`. The tag
+   must say the version the packages have, and the commit must be on `main`,
+   where everything arrived through a reviewed pull request.
+2. The programs are built on a runner GitHub provides for that one job, from
+   the locked dependencies, with the paths of that machine taken out.
+3. A second job, which builds nothing, writes the manifest, signs it, and
+   has the corelane that was just built check the result. The key is a
+   secret of a GitHub environment that only version tags are given, and it
+   is at hand for the one step that signs.
+4. The release is published with the two programs, an archive that holds
+   them and the licences, the manifest and its signature.
+
+No maintainer's machine takes part, and no maintainer signs by hand.

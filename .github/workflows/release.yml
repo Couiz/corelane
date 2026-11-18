@@ -1,0 +1,191 @@
+name: Release
+
+# A tag such as v0.3.0 on a commit of main builds that version, signs its
+# manifest and publishes the release. docs/releases.md describes what comes
+# out, and how it is checked.
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+# Each job is given what it needs and no more.
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  build:
+    name: Build
+    # Always GitHub's runner, never one of our own: what is released comes
+    # from a machine that is made for the job and thrown away after it, and
+    # holds nothing of anyone's that could end up in the programs.
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The whole history, to tell whether the tag is on main.
+          fetch-depth: 0
+
+      - name: Check what is being released
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:TAG -cnotmatch '^v(\d+\.\d+\.\d+)$') { throw "$env:TAG is not a version tag" }
+          $version = $Matches[1]
+
+          # Only what went through a pull request and its checks is released.
+          git merge-base --is-ancestor HEAD origin/main
+          if ($LASTEXITCODE -ne 0) { throw "$env:TAG is not on main" }
+
+          $metadata = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
+          $versions = @($metadata.packages.version | Sort-Object -Unique)
+          if ($versions.Count -ne 1 -or $versions[0] -cne $version) {
+            throw "the tag says $version, the packages say $($versions -join ', ')"
+          }
+          "VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+
+      # The programs carry the paths of the sources they were built from, in
+      # the messages of failures. Those of this machine are replaced, so
+      # that a release says nothing about where it was built.
+      - name: Build
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $flags = "'--remap-path-prefix=$cargo=cargo', '--remap-path-prefix=$env:GITHUB_WORKSPACE=corelane'"
+          # Added to the flags in .cargo/config.toml, not put in their place.
+          cargo build --workspace --release --locked --config "target.x86_64-pc-windows-msvc.rustflags=[$flags]"
+          if ($LASTEXITCODE -ne 0) { throw 'the build failed' }
+
+      - name: Check the programs
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $said = & target/release/corelane.exe --version
+          if ($said -cne "corelane $env:VERSION") { throw "the program says '$said'" }
+
+          $places = @($env:GITHUB_WORKSPACE, $env:USERPROFILE)
+          if ($env:CARGO_HOME) { $places += $env:CARGO_HOME }
+          $latin = [Text.Encoding]::Latin1
+          foreach ($name in 'corelane.exe', 'corelane-tray.exe') {
+            $program = $latin.GetString([IO.File]::ReadAllBytes((Resolve-Path "target/release/$name")))
+            foreach ($place in $places) {
+              # As bytes and as the wide characters Windows uses.
+              $wide = $latin.GetString([Text.Encoding]::Unicode.GetBytes($place))
+              foreach ($needle in $place, $wide) {
+                if ($program.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                  throw "$name has a path of this machine in it: $place"
+                }
+              }
+            }
+          }
+
+      - name: Put the release together
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory release | Out-Null
+          Copy-Item target/release/corelane.exe, target/release/corelane-tray.exe release
+          Compress-Archive -DestinationPath "release/corelane-$env:VERSION-windows-x64.zip" -Path `
+            release/corelane.exe, release/corelane-tray.exe, LICENSE-MIT, LICENSE-APACHE
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Sign and publish
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 10
+    # The environment holds the key releases are signed with, and gives it
+    # to version tags only. Nothing of the sources is built or run in this
+    # job except the corelane that was just built, and that not while the
+    # key is at hand.
+    environment: release
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+
+      - name: Write the manifest
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:TAG -cnotmatch '^v(\d+\.\d+\.\d+)$') { throw "$env:TAG is not a version tag" }
+          $version = $Matches[1]
+          "VERSION=$version" >> $env:GITHUB_ENV
+
+          # These files and no others.
+          $names = 'corelane.exe', 'corelane-tray.exe', "corelane-$version-windows-x64.zip"
+          $found = @(Get-ChildItem release | ForEach-Object Name)
+          if (Compare-Object $found $names) { throw "the build left: $($found -join ', ')" }
+
+          $lines = @('corelane-release 1', "version $version")
+          foreach ($name in $names) {
+            $file = Get-Item -LiteralPath "release/$name"
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $lines += "file $name $($file.Length) $hash"
+          }
+          $manifest = Join-Path (Resolve-Path release) 'corelane.manifest'
+          [IO.File]::WriteAllText($manifest, ($lines -join "`n") + "`n")
+          Get-Content -LiteralPath $manifest
+
+      - name: Sign the manifest
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:RELEASE_SIGNING_KEY) { throw 'the environment did not give the key' }
+          $key = [System.Security.Cryptography.ECDsa]::Create()
+          $key.ImportFromPem($env:RELEASE_SIGNING_KEY)
+          $manifest = Join-Path (Resolve-Path release) 'corelane.manifest'
+          $sha256 = [System.Security.Cryptography.HashAlgorithmName]::SHA256
+          # The two numbers of the signature, one after the other: 64 bytes.
+          $signature = $key.SignData([IO.File]::ReadAllBytes($manifest), $sha256)
+          [IO.File]::WriteAllText("$manifest.sig", [Convert]::ToHexString($signature).ToLowerInvariant() + "`n")
+
+      # The key that is built into the programs must be the one that signed:
+      # a release that the corelane in it would not take is not published.
+      - name: Check the release with the corelane in it
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $said = (& release/corelane.exe verify release) -join "`n"
+          $code = $LASTEXITCODE
+          $said
+          if ($code -ne 0) { throw "corelane verify gave $code" }
+          if ($said -match 'not here') { throw 'a file of the release is missing' }
+          if ($said -notmatch "corelane $([regex]::Escape($env:VERSION)):") { throw 'another version' }
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = Get-ChildItem release | ForEach-Object FullName
+          gh release create $env:TAG --repo $env:GITHUB_REPOSITORY --verify-tag `
+            --title "corelane $env:VERSION" --generate-notes $files
+          if ($LASTEXITCODE -ne 0) { throw 'the release was not published' }

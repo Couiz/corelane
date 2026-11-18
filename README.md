@@ -105,8 +105,10 @@ in a terminal.
 
 ## Installing it
 
-With `corelane.exe` and `corelane-tray.exe` next to each other, from an
-elevated terminal:
+Get `corelane.exe` and `corelane-tray.exe` from the
+[latest release](https://github.com/Couiz/corelane/releases/latest), or
+[build them](#building). With the two next to each other, from an elevated
+terminal:
 
 ```console
 > corelane install
