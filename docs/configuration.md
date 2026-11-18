@@ -104,8 +104,8 @@ The optional `[background]` table places every program that no rule matched.
 
 With `when = "game-running"`, background programs are only moved while a
 program matched by a `game = true` rule is running. Afterwards corelane puts
-back the cores each one had, where nothing else has changed them since and
-Windows lets it. A configuration that asks for this but marks no
+back the cores each one had, if the program still has the cores corelane gave
+it and Windows lets it. A configuration that asks for this but marks no
 rule as a game is rejected, because the table would never do anything.
 
 Some programs are never moved by `[background]`, because moving them could
