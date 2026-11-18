@@ -160,12 +160,13 @@ starts by hand on `main`:
    once.
 2. The programs are built on a runner GitHub provides for that one job, from
    the locked dependencies, with the paths of that machine taken out.
-3. A second job writes the manifest and signs it. It runs nothing that was
-   built. It takes the archive only if it holds the two programs as they are
-   beside it and the licences as they are in the sources. The key is a
-   secret of a GitHub environment that is given to `main` only, so a branch
-   or a tag that brings a workflow of its own does not get it, and it is at
-   hand for the one step that signs.
+3. A second job puts the two programs and the licences, as they are in the
+   sources, into the archive, writes the manifest and signs it. It runs
+   nothing that was built. The key is a secret of a GitHub environment that
+   is given to `main` only, so a branch or a tag that brings a workflow of
+   its own does not get it, and it is at hand for the one step that signs.
+   What this job hands on is the whole release, and the jobs after it take
+   that and nothing else.
 4. A third job, which has neither the key nor the right to change anything,
    has the corelane that was just built check the release. This shows that
    the key built into the programs is the one that signed, so that the
