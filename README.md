@@ -8,9 +8,9 @@ CPU cores.
 > (`corelane topology`), check a configuration (`corelane validate`) and
 > place programs as one says for as long as it runs, in an elevated terminal
 > (`corelane run`) or in the notification area (`corelane-tray`), where
-> `corelane install` has Windows start it whenever you sign in. There are no
-> releases to download yet, and it does not update itself; where this page
-> goes beyond that, it describes what is being built.
+> `corelane install` has Windows start it whenever you sign in. It does not
+> update itself yet; where this page goes beyond that, it describes what is
+> being built.
 
 ## The problem
 
@@ -105,10 +105,10 @@ in a terminal.
 
 ## Installing it
 
-Get `corelane.exe` and `corelane-tray.exe` from a
-[release](https://github.com/Couiz/corelane/releases), once there is one,
-or [build them](#building). With the two next to each other, from an
-elevated terminal:
+Get `corelane.exe` and `corelane-tray.exe` from the
+[latest release](https://github.com/Couiz/corelane/releases/latest), or
+[build them](#building). With the two next to each other, from an elevated
+terminal:
 
 ```console
 > corelane install
