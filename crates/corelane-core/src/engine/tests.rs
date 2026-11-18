@@ -318,22 +318,6 @@ fn a_rule_whose_cores_do_not_exist_here_does_nothing_at_all() {
 }
 
 #[test]
-fn a_rule_that_asks_for_affinity_gets_cpu_sets() {
-    let config = r#"
-[[rule]]
-name = "pinned.exe"
-cores = "ccd1"
-mode = "affinity"
-"#;
-    let machine = Machine::new("engine-affinity");
-    let mut engine = machine.engine_with(config, &ryzen_9950x3d());
-
-    run(&machine, &mut engine, program(100, "pinned.exe"));
-
-    assert_eq!(machine.cores(100), sets("ccd1"));
-}
-
-#[test]
 fn a_game_brings_along_what_it_starts() {
     let machine = Machine::new("engine-tree");
     let mut engine = machine.engine();

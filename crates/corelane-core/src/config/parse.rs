@@ -11,8 +11,8 @@ use super::error::{ConfigError, ConfigErrorKind as Kind, Section};
 use super::hotkey::{Hotkey, Hotkeys};
 use super::pattern::{Matcher, PatternError};
 use super::{
-    Background, Config, MAX_CONFIG_BYTES, MAX_FALLBACKS, MAX_PROBLEMS, MAX_RULES, Mode, Priority,
-    Rule, SCHEMA, When,
+    Background, Config, MAX_CONFIG_BYTES, MAX_FALLBACKS, MAX_PROBLEMS, MAX_RULES, Priority, Rule,
+    SCHEMA, When,
 };
 use crate::topology::GroupExpr;
 
@@ -22,11 +22,6 @@ type Value<'i> = Spanned<DeValue<'i>>;
 trait Word: Copy + 'static {
     const ALL: &'static [Self];
     const WORDS: &'static [&'static str];
-}
-
-impl Word for Mode {
-    const ALL: &'static [Self] = &[Self::CpuSets, Self::Affinity];
-    const WORDS: &'static [&'static str] = Self::WORDS;
 }
 
 impl Word for Priority {
@@ -325,7 +320,7 @@ impl Walker<'_> {
 
     fn rule(&mut self, table: &DeTable<'_>, at: usize) -> Option<Rule> {
         let errors_before = self.errors.len();
-        let [name, path, cores, mode, priority, game] = self.fields(table, Section::Rule);
+        let [name, path, cores, priority, game] = self.fields(table, Section::Rule);
         let matcher = match (name, path) {
             (Some(name), None) => self.pattern(name, "name", Matcher::name),
             (None, Some(path)) => self.pattern(path, "path", Matcher::path),
@@ -348,10 +343,6 @@ impl Walker<'_> {
             self.error(at, kind);
             None
         };
-        let mode = match mode {
-            Some(mode) => self.word(mode, "mode"),
-            None => Some(Mode::default()),
-        };
         let priority = priority.and_then(|priority| self.word(priority, "priority"));
         let game = game.and_then(|game| self.boolean(game, "game"));
         if self.errors.len() != errors_before {
@@ -360,7 +351,6 @@ impl Walker<'_> {
         Some(Rule {
             matcher: matcher?,
             cores: cores?,
-            mode: mode?,
             priority,
             game: game.unwrap_or(false),
             line: self.lines.locate(at).0,
@@ -514,7 +504,6 @@ game = true
 [[rule]]
 path = '**\steamapps\common\**'
 cores = ["cache:no-core0", "p-cores"]
-mode = "affinity"
 priority = "above-normal"
 
 [background]
@@ -530,7 +519,6 @@ when = "always"
                 Rule {
                     matcher: Matcher::name("game.exe").unwrap(),
                     cores: vec![group("cache")],
-                    mode: Mode::CpuSets,
                     priority: None,
                     game: true,
                     line: 4,
@@ -538,7 +526,6 @@ when = "always"
                 Rule {
                     matcher: Matcher::path(r"**\steamapps\common\**").unwrap(),
                     cores: vec![group("cache:no-core0"), group("p-cores")],
-                    mode: Mode::Affinity,
                     priority: Some(Priority::AboveNormal),
                     game: false,
                     line: 9,
@@ -550,7 +537,7 @@ when = "always"
             Some(&Background {
                 cores: vec![group("freq")],
                 when: When::Always,
-                line: 15,
+                line: 14,
             })
         );
     }
@@ -560,7 +547,7 @@ when = "always"
         // `fields` reports a listed key it has no slot for as unknown, which
         // would make a documented key unusable; these counts are the slots.
         assert_eq!(Section::Top.keys().len(), 4);
-        assert_eq!(Section::Rule.keys().len(), 6);
+        assert_eq!(Section::Rule.keys().len(), 5);
         assert_eq!(Section::Background.keys().len(), 2);
         assert_eq!(Section::Hotkeys.keys().len(), 2);
     }
@@ -620,7 +607,6 @@ when = "always"
                 assert_eq!(as_str(*value), *word);
             }
         }
-        check(Mode::as_str);
         check(Priority::as_str);
         check(When::as_str);
     }
@@ -859,24 +845,16 @@ when = "always"
     #[test]
     fn words_must_be_known() {
         assert_eq!(
-            problem("[[rule]]\nname = 'a.exe'\ncores = 'all'\nmode = 'hard'\n"),
+            problem("[[rule]]\nname = 'a.exe'\ncores = 'all'\npriority = 'high'\n"),
             (
                 4,
-                8,
+                12,
                 Kind::UnknownValue {
-                    key: "mode",
-                    value: "hard".to_owned(),
-                    expected: Mode::WORDS
+                    key: "priority",
+                    value: "high".to_owned(),
+                    expected: Priority::WORDS
                 }
             )
-        );
-        assert_eq!(
-            problem("[[rule]]\nname = 'a.exe'\ncores = 'all'\npriority = 'high'\n").2,
-            Kind::UnknownValue {
-                key: "priority",
-                value: "high".to_owned(),
-                expected: Priority::WORDS
-            }
         );
         assert_eq!(
             problem("[background]\ncores = 'all'\nwhen = 'gaming'\n").2,
@@ -948,7 +926,7 @@ when = "always"
     #[test]
     fn every_problem_is_reported_in_file_order() {
         let found = problems(
-            "schema = 3\n[[rule]]\nname = ''\ncores = 'nope'\nmode = 1\n[[rule]]\n[background]\ncores = []\nwhen = 'never'\n",
+            "schema = 3\n[[rule]]\nname = ''\ncores = 'nope'\npriority = 1\n[[rule]]\n[background]\ncores = []\nwhen = 'never'\n",
         );
         let lines: Vec<usize> = found.iter().map(|(line, _, _)| *line).collect();
         assert_eq!(lines, [1, 3, 4, 5, 6, 6, 8, 9]);
@@ -1219,7 +1197,16 @@ when = "always"
             text("[[rule]]\nname = 'a.exe'\ncores = 'all'\ncore = 1\n"),
             [
                 "line 4, column 1: unknown key 'core' in [[rule]]; expected name, path, cores, \
-              mode, priority or game"
+              priority or game"
+            ]
+        );
+        // There is no way to ask for a hard affinity mask: it could not be
+        // taken back in full.
+        assert_eq!(
+            text("[[rule]]\nname = 'a.exe'\ncores = 'all'\nmode = 'affinity'\n"),
+            [
+                "line 4, column 1: unknown key 'mode' in [[rule]]; expected name, path, cores, \
+              priority or game"
             ]
         );
         assert_eq!(

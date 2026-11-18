@@ -41,8 +41,9 @@ In priority order:
 
 corelane assigns [CPU Sets] to processes. A CPU Set is a scheduling preference
 rather than a hard limit, which makes it gentler than classic affinity masks
-and usable with most games that reject affinity changes. Hard affinity will be
-available as an explicit per-rule opt-in.
+and usable with most games that reject affinity changes. corelane can also
+take a CPU Set back completely, which it could not do with an affinity mask,
+so it does not set those.
 
 [CPU Sets]: https://learn.microsoft.com/windows/win32/procthread/cpu-sets
 

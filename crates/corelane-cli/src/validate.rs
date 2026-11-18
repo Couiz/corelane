@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use corelane_core::config::{Config, Mode, Placement, Priority, When};
+use corelane_core::config::{Config, Placement, Priority, When};
 use corelane_core::text::cpu_list;
 use corelane_core::topology::Topology;
 
@@ -41,9 +41,6 @@ pub(crate) fn report(name: &str, config: &Config, topology: Result<&Topology, &s
         let mut notes = Vec::new();
         if rule.game {
             notes.push("game".to_owned());
-        }
-        if rule.mode == Mode::Affinity {
-            notes.push("hard affinity".to_owned());
         }
         if let Some(priority) = rule.priority {
             notes.push(format!("priority {}", Priority::as_str(priority)));
@@ -164,7 +161,6 @@ game = true
 [[rule]]
 path = "**/steamapps/common/**"
 cores = "cache"
-mode = "affinity"
 priority = "above-normal"
 game = true
 
@@ -191,9 +187,9 @@ On AMD Ryzen 9 9950X3D 16-Core Processor:
 
   line  program                 cores           runs on     notes
   2     game.exe                cache:no-core0  CPUs 2-15   game
-  7     **/steamapps/common/**  cache           CPUs 0-15   game; hard affinity; priority above-normal
-  14    browser.exe             all             CPUs 0-31
-  18    everything else         freq            CPUs 16-31  while a game is running
+  7     **/steamapps/common/**  cache           CPUs 0-15   game; priority above-normal
+  13    browser.exe             all             CPUs 0-31
+  17    everything else         freq            CPUs 16-31  while a game is running
 ";
         assert_eq!(report_on(CONFIG, RYZEN_9950X3D), expected);
     }
@@ -207,9 +203,9 @@ On Model: four identical cores:
 
   line  program                 cores                    runs on   notes
   2     game.exe                cache:no-core0, p-cores  nowhere   game; cache:no-core0: every core has the same amount of L3 cache; p-cores: every core has the same efficiency class
-  7     **/steamapps/common/**  cache                    nowhere   game; hard affinity; priority above-normal; cache: every core has the same amount of L3 cache
-  14    browser.exe             all                      CPUs 0-3
-  18    everything else         freq                     nowhere   while a game is running; freq: every core has the same amount of L3 cache
+  7     **/steamapps/common/**  cache                    nowhere   game; priority above-normal; cache: every core has the same amount of L3 cache
+  13    browser.exe             all                      CPUs 0-3
+  17    everything else         freq                     nowhere   while a game is running; freq: every core has the same amount of L3 cache
 ";
         assert_eq!(report_on(CONFIG, UNIFORM), expected);
     }

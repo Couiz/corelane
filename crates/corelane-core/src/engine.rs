@@ -120,8 +120,7 @@ impl Setup {
     /// A rule none of whose groups exists on the processor does nothing at
     /// all, its priority included. A rule for `all` cores without a
     /// modifier leaves the cores of its programs alone and gives only its
-    /// priority, if it has one. A rule that asks for a hard affinity gets
-    /// its cores as CPU Sets, like every other.
+    /// priority, if it has one.
     ///
     /// # Errors
     ///

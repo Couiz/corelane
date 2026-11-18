@@ -37,7 +37,6 @@ to bottom, and the first one that matches a program decides where it runs.
 | `path`     | text  | The full path of the executable, such as `"**/steamapps/common/**"`. |
 | `cores`    | text or a list of text | The [core group](#cores) to run on. Required. |
 | `game`     | `true` or `false` | Whether the program is a game. Default `false`. |
-| `mode`     | `"cpu-sets"` or `"affinity"` | How the cores are imposed. Default `"cpu-sets"`. |
 | `priority` | `"below-normal"`, `"normal"` or `"above-normal"` | The priority class to give the program. Left alone unless set. |
 
 A rule has either `name` or `path`, never both.
@@ -96,24 +95,6 @@ it learns of the process, a fraction of a second after the process starts. A
 launcher that exits the moment it has started the real executable does not
 bring it along; give that executable a rule of its own.
 
-### `mode`
-
-`"cpu-sets"` uses Windows CPU Sets: the scheduler keeps the program on the
-chosen cores but may still use others when it has to. corelane can take a CPU
-Set back completely, which is why it is the default.
-
-`"affinity"` asks for a hard affinity mask instead: the program cannot run
-anywhere else, and every process it starts inherits the mask. It is accepted
-in a configuration but not acted on yet, because it cannot be undone in full:
-changing a program's affinity also resets the affinity of each of its threads,
-and a program that had pinned its own threads does not get that back when the
-rule stops applying. Some programs also refuse an affinity change or behave
-badly under one.
-
-Until that is settled, a rule with `mode = "affinity"` gets its cores as CPU
-Sets, like every other rule, and gives no hard limit. If you need one today,
-corelane cannot provide it.
-
 ### `priority`
 
 Off unless set. Priorities above `above-normal` are not offered: a program
@@ -133,8 +114,8 @@ program matched by a `game = true` rule is running, and get the whole
 processor back afterwards. A configuration that asks for this but marks no
 rule as a game is rejected, because the table would never do anything.
 
-Background placement always uses CPU Sets. To keep one particular program out
-of it, give the program a rule of its own with `cores = "all"`.
+To keep one particular program out of it, give the program a rule of its own
+with `cores = "all"`.
 
 Some programs are never moved by `[background]`, because moving them could
 do more harm than good:
@@ -224,6 +205,21 @@ cannot find.
 are, and only the rule's `priority` applies, if it has one. It is useful for a
 program that must be left alone, because a program with a rule of its own is
 not background.
+
+### CPU Sets, not affinity masks
+
+Cores are given as Windows CPU Sets: the scheduler keeps the program on the
+chosen cores but may still use others when it has to. corelane can take a CPU
+Set back completely.
+
+What corelane sets is the default for the whole program. A program that
+gives a thread of its own CPU Sets, or an affinity mask, has said where that
+thread runs, and Windows goes by that instead.
+
+There is no setting for a hard affinity mask, because one cannot be undone in
+full: changing a program's affinity also resets the affinity of each of its
+threads, and a program that had pinned its own threads would not get that
+back. Some programs also refuse an affinity change or behave badly under one.
 
 ## Checking a file
 
