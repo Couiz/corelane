@@ -238,6 +238,34 @@ fn this_corelane_knows_its_own_version() {
 }
 
 #[test]
+fn the_key_is_the_same_wherever_it_is_written() {
+    // The programs, the page that tells people how to check a download by
+    // hand, and the workflow that checks a release before publishing it.
+    let key = hex(&KEYS[0].0);
+    let (x, y) = key.split_at(64);
+    for (name, text) in [
+        (
+            "docs/releases.md",
+            include_str!("../../../../docs/releases.md"),
+        ),
+        (
+            ".github/workflows/release.yml",
+            include_str!("../../../../.github/workflows/release.yml"),
+        ),
+    ] {
+        assert!(text.contains(x) && text.contains(y), "{name}");
+        // And where the workflow says which key it checks with, it says
+        // these two halves.
+        for line in text.lines().filter(|line| line.contains("RELEASE_KEY_")) {
+            if let Some((_, value)) = line.split_once(": ") {
+                assert!([x, y].contains(&value.trim()), "{name}: {line}");
+            }
+        }
+    }
+    assert_eq!(KEYS.len(), 1, "say in the two texts which key is which");
+}
+
+#[test]
 fn signatures_are_read_one_to_a_line() {
     let one = format!("{SIGNATURE}\n");
     assert_eq!(signatures(one.as_bytes()).unwrap().len(), 1);
