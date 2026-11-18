@@ -19,7 +19,10 @@ pub(crate) fn refusal(folder: &str, error: &LookError) -> String {
     match error {
         LookError::Folder(why) => format!("{folder} cannot be looked into: {why}"),
         LookError::Absent(name) => {
-            format!("no {name} was found in {folder}; it comes with every release of corelane")
+            format!(
+                "no {name} was found in {folder} when it was looked for; it comes with every \
+                 release of corelane"
+            )
         }
         LookError::Unread(name, why) => format!("{name} in {folder} could not be read: {why}"),
         LookError::Refused(refused) => {
@@ -85,8 +88,8 @@ pub(crate) fn report(folder: &str, looked: &Looked) -> Report {
     } else {
         let _ = writeln!(
             text,
-            "{same} of the {all} files of the release {} here, and {} the release names. {}",
-            if same == 1 { "is" } else { "are" },
+            "{same} of the {all} files of the release {} found, and {} the release names. {}",
+            if same == 1 { "was" } else { "were" },
             if same == 1 {
                 "is the one"
             } else {
@@ -152,7 +155,7 @@ Whatever else is in the folder was not looked at.
         ));
         // Only the files the release names are spoken for.
         assert!(said.text.ends_with(
-            "\n1 of the 3 files of the release is here, and is the one the release names. The \
+            "\n1 of the 3 files of the release was found, and is the one the release names. The \
              other 2 were not here when they were looked for.\nWhatever else is in the folder \
              was not looked at.\n"
         ));
@@ -163,7 +166,7 @@ Whatever else is in the folder was not looked at.
             &looked([Standing::Same, Standing::Same, Standing::Absent]),
         );
         assert!(said.text.ends_with(
-            "\n2 of the 3 files of the release are here, and are the ones the release names. \
+            "\n2 of the 3 files of the release were found, and are the ones the release names. \
              The other one was not here when it was looked for.\nWhatever else is in the \
              folder was not looked at.\n"
         ));
@@ -245,7 +248,8 @@ Whatever else is in the folder was not looked at.
         );
         assert_eq!(
             refusal("dl", &LookError::Absent("corelane.manifest.sig")),
-            "no corelane.manifest.sig was found in dl; it comes with every release of corelane"
+            "no corelane.manifest.sig was found in dl when it was looked for; it comes with every \
+             release of corelane"
         );
         assert_eq!(
             refusal(

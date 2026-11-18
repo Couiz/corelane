@@ -49,7 +49,10 @@ The folder is named by a path on a hard disk of this machine, or on a drive
 that Windows treats as one, such as a memory stick. A network drive is not
 gone to, nor an optical disc, nor a drive letter that stands for a folder,
 and neither the folder nor one on the way to it may be a link: corelane does
-not go where it would have to trust what it has yet to check.
+not go where it would have to trust what it has yet to check. A download
+that is somewhere corelane does not go, in a folder that a cloud service
+keeps for example, can be copied to an ordinary folder on a local disk and
+checked there.
 
 What is said holds for each file as it was when it was looked at. A file
 that was read cannot be changed while corelane looks at the rest; one that
