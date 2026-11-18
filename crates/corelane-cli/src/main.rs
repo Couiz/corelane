@@ -689,7 +689,13 @@ fn verify(folder: Option<PathBuf>) -> ExitCode {
             }
         }
         Err(error) => {
-            eprintln!("error: {}", verify::refusal(&name, &error));
+            // Said if it can be said. It is a failure either way, and one
+            // that nobody is left to read is no reason to stop otherwise.
+            let _ = writeln!(
+                std::io::stderr(),
+                "error: {}",
+                verify::refusal(&name, &error)
+            );
             ExitCode::FAILURE
         }
     }
