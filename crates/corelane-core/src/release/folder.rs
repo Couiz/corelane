@@ -412,8 +412,8 @@ mod tests {
         }
 
         /// Takes back that the letter stands for the folder, and says
-        /// whether that worked. If the letter stands for something else by
-        /// now, nothing is changed.
+        /// whether that worked. Whatever else the letter has been made to
+        /// stand for by now is left as it is.
         fn take_back(&mut self) -> bool {
             use std::os::windows::ffi::OsStrExt as _;
 
