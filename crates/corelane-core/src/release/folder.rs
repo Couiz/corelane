@@ -8,9 +8,11 @@
 //! can have, and nothing a file holds is passed on unless the makers of
 //! corelane signed it: of everything else, only that it is not theirs.
 //!
-//! What is found holds for the files as they are while they are looked at.
-//! They are kept open for as long as the answer is, and nobody can change
-//! one meanwhile; what becomes of them afterwards is not known here.
+//! What is found holds for each file as it was when it was looked at. A
+//! file that was read is kept open for as long as the answer is, and nobody
+//! can change it meanwhile. A file that was not there cannot be held: one
+//! may have been put there since. What becomes of any of them afterwards
+//! is not known here.
 
 use std::fs::File;
 use std::io::Read as _;
@@ -29,7 +31,7 @@ pub enum Standing {
     Same,
     /// It is there, and it is another file.
     Differs(Differs),
-    /// There is no file by that name.
+    /// There was no file by that name when it was looked for.
     Absent,
     /// What is there could not be read, so it was not compared; this is
     /// why.
@@ -93,6 +95,9 @@ pub fn look(folder: &Path, keys: &[PublicKey]) -> Result<Looked, LookError> {
             Unreached::NotSpelledOut => {
                 "it is not named by a path that begins with a drive letter".to_owned()
             }
+            Unreached::NotADisk => "its drive is not a disk of this machine; a network drive, \
+                                    or a letter that stands for a folder, is not gone to"
+                .to_owned(),
             Unreached::Link(name) => format!(
                 "`{name}` on the way there is a link, and links are not followed; name the \
                  folder it leads to"
@@ -123,7 +128,9 @@ pub fn look(folder: &Path, keys: &[PublicKey]) -> Result<Looked, LookError> {
 /// Why a file in the folder was not opened, in words.
 fn unopened(unreached: Unreached) -> String {
     match unreached {
-        Unreached::NotSpelledOut => "its name is not one a file can have".to_owned(),
+        Unreached::NotSpelledOut | Unreached::NotADisk => {
+            "its name is not one a file can have".to_owned()
+        }
         Unreached::Link(_) => "it is a link, and links are not followed".to_owned(),
         Unreached::Failed(_, error) => error.to_string(),
     }
@@ -319,7 +326,7 @@ mod tests {
         );
         assert!(look(&real.join("inner"), &[TEST_KEY]).is_ok());
 
-        // A link in the place of a file: of a program, and of the manifest.
+        // A folder, linked or not, in the place of a file.
         let elsewhere = dir.path().join("elsewhere");
         fs::create_dir(&elsewhere).unwrap();
         fs::remove_file(real.join("corelane.exe")).unwrap();
@@ -327,12 +334,88 @@ mod tests {
         let files = look(&real, &[TEST_KEY]).unwrap().files;
         assert!(matches!(files[0], Standing::Unread(_)), "{files:?}");
         assert_eq!(files[1], Standing::Same);
-        fs::remove_file(real.join(MANIFEST_NAME)).unwrap();
-        link(&real.join(MANIFEST_NAME), &elsewhere);
-        assert!(matches!(
-            refused(&real, &[TEST_KEY]),
-            LookError::Unread(MANIFEST_NAME, _)
-        ));
+    }
+
+    #[test]
+    fn a_link_to_a_file_is_not_the_file() {
+        use std::os::windows::fs::symlink_file;
+
+        const LINK: &str = "it is a link, and links are not followed";
+
+        let dir = TempDir::new("release-file-links");
+        let real = dir.path().join("real");
+        let linked = dir.path().join("linked");
+        fs::create_dir(&real).unwrap();
+        fs::create_dir(&linked).unwrap();
+        release_in(&real);
+        release_in(&linked);
+
+        // The program, as a link to the very file the release names.
+        fs::remove_file(linked.join("corelane.exe")).unwrap();
+        if symlink_file(real.join("corelane.exe"), linked.join("corelane.exe")).is_err() {
+            // Windows lets only some accounts make such a link, and this
+            // is not one of them; a folder in the place of a file is
+            // covered where junctions are.
+            eprintln!("skipped: this account may not make a link to a file");
+            return;
+        }
+        // Followed, it would compare as the file it leads to.
+        assert_eq!(fs::read(linked.join("corelane.exe")).unwrap(), b"first");
+        let files = look(&linked, &[TEST_KEY]).unwrap().files;
+        assert_eq!(files, [Standing::Unread(LINK.to_owned()), Standing::Same]);
+
+        // The manifest, as a link to the manifest.
+        fs::remove_file(linked.join(MANIFEST_NAME)).unwrap();
+        symlink_file(real.join(MANIFEST_NAME), linked.join(MANIFEST_NAME)).unwrap();
+        assert_eq!(
+            refused(&linked, &[TEST_KEY]),
+            LookError::Unread(MANIFEST_NAME, LINK.to_owned())
+        );
+    }
+
+    /// A drive letter that stands for a folder, taken back when dropped.
+    struct Letter(String);
+
+    impl Letter {
+        /// The first letter that is free, standing for `folder`.
+        fn standing_for(folder: &Path) -> Option<Self> {
+            ('D'..='Z').rev().find_map(|letter| {
+                let drive = format!("{letter}:");
+                Command::new("subst")
+                    .arg(&drive)
+                    .arg(folder)
+                    .output()
+                    .is_ok_and(|made| made.status.success())
+                    .then_some(Self(drive))
+            })
+        }
+    }
+
+    impl Drop for Letter {
+        fn drop(&mut self) {
+            let _ = Command::new("subst").arg(&self.0).arg("/D").output();
+        }
+    }
+
+    #[test]
+    fn a_drive_letter_that_stands_for_a_folder_is_not_gone_to() {
+        let dir = release();
+        assert!(look(dir.path(), &[TEST_KEY]).is_ok());
+        let Some(letter) = Letter::standing_for(dir.path()) else {
+            eprintln!("skipped: no drive letter is free");
+            return;
+        };
+        let root = format!("{}\\", letter.0);
+        // It is there by that name, and it is the release.
+        assert!(Path::new(&root).join(MANIFEST_NAME).is_file());
+        assert_eq!(
+            refused(Path::new(&root), &[TEST_KEY]),
+            LookError::Folder(
+                "its drive is not a disk of this machine; a network drive, or a letter that \
+                 stands for a folder, is not gone to"
+                    .to_owned()
+            )
+        );
     }
 
     #[test]

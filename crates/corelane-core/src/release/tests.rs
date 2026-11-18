@@ -227,6 +227,7 @@ fn versions_are_ordered_by_their_numbers() {
     assert!(version("1.0.9") < version("1.1.0"));
     assert!(version("1.1.0") < version("1.1.1"));
     assert_eq!(version("4294967295.0.7").to_string(), "4294967295.0.7");
+    assert_eq!(version("0.0.4294967295").patch, u32::MAX);
     assert_eq!(Version::parse("4294967296.0.0"), None);
 }
 
@@ -276,6 +277,20 @@ fn a_file_of_a_release_has_a_plain_name() {
         "", ".", "..", "a/b", "a\\b", "a:b", "a b", "a.", "_a", "a*", "a?", "\u{e9}",
     ] {
         assert!(!is_name(name), "{name}");
+    }
+    // Letters of other alphabets, of every length a device name has: told
+    // apart from one without being cut where no letter ends.
+    for name in [
+        "ab\u{e9}",
+        "\u{e9}ab",
+        "a\u{e9}",
+        "com\u{b9}",
+        "\u{17c}\u{17c}",
+        "abc\u{e9}",
+    ] {
+        assert!(!is_name(name), "{name}");
+        let line = format!("file {name} 5 {HASH}");
+        assert_eq!(with(&[&line]), Err(FormatError::Line(3)), "{name}");
     }
     // The names Windows keeps for devices, whatever follows a dot.
     for name in [

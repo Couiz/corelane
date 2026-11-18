@@ -186,8 +186,9 @@ The signature on the manifest is checked with the key that is built into this
 corelane, and each file against what the manifest says of it. Nothing is
 changed and nothing is run.
 
-FOLDER is named by a path on a drive, and no folder on the way to it may be
-a link. Only the files the release names are looked at.
+FOLDER is on a disk of this machine: not on a network drive, not behind a
+drive letter that stands for a folder, and with no link on the way to it.
+Only the files the release names are looked at.
 
 The exit code is 0 when the manifest is signed, at least one file of the
 release is in the folder, and each one that is there was read and is the

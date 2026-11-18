@@ -51,7 +51,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
     FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx,
-    READ_CONTROL, SYNCHRONIZE,
+    QueryDosDeviceW, READ_CONTROL, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -287,6 +287,9 @@ pub(crate) struct Reached(File);
 pub(crate) enum Unreached {
     /// The path is not a drive followed by names.
     NotSpelledOut,
+    /// The drive is not a disk of this machine: it stands for another
+    /// machine, for a folder, or for something else that is not a volume.
+    NotADisk,
     /// What has this name on the way, or the file itself, is a link.
     Link(String),
     /// Windows would not open what has this name; `None` for the drive.
@@ -297,7 +300,8 @@ impl Reached {
     /// Goes to the folder at `path`, which must be spelled out: a drive,
     /// and then names with one `\` before each.
     pub(crate) fn at(path: &Path) -> Result<Self, Unreached> {
-        const LOOKING: u32 = READ_CONTROL | FILE_READ_ATTRIBUTES;
+        // Enough to tell a link from a folder, and to open what is in it.
+        const LOOKING: u32 = FILE_READ_ATTRIBUTES;
 
         let given: Vec<u16> = path.as_os_str().encode_wide().collect();
         let is = |unit: u16, character: u8| unit == u16::from(character);
@@ -310,10 +314,10 @@ impl Reached {
         if !rooted {
             return Err(Unreached::NotSpelledOut);
         }
-        let mut root: Vec<u16> = r"\??\"
-            .encode_utf16()
-            .chain([*drive, *colon, *separator])
-            .collect();
+        // The volume is opened by its own name. Going by the letter again
+        // would be asking a second time what it stands for.
+        let mut root = volume_of(*drive)?;
+        root.push(*separator);
         let mut folder = open_without_waiting(
             None,
             &mut root,
@@ -380,6 +384,42 @@ impl Reached {
             return Err(Unreached::Link(name.to_owned()));
         }
         Ok(Some(file))
+    }
+}
+
+/// The volume a drive letter stands for, by the name Windows itself has
+/// for it, if it is a disk of this machine.
+///
+/// A letter can stand for a folder on another machine, which would be
+/// asked to let this process in the moment the drive is opened, or for a
+/// folder anywhere, reached by a path nobody has looked at. Neither is
+/// gone to: this asks what the letter stands for, which opens nothing.
+fn volume_of(drive: u16) -> Result<Vec<u16>, Unreached> {
+    const DISK: &str = r"\Device\HarddiskVolume";
+    const ROOM: u32 = 512;
+
+    let letter = [drive, u16::from(b':'), 0];
+    let mut stands_for = [0_u16; ROOM as usize];
+    // SAFETY: the name ends with a NUL, and the buffer is valid for a
+    // write of the length that is given.
+    let written = unsafe { QueryDosDeviceW(letter.as_ptr(), stands_for.as_mut_ptr(), ROOM) };
+    if written == 0 {
+        return Err(Unreached::Failed(None, io::Error::last_os_error()));
+    }
+    // What it stands for now comes first, and ends with a NUL.
+    let end = stands_for
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(stands_for.len());
+    let volume = &stands_for[..end];
+    let number = String::from_utf16(volume)
+        .ok()
+        .and_then(|name| name.strip_prefix(DISK).map(str::to_owned));
+    match number {
+        Some(number) if !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()) => {
+            Ok(volume.to_vec())
+        }
+        _ => Err(Unreached::NotADisk),
     }
 }
 

@@ -35,18 +35,22 @@ Whatever else is in the folder was not looked at.
 
 Nothing is changed and nothing in the folder is run. What is said is said of
 the files the manifest names: anything else in the folder is not looked at.
-Files of the release that are not in the folder are listed as `not here`;
-that is no fault as long as one of them is there.
+Files of the release that are not in the folder are listed as `not here when
+looked for`; that is no fault as long as one of them is there.
 
 The exit code is 0 when the manifest is signed, at least one file of the
-release is in the folder, and every one that is there was read and is the
-file the release names. It is 1 otherwise, and 2 for a command line that
-could not be understood.
+release was found in the folder, and every one that was found was read and
+is the file the release names. It is 1 otherwise, and 2 for a command line
+that could not be understood.
 
-The folder is named by a path on a drive, and neither it nor a folder on the
-way to it may be a link: corelane does not follow links to what it has yet
-to check. While it looks, the files cannot be changed; what is said holds
-for the files as they were then.
+The folder is named by a path on a disk of this machine. A network drive is
+not gone to, nor a drive letter that stands for a folder, and neither the
+folder nor one on the way to it may be a link: corelane does not go where
+it would have to trust what it has yet to check.
+
+What is said holds for each file as it was when it was looked at. A file
+that was read cannot be changed while corelane looks at the rest; one that
+was not there may have been put there since.
 
 The key the signature is checked with is built into corelane. A corelane
 checks a download with the key it was built with, so use one you trust: the
@@ -97,7 +101,8 @@ file corelane-tray.exe 633856 60303ae22b998861bce3b28f33eec1be758a213c86c93c076d
 
 - The first line names the form the manifest is written in. A corelane
   reads the form it knows and takes nothing from any other.
-- `version` is three numbers with dots between them.
+- `version` is three numbers with dots between them, each at most
+  4294967295.
 - Each `file` line has a name, a size in bytes and a SHA-256 as 64 lowercase
   hexadecimal digits. At least one file and at most 16, none of them twice,
   however its name is capitalised.

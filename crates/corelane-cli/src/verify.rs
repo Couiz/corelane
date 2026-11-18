@@ -50,7 +50,7 @@ pub(crate) fn report(folder: &str, looked: &Looked) -> Report {
         let standing = match standing {
             Standing::Same => "as signed".to_owned(),
             Standing::Differs(differs) => format!("NOT as signed: {differs}"),
-            Standing::Absent => "not here".to_owned(),
+            Standing::Absent => "not here when looked for".to_owned(),
             Standing::Unread(why) => format!("not checked, it could not be read: {why}"),
         };
         let _ = writeln!(
@@ -78,7 +78,7 @@ pub(crate) fn report(folder: &str, looked: &Looked) -> Report {
              checked.\n",
         );
     } else if same == 0 {
-        text.push_str("None of the files of the release is here.\n");
+        text.push_str("None of the files of the release was here when it was looked for.\n");
     } else if absent == 0 {
         text.push_str("Every file of the release is here, and is the one the release names.\n");
         text.push_str(OTHERS);
@@ -93,9 +93,9 @@ pub(crate) fn report(folder: &str, looked: &Looked) -> Report {
                 "are the ones"
             },
             if absent == 1 {
-                "The other one is not here.".to_owned()
+                "The other one was not here when it was looked for.".to_owned()
             } else {
-                format!("The other {absent} are not here.")
+                format!("The other {absent} were not here when they were looked for.")
             }
         );
         text.push_str(OTHERS);
@@ -147,14 +147,14 @@ Whatever else is in the folder was not looked at.
             ".",
             &looked([Standing::Absent, Standing::Absent, Standing::Same]),
         );
-        assert!(
-            said.text
-                .contains("  corelane.exe                     783872 bytes  not here\n")
-        );
+        assert!(said.text.contains(
+            "  corelane.exe                     783872 bytes  not here when looked for\n"
+        ));
         // Only the files the release names are spoken for.
         assert!(said.text.ends_with(
             "\n1 of the 3 files of the release is here, and is the one the release names. The \
-             other 2 are not here.\nWhatever else is in the folder was not looked at.\n"
+             other 2 were not here when they were looked for.\nWhatever else is in the folder \
+             was not looked at.\n"
         ));
         assert!(said.good);
 
@@ -164,7 +164,8 @@ Whatever else is in the folder was not looked at.
         );
         assert!(said.text.ends_with(
             "\n2 of the 3 files of the release are here, and are the ones the release names. \
-             The other one is not here.\nWhatever else is in the folder was not looked at.\n"
+             The other one was not here when it was looked for.\nWhatever else is in the \
+             folder was not looked at.\n"
         ));
         assert!(said.good);
 
@@ -174,7 +175,7 @@ Whatever else is in the folder was not looked at.
         );
         assert!(
             said.text
-                .ends_with("\nNone of the files of the release is here.\n")
+                .ends_with("\nNone of the files of the release was here when it was looked for.\n")
         );
         assert!(!said.good);
     }
