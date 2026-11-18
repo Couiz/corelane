@@ -346,15 +346,20 @@ jobs:
             # Either it is there, or it was not allowed to be made. If it
             # is there, that is in order if it is on this commit, which is
             # what a run leaves that made the tag and got no further.
-            $ref = gh api "repos/$repository/git/ref/tags/$tag" 2>$null | ConvertFrom-Json
-            if ($LASTEXITCODE -ne 0 -and "$($ref.status)" -ceq '404') {
+            # What comes back is read only after it is known whether the
+            # asking failed, and need not be what GitHub usually answers
+            # with: an answer that cannot be read is no answer.
+            $answer = gh api "repos/$repository/git/ref/tags/$tag" 2>$null
+            $failed = $LASTEXITCODE -ne 0
+            $ref = try { $answer | ConvertFrom-Json } catch { $null }
+            if ($failed -and "$($ref.status)" -ceq '404') {
               # GitHub does not let a run make a tag for a commit whose
               # workflows are no longer those of main, which is what a
               # change to a workflow since this run began comes to.
               throw "$tag is not there and could not be made. If main has moved on since this run began, " +
                 "make the tag by hand on $env:GITHUB_SHA and run this run again: see docs/releases.md"
             }
-            if ($LASTEXITCODE -ne 0) {
+            if ($failed -or $null -eq $ref) {
               # Whether it is there is not known. Running again will tell.
               throw "$tag could not be made, and whether it is there could not be told: $($ref.message)"
             }
@@ -364,9 +369,9 @@ jobs:
           }
           # A release for it, published or left as a draft by a run that
           # was stopped while it published, is not made a second time.
-          $releases = gh api --paginate "repos/$repository/releases" --jq '.[] | {id, tag_name, draft}' |
-            ForEach-Object { $_ | ConvertFrom-Json }
+          $lines = gh api --paginate "repos/$repository/releases" --jq '.[] | {id, tag_name, draft}' 2>$null
           if ($LASTEXITCODE -ne 0) { throw 'the releases could not be listed' }
+          $releases = @($lines | ForEach-Object { $_ | ConvertFrom-Json })
           foreach ($release in @($releases | Where-Object tag_name -CEQ $tag)) {
             if ($release.draft) {
               throw "a draft of $tag is left from a run that stopped (release $($release.id)); delete it and run again"
