@@ -213,7 +213,8 @@ impl fmt::Display for Version {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     /// The name of the file: letters, digits, `.`, `_` and `-`, beginning
-    /// with a letter or a digit. Never a path.
+    /// with a letter or a digit. Never a path, and never a name Windows
+    /// keeps for a device.
     pub name: String,
     /// How many bytes the file has.
     pub size: u64,
@@ -260,7 +261,10 @@ impl Entry {
         let mut left = self.size;
         let mut buffer = vec![0; 64 * 1024];
         loop {
-            let read = match file.read(&mut buffer) {
+            // One byte more than is left tells a file that is longer.
+            let most = usize::try_from(left.saturating_add(1)).unwrap_or(usize::MAX);
+            let room = buffer.len().min(most);
+            let read = match file.read(&mut buffer[..room]) {
                 Ok(0) => break,
                 Ok(read) => read,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -406,19 +410,35 @@ fn entry(line: &str) -> Option<Entry> {
 }
 
 /// Whether `name` can be the name of a file of a release. What it may
-/// consist of leaves no way to name a folder, a drive or a stream.
+/// consist of leaves no way to name a folder, a drive or a stream, and it
+/// is not one of the names Windows keeps for devices, with or without
+/// something after a dot: a file cannot be relied on to have one.
 fn is_name(name: &str) -> bool {
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-');
     let bytes = name.as_bytes();
+    let stem = name.split('.').next().unwrap_or(name);
+    let device = ["con", "prn", "aux", "nul"]
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device))
+        || (stem.len() == 4
+            && ["com", "lpt"]
+                .iter()
+                .any(|port| stem[..3].eq_ignore_ascii_case(port))
+            && stem.as_bytes()[3].is_ascii_digit());
     bytes.len() <= MAX_NAME_CHARS
         && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
         && bytes.last().is_some_and(|last| *last != b'.')
         && bytes.iter().copied().all(plain)
+        && !device
 }
 
 /// The signatures a file of signatures holds: one to a line, at least one
 /// and at most [`MAX_SIGNATURES`].
 fn signatures(text: &[u8]) -> Option<Vec<[u8; SIGNATURE_BYTES]>> {
+    // Before any of it is read: more than this is more than there may be.
+    if text.len() > MAX_SIGNATURES_BYTES {
+        return None;
+    }
     let mut lines = text.split(|byte| *byte == b'\n');
     if lines.next_back() != Some(&[][..]) {
         return None;

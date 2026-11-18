@@ -1,21 +1,26 @@
 //! What a folder holds of a release.
 //!
 //! The folder is anybody's: someone downloaded into it, and whoever looks
-//! may do so with administrator rights. So each file is opened in the way
-//! a configuration file is, which gives nothing away to what is there in
-//! its place, and no more of it is read than a file of a release can
-//! have. Nothing a file holds is passed on unless the makers of corelane
-//! signed it: of everything else, only that it is not theirs.
+//! may do so with administrator rights. So it is reached without following
+//! a link, which could lead to another machine before anything is known of
+//! what is there, and each file is opened in it by name, itself and not
+//! what it may link to. No more of a file is read than a file of a release
+//! can have, and nothing a file holds is passed on unless the makers of
+//! corelane signed it: of everything else, only that it is not theirs.
+//!
+//! What is found holds for the files as they are while they are looked at.
+//! They are kept open for as long as the answer is, and nobody can change
+//! one meanwhile; what becomes of them afterwards is not known here.
 
 use std::fs::File;
-use std::io::{self, Read as _};
+use std::io::Read as _;
 use std::path::Path;
 
 use super::{
     Differs, Entry, MANIFEST_NAME, MAX_MANIFEST_BYTES, MAX_SIGNATURES_BYTES, Manifest, PublicKey,
     Refused, SIGNATURES_NAME, verified,
 };
-use crate::config::{is_ordinary, open};
+use crate::datadir::{Reached, Unreached};
 
 /// How a file a manifest names stands in a folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,22 +31,43 @@ pub enum Standing {
     Differs(Differs),
     /// There is no file by that name.
     Absent,
-    /// What is there could not be read; this is why.
+    /// What is there could not be read, so it was not compared; this is
+    /// why.
     Unread(String),
 }
 
 /// A release, and what a folder holds of it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The files that were looked at stay open, and as they are, until this is
+/// dropped.
+#[derive(Debug)]
 pub struct Looked {
     /// The manifest in the folder, which is signed.
     pub manifest: Manifest,
     /// How each file stands that the manifest names, in its order.
     pub files: Vec<Standing>,
+    /// The manifest, its signatures and the files that were compared: held,
+    /// not read again.
+    _held: Vec<File>,
+}
+
+impl Looked {
+    /// What was found, without the files being kept as they are.
+    #[must_use]
+    pub fn new(manifest: Manifest, files: Vec<Standing>) -> Self {
+        Self {
+            manifest,
+            files,
+            _held: Vec::new(),
+        }
+    }
 }
 
 /// Why nothing can be said of the files in a folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LookError {
+    /// The folder could not be looked into; this is why.
+    Folder(String),
     /// The manifest or its signatures are not in the folder; this is the
     /// name of the file that is missing.
     Absent(&'static str),
@@ -59,51 +85,85 @@ pub enum LookError {
 ///
 /// Returns a [`LookError`] when there is no signed manifest to go by.
 pub fn look(folder: &Path, keys: &[PublicKey]) -> Result<Looked, LookError> {
-    let manifest = whole(folder, MANIFEST_NAME, MAX_MANIFEST_BYTES)?;
-    let signatures = whole(folder, SIGNATURES_NAME, MAX_SIGNATURES_BYTES)?;
+    // Spelled out from the drive, which is how it is gone to.
+    let spelled =
+        std::path::absolute(folder).map_err(|error| LookError::Folder(error.to_string()))?;
+    let reached = Reached::at(&spelled).map_err(|unreached| {
+        LookError::Folder(match unreached {
+            Unreached::NotSpelledOut => {
+                "it is not named by a path that begins with a drive letter".to_owned()
+            }
+            Unreached::Link(name) => format!(
+                "`{name}` on the way there is a link, and links are not followed; name the \
+                 folder it leads to"
+            ),
+            Unreached::Failed(None, error) => format!("its drive could not be opened: {error}"),
+            Unreached::Failed(Some(name), error) => {
+                format!("`{name}` on the way there could not be opened: {error}")
+            }
+        })
+    })?;
+
+    let mut held = Vec::new();
+    let manifest = whole(&reached, MANIFEST_NAME, MAX_MANIFEST_BYTES, &mut held)?;
+    let signatures = whole(&reached, SIGNATURES_NAME, MAX_SIGNATURES_BYTES, &mut held)?;
     let manifest = verified(&manifest, &signatures, keys).map_err(LookError::Refused)?;
     let files = manifest
         .files
         .iter()
-        .map(|entry| standing(folder, entry))
+        .map(|entry| standing(&reached, entry, &mut held))
         .collect();
-    Ok(Looked { manifest, files })
+    Ok(Looked {
+        manifest,
+        files,
+        _held: held,
+    })
 }
 
-/// Opens the file called `name` in `folder`, if there is one and it is a
-/// file on a disk.
-fn file_in(folder: &Path, name: &str) -> io::Result<Option<File>> {
-    match open(&folder.join(name)) {
-        Ok(file) if is_ordinary(&file) => Ok(Some(file)),
-        Ok(_) => Err(io::Error::other("it is not a file")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+/// Why a file in the folder was not opened, in words.
+fn unopened(unreached: Unreached) -> String {
+    match unreached {
+        Unreached::NotSpelledOut => "its name is not one a file can have".to_owned(),
+        Unreached::Link(_) => "it is a link, and links are not followed".to_owned(),
+        Unreached::Failed(_, error) => error.to_string(),
     }
 }
 
 /// The bytes of the file called `name`, or one more than `most` of them:
-/// enough to tell that there are too many.
-fn whole(folder: &Path, name: &'static str, most: usize) -> Result<Vec<u8>, LookError> {
-    let unread = |error: io::Error| LookError::Unread(name, error.to_string());
-    let file = file_in(folder, name)
-        .map_err(unread)?
+/// enough to tell that there are too many. The file stays open in `held`.
+fn whole(
+    folder: &Reached,
+    name: &'static str,
+    most: usize,
+    held: &mut Vec<File>,
+) -> Result<Vec<u8>, LookError> {
+    let file = folder
+        .file(name)
+        .map_err(|unreached| LookError::Unread(name, unopened(unreached)))?
         .ok_or(LookError::Absent(name))?;
     let limit = u64::try_from(most).unwrap_or(u64::MAX).saturating_add(1);
     let mut bytes = Vec::new();
-    file.take(limit).read_to_end(&mut bytes).map_err(unread)?;
+    (&file)
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|error| LookError::Unread(name, error.to_string()))?;
+    held.push(file);
     Ok(bytes)
 }
 
-/// How the file `entry` names stands in `folder`.
-fn standing(folder: &Path, entry: &Entry) -> Standing {
-    let compared = file_in(folder, &entry.name).and_then(|file| match file {
-        Some(mut file) => entry.compare(&mut file).map(Some),
-        None => Ok(None),
-    });
+/// How the file `entry` names stands in `folder`. A file that was compared
+/// stays open in `held`.
+fn standing(folder: &Reached, entry: &Entry, held: &mut Vec<File>) -> Standing {
+    let file = match folder.file(&entry.name) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Standing::Absent,
+        Err(unreached) => return Standing::Unread(unopened(unreached)),
+    };
+    let compared = entry.compare(&mut &file);
+    held.push(file);
     match compared {
-        Ok(Some(Ok(()))) => Standing::Same,
-        Ok(Some(Err(differs))) => Standing::Differs(differs),
-        Ok(None) => Standing::Absent,
+        Ok(Ok(())) => Standing::Same,
+        Ok(Err(differs)) => Standing::Differs(differs),
         Err(error) => Standing::Unread(error.to_string()),
     }
 }
@@ -111,20 +171,40 @@ fn standing(folder: &Path, entry: &Entry) -> Standing {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::process::Command;
 
     use super::*;
     use crate::release::KEYS;
     use crate::release::tests::{MANIFEST, SIGNATURE, TEST_KEY};
     use crate::testing::TempDir;
 
+    /// Puts the release the test key signed, whole, in a folder.
+    fn release_in(folder: &Path) {
+        fs::write(folder.join(MANIFEST_NAME), MANIFEST).unwrap();
+        fs::write(folder.join(SIGNATURES_NAME), format!("{SIGNATURE}\n")).unwrap();
+        fs::write(folder.join("corelane.exe"), "first").unwrap();
+        fs::write(folder.join("corelane-tray.exe"), "second").unwrap();
+    }
+
     /// A folder with the release the test key signed, whole.
     fn release() -> TempDir {
         let dir = TempDir::new("release-folder");
-        fs::write(dir.path().join(MANIFEST_NAME), MANIFEST).unwrap();
-        fs::write(dir.path().join(SIGNATURES_NAME), format!("{SIGNATURE}\n")).unwrap();
-        fs::write(dir.path().join("corelane.exe"), "first").unwrap();
-        fs::write(dir.path().join("corelane-tray.exe"), "second").unwrap();
+        release_in(dir.path());
         dir
+    }
+
+    /// A junction, which takes no special rights to make.
+    fn link(from: &Path, to: &Path) {
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([from, to])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    fn refused(folder: &Path, keys: &[PublicKey]) -> LookError {
+        look(folder, keys).unwrap_err()
     }
 
     #[test]
@@ -133,6 +213,15 @@ mod tests {
         let looked = look(dir.path(), &[TEST_KEY]).unwrap();
         assert_eq!(looked.manifest, Manifest::parse(MANIFEST).unwrap());
         assert_eq!(looked.files, [Standing::Same, Standing::Same]);
+        drop(looked);
+
+        // A `\` at the end names the same folder.
+        let mut slashed = dir.path().as_os_str().to_owned();
+        slashed.push("\\");
+        assert_eq!(
+            look(Path::new(&slashed), &[TEST_KEY]).unwrap().files,
+            [Standing::Same, Standing::Same]
+        );
 
         // One byte more, other bytes, no file, and a folder in its place.
         fs::write(dir.path().join("corelane.exe"), "first!").unwrap();
@@ -153,56 +242,184 @@ mod tests {
     }
 
     #[test]
+    fn the_files_stay_as_they_were_found_for_as_long_as_the_answer_is_kept() {
+        let dir = release();
+        let program = dir.path().join("corelane.exe");
+        let looked = look(dir.path(), &[TEST_KEY]).unwrap();
+        assert_eq!(looked.files, [Standing::Same, Standing::Same]);
+
+        // Not written to, not removed, and not moved out of the way for
+        // another: neither the files nor what they were checked against.
+        for name in [
+            "corelane.exe",
+            "corelane-tray.exe",
+            MANIFEST_NAME,
+            SIGNATURES_NAME,
+        ] {
+            let file = dir.path().join(name);
+            assert!(fs::write(&file, "other").is_err(), "{name} was written to");
+            assert!(fs::remove_file(&file).is_err(), "{name} was removed");
+            let aside = dir.path().join("aside");
+            assert!(fs::rename(&file, aside).is_err(), "{name} was moved");
+        }
+        // Reading is in nobody's way.
+        assert_eq!(fs::read(&program).unwrap(), b"first");
+
+        drop(looked);
+        fs::write(&program, "other").unwrap();
+        assert_eq!(
+            look(dir.path(), &[TEST_KEY]).unwrap().files[0],
+            Standing::Differs(Differs::Contents)
+        );
+    }
+
+    #[test]
+    fn a_file_that_someone_is_writing_is_not_compared() {
+        let dir = release();
+        let writer = File::options()
+            .append(true)
+            .open(dir.path().join("corelane.exe"))
+            .unwrap();
+        let looked = look(dir.path(), &[TEST_KEY]).unwrap();
+        assert!(
+            matches!(looked.files[0], Standing::Unread(_)),
+            "{:?}",
+            looked.files
+        );
+        assert_eq!(looked.files[1], Standing::Same);
+        drop(writer);
+    }
+
+    #[test]
+    fn nothing_is_reached_through_a_link() {
+        let dir = TempDir::new("release-links");
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        release_in(&real);
+        assert!(look(&real, &[TEST_KEY]).is_ok());
+
+        // A link in the place of the folder, and one on the way to it.
+        let linked = dir.path().join("linked");
+        link(&linked, &real);
+        let LookError::Folder(why) = refused(&linked, &[TEST_KEY]) else {
+            panic!("a link was followed");
+        };
+        assert!(
+            why.starts_with("`linked` on the way there is a link"),
+            "{why}"
+        );
+        fs::create_dir(real.join("inner")).unwrap();
+        release_in(&real.join("inner"));
+        let LookError::Folder(why) = refused(&linked.join("inner"), &[TEST_KEY]) else {
+            panic!("a link was followed");
+        };
+        assert!(
+            why.starts_with("`linked` on the way there is a link"),
+            "{why}"
+        );
+        assert!(look(&real.join("inner"), &[TEST_KEY]).is_ok());
+
+        // A link in the place of a file: of a program, and of the manifest.
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::remove_file(real.join("corelane.exe")).unwrap();
+        link(&real.join("corelane.exe"), &elsewhere);
+        let files = look(&real, &[TEST_KEY]).unwrap().files;
+        assert!(matches!(files[0], Standing::Unread(_)), "{files:?}");
+        assert_eq!(files[1], Standing::Same);
+        fs::remove_file(real.join(MANIFEST_NAME)).unwrap();
+        link(&real.join(MANIFEST_NAME), &elsewhere);
+        assert!(matches!(
+            refused(&real, &[TEST_KEY]),
+            LookError::Unread(MANIFEST_NAME, _)
+        ));
+    }
+
+    #[test]
+    fn a_folder_that_is_not_on_a_drive_is_not_looked_into() {
+        for path in [
+            r"\\server\share\release",
+            r"\\?\C:\release",
+            r"\\.\pipe\release",
+        ] {
+            let LookError::Folder(why) = refused(Path::new(path), &[TEST_KEY]) else {
+                panic!("{path} was gone to");
+            };
+            assert_eq!(
+                why, "it is not named by a path that begins with a drive letter",
+                "{path}"
+            );
+        }
+        // A stream of a folder is not a folder.
+        let dir = release();
+        let mut stream = dir.path().as_os_str().to_owned();
+        stream.push(":stream");
+        assert!(matches!(
+            refused(Path::new(&stream), &[TEST_KEY]),
+            LookError::Folder(_)
+        ));
+    }
+
+    #[test]
     fn without_a_signed_manifest_nothing_is_said_of_the_files() {
         let dir = release();
         // Signed, but not by a key that is gone by.
         assert_eq!(
-            look(dir.path(), KEYS),
-            Err(LookError::Refused(Refused::NotSigned))
+            refused(dir.path(), KEYS),
+            LookError::Refused(Refused::NotSigned)
         );
 
         // A manifest that was changed after it was signed.
         let changed = MANIFEST.replace("1.4.0", "1.5.0");
         fs::write(dir.path().join(MANIFEST_NAME), changed).unwrap();
         assert_eq!(
-            look(dir.path(), &[TEST_KEY]),
-            Err(LookError::Refused(Refused::NotSigned))
+            refused(dir.path(), &[TEST_KEY]),
+            LookError::Refused(Refused::NotSigned)
         );
 
         // More than a manifest or its signatures can be.
         let large = "x".repeat(MAX_MANIFEST_BYTES + 1);
         fs::write(dir.path().join(MANIFEST_NAME), large).unwrap();
         assert_eq!(
-            look(dir.path(), &[TEST_KEY]),
-            Err(LookError::Refused(Refused::TooLarge))
+            refused(dir.path(), &[TEST_KEY]),
+            LookError::Refused(Refused::TooLarge)
         );
         fs::write(dir.path().join(MANIFEST_NAME), MANIFEST).unwrap();
         let many = format!("{SIGNATURE}\n").repeat(5);
         fs::write(dir.path().join(SIGNATURES_NAME), many).unwrap();
         assert_eq!(
-            look(dir.path(), &[TEST_KEY]),
-            Err(LookError::Refused(Refused::NoSignatures))
+            refused(dir.path(), &[TEST_KEY]),
+            LookError::Refused(Refused::NoSignatures)
         );
 
         // Neither of the two files, one after the other.
         fs::remove_file(dir.path().join(SIGNATURES_NAME)).unwrap();
         assert_eq!(
-            look(dir.path(), &[TEST_KEY]),
-            Err(LookError::Absent(SIGNATURES_NAME))
+            refused(dir.path(), &[TEST_KEY]),
+            LookError::Absent(SIGNATURES_NAME)
         );
         fs::remove_file(dir.path().join(MANIFEST_NAME)).unwrap();
         assert_eq!(
-            look(dir.path(), &[TEST_KEY]),
-            Err(LookError::Absent(MANIFEST_NAME))
+            refused(dir.path(), &[TEST_KEY]),
+            LookError::Absent(MANIFEST_NAME)
         );
         fs::create_dir(dir.path().join(MANIFEST_NAME)).unwrap();
         assert!(matches!(
-            look(dir.path(), &[TEST_KEY]),
-            Err(LookError::Unread(MANIFEST_NAME, _))
+            refused(dir.path(), &[TEST_KEY]),
+            LookError::Unread(MANIFEST_NAME, _)
         ));
-        assert_eq!(
-            look(&dir.path().join("nowhere"), &[TEST_KEY]),
-            Err(LookError::Absent(MANIFEST_NAME))
+        // No such folder, and a file where the folder should be.
+        let LookError::Folder(why) = refused(&dir.path().join("nowhere"), &[TEST_KEY]) else {
+            panic!("a folder that is not there was looked into");
+        };
+        assert!(
+            why.starts_with("`nowhere` on the way there could not be opened"),
+            "{why}"
         );
+        fs::write(dir.path().join("a-file"), "x").unwrap();
+        assert!(matches!(
+            refused(&dir.path().join("a-file"), &[TEST_KEY]),
+            LookError::Folder(_)
+        ));
     }
 }

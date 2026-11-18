@@ -261,6 +261,10 @@ fn signatures_are_read_one_to_a_line() {
     ] {
         assert_eq!(signatures(text.as_bytes()), None, "{text:?}");
     }
+    // More than there may be is not read to find that out: of this, not
+    // one line is a signature, which only the first check does not see.
+    let long = "x".repeat(MAX_SIGNATURES_BYTES + 1);
+    assert_eq!(signatures(long.as_bytes()), None);
 }
 
 #[test]
@@ -273,11 +277,58 @@ fn a_file_of_a_release_has_a_plain_name() {
     ] {
         assert!(!is_name(name), "{name}");
     }
+    // The names Windows keeps for devices, whatever follows a dot.
+    for name in [
+        "con", "CON", "nul", "NUL.txt", "prn.exe", "Aux", "com1", "COM9.zip", "lpt0", "Lpt5.a.b",
+    ] {
+        assert!(!is_name(name), "{name}");
+    }
+    for name in [
+        "console.exe",
+        "null",
+        "com",
+        "com10",
+        "comx",
+        "lpt",
+        "a.con",
+        "nul-1.exe",
+    ] {
+        assert!(is_name(name), "{name}");
+    }
 }
 
 #[cfg(windows)]
 mod on_windows {
     use super::*;
+
+    /// A reader, and how many bytes were taken from it.
+    struct Counted<R>(R, u64);
+
+    impl<R: Read> Read for Counted<R> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let read = self.0.read(buffer)?;
+            self.1 += read as u64;
+            Ok(read)
+        }
+    }
+
+    /// Gives its bytes one at a time, and is interrupted before each.
+    struct Slow(&'static [u8], bool);
+
+    impl Read for Slow {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.1 = !self.1;
+            if self.1 {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            let Some((first, rest)) = self.0.split_first() else {
+                return Ok(0);
+            };
+            buffer[0] = *first;
+            self.0 = rest;
+            Ok(1)
+        }
+    }
 
     /// Something that cannot be read.
     struct Broken;
@@ -438,8 +489,18 @@ mod on_windows {
 
         // A file that goes on for ever is given up on as soon as it is
         // longer than the manifest says.
-        let mut endless = std::io::repeat(b'f');
+        let mut endless = Counted(std::io::repeat(b'f'), 0);
         assert_eq!(first.compare(&mut endless).unwrap(), Err(Differs::Size));
+        // One byte more than it should have, and not one after that.
+        assert_eq!(endless.1, first.size + 1);
+        // And no more of one that is as it should be.
+        let mut exact = Counted(&b"first and what follows"[..], 0);
+        assert_eq!(first.compare(&mut exact).unwrap(), Err(Differs::Size));
+        assert_eq!(exact.1, first.size + 1);
+
+        // A reader that gives a byte at a time, and is interrupted.
+        let mut slow = Slow(b"first", false);
+        assert_eq!(first.compare(&mut slow).unwrap(), Ok(()));
 
         // What a read fails with is passed on.
         assert_eq!(

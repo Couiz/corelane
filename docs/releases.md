@@ -30,12 +30,23 @@ corelane.manifest in Downloads\corelane is signed by the makers of corelane. It 
   corelane-tray.exe  633856 bytes  as signed
 
 Every file of the release is here, and is the one the release names.
+Whatever else is in the folder was not looked at.
 ```
 
-Nothing is changed and nothing in the folder is run. Files of the release
-that are not in the folder are listed as `not here`; that is no fault as
-long as one of them is there. The exit code is 0 when the manifest is signed
-and every file that is there is the one the release names, and 1 otherwise.
+Nothing is changed and nothing in the folder is run. What is said is said of
+the files the manifest names: anything else in the folder is not looked at.
+Files of the release that are not in the folder are listed as `not here`;
+that is no fault as long as one of them is there.
+
+The exit code is 0 when the manifest is signed, at least one file of the
+release is in the folder, and every one that is there was read and is the
+file the release names. It is 1 otherwise, and 2 for a command line that
+could not be understood.
+
+The folder is named by a path on a drive, and neither it nor a folder on the
+way to it may be a link: corelane does not follow links to what it has yet
+to check. While it looks, the files cannot be changed; what is said holds
+for the files as they were then.
 
 The key the signature is checked with is built into corelane. A corelane
 checks a download with the key it was built with, so use one you trust: the
@@ -43,11 +54,12 @@ one that is installed, not the one that was just downloaded.
 
 ## Checking a download without corelane
 
-The first corelane you download has nothing to be checked by. PowerShell 7
-can do it with the key from this page.
+The first corelane you download has nothing to be checked by. PowerShell 7.1
+or later can do it with the key from this page.
 
 Whether the makers of corelane signed the manifest (`True` for a signature
-that holds):
+that holds). This checks the signature and nothing else: not the form of the
+two files, which corelane is strict about.
 
 ```powershell
 $key = [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECParameters]@{
@@ -63,12 +75,15 @@ Get-Content corelane.manifest.sig | ForEach-Object {
 }
 ```
 
-Whether a file is the one the manifest names: compare its line in the
-manifest with
+Whether a file is the one the manifest names. The manifest is shown from
+the bytes whose signature was just checked, not read from the folder again,
+where it could be another by now. Compare the line of the file with its size
+and its SHA-256:
 
 ```powershell
-(Get-FileHash corelane.exe -Algorithm SHA256).Hash.ToLower()
+[Text.Encoding]::ASCII.GetString($manifest)
 (Get-Item corelane.exe).Length
+(Get-FileHash corelane.exe -Algorithm SHA256).Hash.ToLower()
 ```
 
 ## The manifest
@@ -82,19 +97,26 @@ file corelane-tray.exe 633856 60303ae22b998861bce3b28f33eec1be758a213c86c93c076d
 
 - The first line names the form the manifest is written in. A corelane
   reads the form it knows and takes nothing from any other.
-- `version` is three numbers.
+- `version` is three numbers with dots between them.
 - Each `file` line has a name, a size in bytes and a SHA-256 as 64 lowercase
-  hexadecimal digits. A name consists of letters, digits, `.`, `_` and `-`,
-  and is never a path. At most 16 files, none of them twice.
+  hexadecimal digits. At least one file and at most 16, none of them twice,
+  however its name is capitalised.
+- A name is at most 64 characters: the letters `a` to `z` in either case,
+  digits, `.`, `_` and `-`. It begins with a letter or a digit and does not
+  end with a dot, so it is never a path. It is not a name Windows keeps for
+  a device, such as `NUL` or `COM1`, with or without something after a dot.
+- A size is at most 256 MiB.
+- Numbers are written in decimal digits, with no zero in front of others.
 - Lines end with a line feed, with one space between the parts of a line and
   nothing else. There is one way to write a manifest, and anything that is
   not exactly that is refused, as is a manifest larger than 16 KiB.
 
 ## The signature
 
-`corelane.manifest.sig` has one line for each signature: 128 lowercase
-hexadecimal digits, which are the two numbers of an ECDSA signature on the
-curve P-256, over the SHA-256 of the manifest byte for byte. A release
+`corelane.manifest.sig` has one line for each signature, each ended by a
+line feed: 128 lowercase hexadecimal digits, which are the two numbers of an
+ECDSA signature on the curve P-256, over the SHA-256 of the manifest byte
+for byte. A release
 usually has one. It can have up to four, so that it can be signed with a new
 key as well as the old one when the key is changed.
 

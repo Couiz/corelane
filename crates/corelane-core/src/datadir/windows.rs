@@ -25,8 +25,8 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_COMPLETE_IF_OPLOCKED, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
-    FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    FILE_COMPLETE_IF_OPLOCKED, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_BUSY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME,
@@ -217,6 +217,7 @@ fn open_in(dir: &File, name: &str) -> io::Result<Option<File>> {
         &mut wide,
         FILE_GENERIC_READ,
         FILE_NON_DIRECTORY_FILE,
+        IN_NOBODYS_WAY,
     ) {
         Ok(file) => file,
         Err(STATUS_OBJECT_NAME_NOT_FOUND) => return Ok(None),
@@ -255,11 +256,140 @@ fn look_at_without_waiting(path: &Path) -> io::Result<File> {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
     let mut name: Vec<u16> = r"\??\".encode_utf16().chain(given).collect();
-    open_without_waiting(None, &mut name, READ_CONTROL | FILE_READ_ATTRIBUTES, 0).map_err(failure)
+    open_without_waiting(
+        None,
+        &mut name,
+        READ_CONTROL | FILE_READ_ATTRIBUTES,
+        0,
+        IN_NOBODYS_WAY,
+    )
+    .map_err(failure)
+}
+
+/// What others may do with something while this process has it open:
+/// anything.
+const IN_NOBODYS_WAY: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+/// A folder that was reached from its drive one name at a time, and never
+/// through a link.
+///
+/// This is for a folder that is anybody's: one that someone downloaded
+/// into, and that a process with administrator rights is then pointed at.
+/// A link can lead anywhere, to another machine among other places, which
+/// would be asked to let this process in before anything is known of what
+/// is there. So nothing on the way is followed, and what is opened in the
+/// folder is opened in it, by the handle, wherever its path leads by now.
+#[derive(Debug)]
+pub(crate) struct Reached(File);
+
+/// Why a folder was not reached, or a file in one not opened.
+#[derive(Debug)]
+pub(crate) enum Unreached {
+    /// The path is not a drive followed by names.
+    NotSpelledOut,
+    /// What has this name on the way, or the file itself, is a link.
+    Link(String),
+    /// Windows would not open what has this name; `None` for the drive.
+    Failed(Option<String>, io::Error),
+}
+
+impl Reached {
+    /// Goes to the folder at `path`, which must be spelled out: a drive,
+    /// and then names with one `\` before each.
+    pub(crate) fn at(path: &Path) -> Result<Self, Unreached> {
+        const LOOKING: u32 = READ_CONTROL | FILE_READ_ATTRIBUTES;
+
+        let given: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let is = |unit: u16, character: u8| unit == u16::from(character);
+        let [drive, colon, separator, names @ ..] = given.as_slice() else {
+            return Err(Unreached::NotSpelledOut);
+        };
+        let rooted = u8::try_from(*drive).is_ok_and(|drive| drive.is_ascii_alphabetic())
+            && is(*colon, b':')
+            && is(*separator, b'\\');
+        if !rooted {
+            return Err(Unreached::NotSpelledOut);
+        }
+        let mut root: Vec<u16> = r"\??\"
+            .encode_utf16()
+            .chain([*drive, *colon, *separator])
+            .collect();
+        let mut folder = open_without_waiting(
+            None,
+            &mut root,
+            LOOKING,
+            FILE_DIRECTORY_FILE,
+            IN_NOBODYS_WAY,
+        )
+        .map_err(|status| Unreached::Failed(None, failure(status)))?;
+        // A `\` at the end names the same folder.
+        let names = names.strip_suffix(&[u16::from(b'\\')]).unwrap_or(names);
+        if names.is_empty() {
+            return Ok(Self(folder));
+        }
+        for name in names.split(|&unit| is(unit, b'\\')) {
+            // Not empty, not `.` or `..`, and not a way to a stream.
+            let is_a_name = !name.iter().all(|&unit| is(unit, b'.'))
+                && !name.iter().any(|&unit| is(unit, b'/') || is(unit, b':'));
+            if !is_a_name {
+                return Err(Unreached::NotSpelledOut);
+            }
+            let said = String::from_utf16_lossy(name);
+            let mut name = name.to_vec();
+            let next = open_without_waiting(
+                Some(&folder),
+                &mut name,
+                LOOKING,
+                FILE_DIRECTORY_FILE,
+                IN_NOBODYS_WAY,
+            )
+            .map_err(|status| Unreached::Failed(Some(said.clone()), failure(status)))?;
+            if is_link(&next).map_err(|error| Unreached::Failed(Some(said.clone()), error))? {
+                return Err(Unreached::Link(said));
+            }
+            folder = next;
+        }
+        Ok(Self(folder))
+    }
+
+    /// Opens the file called `name` in the folder for reading, itself and
+    /// not what it may link to; `None` if there is none. While it is
+    /// open, nobody can write to it, remove it or put another in its
+    /// place.
+    pub(crate) fn file(&self, name: &str) -> Result<Option<File>, Unreached> {
+        // A name in the folder, not a way out of it or to a stream.
+        let is_a_name =
+            !name.is_empty() && name != "." && name != ".." && !name.contains(['\\', '/', ':']);
+        if !is_a_name {
+            return Err(Unreached::NotSpelledOut);
+        }
+        let failed = |error| Unreached::Failed(Some(name.to_owned()), error);
+        let mut wide: Vec<u16> = name.encode_utf16().collect();
+        let file = match open_without_waiting(
+            Some(&self.0),
+            &mut wide,
+            FILE_GENERIC_READ,
+            FILE_NON_DIRECTORY_FILE,
+            FILE_SHARE_READ,
+        ) {
+            Ok(file) => file,
+            Err(STATUS_OBJECT_NAME_NOT_FOUND) => return Ok(None),
+            Err(status) => return Err(failed(failure(status))),
+        };
+        if is_link(&file).map_err(failed)? {
+            return Err(Unreached::Link(name.to_owned()));
+        }
+        Ok(Some(file))
+    }
+}
+
+/// Whether what was opened, itself and not what it may link to, is a link.
+fn is_link(opened: &File) -> io::Result<bool> {
+    Ok(opened.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
 }
 
 /// Opens what has the name `name`, itself and not what it may link to,
-/// without getting in anyone's way and without waiting for anyone: in
+/// without waiting for anyone, and leaving to others what `sharing` says: in
 /// `root` if that is given, and otherwise by the whole path, as Windows
 /// itself takes it. The failure is the status Windows gave.
 ///
@@ -271,6 +401,7 @@ fn open_without_waiting(
     name: &mut [u16],
     access: u32,
     options: u32,
+    sharing: u32,
 ) -> Result<File, NTSTATUS> {
     #[expect(clippy::cast_possible_truncation, reason = "a few bytes")]
     const ATTRIBUTES_BYTES: u32 = size_of::<OBJECT_ATTRIBUTES>() as u32;
@@ -314,7 +445,7 @@ fn open_without_waiting(
             &raw mut outcome,
             null(),
             0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            sharing,
             FILE_OPEN,
             // Used in the ordinary way, itself and not what it may link
             // to, and without waiting for anyone's answer.

@@ -145,6 +145,7 @@ corelane.manifest in Downloads\corelane is signed by the makers of corelane. It 
   corelane-tray.exe  633856 bytes  as signed
 
 Every file of the release is here, and is the one the release names.
+Whatever else is in the folder was not looked at.
 ```
 
 [docs/releases.md](docs/releases.md) describes the two files, and how to check

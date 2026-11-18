@@ -17,6 +17,7 @@ pub(crate) struct Report {
 /// Says why nothing can be told of the files in `folder`.
 pub(crate) fn refusal(folder: &str, error: &LookError) -> String {
     match error {
+        LookError::Folder(why) => format!("{folder} cannot be looked into: {why}"),
         LookError::Absent(name) => {
             format!("there is no {name} in {folder}; it comes with every release of corelane")
         }
@@ -28,7 +29,13 @@ pub(crate) fn refusal(folder: &str, error: &LookError) -> String {
 }
 
 /// Says how the files of a release stand in `folder`, for a person.
+///
+/// What is said is said of the files the manifest names. Whatever else is
+/// in the folder was not looked at, and the summary does not speak for it.
 pub(crate) fn report(folder: &str, looked: &Looked) -> Report {
+    /// What was not looked at, said where the rest is found in order.
+    const OTHERS: &str = "Whatever else is in the folder was not looked at.\n";
+
     let files = &looked.manifest.files;
     let names = files.iter().map(|file| file.name.len()).max().unwrap_or(0);
     let sizes: Vec<String> = files.iter().map(|file| file.size.to_string()).collect();
@@ -44,7 +51,7 @@ pub(crate) fn report(folder: &str, looked: &Looked) -> Report {
             Standing::Same => "as signed".to_owned(),
             Standing::Differs(differs) => format!("NOT as signed: {differs}"),
             Standing::Absent => "not here".to_owned(),
-            Standing::Unread(why) => format!("could not be read: {why}"),
+            Standing::Unread(why) => format!("not checked, it could not be read: {why}"),
         };
         let _ = writeln!(
             text,
@@ -53,26 +60,45 @@ pub(crate) fn report(folder: &str, looked: &Looked) -> Report {
         );
     }
 
+    let all = looked.files.len();
     let count = |wanted: fn(&Standing) -> bool| looked.files.iter().filter(|s| wanted(s)).count();
     let same = count(|standing| matches!(standing, Standing::Same));
     let absent = count(|standing| matches!(standing, Standing::Absent));
-    let good = same > 0 && same + absent == looked.files.len();
+    let differ = count(|standing| matches!(standing, Standing::Differs(_)));
+    let good = same > 0 && same + absent == all;
     text.push('\n');
-    if same + absent != looked.files.len() {
+    if differ > 0 {
         text.push_str(
-            "Not every file here is the one the release names. Do not use those that are not.\n",
+            "Not every file of the release that is here is the one the release names. Do not \
+             use those that are not.\n",
+        );
+    } else if same + absent != all {
+        text.push_str(
+            "Not every file of the release that is here could be read, so not all of them were \
+             checked.\n",
         );
     } else if same == 0 {
         text.push_str("None of the files of the release is here.\n");
     } else if absent == 0 {
         text.push_str("Every file of the release is here, and is the one the release names.\n");
+        text.push_str(OTHERS);
     } else {
         let _ = writeln!(
             text,
-            "Every file that is here is the one the release names. {absent} of the release {} \
-             not here.",
-            if absent == 1 { "is" } else { "are" }
+            "{same} of the {all} files of the release {} here, and {} the release names. {}",
+            if same == 1 { "is" } else { "are" },
+            if same == 1 {
+                "is the one"
+            } else {
+                "are the ones"
+            },
+            if absent == 1 {
+                "The other one is not here.".to_owned()
+            } else {
+                format!("The other {absent} are not here.")
+            }
         );
+        text.push_str(OTHERS);
     }
     Report { text, good }
 }
@@ -92,10 +118,7 @@ file corelane-1.4.0-windows-x64.zip 1200300 16367aacb67a4a017c8da8ab95682ccb3908
 ";
 
     fn looked(files: [Standing; 3]) -> Looked {
-        Looked {
-            manifest: Manifest::parse(MANIFEST).unwrap(),
-            files: files.into(),
-        }
+        Looked::new(Manifest::parse(MANIFEST).unwrap(), files.into())
     }
 
     #[test]
@@ -112,6 +135,7 @@ corelane.manifest in C:\\Downloads is signed by the makers of corelane. It is th
   corelane-1.4.0-windows-x64.zip  1200300 bytes  as signed
 
 Every file of the release is here, and is the one the release names.
+Whatever else is in the folder was not looked at.
 ";
         assert_eq!(said.text, expected);
         assert!(said.good);
@@ -127,9 +151,10 @@ Every file of the release is here, and is the one the release names.
             said.text
                 .contains("  corelane.exe                     783872 bytes  not here\n")
         );
+        // Only the files the release names are spoken for.
         assert!(said.text.ends_with(
-            "\nEvery file that is here is the one the release names. 2 of the release are not \
-             here.\n"
+            "\n1 of the 3 files of the release is here, and is the one the release names. The \
+             other 2 are not here.\nWhatever else is in the folder was not looked at.\n"
         ));
         assert!(said.good);
 
@@ -137,7 +162,10 @@ Every file of the release is here, and is the one the release names.
             ".",
             &looked([Standing::Same, Standing::Same, Standing::Absent]),
         );
-        assert!(said.text.ends_with("1 of the release is not here.\n"));
+        assert!(said.text.ends_with(
+            "\n2 of the 3 files of the release are here, and are the ones the release names. \
+             The other one is not here.\nWhatever else is in the folder was not looked at.\n"
+        ));
         assert!(said.good);
 
         let said = report(
@@ -155,33 +183,65 @@ Every file of the release is here, and is the one the release names.
     fn a_file_that_is_another_one_spoils_the_folder() {
         for (standing, line) in [
             (
-                Standing::Differs(Differs::Size),
+                Differs::Size,
                 "  corelane-tray.exe                633856 bytes  NOT as signed: it is not the \
                  size the release names\n",
             ),
             (
-                Standing::Differs(Differs::Contents),
+                Differs::Contents,
                 "  corelane-tray.exe                633856 bytes  NOT as signed: its contents are \
                  not what the release names\n",
             ),
-            (
-                Standing::Unread("Access is denied.".to_owned()),
-                "  corelane-tray.exe                633856 bytes  could not be read: Access is \
-                 denied.\n",
-            ),
         ] {
-            let said = report(".", &looked([Standing::Same, standing, Standing::Absent]));
+            let said = report(
+                ".",
+                &looked([
+                    Standing::Same,
+                    Standing::Differs(standing),
+                    Standing::Absent,
+                ]),
+            );
             assert!(said.text.contains(line), "{}", said.text);
             assert!(said.text.ends_with(
-                "\nNot every file here is the one the release names. Do not use those that are \
-                 not.\n"
+                "\nNot every file of the release that is here is the one the release names. Do \
+                 not use those that are not.\n"
             ));
             assert!(!said.good);
         }
     }
 
     #[test]
+    fn a_file_that_could_not_be_read_was_not_checked() {
+        let unread = || Standing::Unread("Access is denied.".to_owned());
+        let said = report(".", &looked([Standing::Same, unread(), Standing::Absent]));
+        assert!(said.text.contains(
+            "  corelane-tray.exe                633856 bytes  not checked, it could not be read: \
+             Access is denied.\n"
+        ));
+        assert!(said.text.ends_with(
+            "\nNot every file of the release that is here could be read, so not all of them \
+             were checked.\n"
+        ));
+        assert!(!said.good);
+
+        // One that is another file is the worse news of the two.
+        let said = report(
+            ".",
+            &looked([unread(), Standing::Differs(Differs::Size), Standing::Same]),
+        );
+        assert!(said.text.ends_with("Do not use those that are not.\n"));
+        assert!(!said.good);
+    }
+
+    #[test]
     fn what_is_no_release_is_said_to_be_none() {
+        assert_eq!(
+            refusal(
+                "dl",
+                &LookError::Folder("`dl` on the way there is a link".to_owned())
+            ),
+            "dl cannot be looked into: `dl` on the way there is a link"
+        );
         assert_eq!(
             refusal("dl", &LookError::Absent("corelane.manifest.sig")),
             "there is no corelane.manifest.sig in dl; it comes with every release of corelane"

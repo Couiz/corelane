@@ -139,8 +139,8 @@ pub(super) fn holds(
     // SAFETY: the algorithm is one Windows always has open, the kind of
     // blob is a constant that ends with a NUL, `handle` is valid for a
     // write, and `blob` is valid for a read of the length that is given.
-    // Windows checks that the point is on the curve, as it is not told to
-    // leave that out.
+    // It is not told to take the key unchecked; that it refuses a point
+    // that is not on the curve is something a test holds it to.
     let status = unsafe {
         BCryptImportKeyPair(
             BCRYPT_ECDSA_P256_ALG_HANDLE,

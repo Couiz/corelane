@@ -61,7 +61,7 @@ impl fmt::Display for Exposed {
 
 impl std::error::Error for Exposed {}
 #[cfg(windows)]
-pub(crate) use windows::{inspect, make};
+pub(crate) use windows::{Reached, Unreached, inspect, make};
 
 /// Who the ownership of a file or directory, or an entry of its access
 /// list, is about.
