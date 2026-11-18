@@ -1,16 +1,16 @@
 # Releases
 
 corelane runs with administrator rights, so it matters that the programs you
-install are the ones its makers built. This page describes what a release
-consists of and how to check one.
+install are the ones its makers built. This page says what a release consists
+of, how to check one, and how one is made.
 
 ## What comes with a release
 
-Next to its files, every release has two small ones:
-
 | File | What it is |
 | ---- | ---------- |
-| `corelane.manifest` | The version, and the size and SHA-256 of each file of the release. |
+| `corelane.exe`, `corelane-tray.exe` | The two programs. |
+| `corelane-<version>-windows-x64.zip` | An archive that holds the two programs and the licences. |
+| `corelane.manifest` | The version, and the size and SHA-256 of each of the files above. |
 | `corelane.manifest.sig` | The signature of corelane's makers on the manifest. |
 
 The signature covers the manifest and the manifest covers the files, so a
@@ -19,58 +19,53 @@ does not pass.
 
 ## Checking a download with corelane
 
-A corelane you already have checks a download. Put the files in one folder,
-the manifest and its signature among them, and name the folder:
+Put the files in one folder, the manifest and its signature among them, and
+name the folder to a corelane you already have:
 
 ```console
 > corelane verify Downloads\corelane
-corelane.manifest in Downloads\corelane is signed by the makers of corelane. It is that of corelane 0.2.0:
+corelane.manifest in Downloads\corelane is signed by the makers of corelane. It is that of corelane 0.1.0:
 
-  corelane.exe       800256 bytes  as signed
-  corelane-tray.exe  633856 bytes  as signed
+  corelane.exe                    809472 bytes  as signed
+  corelane-tray.exe               632832 bytes  as signed
+  corelane-0.1.0-windows-x64.zip  761432 bytes  as signed
 
 Every file of the release is here, and is the one the release names.
 Whatever else is in the folder was not looked at.
 ```
 
-Nothing is changed and nothing in the folder is run. What is said is said of
-the files the manifest names: anything else in the folder is not looked at.
-Files of the release that are not in the folder are listed as `not here when
-looked for`; that is no fault as long as one of them is there.
+- A corelane checks with the key it was built with, so use one you trust:
+  the one that is installed, not the one that was just downloaded.
+- Nothing is changed and nothing in the folder is run.
+- Only the files the manifest names are looked at. One that is not in the
+  folder is listed as `not here when looked for`; that is no fault as long as
+  one of them is there.
+- What is said holds for each file as it was when it was looked at. A file
+  that was read cannot be changed while corelane looks at the rest; one that
+  was not there may have been put there since.
 
-The exit code is 0 when the manifest is signed, at least one file the
-release names was read and is that file, and each of the others either is
-too or was not there when it was looked for. A file that could not be
-checked, because it could not be opened or read, is a failure like a file
-that is another, and so is a report whose writing failed, to a program that
-stopped reading for example. The exit code is 1 for any failure, and 2 for
-a command line that could not be understood.
+| Exit code | Meaning |
+| --------- | ------- |
+| 0 | The manifest is signed, at least one file the release names was read and is that file, and each of the others either is too or was not there when it was looked for. |
+| 1 | Any failure. A file that could not be opened or read counts like a file that is another, and so does a report that could not be written, to a program that stopped reading for example. |
+| 2 | The command line could not be understood. |
 
-The folder is named by a path on a hard disk of this machine, or on a drive
-that Windows treats as one, such as a memory stick. A network drive is not
-gone to, nor an optical disc, nor a drive letter that stands for a folder,
-and neither the folder nor one on the way to it may be a link: corelane does
-not go where it would have to trust what it has yet to check. A download
-that is somewhere corelane does not go, in a folder that a cloud service
-keeps for example, can be copied to an ordinary folder on a local disk and
-checked there.
-
-What is said holds for each file as it was when it was looked at. A file
-that was read cannot be changed while corelane looks at the rest; one that
-was not there may have been put there since.
-
-The key the signature is checked with is built into corelane. A corelane
-checks a download with the key it was built with, so use one you trust: the
-one that is installed, not the one that was just downloaded.
+The folder must be on a hard disk of this machine, or on a drive that Windows
+treats as one, such as a memory stick. A network drive is not gone to, nor an
+optical disc, nor a drive letter that stands for a folder, and neither the
+folder nor one on the way to it may be a link: corelane does not go where it
+would have to trust what it has yet to check. Copy a download that is
+anywhere else, in a folder that a cloud service keeps for example, to an
+ordinary folder on a local disk and check it there.
 
 ## Checking a download without corelane
 
 The first corelane you download has nothing to be checked by. PowerShell 7.1
 or later can do it with the key from this page.
 
-Whether the makers of corelane signed the manifest (`True` for a signature
-that holds). This checks the signature and nothing else: not the form of the
-two files, which corelane is strict about.
+First, whether the makers of corelane signed the manifest: `True` is printed
+for a signature that holds. This checks the signature and nothing else: not
+the form of the two files, which corelane is strict about.
 
 ```powershell
 $key = [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECParameters]@{
@@ -86,24 +81,28 @@ Get-Content corelane.manifest.sig | ForEach-Object {
 }
 ```
 
-Whether a file is the one the manifest names. The manifest is shown from
-the bytes whose signature was just checked, not read from the folder again,
-where it could be another by now. Compare the line of the file with its size
-and its SHA-256:
+Then, whether each file is the one the manifest names. This prints the
+manifest, and under it the name, the size and the SHA-256 of both programs:
+each of those lines must be the `file` line of that program, without the
+word `file`. Check both, because `corelane install` installs both. The
+manifest is shown from the bytes whose signature was just checked, not read
+from the folder again, where it could be another by now.
 
 ```powershell
 [Text.Encoding]::ASCII.GetString($manifest)
-(Get-Item corelane.exe).Length
-(Get-FileHash corelane.exe -Algorithm SHA256).Hash.ToLower()
+Get-Item corelane.exe, corelane-tray.exe | ForEach-Object {
+    '{0} {1} {2}' -f $_.Name, $_.Length, (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower()
+}
 ```
 
 ## The manifest
 
 ```text
 corelane-release 1
-version 0.2.0
-file corelane.exe 800256 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
-file corelane-tray.exe 633856 60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752
+version 0.1.0
+file corelane.exe 809472 a233a169f16fa2939fa900e41bd5c9bfe31020399c01308ea0d99dbd09d14dbb
+file corelane-tray.exe 632832 7b9369ddd7cbd81f6982eaec1ce4b253b24b76c3f5d05238db5a0720eab75668
+file corelane-0.1.0-windows-x64.zip 761432 338d7d2a8407c2b1a5a5593bce1462e4d1d48a3a94af3a30af384acae2e0867c
 ```
 
 - The first line names the form the manifest is written in. A corelane
@@ -128,9 +127,8 @@ file corelane-tray.exe 633856 60303ae22b998861bce3b28f33eec1be758a213c86c93c076d
 `corelane.manifest.sig` has one line for each signature, each ended by a
 line feed: 128 lowercase hexadecimal digits, which are the two numbers of an
 ECDSA signature on the curve P-256, over the SHA-256 of the manifest byte
-for byte. A release
-usually has one. It can have up to four, so that it can be signed with a new
-key as well as the old one when the key is changed.
+for byte. A release usually has one. It can have up to four, so that it can
+be signed with a new key as well as the old one when the key is changed.
 
 corelane takes a release when one of the signatures was made with a key it
 has built in. The key releases are signed with today, as its two coordinates:
@@ -143,41 +141,49 @@ a8e9ecdd3e3c78769abd1ce0370128f5f1a86a2c27d30475981b92a6356b12dd
 corelane brings no cryptography of its own: the SHA-256 and the check of the
 signature are done by Windows.
 
-## What the signature does not do
+## What the signature does not say
 
-It is not an Authenticode signature. Windows does not know the key, so
-SmartScreen may still warn about a program it has not seen often, and the
-properties of the files show no signer.
+- It is not an Authenticode signature. Windows does not know the key, so
+  SmartScreen may still warn about a program it has not seen often, and the
+  properties of the files show no signer.
+- It says that the manifest was signed with the release key, and no more.
+  That a signed release came out of the workflow below, on a commit of
+  `main`, rests on how the key is kept: it is given only to what runs on
+  `main`, where that workflow is the one that asks for it.
+- What is signed is what the build produced. The signature cannot say that
+  nothing went wrong inside the build, in a dependency for example.
 
 ## How a release is made
 
-Releases are made by one workflow on GitHub Actions
-([`release.yml`](../.github/workflows/release.yml)), which a maintainer
-starts by hand on `main`:
+One workflow on GitHub Actions
+([`release.yml`](../.github/workflows/release.yml)) makes every release. A
+maintainer starts it by hand on `main`. No maintainer's machine is involved,
+and nobody signs by hand.
 
-1. The version is the one the packages have on `main`, where changes arrive
+1. **Version.** The one the packages have on `main`, where changes arrive
    through pull requests whose checks have passed. A version is released
    once.
-2. The programs are built on a runner GitHub provides for that one job, from
-   the locked dependencies, with the paths of that machine taken out.
-3. A second job puts the two programs and the licences, as they are in the
-   sources, into the archive, writes the manifest and signs it. It runs
-   nothing that was built. The key is a secret of a GitHub environment that
-   is given to `main` only, so a branch or a tag that brings a workflow of
-   its own does not get it, and it is at hand for the one step that signs.
-   What this job hands on is the whole release, and the jobs after it take
-   that and nothing else.
-4. A third job, which has neither the key nor the right to change anything,
-   has the `corelane.exe` that was just built check the release. This shows
-   that the key built into that program is the one that signed. It is the
-   program's own word: it does not show that the build can be trusted, and
-   it says nothing of a corelane that was built with another key.
-5. The last job checks the files once more against the signed manifest and
-   the key, without running any of them. It then makes the tag, on the
-   commit that was built and only if there is none, and publishes the
-   release: the two programs, an archive that holds them and the licences,
-   the manifest and its signature. Tags of releases can be neither moved
-   nor deleted.
+2. **Build.** On a runner GitHub provides for that one job, from the locked
+   dependencies, with the paths of that machine taken out.
+3. **Sign.** A second job puts the two programs and the licences, as they are
+   in the sources, into the archive, writes the manifest and signs it. It
+   runs nothing that was built. The key is a secret of a GitHub environment
+   that is given to `main` only, so a branch or a tag that brings a workflow
+   of its own does not get it, and it is at hand for the one step that signs.
+   The jobs after this one take what it hands on, which is the whole release,
+   and nothing else.
+4. **Verify.** A third job, which has neither the key nor the right to change
+   anything, has the `corelane.exe` that was just built check the release.
+   This shows that the key built into that program is the one that signed. It
+   is the program's own word: it does not show that the build can be trusted,
+   and it says nothing of a corelane that was built with another key.
+5. **Publish.** The last job checks the files once more against the signed
+   manifest and the key, without running any of them. It then makes the tag,
+   on the commit that was built and only if there is none, and publishes the
+   files listed [above](#what-comes-with-a-release). Tags of releases can be
+   neither moved nor deleted.
+
+### Finishing a run that stopped
 
 A run that could not finish publishing is finished by running it again:
 all the jobs of the same run, which keeps its commit, or the workflow anew
@@ -194,10 +200,3 @@ maintainer may have to do by hand first:
   for example, GitHub may not let the run make the tag for the older
   commit. A maintainer then makes it, a plain tag `vX.Y.Z` on the commit
   the run built, and runs the same run again.
-
-What is signed is what the build produced. The signature says that a
-release came out of this workflow, on a commit of `main`; it cannot say
-that nothing went wrong inside the build, in a dependency for example.
-
-That is how the maintainers make a release, and what the key is kept for.
-It does not involve a maintainer's machine, and nobody signs by hand.

@@ -26,7 +26,8 @@ Pull request titles follow [Conventional Commits], for example
 
 ## Checks
 
-Run these before pushing; CI runs the same commands.
+Run these before pushing. CI runs the same commands, with `RUSTDOCFLAGS` set
+to `-D warnings`.
 
 ```console
 cargo fmt --all --check

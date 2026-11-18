@@ -1,14 +1,12 @@
 # Configuration
 
-A corelane configuration is one [TOML](https://toml.io) file that says which
-programs run on which cores. It names cores by role instead of by number, so
-the same file works on a different processor and can be shared.
+One [TOML](https://toml.io) file says which programs run on which cores. It
+names cores by role instead of by number, so the same file works on a
+different processor and can be shared.
 
-> [!NOTE]
-> `corelane validate` checks a configuration without changing anything.
-> `corelane run`, from an elevated terminal, and `corelane-tray`, in the
-> notification area, apply one until they are stopped. This page describes
-> what each setting means.
+`corelane init` creates yours, `corelane validate`
+[checks one](#checking-a-file), and `corelane run` and `corelane-tray` apply
+one until they are stopped.
 
 ## An example
 
@@ -43,23 +41,20 @@ A rule has either `name` or `path`, never both.
 
 ### `name`
 
-`name` is compared with the file name of the executable, whatever folder it is
-in. [Letter case](#letter-case) is ignored. `?` stands for one character and
-`*` for any number of characters, so `"shooter*.exe"` matches
-`shooter-win64.exe`.
+Compared with the file name of the executable, whatever folder it is in.
+`?` stands for one character and `*` for any number of characters, so
+`"shooter*.exe"` matches `shooter-win64.exe`.
 
 ### `path`
 
-`path` is compared with the full path of the executable.
-[Letter case](#letter-case) is ignored, and `/` and `\` mean the same.
+Compared with the full path of the executable. `/` and `\` mean the same.
 
 - `?` stands for one character and `*` for any number of characters within
   one folder or file name.
 - `**` between separators stands for any number of folders, including none.
-
-A path must be complete (`C:/Games/**`, `//server/share/**`) or begin with
-`**/` to match in any folder. `?:/Games/**` matches the folder on any drive.
-To cover everything in a folder, end the path with `**`.
+  End a path with `**` to cover everything in a folder.
+- A path must be complete (`C:/Games/**`, `//server/share/**`) or begin with
+  `**/` to match in any folder. `?:/Games/**` matches the folder on any drive.
 
 In TOML, a backslash inside double quotes starts an escape sequence. Write
 Windows paths in single quotes or with forward slashes:
@@ -81,24 +76,22 @@ compares them, and match only in the case they are written in.
 
 Rules with `game = true` are what [`[background]`](#background) waits for.
 
-A game rule also covers the processes the game starts, and what those start
-in turn: they get the same cores and priority, unless a rule of their own
-matches them. One rule therefore covers a launcher that starts the real
-executable, and a game together with its helpers.
-
-A game counts as running until the last of those processes is gone. If one
-stays behind after you close the game, the background stays where it was
-moved until that process exits too.
-
-corelane only takes a process for a game's if the game is still running when
-it learns of the process, a fraction of a second after the process starts. A
-launcher that exits the moment it has started the real executable does not
-bring it along; give that executable a rule of its own.
+- A game rule also covers the processes the game starts, and what those
+  start in turn: they get the same cores and priority, unless a rule of their
+  own matches them. One rule therefore covers a launcher that starts the real
+  executable, and a game together with its helpers.
+- A game counts as running until the last of those processes is gone. If one
+  stays behind after you close the game, the background stays where it was
+  moved until that process exits too.
+- corelane only takes a process for a game's if the game is still running
+  when it learns of the process, a fraction of a second after the process
+  starts. A launcher that exits the moment it has started the real executable
+  does not bring it along; give that executable a rule of its own.
 
 ### `priority`
 
-Off unless set. Priorities above `above-normal` are not offered: a program
-that never yields could starve the rest of the system from there.
+Priorities above `above-normal` are not offered: a program that never yields
+could starve the rest of the system from there.
 
 ## Background
 
@@ -110,12 +103,10 @@ The optional `[background]` table places every program that no rule matched.
 | `when`  | `"game-running"` or `"always"` | When programs are moved. Default `"game-running"`. |
 
 With `when = "game-running"`, background programs are only moved while a
-program matched by a `game = true` rule is running, and get the whole
-processor back afterwards. A configuration that asks for this but marks no
+program matched by a `game = true` rule is running. Afterwards corelane puts
+back the cores each one had, if the program still has the cores corelane gave
+it and Windows lets it. A configuration that asks for this but marks no
 rule as a game is rejected, because the table would never do anything.
-
-To keep one particular program out of it, give the program a rule of its own
-with `cores = "all"`.
 
 Some programs are never moved by `[background]`, because moving them could
 do more harm than good:
@@ -128,8 +119,10 @@ do more harm than good:
   and overlays of graphics drivers, by their file names;
 - programs Windows will not let corelane look at or change.
 
-A rule still applies to any of them: `[background]` is cautious on its own
-account, and a rule says what you want.
+A rule still applies to them, as far as Windows lets corelane look at and
+change the program: `[background]` is cautious on its own account, and a rule
+says what you want. To keep one more program out of the
+background, give it a rule of its own with `cores = "all"`.
 
 ## Hotkeys
 
@@ -155,51 +148,99 @@ they are how people type:
 
 - a key with nothing but `Shift`, or nothing at all. A hotkey needs `Ctrl`,
   `Alt` or `Win`; only `F13` to `F24`, which keyboards with spare keys can
-  send, may stand alone.
+  send, may stand alone or with `Shift`.
 - `Ctrl` and `Alt` with a letter or a digit, unless `Win` is held too. To
   Windows that is the `AltGr` key, which types characters on many keyboards:
   `ą` on a Polish one, `@` on a German one.
 
-There are no hotkeys unless you name them. A combination that another program
-or Windows itself has registered as a hotkey of its own is left to it:
-corelane says so in its log, and the menu shows the hotkeys it did get next
-to what they do.
-
-Everything else is yours to choose, and corelane takes what it is given.
+`pause` and `reload` cannot have the same combination. Everything else is
+yours to choose, so pick combinations nothing else needs.
 While a hotkey is corelane's, no program sees that combination any more, the
-one in front included: with `pause = "Ctrl+C"` you could no longer copy. Pick
-combinations nothing else needs.
+one in front included: with `pause = "Ctrl+C"` you could no longer copy.
+
+A combination that another program or Windows itself has registered as a
+hotkey of its own is left to it: corelane says so in its log, and the menu
+shows the hotkeys it did get next to what they do.
 
 ## Cores
 
-`cores` names a core group: `all`, `cache`, `freq`, `ccdN`, `p-cores` or
-`e-cores`. The [README](../README.md#core-groups) explains what each one
-means, and `corelane topology` shows what they are on your processor.
+`cores` names a core group, and corelane works out which cores that is on the
+machine it runs on.
+
+| Group     | Meaning |
+| --------- | ------- |
+| `all`     | Every logical processor. |
+| `cache`   | The cores with the largest L3 cache. On an X3D processor with one stacked-cache complex these are the V-Cache cores. |
+| `freq`    | Every core that is not in `cache`. |
+| `ccdN`    | The cores sharing L3 domain `N`, counted from zero. On AMD processors an L3 domain is a core complex. |
+| `p-cores` | The cores in the highest efficiency class of a hybrid processor. |
+| `e-cores` | Every core that is not in `p-cores`. |
 
 Two modifiers can follow a group, in any order:
 
 | Modifier    | Meaning |
 | ----------- | ------- |
 | `:no-smt`   | One logical processor per physical core. |
-| `:no-core0` | Without the first physical core of the machine. |
+| `:no-core0` | Without the first physical core of the machine, where a lot of system work tends to land. It removes only that core: `freq:no-core0` is the same as `freq` on a processor whose first core is a cache core. |
 
-For example, `cache:no-core0` on a Ryzen 9 9950X3D is logical processors 2 to
-15. A lot of system work tends to land on the first core, which is why some
-people keep demanding programs off it. `:no-core0` only removes that one core:
-`freq:no-core0` is the same as `freq` on a processor whose first core is a
-cache core.
+`corelane topology` shows what each group is on your processor:
 
-A group only exists on a processor where it means something: a processor with
-a single core complex has no `cache` and no `freq`. A list gives alternatives,
-tried in order:
+```console
+> corelane topology
+AMD Ryzen 9 9950X3D 16-Core Processor
+16 cores, 32 logical processors
+
+L3 cache
+  ccd0  96 MiB  CPUs 0-15
+  ccd1  32 MiB  CPUs 16-31
+
+Core groups
+  all      0-31
+  cache    0-15
+  freq     16-31
+  ccd0     0-15
+  ccd1     16-31
+  p-cores  unavailable: every core has the same efficiency class
+  e-cores  unavailable: every core has the same efficiency class
+
+Append :no-smt to a group for one logical processor per core,
+for example cache:no-smt is 0,2,4,6,8,10,12,14.
+
+Append :no-core0 to a group to leave out the first core,
+for example cache:no-core0 is 2-15.
+```
+
+### Groups a processor does not have
+
+A group only exists where it means something: `cache` and `freq` need cores
+that differ in L3 size, `p-cores` and `e-cores` need more than one efficiency
+class. A list gives alternatives, tried in order:
 
 ```toml
 cores = ["cache", "p-cores"]
 ```
 
-If none of the groups exists, the rule does nothing on that processor, its
-`priority` included. corelane never substitutes other cores for a group it
-cannot find.
+If none of the groups exists, the rule changes nothing about the programs it
+matches on that processor, their `priority` included. corelane never
+substitutes other cores for a group it cannot find. A `game = true` rule
+still counts its programs as games there, for `when = "game-running"`.
+
+### What a group means on another processor
+
+Groups describe how a processor is built, not how fast its cores are. Check
+what a group means on your machine before relying on a configuration written
+for another one:
+
+- `freq` is "the cores with less cache", whatever they are: the full-speed
+  second complex of a 9950X3D, but the efficiency cores of a hybrid processor
+  whose efficiency cores have a smaller L3 or none.
+- `e-cores` is everything below the fastest class on a processor with more
+  than two efficiency classes.
+- `ccdN` is counted in the order of the logical processors as Windows
+  numbers them: `ccd0` is the L3 domain of the first one that has an L3
+  cache.
+
+### `all`
 
 `cores = "all"` is no restriction: the cores of the program are left as they
 are, and only the rule's `priority` applies, if it has one. It is useful for a
@@ -209,17 +250,16 @@ not background.
 ### CPU Sets, not affinity masks
 
 Cores are given as Windows CPU Sets: the scheduler keeps the program on the
-chosen cores but may still use others when it has to. corelane can take a CPU
-Set back completely.
+chosen cores but may still use others when it has to. What corelane sets is
+the default for the whole program. A program that gives a thread of its own
+CPU Sets, or an affinity mask, has said where that thread runs, and Windows
+goes by that instead.
 
-What corelane sets is the default for the whole program. A program that
-gives a thread of its own CPU Sets, or an affinity mask, has said where that
-thread runs, and Windows goes by that instead.
-
-There is no setting for a hard affinity mask, because one cannot be undone in
-full: changing a program's affinity also resets the affinity of each of its
-threads, and a program that had pinned its own threads would not get that
-back. Some programs also refuse an affinity change or behave badly under one.
+corelane can take a CPU Set back completely. There is no setting for a hard
+affinity mask, because one cannot be undone in full: changing a program's
+affinity also resets the affinity of each of its threads, and a program that
+had pinned its own threads would not get that back. Some programs also refuse
+an affinity change or behave badly under one.
 
 ## Checking a file
 
@@ -263,13 +303,14 @@ A configuration is meant to be passed around. To keep one portable:
   and a path into your user folder also gives away your account name.
 - Give alternatives for groups that not every processor has, such as
   `["cache", "p-cores"]`.
-- Run `corelane validate` on a file you received before using it. corelane
-  treats every configuration as untrusted: nothing in it is executed or
-  expanded, and it can do nothing but place programs on cores, set the
-  priorities listed above and claim the key combinations under `[hotkeys]`,
-  which `corelane validate` lists.
 - Leave `[hotkeys]` out of a file you pass on, or say that it is there: which
   keys are free is different on every machine.
+
+Run `corelane validate` on a file you received before using it. corelane
+treats every configuration as untrusted: nothing in it is executed or
+expanded, and it can do nothing but place programs on cores, set the
+priorities listed above and claim the key combinations under `[hotkeys]`,
+which `corelane validate` lists.
 
 ## Strictness and limits
 
