@@ -121,7 +121,7 @@ jobs:
     # The environment holds the key releases are signed with, and gives it
     # to main only. This job runs nothing that was built and nothing from
     # the sources: it reads the version, takes the sizes and the SHA-256 of
-    # the files, and signs.
+    # the files, looks into the archive, and signs.
     environment: release
     permissions:
       contents: read
@@ -130,7 +130,10 @@ jobs:
         with:
           persist-credentials: false
           path: source
-          sparse-checkout: Cargo.toml
+          sparse-checkout: |
+            Cargo.toml
+            LICENSE-MIT
+            LICENSE-APACHE
           sparse-checkout-cone-mode: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -163,6 +166,35 @@ jobs:
           $manifest = Join-Path (Resolve-Path signed) 'corelane.manifest'
           [IO.File]::WriteAllText($manifest, ($lines -join "`n") + "`n")
           Get-Content -LiteralPath $manifest
+          "VERSION=$version" >> $env:GITHUB_ENV
+
+      # The archive holds the two programs as they are beside it, the
+      # licences as they are in the sources, and nothing else. It is read
+      # here, not unpacked, and no more of an entry than it should have.
+      - name: Check the archive
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = [ordered]@{
+            'corelane.exe'      = 'release/corelane.exe'
+            'corelane-tray.exe' = 'release/corelane-tray.exe'
+            'LICENSE-MIT'       = 'source/LICENSE-MIT'
+            'LICENSE-APACHE'    = 'source/LICENSE-APACHE'
+          }
+          $path = (Resolve-Path "release/corelane-$env:VERSION-windows-x64.zip").Path
+          $archive = [IO.Compression.ZipFile]::OpenRead($path)
+          try {
+            $inside = @($archive.Entries | ForEach-Object FullName)
+            if (Compare-Object $inside @($expected.Keys)) { throw "the archive holds: $($inside -join ', ')" }
+            foreach ($name in $expected.Keys) {
+              $file = [IO.File]::ReadAllBytes((Resolve-Path $expected[$name]))
+              $buffer = [byte[]]::new($file.Length + 1)
+              $stream = $archive.GetEntry($name).Open()
+              try { $read = $stream.ReadAtLeast($buffer, $buffer.Length, $false) } finally { $stream.Dispose() }
+              $same = $read -eq $file.Length -and
+                [Linq.Enumerable]::SequenceEqual([byte[]]$buffer[0..($read - 1)], $file)
+              if (-not $same) { throw "$name in the archive is not the file beside it" }
+            }
+          } finally { $archive.Dispose() }
 
       - name: Sign the manifest
         env:
