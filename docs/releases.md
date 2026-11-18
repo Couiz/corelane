@@ -168,9 +168,9 @@ starts by hand on `main`:
    What this job hands on is the whole release, and the jobs after it take
    that and nothing else.
 4. A third job, which has neither the key nor the right to change anything,
-   has the corelane that was just built check the release. This shows that
-   the key built into these programs is the one that signed. It is the
-   programs' own word: it does not show that the build can be trusted, and
+   has the `corelane.exe` that was just built check the release. This shows
+   that the key built into that program is the one that signed. It is the
+   program's own word: it does not show that the build can be trusted, and
    it says nothing of a corelane that was built with another key.
 5. The last job checks the files once more against the signed manifest and
    the key, without running any of them. It then makes the tag, on the
@@ -180,10 +180,12 @@ starts by hand on `main`:
    nor deleted.
 
 A run that could not finish publishing is finished by running it again:
-the same run, which keeps its commit, or the workflow anew while `main` is
-still at that commit. A tag that the run made is in order as long as it is
-a plain tag on the commit that was built. Two things a maintainer may have
-to do by hand first:
+all the jobs of the same run, which keeps its commit, or the workflow anew
+while `main` is still at that commit. Running only the job that failed
+works for a day, which is how long GitHub keeps what the earlier jobs
+handed on; all the jobs make it again. A tag that the run made is in order
+as long as it is a plain tag on the commit that was built. Two things a
+maintainer may have to do by hand first:
 
 - A run that was stopped while it published may have left a draft of the
   release. If the next run says that it found one, it names it; that draft

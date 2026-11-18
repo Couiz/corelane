@@ -221,10 +221,10 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # The key that is built into the programs must be the one that signed: a
+  # The key that is built into corelane.exe must be the one that signed: a
   # release that the corelane in it would not take is not published. That
-  # is all this shows. It is the programs' own word, so it says nothing of
-  # whether the build that made them can be trusted.
+  # is all this shows. It is the program's own word, so it says nothing of
+  # whether the build that made it can be trusted.
   #
   # Outside the job that built them, this is the one place where the
   # programs are run, so it has no key, no right to change anything, and
