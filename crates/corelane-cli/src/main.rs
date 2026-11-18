@@ -9,6 +9,25 @@ use corelane_core::config::{Config, ReadError};
 use corelane_core::text;
 use corelane_core::topology::Topology;
 
+/// Says what went wrong, on standard error, and a line feed after it.
+///
+/// What a command comes to is its exit code. That is given whether or not
+/// this could be written: with nobody left to read, as when the program
+/// that was reading has gone, the standard macro would stop this one, and
+/// its exit code would be that of a crash.
+macro_rules! complain {
+    ($($said:tt)*) => {{
+        let _ = writeln!(std::io::stderr(), $($said)*);
+    }};
+}
+
+/// As [`complain!`], for a text that brings its own line feeds.
+macro_rules! complain_with {
+    ($($said:tt)*) => {{
+        let _ = write!(std::io::stderr(), $($said)*);
+    }};
+}
+
 mod doctor;
 mod init;
 mod install;
@@ -17,6 +36,8 @@ mod run;
 mod status;
 mod topology;
 mod validate;
+#[cfg(windows)]
+mod verify;
 
 const USAGE: &str = "\
 Keep games and background work on separate CPU cores.
@@ -33,6 +54,7 @@ Commands:
   reset     Put back everything corelane changed on running programs
   install   Install corelane and start it whenever you sign in
   uninstall Remove what install put in place
+  verify    Check that downloaded files are a release, as its makers signed it
 
 Options:
   -h, --help     Print this help
@@ -172,6 +194,33 @@ Options:
   -h, --help  Print this help
 ";
 
+const VERIFY_USAGE: &str = "\
+Check that downloaded files are a release, as its makers signed it.
+
+FOLDER is where the files are: corelane.manifest and corelane.manifest.sig,
+which come with every release of corelane, and the files of the release, or
+those of them you have. Without FOLDER, the current folder is looked at.
+
+The signature on the manifest is checked with the key that is built into this
+corelane, and each file against what the manifest says of it. Nothing is
+changed and nothing is run.
+
+FOLDER is on a hard disk of this machine, or a drive like one: not on a
+network drive, not behind a drive letter that stands for a folder, and with
+no link on the way to it.
+Only the files the release names are looked at.
+
+The exit code is 0 when the manifest is signed, at least one file the
+release names was read and is that file, and each of the others either is
+too or was not there when it was looked for, and writing this out did not
+fail.
+
+Usage: corelane verify [FOLDER]
+
+Options:
+  -h, --help  Print this help
+";
+
 const TOPOLOGY_USAGE: &str = "\
 Show this processor's layout and the core groups it provides.
 
@@ -205,6 +254,8 @@ enum Command {
     Install,
     UninstallHelp,
     Uninstall,
+    VerifyHelp,
+    Verify { folder: Option<PathBuf> },
 }
 
 /// A command line that could not be understood.
@@ -213,11 +264,12 @@ enum UsageError {
     UnknownArgument(String),
 }
 
-/// The commands that take a configuration file.
+/// The commands that take a file or a folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileCommand {
     Validate,
     Run,
+    Verify,
 }
 
 /// Parses the arguments that follow the program name.
@@ -253,6 +305,9 @@ where
             Some("uninstall") if command == Command::Help => {
                 return parse_bare(args, Command::Uninstall, Command::UninstallHelp);
             }
+            Some("verify") if command == Command::Help => {
+                return parse_file(args, FileCommand::Verify);
+            }
             Some("init") if command == Command::Help => {
                 return parse_bare(args, Command::Init, Command::InitHelp);
             }
@@ -274,6 +329,7 @@ where
                 return Ok(match command {
                     FileCommand::Validate => Command::ValidateHelp,
                     FileCommand::Run => Command::RunHelp,
+                    FileCommand::Verify => Command::VerifyHelp,
                 });
             }
             Some(option) if option.starts_with('-') => return Err(unknown(&arg)),
@@ -284,6 +340,7 @@ where
     Ok(match command {
         FileCommand::Validate => Command::Validate { file },
         FileCommand::Run => Command::Run { file },
+        FileCommand::Verify => Command::Verify { folder: file },
     })
 }
 
@@ -363,7 +420,7 @@ fn load(file: &ConfigFile) -> Option<Config> {
         // Nobody asked for this file by name, so that it is missing is no
         // mistake of theirs: say how to get one.
         Err(ReadError::NotFound) if !named => {
-            eprintln!(
+            complain!(
                 "error: there is no configuration at {}; create one with `corelane init`, or \
                  name a file",
                 file.display()
@@ -371,14 +428,14 @@ fn load(file: &ConfigFile) -> Option<Config> {
             return None;
         }
         Err(error) => {
-            eprintln!("error: {}", text::unreadable(file, &error));
+            complain!("error: {}", text::unreadable(file, &error));
             return None;
         }
     };
     match Config::parse(&text) {
         Ok(config) => Some(config),
         Err(errors) => {
-            eprint!("{}", text::problems(&file.display().to_string(), &errors));
+            complain_with!("{}", text::problems(&file.display().to_string(), &errors));
             None
         }
     }
@@ -419,7 +476,7 @@ fn config_file(named: Option<PathBuf>) -> Option<ConfigFile> {
     match usual_config() {
         Ok(file) => Some(ConfigFile::Usual(file)),
         Err(message) => {
-            eprintln!("error: {message}; name a configuration file");
+            complain!("error: {message}; name a configuration file");
             None
         }
     }
@@ -443,7 +500,7 @@ fn init() -> ExitCode {
     // The file goes into a folder its owner can put a link in the way of,
     // which is nothing to write to with administrator rights.
     if elevated() {
-        eprintln!(
+        complain!(
             "error: init writes to your own settings and must not run with administrator \
              rights; use an ordinary terminal"
         );
@@ -452,14 +509,14 @@ fn init() -> ExitCode {
     let file = match usual_config() {
         Ok(file) => file,
         Err(message) => {
-            eprintln!("error: {message}");
+            complain!("error: {message}");
             return ExitCode::FAILURE;
         }
     };
     match init::create(&file) {
         Ok(()) => print(&init::created(&file)),
         Err(message) => {
-            eprintln!("error: {message}");
+            complain!("error: {message}");
             ExitCode::FAILURE
         }
     }
@@ -494,7 +551,7 @@ fn run(file: Option<PathBuf>) -> ExitCode {
         Ok(topology) if serve(config, &topology) => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
         Err(message) => {
-            eprintln!("error: {message}");
+            complain!("error: {message}");
             ExitCode::FAILURE
         }
     }
@@ -507,7 +564,7 @@ use run::serve;
 /// went well.
 #[cfg(not(windows))]
 fn serve(_config: Config, _topology: &Topology) -> bool {
-    eprintln!("error: run is only supported on Windows");
+    complain!("error: run is only supported on Windows");
     false
 }
 
@@ -525,7 +582,7 @@ fn reset() -> ExitCode {
             }
         }
         Err(message) => {
-            eprintln!("error: {message}");
+            complain!("error: {message}");
             ExitCode::FAILURE
         }
     }
@@ -534,7 +591,7 @@ fn reset() -> ExitCode {
 /// Puts back everything corelane changed.
 #[cfg(not(windows))]
 fn reset() -> ExitCode {
-    eprintln!("error: reset is only supported on Windows");
+    complain!("error: reset is only supported on Windows");
     ExitCode::FAILURE
 }
 
@@ -546,7 +603,7 @@ fn status() -> ExitCode {
 
 #[cfg(not(windows))]
 fn status() -> ExitCode {
-    eprintln!("error: status is only supported on Windows");
+    complain!("error: status is only supported on Windows");
     ExitCode::FAILURE
 }
 
@@ -562,7 +619,7 @@ fn doctor() -> ExitCode {
 
 #[cfg(not(windows))]
 fn doctor() -> ExitCode {
-    eprintln!("error: doctor is only supported on Windows");
+    complain!("error: doctor is only supported on Windows");
     ExitCode::FAILURE
 }
 
@@ -586,7 +643,7 @@ fn install() -> ExitCode {
             ))
         }
         Err(error) => {
-            eprintln!("error: {error}");
+            complain!("error: {error}");
             ExitCode::FAILURE
         }
     }
@@ -616,7 +673,7 @@ fn uninstall() -> ExitCode {
             }
         }
         Err(error) => {
-            eprintln!("error: {error}");
+            complain!("error: {error}");
             ExitCode::FAILURE
         }
     }
@@ -624,13 +681,42 @@ fn uninstall() -> ExitCode {
 
 #[cfg(not(windows))]
 fn install() -> ExitCode {
-    eprintln!("error: install is only supported on Windows");
+    complain!("error: install is only supported on Windows");
     ExitCode::FAILURE
 }
 
 #[cfg(not(windows))]
 fn uninstall() -> ExitCode {
-    eprintln!("error: uninstall is only supported on Windows");
+    complain!("error: uninstall is only supported on Windows");
+    ExitCode::FAILURE
+}
+
+/// Checks the files in a folder against the release whose signed manifest
+/// is among them.
+#[cfg(windows)]
+fn verify(folder: Option<PathBuf>) -> ExitCode {
+    use corelane_core::release;
+
+    let folder = folder.unwrap_or_else(|| PathBuf::from("."));
+    let name = folder.display().to_string();
+    match release::look(&folder, release::KEYS) {
+        Ok(looked) => {
+            let report = verify::report(&name, &looked);
+            match print(&report.text) {
+                ExitCode::SUCCESS if !report.good => ExitCode::FAILURE,
+                code => code,
+            }
+        }
+        Err(error) => {
+            complain!("error: {}", verify::refusal(&name, &error));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn verify(_folder: Option<PathBuf>) -> ExitCode {
+    complain!("error: verify is only supported on Windows");
     ExitCode::FAILURE
 }
 
@@ -651,7 +737,7 @@ fn main() -> ExitCode {
         Ok(Command::Topology { dump }) => match topology_text(dump) {
             Ok(text) => print(&text),
             Err(message) => {
-                eprintln!("error: {message}");
+                complain!("error: {message}");
                 ExitCode::FAILURE
             }
         },
@@ -671,8 +757,10 @@ fn main() -> ExitCode {
         Ok(Command::Install) => install(),
         Ok(Command::UninstallHelp) => print(UNINSTALL_USAGE),
         Ok(Command::Uninstall) => uninstall(),
+        Ok(Command::VerifyHelp) => print(VERIFY_USAGE),
+        Ok(Command::Verify { folder }) => verify(folder),
         Err(UsageError::UnknownArgument(arg)) => {
-            eprintln!("error: unknown argument '{arg}'\n\n{USAGE}");
+            complain!("error: unknown argument '{arg}'\n\n{USAGE}");
             ExitCode::from(2)
         }
     }
@@ -798,6 +886,24 @@ mod tests {
             parse_strs(&["init", "here.toml"]),
             unknown_argument("here.toml")
         );
+    }
+
+    #[test]
+    fn verify_takes_at_most_one_folder() {
+        assert_eq!(
+            parse_strs(&["verify"]),
+            Ok(Command::Verify { folder: None })
+        );
+        assert_eq!(
+            parse_strs(&["verify", "downloads"]),
+            Ok(Command::Verify {
+                folder: Some(PathBuf::from("downloads"))
+            })
+        );
+        assert_eq!(parse_strs(&["verify", "--help"]), Ok(Command::VerifyHelp));
+        assert_eq!(parse_strs(&["verify", "a", "-h"]), Ok(Command::VerifyHelp));
+        assert_eq!(parse_strs(&["verify", "a", "b"]), unknown_argument("b"));
+        assert_eq!(parse_strs(&["verify", "--all"]), unknown_argument("--all"));
     }
 
     #[test]
