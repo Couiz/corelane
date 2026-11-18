@@ -91,7 +91,7 @@ from the folder again, where it could be another by now.
 ```powershell
 [Text.Encoding]::ASCII.GetString($manifest)
 Get-Item corelane.exe, corelane-tray.exe | ForEach-Object {
-    '{0} {1} {2}' -f $_.Name, $_.Length, (Get-FileHash $_ -Algorithm SHA256).Hash.ToLower()
+    '{0} {1} {2}' -f $_.Name, $_.Length, (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower()
 }
 ```
 

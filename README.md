@@ -53,7 +53,7 @@ Its goals, in priority order:
 3. Edit that file and check it with `corelane validate`.
 4. In an elevated terminal, run `corelane install`. corelane now starts in
    the [notification area](#in-the-notification-area) whenever you sign in,
-   and `install` says whether it is running already.
+   and `install` says whether it saw it start just now.
 
 To try it without installing, use `corelane run` in an elevated terminal:
 

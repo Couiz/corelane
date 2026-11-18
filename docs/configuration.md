@@ -103,8 +103,9 @@ The optional `[background]` table places every program that no rule matched.
 | `when`  | `"game-running"` or `"always"` | When programs are moved. Default `"game-running"`. |
 
 With `when = "game-running"`, background programs are only moved while a
-program matched by a `game = true` rule is running, and get back the cores
-they had afterwards. A configuration that asks for this but marks no
+program matched by a `game = true` rule is running. Afterwards corelane puts
+back the cores each one had, where nothing else has changed them since and
+Windows lets it. A configuration that asks for this but marks no
 rule as a game is rejected, because the table would never do anything.
 
 Some programs are never moved by `[background]`, because moving them could
@@ -222,8 +223,7 @@ cores = ["cache", "p-cores"]
 If none of the groups exists, the rule changes nothing about the programs it
 matches on that processor, their `priority` included. corelane never
 substitutes other cores for a group it cannot find. A `game = true` rule
-still counts its programs as games there, so `[background]` moves the others
-while one runs.
+still counts its programs as games there, for `when = "game-running"`.
 
 ### What a group means on another processor
 
@@ -237,7 +237,8 @@ for another one:
 - `e-cores` is everything below the fastest class on a processor with more
   than two efficiency classes.
 - `ccdN` is counted in the order of the logical processors as Windows
-  numbers them: `ccd0` is the L3 domain of the first one.
+  numbers them: `ccd0` is the L3 domain of the first one that has an L3
+  cache.
 
 ### `all`
 
