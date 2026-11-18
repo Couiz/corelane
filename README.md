@@ -130,6 +130,26 @@ files in `%ProgramData%\corelane`. Those files are kept, and it says so, if
 they record changes that were not put back. Your configuration stays where
 it is.
 
+## Checking a download
+
+Every release comes with a manifest, which names the size and the SHA-256 of
+each of its files, and with the signature of corelane's makers on that
+manifest. A corelane you already have checks a download against them, with
+the key that is built into it:
+
+```console
+> corelane verify Downloads\corelane
+corelane.manifest in Downloads\corelane is signed by the makers of corelane. It is that of corelane 0.2.0:
+
+  corelane.exe       800256 bytes  as signed
+  corelane-tray.exe  633856 bytes  as signed
+
+Every file of the release is here, and is the one the release names.
+```
+
+[docs/releases.md](docs/releases.md) describes the two files, and how to check
+a download without a corelane to check it with.
+
 ## Seeing how it is doing
 
 `corelane status` says whether a corelane is running, whether its programs

@@ -120,7 +120,7 @@ fn read_from(path: &Path, own: bool) -> Result<String, ReadError> {
 /// and all. A pipe on another machine is not bound by it; like any pipe,
 /// it is turned away before anything is read from it.
 #[cfg(windows)]
-fn open(path: &Path) -> io::Result<File> {
+pub(crate) fn open(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt as _;
 
     use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
@@ -132,14 +132,14 @@ fn open(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(windows))]
-fn open(path: &Path) -> io::Result<File> {
+pub(crate) fn open(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
 /// Whether what was opened is a file on a disk, going by the handle and
 /// not by the path, which may lead somewhere else by now.
 #[cfg(windows)]
-fn is_ordinary(file: &File) -> bool {
+pub(crate) fn is_ordinary(file: &File) -> bool {
     use std::os::windows::io::AsRawHandle as _;
 
     use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
@@ -149,7 +149,7 @@ fn is_ordinary(file: &File) -> bool {
 }
 
 #[cfg(not(windows))]
-fn is_ordinary(file: &File) -> bool {
+pub(crate) fn is_ordinary(file: &File) -> bool {
     file.metadata().is_ok_and(|metadata| metadata.is_file())
 }
 

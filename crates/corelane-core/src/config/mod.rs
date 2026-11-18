@@ -34,6 +34,7 @@ mod plan;
 
 pub use error::{ConfigError, ConfigErrorKind, Section};
 pub use file::{ReadError, read, read_own};
+pub(crate) use file::{is_ordinary, open};
 pub use hotkey::{Hotkey, HotkeyError, Hotkeys, Key, Modifiers, Named};
 pub use pattern::{Matcher, Pattern, PatternError};
 pub use plan::{Placement, Plan};

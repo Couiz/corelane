@@ -17,6 +17,7 @@ mod run;
 mod status;
 mod topology;
 mod validate;
+mod verify;
 
 const USAGE: &str = "\
 Keep games and background work on separate CPU cores.
@@ -33,6 +34,7 @@ Commands:
   reset     Put back everything corelane changed on running programs
   install   Install corelane and start it whenever you sign in
   uninstall Remove what install put in place
+  verify    Check that downloaded files are a release, as its makers signed it
 
 Options:
   -h, --help     Print this help
@@ -172,6 +174,27 @@ Options:
   -h, --help  Print this help
 ";
 
+const VERIFY_USAGE: &str = "\
+Check that downloaded files are a release, as its makers signed it.
+
+FOLDER is where the files are: corelane.manifest and corelane.manifest.sig,
+which come with every release of corelane, and the files of the release, or
+those of them you have. Without FOLDER, the current folder is looked at.
+
+The signature on the manifest is checked with the key that is built into this
+corelane, and each file against what the manifest says of it. Nothing is
+changed and nothing is run.
+
+The exit code is 0 when the manifest is signed, at least one file of the
+release is in the folder, and each one that is there is the file the release
+names.
+
+Usage: corelane verify [FOLDER]
+
+Options:
+  -h, --help  Print this help
+";
+
 const TOPOLOGY_USAGE: &str = "\
 Show this processor's layout and the core groups it provides.
 
@@ -205,6 +228,8 @@ enum Command {
     Install,
     UninstallHelp,
     Uninstall,
+    VerifyHelp,
+    Verify { folder: Option<PathBuf> },
 }
 
 /// A command line that could not be understood.
@@ -213,11 +238,12 @@ enum UsageError {
     UnknownArgument(String),
 }
 
-/// The commands that take a configuration file.
+/// The commands that take a file or a folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileCommand {
     Validate,
     Run,
+    Verify,
 }
 
 /// Parses the arguments that follow the program name.
@@ -253,6 +279,9 @@ where
             Some("uninstall") if command == Command::Help => {
                 return parse_bare(args, Command::Uninstall, Command::UninstallHelp);
             }
+            Some("verify") if command == Command::Help => {
+                return parse_file(args, FileCommand::Verify);
+            }
             Some("init") if command == Command::Help => {
                 return parse_bare(args, Command::Init, Command::InitHelp);
             }
@@ -274,6 +303,7 @@ where
                 return Ok(match command {
                     FileCommand::Validate => Command::ValidateHelp,
                     FileCommand::Run => Command::RunHelp,
+                    FileCommand::Verify => Command::VerifyHelp,
                 });
             }
             Some(option) if option.starts_with('-') => return Err(unknown(&arg)),
@@ -284,6 +314,7 @@ where
     Ok(match command {
         FileCommand::Validate => Command::Validate { file },
         FileCommand::Run => Command::Run { file },
+        FileCommand::Verify => Command::Verify { folder: file },
     })
 }
 
@@ -634,6 +665,35 @@ fn uninstall() -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// Checks the files in a folder against the release whose signed manifest
+/// is among them.
+#[cfg(windows)]
+fn verify(folder: Option<PathBuf>) -> ExitCode {
+    use corelane_core::release;
+
+    let folder = folder.unwrap_or_else(|| PathBuf::from("."));
+    let name = folder.display().to_string();
+    match release::look(&folder, release::KEYS) {
+        Ok(looked) => {
+            let report = verify::report(&name, &looked);
+            match print(&report.text) {
+                ExitCode::SUCCESS if !report.good => ExitCode::FAILURE,
+                code => code,
+            }
+        }
+        Err(error) => {
+            eprintln!("error: {}", verify::refusal(&name, &error));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn verify(_folder: Option<PathBuf>) -> ExitCode {
+    eprintln!("error: verify is only supported on Windows");
+    ExitCode::FAILURE
+}
+
 /// Writes to standard output. A reader that went away, as in
 /// `corelane topology | more` closed early, is not an error worth reporting.
 fn print(text: &str) -> ExitCode {
@@ -671,6 +731,8 @@ fn main() -> ExitCode {
         Ok(Command::Install) => install(),
         Ok(Command::UninstallHelp) => print(UNINSTALL_USAGE),
         Ok(Command::Uninstall) => uninstall(),
+        Ok(Command::VerifyHelp) => print(VERIFY_USAGE),
+        Ok(Command::Verify { folder }) => verify(folder),
         Err(UsageError::UnknownArgument(arg)) => {
             eprintln!("error: unknown argument '{arg}'\n\n{USAGE}");
             ExitCode::from(2)
@@ -798,6 +860,24 @@ mod tests {
             parse_strs(&["init", "here.toml"]),
             unknown_argument("here.toml")
         );
+    }
+
+    #[test]
+    fn verify_takes_at_most_one_folder() {
+        assert_eq!(
+            parse_strs(&["verify"]),
+            Ok(Command::Verify { folder: None })
+        );
+        assert_eq!(
+            parse_strs(&["verify", "downloads"]),
+            Ok(Command::Verify {
+                folder: Some(PathBuf::from("downloads"))
+            })
+        );
+        assert_eq!(parse_strs(&["verify", "--help"]), Ok(Command::VerifyHelp));
+        assert_eq!(parse_strs(&["verify", "a", "-h"]), Ok(Command::VerifyHelp));
+        assert_eq!(parse_strs(&["verify", "a", "b"]), unknown_argument("b"));
+        assert_eq!(parse_strs(&["verify", "--all"]), unknown_argument("--all"));
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub mod output;
 #[cfg(windows)]
 pub mod paths;
 pub mod process;
+pub mod release;
 #[cfg(windows)]
 pub mod run;
 #[cfg(test)]
