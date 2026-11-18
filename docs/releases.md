@@ -42,8 +42,9 @@ The exit code is 0 when the manifest is signed, at least one file the
 release names was read and is that file, and each of the others either is
 too or was not there when it was looked for. A file that could not be
 checked, because it could not be opened or read, is a failure like a file
-that is another. The exit code is 1 for any failure, and 2 for a command
-line that could not be understood.
+that is another, and so is a report that could not be written out, to a
+program that stopped reading for example. The exit code is 1 for any
+failure, and 2 for a command line that could not be understood.
 
 The folder is named by a path on a hard disk of this machine, or on a drive
 that Windows treats as one, such as a memory stick. A network drive is not

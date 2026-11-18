@@ -193,7 +193,8 @@ Only the files the release names are looked at.
 
 The exit code is 0 when the manifest is signed, at least one file the
 release names was read and is that file, and each of the others either is
-too or was not there when it was looked for.
+too or was not there when it was looked for, and all of this could be
+written out.
 
 Usage: corelane verify [FOLDER]
 
