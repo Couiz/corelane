@@ -347,12 +347,16 @@ jobs:
             # is there, that is in order if it is on this commit, which is
             # what a run leaves that made the tag and got no further.
             $ref = gh api "repos/$repository/git/ref/tags/$tag" 2>$null | ConvertFrom-Json
-            if ($LASTEXITCODE -ne 0) {
+            if ($LASTEXITCODE -ne 0 -and "$($ref.status)" -ceq '404') {
               # GitHub does not let a run make a tag for a commit whose
               # workflows are no longer those of main, which is what a
               # change to a workflow since this run began comes to.
               throw "$tag is not there and could not be made. If main has moved on since this run began, " +
                 "make the tag by hand on $env:GITHUB_SHA and run this run again: see docs/releases.md"
+            }
+            if ($LASTEXITCODE -ne 0) {
+              # Whether it is there is not known. Running again will tell.
+              throw "$tag could not be made, and whether it is there could not be told: $($ref.message)"
             }
             if ($ref.object.type -cne 'commit' -or $ref.object.sha -cne $env:GITHUB_SHA) {
               throw "$tag is there already, and not on the commit that was built"

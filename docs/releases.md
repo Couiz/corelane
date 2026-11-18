@@ -185,9 +185,9 @@ still at that commit. A tag that the run made is in order as long as it is
 a plain tag on the commit that was built. Two things a maintainer may have
 to do by hand first:
 
-- If the run was stopped while it published, a draft of the release is
-  left. The next run says so and names it; the draft is deleted, and the
-  run started again.
+- A run that was stopped while it published may have left a draft of the
+  release. If the next run says that it found one, it names it; that draft
+  is deleted, and the run started again.
 - If `main` has moved on since the run began, by a change to a workflow
   for example, GitHub may not let the run make the tag for the older
   commit. A maintainer then makes it, a plain tag `vX.Y.Z` on the commit
