@@ -5,8 +5,9 @@ automatically, so security reports are taken seriously.
 
 ## Supported versions
 
-There are no releases yet. Once there are, only the latest release will receive
-security fixes.
+A security fix is made in a new release; earlier releases are not changed.
+[docs/releases.md](docs/releases.md) describes how releases are built and
+signed, and how to check one.
 
 ## Reporting a vulnerability
 

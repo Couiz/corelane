@@ -148,3 +148,56 @@ signature are done by Windows.
 It is not an Authenticode signature. Windows does not know the key, so
 SmartScreen may still warn about a program it has not seen often, and the
 properties of the files show no signer.
+
+## How a release is made
+
+Releases are made by one workflow on GitHub Actions
+([`release.yml`](../.github/workflows/release.yml)), which a maintainer
+starts by hand on `main`:
+
+1. The version is the one the packages have on `main`, where changes arrive
+   through pull requests whose checks have passed. A version is released
+   once.
+2. The programs are built on a runner GitHub provides for that one job, from
+   the locked dependencies, with the paths of that machine taken out.
+3. A second job puts the two programs and the licences, as they are in the
+   sources, into the archive, writes the manifest and signs it. It runs
+   nothing that was built. The key is a secret of a GitHub environment that
+   is given to `main` only, so a branch or a tag that brings a workflow of
+   its own does not get it, and it is at hand for the one step that signs.
+   What this job hands on is the whole release, and the jobs after it take
+   that and nothing else.
+4. A third job, which has neither the key nor the right to change anything,
+   has the `corelane.exe` that was just built check the release. This shows
+   that the key built into that program is the one that signed. It is the
+   program's own word: it does not show that the build can be trusted, and
+   it says nothing of a corelane that was built with another key.
+5. The last job checks the files once more against the signed manifest and
+   the key, without running any of them. It then makes the tag, on the
+   commit that was built and only if there is none, and publishes the
+   release: the two programs, an archive that holds them and the licences,
+   the manifest and its signature. Tags of releases can be neither moved
+   nor deleted.
+
+A run that could not finish publishing is finished by running it again:
+all the jobs of the same run, which keeps its commit, or the workflow anew
+while `main` is still at that commit. Running only the job that failed
+works for a day, which is how long GitHub keeps what the earlier jobs
+handed on; all the jobs make it again. A tag that the run made is in order
+as long as it is a plain tag on the commit that was built. Two things a
+maintainer may have to do by hand first:
+
+- A run that was stopped while it published may have left a draft of the
+  release. If the next run says that it found one, it names it; that draft
+  is deleted, and the run started again.
+- If `main` has moved on since the run began, by a change to a workflow
+  for example, GitHub may not let the run make the tag for the older
+  commit. A maintainer then makes it, a plain tag `vX.Y.Z` on the commit
+  the run built, and runs the same run again.
+
+What is signed is what the build produced. The signature says that a
+release came out of this workflow, on a commit of `main`; it cannot say
+that nothing went wrong inside the build, in a dependency for example.
+
+That is how the maintainers make a release, and what the key is kept for.
+It does not involve a maintainer's machine, and nobody signs by hand.
