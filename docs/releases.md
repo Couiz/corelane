@@ -40,13 +40,16 @@ looked for`; that is no fault as long as one of them is there.
 
 The exit code is 0 when the manifest is signed, at least one file of the
 release was found in the folder, and every one that was found was read and
-is the file the release names. It is 1 otherwise, and 2 for a command line
-that could not be understood.
+is the file the release names. A file that was found and could not be read
+was not checked, and that is a failure like a file that is another. The exit
+code is 1 for any failure, and 2 for a command line that could not be
+understood.
 
-The folder is named by a path on a disk of this machine. A network drive is
-not gone to, nor a drive letter that stands for a folder, and neither the
-folder nor one on the way to it may be a link: corelane does not go where
-it would have to trust what it has yet to check.
+The folder is named by a path on a hard disk of this machine, or on a drive
+that Windows treats as one, such as a memory stick. A network drive is not
+gone to, nor an optical disc, nor a drive letter that stands for a folder,
+and neither the folder nor one on the way to it may be a link: corelane does
+not go where it would have to trust what it has yet to check.
 
 What is said holds for each file as it was when it was looked at. A file
 that was read cannot be changed while corelane looks at the rest; one that

@@ -341,6 +341,8 @@ mod tests {
         use std::os::windows::fs::symlink_file;
 
         const LINK: &str = "it is a link, and links are not followed";
+        /// What Windows says to an account that may not make such a link.
+        const PRIVILEGE_NOT_HELD: i32 = 1314;
 
         let dir = TempDir::new("release-file-links");
         let real = dir.path().join("real");
@@ -352,12 +354,16 @@ mod tests {
 
         // The program, as a link to the very file the release names.
         fs::remove_file(linked.join("corelane.exe")).unwrap();
-        if symlink_file(real.join("corelane.exe"), linked.join("corelane.exe")).is_err() {
+        match symlink_file(real.join("corelane.exe"), linked.join("corelane.exe")) {
+            Ok(()) => {}
             // Windows lets only some accounts make such a link, and this
             // is not one of them; a folder in the place of a file is
             // covered where junctions are.
-            eprintln!("skipped: this account may not make a link to a file");
-            return;
+            Err(error) if error.raw_os_error() == Some(PRIVILEGE_NOT_HELD) => {
+                eprintln!("skipped: this account may not make a link to a file");
+                return;
+            }
+            Err(error) => panic!("the link could not be made: {error}"),
         }
         // Followed, it would compare as the file it leads to.
         assert_eq!(fs::read(linked.join("corelane.exe")).unwrap(), b"first");
@@ -373,27 +379,50 @@ mod tests {
         );
     }
 
-    /// A drive letter that stands for a folder, taken back when dropped.
-    struct Letter(String);
+    /// A drive letter this test made stand for a folder, taken back when
+    /// dropped. There is one only for a letter that was free and was
+    /// given its meaning here: a letter that stands for something already
+    /// is never touched.
+    struct Letter {
+        drive: String,
+        taken_back: bool,
+    }
 
     impl Letter {
         /// The first letter that is free, standing for `folder`.
         fn standing_for(folder: &Path) -> Option<Self> {
             ('D'..='Z').rev().find_map(|letter| {
                 let drive = format!("{letter}:");
-                Command::new("subst")
+                // Fails, and changes nothing, for a letter that is in use.
+                let made = Command::new("subst")
                     .arg(&drive)
                     .arg(folder)
                     .output()
-                    .is_ok_and(|made| made.status.success())
-                    .then_some(Self(drive))
+                    .is_ok_and(|made| made.status.success());
+                // Only then is there something to take back.
+                made.then(|| Self {
+                    drive,
+                    taken_back: false,
+                })
             })
+        }
+
+        /// Takes the letter's meaning back, and says whether that worked.
+        fn take_back(&mut self) -> bool {
+            self.taken_back = Command::new("subst")
+                .arg(&self.drive)
+                .arg("/D")
+                .output()
+                .is_ok_and(|removed| removed.status.success());
+            self.taken_back
         }
     }
 
     impl Drop for Letter {
         fn drop(&mut self) {
-            let _ = Command::new("subst").arg(&self.0).arg("/D").output();
+            if !self.taken_back {
+                self.take_back();
+            }
         }
     }
 
@@ -401,11 +430,11 @@ mod tests {
     fn a_drive_letter_that_stands_for_a_folder_is_not_gone_to() {
         let dir = release();
         assert!(look(dir.path(), &[TEST_KEY]).is_ok());
-        let Some(letter) = Letter::standing_for(dir.path()) else {
+        let Some(mut letter) = Letter::standing_for(dir.path()) else {
             eprintln!("skipped: no drive letter is free");
             return;
         };
-        let root = format!("{}\\", letter.0);
+        let root = format!("{}\\", letter.drive);
         // It is there by that name, and it is the release.
         assert!(Path::new(&root).join(MANIFEST_NAME).is_file());
         assert_eq!(
@@ -416,6 +445,8 @@ mod tests {
                     .to_owned()
             )
         );
+        assert!(letter.take_back(), "{} was left behind", letter.drive);
+        assert!(!Path::new(&root).exists());
     }
 
     #[test]

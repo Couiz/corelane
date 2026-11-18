@@ -19,7 +19,7 @@ pub(crate) fn refusal(folder: &str, error: &LookError) -> String {
     match error {
         LookError::Folder(why) => format!("{folder} cannot be looked into: {why}"),
         LookError::Absent(name) => {
-            format!("there is no {name} in {folder}; it comes with every release of corelane")
+            format!("no {name} was found in {folder}; it comes with every release of corelane")
         }
         LookError::Unread(name, why) => format!("{name} in {folder} could not be read: {why}"),
         LookError::Refused(refused) => {
@@ -69,13 +69,13 @@ pub(crate) fn report(folder: &str, looked: &Looked) -> Report {
     text.push('\n');
     if differ > 0 {
         text.push_str(
-            "Not every file of the release that is here is the one the release names. Do not \
-             use those that are not.\n",
+            "Not every file of the release that was found is the one the release names. Do \
+             not use those that are not.\n",
         );
     } else if same + absent != all {
         text.push_str(
-            "Not every file of the release that is here could be read, so not all of them were \
-             checked.\n",
+            "Not every file of the release that was found could be read, so not all of them \
+             were checked.\n",
         );
     } else if same == 0 {
         text.push_str("None of the files of the release was here when it was looked for.\n");
@@ -204,8 +204,8 @@ Whatever else is in the folder was not looked at.
             );
             assert!(said.text.contains(line), "{}", said.text);
             assert!(said.text.ends_with(
-                "\nNot every file of the release that is here is the one the release names. Do \
-                 not use those that are not.\n"
+                "\nNot every file of the release that was found is the one the release names. \
+                 Do not use those that are not.\n"
             ));
             assert!(!said.good);
         }
@@ -220,8 +220,8 @@ Whatever else is in the folder was not looked at.
              Access is denied.\n"
         ));
         assert!(said.text.ends_with(
-            "\nNot every file of the release that is here could be read, so not all of them \
-             were checked.\n"
+            "\nNot every file of the release that was found could be read, so not all of \
+             them were checked.\n"
         ));
         assert!(!said.good);
 
@@ -245,7 +245,7 @@ Whatever else is in the folder was not looked at.
         );
         assert_eq!(
             refusal("dl", &LookError::Absent("corelane.manifest.sig")),
-            "there is no corelane.manifest.sig in dl; it comes with every release of corelane"
+            "no corelane.manifest.sig was found in dl; it comes with every release of corelane"
         );
         assert_eq!(
             refusal(
