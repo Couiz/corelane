@@ -9,6 +9,25 @@ use corelane_core::config::{Config, ReadError};
 use corelane_core::text;
 use corelane_core::topology::Topology;
 
+/// Says what went wrong, on standard error, and a line feed after it.
+///
+/// What a command comes to is its exit code. That is given whether or not
+/// this could be written: with nobody left to read, as when the program
+/// that was reading has gone, the standard macro would stop this one, and
+/// its exit code would be that of a crash.
+macro_rules! complain {
+    ($($said:tt)*) => {{
+        let _ = writeln!(std::io::stderr(), $($said)*);
+    }};
+}
+
+/// As [`complain!`], for a text that brings its own line feeds.
+macro_rules! complain_with {
+    ($($said:tt)*) => {{
+        let _ = write!(std::io::stderr(), $($said)*);
+    }};
+}
+
 mod doctor;
 mod init;
 mod install;
@@ -401,7 +420,7 @@ fn load(file: &ConfigFile) -> Option<Config> {
         // Nobody asked for this file by name, so that it is missing is no
         // mistake of theirs: say how to get one.
         Err(ReadError::NotFound) if !named => {
-            eprintln!(
+            complain!(
                 "error: there is no configuration at {}; create one with `corelane init`, or \
                  name a file",
                 file.display()
@@ -409,14 +428,14 @@ fn load(file: &ConfigFile) -> Option<Config> {
             return None;
         }
         Err(error) => {
-            eprintln!("error: {}", text::unreadable(file, &error));
+            complain!("error: {}", text::unreadable(file, &error));
             return None;
         }
     };
     match Config::parse(&text) {
         Ok(config) => Some(config),
         Err(errors) => {
-            eprint!("{}", text::problems(&file.display().to_string(), &errors));
+            complain_with!("{}", text::problems(&file.display().to_string(), &errors));
             None
         }
     }
@@ -457,7 +476,7 @@ fn config_file(named: Option<PathBuf>) -> Option<ConfigFile> {
     match usual_config() {
         Ok(file) => Some(ConfigFile::Usual(file)),
         Err(message) => {
-            eprintln!("error: {message}; name a configuration file");
+            complain!("error: {message}; name a configuration file");
             None
         }
     }
@@ -481,7 +500,7 @@ fn init() -> ExitCode {
     // The file goes into a folder its owner can put a link in the way of,
     // which is nothing to write to with administrator rights.
     if elevated() {
-        eprintln!(
+        complain!(
             "error: init writes to your own settings and must not run with administrator \
              rights; use an ordinary terminal"
         );
@@ -490,14 +509,14 @@ fn init() -> ExitCode {
     let file = match usual_config() {
         Ok(file) => file,
         Err(message) => {
-            eprintln!("error: {message}");
+            complain!("error: {message}");
             return ExitCode::FAILURE;
         }
     };
     match init::create(&file) {
         Ok(()) => print(&init::created(&file)),
         Err(message) => {
-            eprintln!("error: {message}");
+            complain!("error: {message}");
             ExitCode::FAILURE
         }
     }
@@ -532,7 +551,7 @@ fn run(file: Option<PathBuf>) -> ExitCode {
         Ok(topology) if serve(config, &topology) => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
         Err(message) => {
-            eprintln!("error: {message}");
+            complain!("error: {message}");
             ExitCode::FAILURE
         }
     }
@@ -545,7 +564,7 @@ use run::serve;
 /// went well.
 #[cfg(not(windows))]
 fn serve(_config: Config, _topology: &Topology) -> bool {
-    eprintln!("error: run is only supported on Windows");
+    complain!("error: run is only supported on Windows");
     false
 }
 
@@ -563,7 +582,7 @@ fn reset() -> ExitCode {
             }
         }
         Err(message) => {
-            eprintln!("error: {message}");
+            complain!("error: {message}");
             ExitCode::FAILURE
         }
     }
@@ -572,7 +591,7 @@ fn reset() -> ExitCode {
 /// Puts back everything corelane changed.
 #[cfg(not(windows))]
 fn reset() -> ExitCode {
-    eprintln!("error: reset is only supported on Windows");
+    complain!("error: reset is only supported on Windows");
     ExitCode::FAILURE
 }
 
@@ -584,7 +603,7 @@ fn status() -> ExitCode {
 
 #[cfg(not(windows))]
 fn status() -> ExitCode {
-    eprintln!("error: status is only supported on Windows");
+    complain!("error: status is only supported on Windows");
     ExitCode::FAILURE
 }
 
@@ -600,7 +619,7 @@ fn doctor() -> ExitCode {
 
 #[cfg(not(windows))]
 fn doctor() -> ExitCode {
-    eprintln!("error: doctor is only supported on Windows");
+    complain!("error: doctor is only supported on Windows");
     ExitCode::FAILURE
 }
 
@@ -624,7 +643,7 @@ fn install() -> ExitCode {
             ))
         }
         Err(error) => {
-            eprintln!("error: {error}");
+            complain!("error: {error}");
             ExitCode::FAILURE
         }
     }
@@ -654,7 +673,7 @@ fn uninstall() -> ExitCode {
             }
         }
         Err(error) => {
-            eprintln!("error: {error}");
+            complain!("error: {error}");
             ExitCode::FAILURE
         }
     }
@@ -662,13 +681,13 @@ fn uninstall() -> ExitCode {
 
 #[cfg(not(windows))]
 fn install() -> ExitCode {
-    eprintln!("error: install is only supported on Windows");
+    complain!("error: install is only supported on Windows");
     ExitCode::FAILURE
 }
 
 #[cfg(not(windows))]
 fn uninstall() -> ExitCode {
-    eprintln!("error: uninstall is only supported on Windows");
+    complain!("error: uninstall is only supported on Windows");
     ExitCode::FAILURE
 }
 
@@ -689,13 +708,7 @@ fn verify(folder: Option<PathBuf>) -> ExitCode {
             }
         }
         Err(error) => {
-            // Said if it can be said. It is a failure either way, and one
-            // that nobody is left to read is no reason to stop otherwise.
-            let _ = writeln!(
-                std::io::stderr(),
-                "error: {}",
-                verify::refusal(&name, &error)
-            );
+            complain!("error: {}", verify::refusal(&name, &error));
             ExitCode::FAILURE
         }
     }
@@ -703,7 +716,7 @@ fn verify(folder: Option<PathBuf>) -> ExitCode {
 
 #[cfg(not(windows))]
 fn verify(_folder: Option<PathBuf>) -> ExitCode {
-    eprintln!("error: verify is only supported on Windows");
+    complain!("error: verify is only supported on Windows");
     ExitCode::FAILURE
 }
 
@@ -724,7 +737,7 @@ fn main() -> ExitCode {
         Ok(Command::Topology { dump }) => match topology_text(dump) {
             Ok(text) => print(&text),
             Err(message) => {
-                eprintln!("error: {message}");
+                complain!("error: {message}");
                 ExitCode::FAILURE
             }
         },
@@ -747,7 +760,7 @@ fn main() -> ExitCode {
         Ok(Command::VerifyHelp) => print(VERIFY_USAGE),
         Ok(Command::Verify { folder }) => verify(folder),
         Err(UsageError::UnknownArgument(arg)) => {
-            eprintln!("error: unknown argument '{arg}'\n\n{USAGE}");
+            complain!("error: unknown argument '{arg}'\n\n{USAGE}");
             ExitCode::from(2)
         }
     }
