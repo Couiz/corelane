@@ -37,7 +37,7 @@ impl Section {
     pub fn keys(self) -> &'static [&'static str] {
         match self {
             Self::Top => &["schema", "rule", "background", "hotkeys"],
-            Self::Rule => &["name", "path", "cores", "mode", "priority", "game"],
+            Self::Rule => &["name", "path", "cores", "priority", "game"],
             Self::Background => &["cores", "when"],
             Self::Hotkeys => &["pause", "reload"],
         }

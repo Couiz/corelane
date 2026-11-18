@@ -131,8 +131,6 @@ pub struct Rule {
     /// Where they run: the first of these groups that exists on the
     /// processor. Never empty.
     pub cores: Vec<GroupExpr>,
-    /// How the cores are imposed.
-    pub mode: Mode,
     /// The priority class to give the programs; `None` leaves it alone.
     pub priority: Option<Priority>,
     /// Whether the programs are games: what `[background]` waits for, and
@@ -153,37 +151,6 @@ pub struct Background {
     pub when: When,
     /// Line the table starts on, counted from 1.
     pub line: usize,
-}
-
-/// How a rule imposes its cores (`mode`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Mode {
-    /// `cpu-sets`: CPU Sets, a preference the scheduler follows unless the
-    /// cores are needed elsewhere. The default.
-    #[default]
-    CpuSets,
-    /// `affinity`: a hard affinity mask. The program cannot run anywhere
-    /// else, and the processes it starts inherit the mask.
-    ///
-    /// Accepted in a configuration but not acted on: nothing in this crate
-    /// sets a hard affinity mask, because unlike a CPU Set it cannot be
-    /// undone in full. Setting it also resets the affinity of each thread
-    /// of the program.
-    Affinity,
-}
-
-impl Mode {
-    /// The words `mode` takes.
-    pub const WORDS: &[&str] = &["cpu-sets", "affinity"];
-
-    /// The word for this mode.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::CpuSets => "cpu-sets",
-            Self::Affinity => "affinity",
-        }
-    }
 }
 
 /// A priority class a rule may ask for (`priority`).
