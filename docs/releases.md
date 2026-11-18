@@ -156,22 +156,34 @@ Releases are made by one workflow on GitHub Actions
 starts by hand on `main`:
 
 1. The version is the one the packages have on `main`, where changes arrive
-   through pull requests whose checks have passed. A version that has a tag
-   already is not released again.
+   through pull requests whose checks have passed. A version is released
+   once.
 2. The programs are built on a runner GitHub provides for that one job, from
    the locked dependencies, with the paths of that machine taken out.
 3. A second job writes the manifest and signs it. It runs nothing that was
-   built. The key is a secret of a GitHub environment that is given to
-   `main` only, so a branch or a tag that brings a workflow of its own does
-   not get it, and it is at hand for the one step that signs.
+   built. It takes the archive only if it holds the two programs as they are
+   beside it and the licences as they are in the sources. The key is a
+   secret of a GitHub environment that is given to `main` only, so a branch
+   or a tag that brings a workflow of its own does not get it, and it is at
+   hand for the one step that signs.
 4. A third job, which has neither the key nor the right to change anything,
-   has the corelane that was just built check the release. A release that
-   the corelane in it would not take is not published.
-5. The last job checks the files once more against the signed manifest,
-   without running any of them, and publishes the release: the two
-   programs, an archive that holds them and the licences, the manifest and
-   its signature. Publishing creates the tag, on the commit that was built.
-   Tags of releases can then be neither moved nor deleted.
+   has the corelane that was just built check the release. This shows that
+   the key built into the programs is the one that signed, so that the
+   corelane people have will take the release. It is the programs' own
+   word: it does not show that the build can be trusted.
+5. The last job checks the files once more against the signed manifest and
+   the key, without running any of them. It then makes the tag, on the
+   commit that was built and only if there is none, and publishes the
+   release: the two programs, an archive that holds them and the licences,
+   the manifest and its signature. Tags of releases can be neither moved
+   nor deleted.
+
+A run that made the tag and could not finish publishing is finished by
+starting the workflow again from the same commit.
+
+What is signed is what the build produced. The signature says that a
+release came out of this workflow, on a commit of `main`; it cannot say
+that nothing went wrong inside the build, in a dependency for example.
 
 That is how the maintainers make a release, and what the key is kept for.
 It does not involve a maintainer's machine, and nobody signs by hand.

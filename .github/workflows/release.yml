@@ -1,22 +1,25 @@
 name: Release
 
 # Started by hand, on main only: builds the version the packages have,
-# signs its manifest and publishes the release, which creates the tag.
-# docs/releases.md describes what comes out, and how it is checked.
+# signs its manifest and publishes the release, with a tag on the commit
+# that was built. docs/releases.md describes what comes out, and how it is
+# checked.
 #
 # The workflow that runs is the one on main, which only changes through
 # pull requests, and the environment that holds the signing key admits main
 # and nothing else. A tag or a branch that brings a workflow of its own does
-# not get the key.
+# not get the key. No other workflow may name that environment: whatever
+# runs on main and names it is given the key.
 on:
   workflow_dispatch:
 
 # Each job is given what it needs and no more.
 permissions: {}
 
+# One release at a time, and each one that was asked for in its turn.
 concurrency:
   group: release
-  cancel-in-progress: false
+  queue: max
 
 env:
   CARGO_INCREMENTAL: 0
@@ -45,10 +48,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # With the tags, to tell whether this version was released before.
+          # With the tags, to tell whether this version has one.
           fetch-depth: 0
 
       - name: Check what is being released
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
           $metadata = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
@@ -58,7 +63,17 @@ jobs:
             throw "the packages say $($versions -join ', ')"
           }
           $version = $versions[0]
-          if (git tag --list "v$version") { throw "v$version is released already" }
+          $tag = "v$version"
+
+          # A version is released once. A tag without a release is what a
+          # run leaves that could not finish publishing: it is finished by
+          # running again, from the same commit.
+          gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$tag" --silent 2>$null
+          if ($LASTEXITCODE -eq 0) { throw "$tag is released already" }
+          if (git tag --list $tag) {
+            $on = git rev-parse "$tag^{commit}"
+            if ($on -cne $env:GITHUB_SHA) { throw "$tag is on another commit: $on" }
+          }
           "VERSION=$version" >> $env:GITHUB_ENV
 
       - name: Install the pinned toolchain
@@ -130,10 +145,11 @@ jobs:
         with:
           persist-credentials: false
           path: source
+          # These three, at the top of the repository, and nothing else.
           sparse-checkout: |
-            Cargo.toml
-            LICENSE-MIT
-            LICENSE-APACHE
+            /Cargo.toml
+            /LICENSE-MIT
+            /LICENSE-APACHE
           sparse-checkout-cone-mode: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -187,6 +203,7 @@ jobs:
             if (Compare-Object $inside @($expected.Keys)) { throw "the archive holds: $($inside -join ', ')" }
             foreach ($name in $expected.Keys) {
               $file = [IO.File]::ReadAllBytes((Resolve-Path $expected[$name]))
+              if ($file.Length -eq 0) { throw "$name is empty" }
               $buffer = [byte[]]::new($file.Length + 1)
               $stream = $archive.GetEntry($name).Open()
               try { $read = $stream.ReadAtLeast($buffer, $buffer.Length, $false) } finally { $stream.Dispose() }
@@ -218,9 +235,13 @@ jobs:
           retention-days: 1
 
   # The key that is built into the programs must be the one that signed: a
-  # release that the corelane in it would not take is not published. This
-  # is the one place where what was built is run, so it has no key, no
-  # right to change anything, and nothing of it is passed on.
+  # release that the corelane in it would not take is not published. That
+  # is all this shows. It is the programs' own word, so it says nothing of
+  # whether the build that made them can be trusted.
+  #
+  # Outside the job that built them, this is the one place where the
+  # programs are run, so it has no key, no right to change anything, and
+  # nothing of it is passed on.
   verify:
     name: Check with the corelane that was built
     needs: [build, sign]
@@ -230,12 +251,23 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: release
           path: release
-          merge-multiple: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed
+          path: signed
 
       - name: Check the release with the corelane in it
         run: |
           $ErrorActionPreference = 'Stop'
+          # The manifest and its signature go beside the files they speak
+          # of, where corelane looks for them, and take no file's place.
+          foreach ($name in 'corelane.manifest', 'corelane.manifest.sig') {
+            if (Test-Path -LiteralPath "release/$name") { throw "the build left a $name" }
+            Copy-Item -LiteralPath "signed/$name" -Destination release
+          }
           $said = (& release/corelane.exe verify release) -join "`n"
           $code = $LASTEXITCODE
           $said
@@ -248,29 +280,49 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 10
     # Nothing that was built is run here either. The files are taken as
-    # they came from the jobs that made them and checked as data.
+    # they came from the jobs that made them and checked as data, by the
+    # rules the programs themselves go by.
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: release
           path: release
-          merge-multiple: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed
+          path: signed
 
       - name: Check the release
         run: |
           $ErrorActionPreference = 'Stop'
-          $folder = (Resolve-Path release).Path
-          $manifest = [IO.File]::ReadAllBytes((Join-Path $folder 'corelane.manifest'))
-          $text = [Text.Encoding]::ASCII.GetString($manifest)
-          $form = '\Acorelane-release 1\nversion (\d+\.\d+\.\d+)\n((?:file [A-Za-z0-9._-]+ \d+ [0-9a-f]{64}\n)+)\z'
-          if ($text -cnotmatch $form) { throw 'the manifest is not one' }
-          $version = $Matches[1]
-          $files = $Matches[2].TrimEnd("`n").Split("`n")
+          $release = (Resolve-Path release).Path
+          $signed = (Resolve-Path signed).Path
 
-          # Signed with the key that is known, and by nothing else.
-          $signatures = [IO.File]::ReadAllText((Join-Path $folder 'corelane.manifest.sig'))
-          if ($signatures -cnotmatch '\A[0-9a-f]{128}\n\z') { throw 'the signature is not one' }
+          # Two files from the job that signed, and no others.
+          $found = @(Get-ChildItem -Force $signed | ForEach-Object Name)
+          if (Compare-Object $found 'corelane.manifest', 'corelane.manifest.sig') {
+            throw "the signing left: $($found -join ', ')"
+          }
+          $manifest = [IO.File]::ReadAllBytes((Join-Path $signed 'corelane.manifest'))
+          if ($manifest.Length -gt 16KB) { throw 'the manifest is too large' }
+          $text = [Text.Encoding]::ASCII.GetString($manifest)
+          $number = '(?:0|[1-9]\d{0,9})'
+          $form = "\Acorelane-release 1\nversion ($number)\.($number)\.($number)\n" +
+            '((?:file [A-Za-z0-9._-]+ (?:0|[1-9]\d{0,8}) [0-9a-f]{64}\n)+)\z'
+          if ($text -cnotmatch $form) { throw 'the manifest is not one' }
+          $parts = $Matches[1..3]
+          $files = $Matches[4].TrimEnd("`n").Split("`n")
+          if ($parts | Where-Object { [uint64]$_ -gt [uint32]::MaxValue }) { throw 'the version is too large' }
+          $version = $parts -join '.'
+
+          # Signed with the key that is known, and by nothing else. The
+          # signature is read as the bytes it is: 128 digits and a line feed.
+          $signature = [Text.Encoding]::ASCII.GetString(
+            [IO.File]::ReadAllBytes((Join-Path $signed 'corelane.manifest.sig')))
+          if ($signature -cnotmatch '\A[0-9a-f]{128}\n\z') { throw 'the signature is not one' }
           $point = [System.Security.Cryptography.ECPoint]@{
             X = [Convert]::FromHexString($env:RELEASE_KEY_X)
             Y = [Convert]::FromHexString($env:RELEASE_KEY_Y)
@@ -280,21 +332,21 @@ jobs:
             Q     = $point
           })
           $sha256 = [System.Security.Cryptography.HashAlgorithmName]::SHA256
-          if (-not $key.VerifyData($manifest, [Convert]::FromHexString($signatures.Trim()), $sha256)) {
+          if (-not $key.VerifyData($manifest, [Convert]::FromHexString($signature.Trim()), $sha256)) {
             throw 'the signature on the manifest does not hold'
           }
 
           # The files the manifest names, each as it names it, and no others.
           $names = 'corelane.exe', 'corelane-tray.exe', "corelane-$version-windows-x64.zip"
-          $published = $names + 'corelane.manifest', 'corelane.manifest.sig'
-          $found = @(Get-ChildItem -Force $folder | ForEach-Object Name)
-          if (Compare-Object $found $published) { throw "the jobs left: $($found -join ', ')" }
-          if (Compare-Object @($files | ForEach-Object { $_.Split(' ')[1] }) $names -SyncWindow 0) {
+          $found = @(Get-ChildItem -Force $release | ForEach-Object Name)
+          if (Compare-Object $found $names) { throw "the build left: $($found -join ', ')" }
+          if (Compare-Object @($files | ForEach-Object { $_.Split(' ')[1] }) $names -SyncWindow 0 -CaseSensitive) {
             throw 'the manifest names other files'
           }
           foreach ($line in $files) {
             $name, $size, $hash = $line.Split(' ')[1..3]
-            $file = Get-Item -LiteralPath (Join-Path $folder $name)
+            if ([uint64]$size -gt 256MB) { throw "$name is larger than a file of a release may be" }
+            $file = Get-Item -LiteralPath (Join-Path $release $name)
             $found = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             if ("$($file.Length)" -cne $size -or $found -cne $hash) { throw "$name is not the file that was signed" }
           }
@@ -306,14 +358,29 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = "v$env:VERSION"
-          # The release creates the tag, on the commit that was built. A tag
-          # that is there already is somebody else's, on whatever commit.
-          $refs = gh api "repos/$env:GITHUB_REPOSITORY/git/matching-refs/tags/$tag" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { throw 'the tags could not be listed' }
-          if (@($refs | Where-Object ref -CEQ "refs/tags/$tag").Count -ne 0) { throw "$tag is there already" }
-          $folder = (Resolve-Path release).Path
-          $files = 'corelane.exe', 'corelane-tray.exe', "corelane-$env:VERSION-windows-x64.zip",
-            'corelane.manifest', 'corelane.manifest.sig' | ForEach-Object { Join-Path $folder $_ }
-          gh release create $tag --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA `
+          $repository = $env:GITHUB_REPOSITORY
+
+          # The tag is made first, on the commit that was built, and only
+          # if there is none: of two who try, one is told that it is there.
+          gh api -X POST "repos/$repository/git/refs" -f "ref=refs/tags/$tag" -f "sha=$env:GITHUB_SHA" --silent
+          if ($LASTEXITCODE -ne 0) {
+            # It is there. That is in order if it is on this commit, which
+            # is what a run leaves that made the tag and got no further.
+            $ref = gh api "repos/$repository/git/ref/tags/$tag" | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { throw "$tag could be neither made nor read" }
+            if ($ref.object.type -cne 'commit' -or $ref.object.sha -cne $env:GITHUB_SHA) {
+              throw "$tag is there already, and not on the commit that was built"
+            }
+          }
+          gh api "repos/$repository/releases/tags/$tag" --silent 2>$null
+          if ($LASTEXITCODE -eq 0) { throw "$tag is released already" }
+
+          $files = @(
+            'corelane.exe', 'corelane-tray.exe', "corelane-$env:VERSION-windows-x64.zip" |
+              ForEach-Object { Join-Path (Resolve-Path release) $_ }
+            'corelane.manifest', 'corelane.manifest.sig' |
+              ForEach-Object { Join-Path (Resolve-Path signed) $_ }
+          )
+          gh release create $tag --repo $repository --verify-tag `
             --title "corelane $env:VERSION" --generate-notes $files
           if ($LASTEXITCODE -ne 0) { throw 'the release was not published' }

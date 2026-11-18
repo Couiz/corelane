@@ -239,30 +239,49 @@ fn this_corelane_knows_its_own_version() {
 
 #[test]
 fn the_key_is_the_same_wherever_it_is_written() {
-    // The programs, the page that tells people how to check a download by
-    // hand, and the workflow that checks a release before publishing it.
+    // The programs go by `KEYS`. The same key is written out in two other
+    // places, each coordinate where that coordinate belongs.
+    assert_eq!(KEYS.len(), 1, "say in the two texts which key is which");
     let key = hex(&KEYS[0].0);
     let (x, y) = key.split_at(64);
-    for (name, text) in [
-        (
-            "docs/releases.md",
-            include_str!("../../../../docs/releases.md"),
-        ),
-        (
-            ".github/workflows/release.yml",
-            include_str!("../../../../.github/workflows/release.yml"),
-        ),
+
+    // The page that tells people how to check a download by hand: in the
+    // commands it gives them, and where it shows the key, in that order.
+    let guide = include_str!("../../../../docs/releases.md");
+    for written in [
+        format!("X = [Convert]::FromHexString('{x}')\n"),
+        format!("Y = [Convert]::FromHexString('{y}')\n"),
+        format!("```text\n{x}\n{y}\n```\n"),
     ] {
-        assert!(text.contains(x) && text.contains(y), "{name}");
-        // And where the workflow says which key it checks with, it says
-        // these two halves.
-        for line in text.lines().filter(|line| line.contains("RELEASE_KEY_")) {
-            if let Some((_, value)) = line.split_once(": ") {
-                assert!([x, y].contains(&value.trim()), "{name}: {line}");
+        assert_eq!(guide.matches(&written).count(), 1, "{written}");
+    }
+    // The workflow that checks a release before it publishes it.
+    let workflow = include_str!("../../../../.github/workflows/release.yml");
+    for written in [
+        format!("  RELEASE_KEY_X: {x}\n"),
+        format!("  RELEASE_KEY_Y: {y}\n"),
+    ] {
+        assert_eq!(workflow.matches(&written).count(), 1, "{written}");
+    }
+    // And no other number that could be taken for a coordinate: every run
+    // of 64 hexadecimal digits in the two texts is one of these two, or a
+    // SHA-256 in a line that names a file.
+    for (name, text) in [("the guide", guide), ("the workflow", workflow)] {
+        for line in text.lines().filter(|line| !line.starts_with("file ")) {
+            let mut digits = 0;
+            for (at, character) in line.char_indices().chain([(line.len(), ' ')]) {
+                if character.is_ascii_hexdigit() {
+                    digits += 1;
+                    continue;
+                }
+                if digits == 64 {
+                    let run = &line[at - 64..at];
+                    assert!([x, y].contains(&run), "{name}: {line}");
+                }
+                digits = 0;
             }
         }
     }
-    assert_eq!(KEYS.len(), 1, "say in the two texts which key is which");
 }
 
 #[test]
