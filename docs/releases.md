@@ -169,9 +169,9 @@ starts by hand on `main`:
    that and nothing else.
 4. A third job, which has neither the key nor the right to change anything,
    has the corelane that was just built check the release. This shows that
-   the key built into the programs is the one that signed, so that the
-   corelane people have will take the release. It is the programs' own
-   word: it does not show that the build can be trusted.
+   the key built into these programs is the one that signed. It is the
+   programs' own word: it does not show that the build can be trusted, and
+   it says nothing of a corelane that was built with another key.
 5. The last job checks the files once more against the signed manifest and
    the key, without running any of them. It then makes the tag, on the
    commit that was built and only if there is none, and publishes the
@@ -179,8 +179,19 @@ starts by hand on `main`:
    the manifest and its signature. Tags of releases can be neither moved
    nor deleted.
 
-A run that made the tag and could not finish publishing is finished by
-starting the workflow again from the same commit.
+A run that could not finish publishing is finished by running it again:
+the same run, which keeps its commit, or the workflow anew while `main` is
+still at that commit. A tag that the run made is in order as long as it is
+a plain tag on the commit that was built. Two things a maintainer may have
+to do by hand first:
+
+- If the run was stopped while it published, a draft of the release is
+  left. The next run says so and names it; the draft is deleted, and the
+  run started again.
+- If `main` has moved on since the run began, by a change to a workflow
+  for example, GitHub may not let the run make the tag for the older
+  commit. A maintainer then makes it, a plain tag `vX.Y.Z` on the commit
+  the run built, and runs the same run again.
 
 What is signed is what the build produced. The signature says that a
 release came out of this workflow, on a commit of `main`; it cannot say
