@@ -191,9 +191,9 @@ network drive, not behind a drive letter that stands for a folder, and with
 no link on the way to it.
 Only the files the release names are looked at.
 
-The exit code is 0 when the manifest is signed, at least one file of the
-release was found in the folder, and each one that was found was read and
-is the file the release names.
+The exit code is 0 when the manifest is signed, at least one file the
+release names was read and is that file, and each of the others either is
+too or was not there when it was looked for.
 
 Usage: corelane verify [FOLDER]
 

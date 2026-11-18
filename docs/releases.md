@@ -38,12 +38,12 @@ the files the manifest names: anything else in the folder is not looked at.
 Files of the release that are not in the folder are listed as `not here when
 looked for`; that is no fault as long as one of them is there.
 
-The exit code is 0 when the manifest is signed, at least one file of the
-release was found in the folder, and every one that was found was read and
-is the file the release names. A file that was found and could not be read
-was not checked, and that is a failure like a file that is another. The exit
-code is 1 for any failure, and 2 for a command line that could not be
-understood.
+The exit code is 0 when the manifest is signed, at least one file the
+release names was read and is that file, and each of the others either is
+too or was not there when it was looked for. A file that could not be
+checked, because it could not be opened or read, is a failure like a file
+that is another. The exit code is 1 for any failure, and 2 for a command
+line that could not be understood.
 
 The folder is named by a path on a hard disk of this machine, or on a drive
 that Windows treats as one, such as a memory stick. A network drive is not

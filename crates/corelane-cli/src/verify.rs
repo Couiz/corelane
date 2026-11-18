@@ -54,7 +54,7 @@ pub(crate) fn report(folder: &str, looked: &Looked) -> Report {
             Standing::Same => "as signed".to_owned(),
             Standing::Differs(differs) => format!("NOT as signed: {differs}"),
             Standing::Absent => "not here when looked for".to_owned(),
-            Standing::Unread(why) => format!("not checked, it could not be read: {why}"),
+            Standing::Unread(why) => format!("not checked: {why}"),
         };
         let _ = writeln!(
             text,
@@ -77,8 +77,8 @@ pub(crate) fn report(folder: &str, looked: &Looked) -> Report {
         );
     } else if same + absent != all {
         text.push_str(
-            "Not every file of the release that was found could be read, so not all of them \
-             were checked.\n",
+            "At least one file of the release could not be checked. What was checked is as \
+             signed.\n",
         );
     } else if same == 0 {
         text.push_str("None of the files of the release was here when it was looked for.\n");
@@ -219,12 +219,11 @@ Whatever else is in the folder was not looked at.
         let unread = || Standing::Unread("Access is denied.".to_owned());
         let said = report(".", &looked([Standing::Same, unread(), Standing::Absent]));
         assert!(said.text.contains(
-            "  corelane-tray.exe                633856 bytes  not checked, it could not be read: \
-             Access is denied.\n"
+            "  corelane-tray.exe                633856 bytes  not checked: Access is denied.\n"
         ));
         assert!(said.text.ends_with(
-            "\nNot every file of the release that was found could be read, so not all of \
-             them were checked.\n"
+            "\nAt least one file of the release could not be checked. What was checked is as \
+             signed.\n"
         ));
         assert!(!said.good);
 

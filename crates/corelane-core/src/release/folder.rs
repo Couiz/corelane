@@ -178,6 +178,7 @@ fn standing(folder: &Reached, entry: &Entry, held: &mut Vec<File>) -> Standing {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::PathBuf;
     use std::process::Command;
 
     use super::*;
@@ -381,10 +382,12 @@ mod tests {
 
     /// A drive letter this test made stand for a folder, taken back when
     /// dropped. There is one only for a letter that was free and was
-    /// given its meaning here: a letter that stands for something already
-    /// is never touched.
+    /// given its meaning here, and what is taken back is that meaning and
+    /// no other: a letter that stands for something else, before or by
+    /// then, is never touched.
     struct Letter {
         drive: String,
+        folder: PathBuf,
         taken_back: bool,
     }
 
@@ -402,18 +405,33 @@ mod tests {
                 // Only then is there something to take back.
                 made.then(|| Self {
                     drive,
+                    folder: folder.to_owned(),
                     taken_back: false,
                 })
             })
         }
 
-        /// Takes the letter's meaning back, and says whether that worked.
+        /// Takes back that the letter stands for the folder, and says
+        /// whether that worked. If the letter stands for something else by
+        /// now, nothing is changed.
         fn take_back(&mut self) -> bool {
-            self.taken_back = Command::new("subst")
-                .arg(&self.drive)
-                .arg("/D")
-                .output()
-                .is_ok_and(|removed| removed.status.success());
+            use std::os::windows::ffi::OsStrExt as _;
+
+            use windows_sys::Win32::Storage::FileSystem::{
+                DDD_EXACT_MATCH_ON_REMOVE, DDD_REMOVE_DEFINITION, DefineDosDeviceW,
+            };
+
+            let drive: Vec<u16> = self.drive.encode_utf16().chain([0]).collect();
+            let folder: Vec<u16> = self.folder.as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: both names end with a NUL and outlive the call.
+            let removed = unsafe {
+                DefineDosDeviceW(
+                    DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE,
+                    drive.as_ptr(),
+                    folder.as_ptr(),
+                )
+            };
+            self.taken_back = removed != 0;
             self.taken_back
         }
     }
@@ -445,8 +463,10 @@ mod tests {
                     .to_owned()
             )
         );
+        // Taken back once, it is gone; there is nothing to take back twice.
         assert!(letter.take_back(), "{} was left behind", letter.drive);
         assert!(!Path::new(&root).exists());
+        assert!(!letter.take_back());
     }
 
     #[test]
