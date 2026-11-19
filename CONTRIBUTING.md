@@ -50,8 +50,8 @@ rest keep to temporary folders and to corelane's data directory.
 
 Tests that only hold on one particular processor are named
 `hardware_<processor>_*` and ignored as well. CI runs on GitHub's runners,
-which are none of those processors, so run them when you have the processor
-and change what they cover:
+which are none of those processors, so run them when you have the processor,
+with every core and SMT enabled, and change what they cover:
 
 ```console
 cargo test -p corelane-core --lib --locked -- --ignored hardware_ryzen_9950x3d

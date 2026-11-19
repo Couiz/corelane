@@ -1488,7 +1488,9 @@ mod tests {
 
     /// How grants to the users of the machine read back when they are the
     /// only entries of what is at `path`. Each of `rights` is how `icacls`
-    /// writes what one entry grants.
+    /// writes what one entry grants. Whatever is at `path` must have no
+    /// entries but the ones its folder handed on: those are taken off,
+    /// others would stay.
     fn users_entries(path: &Path, rights: &[&str]) -> Vec<Entry> {
         let set = Command::new("icacls")
             .arg(path)
@@ -1515,10 +1517,16 @@ mod tests {
     #[test]
     fn only_reading_and_running_counts_as_reading_only() {
         let dir = TempDir::new("datadir-rights");
+        // What is tried on is made in a folder that hands its own entries
+        // on, so that those are all it has and `icacls` can take them off.
+        // A temporary folder may hand on none: what is made in it then
+        // gets entries of the account's choosing, which stay.
+        let within = dir.path().join("within");
+        create(&within, LETS_USERS_IN).unwrap();
         // A new file each time: what is granted is added to what is
         // there.
         let granted = |rights: &str| {
-            let file = dir.path().join("file");
+            let file = within.join("file");
             fs::write(&file, "").unwrap();
             let entry = users_entries(&file, &[rights])[0];
             fs::remove_file(&file).unwrap();
@@ -1558,7 +1566,7 @@ mod tests {
         // same way. The folder itself must let its owner look at it, so
         // each time there is an entry that stays with it too.
         let passed_on = |rights: &str| {
-            let folder = dir.path().join("folder");
+            let folder = within.join("folder");
             fs::create_dir(&folder).unwrap();
             let rights = format!("(OI)(CI)(IO){rights}");
             let entries = users_entries(&folder, &["(RX)", &rights]);
