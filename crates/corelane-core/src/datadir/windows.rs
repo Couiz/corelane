@@ -1083,6 +1083,11 @@ unsafe fn entries(list: *const ACL) -> Result<Vec<Entry>, DataDirError> {
 mod tests {
     use std::process::Command;
 
+    use windows_sys::Win32::Security::Authorization::SetNamedSecurityInfoW;
+    use windows_sys::Win32::Security::{
+        PROTECTED_DACL_SECURITY_INFORMATION, UNPROTECTED_DACL_SECURITY_INFORMATION,
+    };
+
     use super::*;
     use crate::journal::Journal;
     use crate::testing::TempDir;
@@ -1486,13 +1491,83 @@ mod tests {
         assert!(again.open("journal").unwrap().is_some());
     }
 
+    /// Takes every entry of its own off what is at `path`. Its folder's are
+    /// kept from it as well, or given to it again, as `folders` says. The
+    /// answer is the error code Windows gives.
+    fn without_entries(path: &Path, folders: u32) -> u32 {
+        /// A list of entries where Windows wants one: at an address that
+        /// four divides, which `ACL` does not ask for by itself.
+        #[repr(C, align(4))]
+        struct Aligned(ACL);
+        let name = wide(path.as_os_str()).unwrap();
+        // A list of entries with none in it.
+        let none = Aligned(ACL {
+            AclRevision: 2,
+            Sbz1: 0,
+            AclSize: u16::try_from(size_of::<ACL>()).unwrap(),
+            AceCount: 0,
+            Sbz2: 0,
+        });
+        // SAFETY: the path is terminated, the list is a whole one that
+        // says it holds nothing and lies where four divides the address,
+        // and both outlive the call. No owner, group or auditing is passed,
+        // as the third argument says.
+        unsafe {
+            SetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | folders,
+                null_mut(),
+                null_mut(),
+                &raw const none.0,
+                null(),
+            )
+        }
+    }
+
+    /// Takes every entry off what is at `path`, and keeps its folder's from
+    /// coming back to it.
+    fn bare(path: &Path) {
+        let set = without_entries(path, PROTECTED_DACL_SECURITY_INFORMATION);
+        assert_eq!(set, ERROR_SUCCESS, "{}", path.display());
+    }
+
+    /// A folder to try rights on. When this goes, removing the folder is
+    /// tried, also when the test fails with the folder left bare: nothing
+    /// could list it then to remove it with the rest. A removal that fails
+    /// on the way out is not reported.
+    struct Tried(PathBuf);
+
+    impl Tried {
+        /// Removes the folder, once it has its folder's entries again,
+        /// which let it be removed whatever it was left with.
+        fn remove(&self) -> io::Result<()> {
+            match without_entries(&self.0, UNPROTECTED_DACL_SECURITY_INFORMATION) {
+                ERROR_SUCCESS => fs::remove_dir(&self.0),
+                code => Err(io::Error::from_raw_os_error(code.cast_signed())),
+            }
+        }
+    }
+
+    impl Drop for Tried {
+        fn drop(&mut self) {
+            // Nothing to do, and nothing to say, when the test removed it.
+            let _ = self.remove();
+        }
+    }
+
     /// How grants to the users of the machine read back when they are the
     /// only entries of what is at `path`. Each of `rights` is how `icacls`
     /// writes what one entry grants.
+    ///
+    /// What is at `path` is left without an entry first, and kept from
+    /// being given its folder's, so that what is counted below is the
+    /// grants asked for here and nothing else.
     fn users_entries(path: &Path, rights: &[&str]) -> Vec<Entry> {
+        bare(path);
         let set = Command::new("icacls")
             .arg(path)
-            .args(["/inheritance:r", "/grant"])
+            .arg("/grant")
             .args(
                 rights
                     .iter()
@@ -1504,7 +1579,12 @@ mod tests {
         let (_, protection) =
             inspect(path).unwrap_or_else(|code| panic!("{rights:?}: error {code}"));
         let entries = protection.entries.unwrap();
-        assert_eq!(entries.len(), rights.len(), "{rights:?}");
+        // Said only when the count is wrong: what `icacls` finds there.
+        let found = || {
+            let listed = Command::new("icacls").arg(path).output().unwrap();
+            String::from_utf8_lossy(&listed.stdout).into_owned()
+        };
+        assert_eq!(entries.len(), rights.len(), "{rights:?}: {}", found());
         for entry in &entries {
             assert_eq!(entry.trustee, Trustee::Other);
             assert!(entry.grants);
@@ -1515,10 +1595,15 @@ mod tests {
     #[test]
     fn only_reading_and_running_counts_as_reading_only() {
         let dir = TempDir::new("datadir-rights");
+        // What is tried on is made in a folder that hands full rights on.
+        // That is what lets it be looked at and removed again, whatever it
+        // grants itself. A temporary folder need not hand anything on.
+        let within = dir.path().join("within");
+        create(&within, LETS_USERS_IN).unwrap();
         // A new file each time: what is granted is added to what is
         // there.
         let granted = |rights: &str| {
-            let file = dir.path().join("file");
+            let file = within.join("file");
             fs::write(&file, "").unwrap();
             let entry = users_entries(&file, &[rights])[0];
             fs::remove_file(&file).unwrap();
@@ -1555,20 +1640,14 @@ mod tests {
         }
 
         // On a folder, what is only there to be passed on is judged the
-        // same way. The folder itself must let its owner look at it, so
-        // each time there is an entry that stays with it too.
+        // same way. Each time there is an entry that stays with the folder
+        // too, to tell the two kinds apart by.
         let passed_on = |rights: &str| {
-            let folder = dir.path().join("folder");
-            fs::create_dir(&folder).unwrap();
+            let folder = Tried(within.join("folder"));
+            fs::create_dir(&folder.0).unwrap();
             let rights = format!("(OI)(CI)(IO){rights}");
-            let entries = users_entries(&folder, &["(RX)", &rights]);
-            let reset = Command::new("icacls")
-                .arg(&folder)
-                .arg("/reset")
-                .output()
-                .unwrap();
-            assert!(reset.status.success(), "{reset:?}");
-            fs::remove_dir(&folder).unwrap();
+            let entries = users_entries(&folder.0, &["(RX)", &rights]);
+            folder.remove().unwrap();
             let kept: Vec<_> = entries.iter().filter(|entry| !entry.passed_on).collect();
             assert_eq!(kept.len(), 1, "{rights}");
             assert!(kept[0].reads_only);

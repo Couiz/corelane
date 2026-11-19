@@ -26,17 +26,11 @@ jobs:
   ci:
     # The branch rules on main require a status check with exactly this name.
     name: CI
-    # The repository variable CI_RUNNER, a JSON list of labels such as
-    # ["self-hosted","corelane"], sends the job to a runner of our own, which
-    # must already provide rustup, git, pwsh and cargo-deny. Without the
-    # variable the job runs on GitHub's Windows runner.
-    #
-    # A self-hosted runner executes whatever a pull request contains, as the
-    # account it runs under, and a pull request can name the runner's labels
-    # itself. Before the repository can receive pull requests from people who
-    # are not maintainers, the runner must be stopped and unregistered, and
-    # only then the variable removed. The steps are tracked in issue #2.
-    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"windows-latest"') }}
+    # Always GitHub's runner, never one of our own: the job executes whatever
+    # a pull request contains, and anyone can open a pull request. A runner
+    # of our own would run that as the account it runs under, on a machine
+    # that is kept.
+    runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -47,7 +41,6 @@ jobs:
         run: rustup toolchain install
 
       - name: Install cargo-deny
-        if: runner.environment == 'github-hosted'
         env:
           DENY: cargo-deny-0.20.2-x86_64-pc-windows-msvc
           DENY_SHA256: 975a22143262fd27476d19ee00c7af67978426e40e1dee94eed6bbade1cf87dc
@@ -63,7 +56,6 @@ jobs:
           Copy-Item (Join-Path $env:RUNNER_TEMP "$env:DENY/cargo-deny.exe") (Join-Path $env:USERPROFILE '.cargo/bin/cargo-deny.exe')
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: runner.environment == 'github-hosted'
 
       - name: Format
         run: cargo fmt --all --check
@@ -73,23 +65,6 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --locked
-
-      # Tests that only hold on one particular machine are ignored by default.
-      # The repository variable CI_HARDWARE says which machine the runner is,
-      # for example ryzen_9950x3d, and selects the tests named
-      # hardware_<machine>_*. Naming a machine that has no tests is an error,
-      # so a mistyped value cannot pass by running nothing.
-      - name: Hardware tests
-        if: vars.CI_HARDWARE != ''
-        env:
-          HARDWARE: ${{ vars.CI_HARDWARE }}
-        run: |
-          $output = cargo test -p corelane-core --lib --locked -- --ignored "hardware_$env:HARDWARE" 2>&1 | Out-String
-          Write-Host $output
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($output -notmatch 'test result: ok\. [1-9]') {
-            throw "no hardware test matches CI_HARDWARE=$env:HARDWARE"
-          }
 
       - name: Documentation
         run: cargo doc --workspace --no-deps --locked
