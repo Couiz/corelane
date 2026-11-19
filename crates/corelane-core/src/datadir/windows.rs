@@ -1532,9 +1532,10 @@ mod tests {
         assert_eq!(set, ERROR_SUCCESS, "{}", path.display());
     }
 
-    /// A folder to try rights on, gone when this is, also when the test
-    /// fails with the folder left bare: nothing could list it then to
-    /// remove it with the rest.
+    /// A folder to try rights on. When this goes, removing the folder is
+    /// tried, also when the test fails with the folder left bare: nothing
+    /// could list it then to remove it with the rest. A removal that fails
+    /// on the way out is not reported.
     struct Tried(PathBuf);
 
     impl Tried {
