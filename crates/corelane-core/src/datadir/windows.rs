@@ -1492,18 +1492,23 @@ mod tests {
     /// Takes every entry off what is at `path`, and keeps its folder's from
     /// coming back to it.
     fn bare(path: &Path) {
+        /// A list of entries where Windows wants one: at an address that
+        /// four divides, which `ACL` does not ask for by itself.
+        #[repr(C, align(4))]
+        struct Aligned(ACL);
         let name = wide(path.as_os_str()).unwrap();
         // A list of entries with none in it.
-        let none = ACL {
+        let none = Aligned(ACL {
             AclRevision: 2,
             Sbz1: 0,
             AclSize: u16::try_from(size_of::<ACL>()).unwrap(),
             AceCount: 0,
             Sbz2: 0,
-        };
+        });
         // SAFETY: the path is terminated, the list is a whole one that
-        // says it holds nothing, and both outlive the call. No owner, group
-        // or auditing is passed, as the third argument says.
+        // says it holds nothing and lies where four divides the address,
+        // and both outlive the call. No owner, group or auditing is passed,
+        // as the third argument says.
         let set = unsafe {
             SetNamedSecurityInfoW(
                 name.as_ptr(),
@@ -1511,7 +1516,7 @@ mod tests {
                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                 null_mut(),
                 null_mut(),
-                &raw const none,
+                &raw const none.0,
                 null(),
             )
         };
@@ -1522,9 +1527,9 @@ mod tests {
     /// only entries of what is at `path`. Each of `rights` is how `icacls`
     /// writes what one entry grants.
     ///
-    /// What is at `path` is left without an entry first. Which ones a new
-    /// file starts with is the machine's business: its folder's, or ones
-    /// of the account's choosing, and `icacls` takes off only the former.
+    /// What is at `path` is left without an entry first, and kept from
+    /// being given its folder's, so that what is counted below is the
+    /// grants asked for here and nothing else.
     fn users_entries(path: &Path, rights: &[&str]) -> Vec<Entry> {
         bare(path);
         let set = Command::new("icacls")
