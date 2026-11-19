@@ -1083,6 +1083,9 @@ unsafe fn entries(list: *const ACL) -> Result<Vec<Entry>, DataDirError> {
 mod tests {
     use std::process::Command;
 
+    use windows_sys::Win32::Security::Authorization::SetNamedSecurityInfoW;
+    use windows_sys::Win32::Security::PROTECTED_DACL_SECURITY_INFORMATION;
+
     use super::*;
     use crate::journal::Journal;
     use crate::testing::TempDir;
@@ -1486,15 +1489,47 @@ mod tests {
         assert!(again.open("journal").unwrap().is_some());
     }
 
+    /// Takes every entry off what is at `path`, and keeps its folder's from
+    /// coming back to it.
+    fn bare(path: &Path) {
+        let name = wide(path.as_os_str()).unwrap();
+        // A list of entries with none in it.
+        let none = ACL {
+            AclRevision: 2,
+            Sbz1: 0,
+            AclSize: u16::try_from(size_of::<ACL>()).unwrap(),
+            AceCount: 0,
+            Sbz2: 0,
+        };
+        // SAFETY: the path is terminated, the list is a whole one that
+        // says it holds nothing, and both outlive the call. No owner, group
+        // or auditing is passed, as the third argument says.
+        let set = unsafe {
+            SetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &raw const none,
+                null(),
+            )
+        };
+        assert_eq!(set, ERROR_SUCCESS, "{}", path.display());
+    }
+
     /// How grants to the users of the machine read back when they are the
     /// only entries of what is at `path`. Each of `rights` is how `icacls`
-    /// writes what one entry grants. Whatever is at `path` must have no
-    /// entries but the ones its folder handed on: those are taken off,
-    /// others would stay.
+    /// writes what one entry grants.
+    ///
+    /// What is at `path` is left without an entry first. Which ones a new
+    /// file starts with is the machine's business: its folder's, or ones
+    /// of the account's choosing, and `icacls` takes off only the former.
     fn users_entries(path: &Path, rights: &[&str]) -> Vec<Entry> {
+        bare(path);
         let set = Command::new("icacls")
             .arg(path)
-            .args(["/inheritance:r", "/grant"])
+            .arg("/grant")
             .args(
                 rights
                     .iter()
@@ -1506,7 +1541,12 @@ mod tests {
         let (_, protection) =
             inspect(path).unwrap_or_else(|code| panic!("{rights:?}: error {code}"));
         let entries = protection.entries.unwrap();
-        assert_eq!(entries.len(), rights.len(), "{rights:?}");
+        // Said only when the count is wrong: what `icacls` finds there.
+        let found = || {
+            let listed = Command::new("icacls").arg(path).output().unwrap();
+            String::from_utf8_lossy(&listed.stdout).into_owned()
+        };
+        assert_eq!(entries.len(), rights.len(), "{rights:?}: {}", found());
         for entry in &entries {
             assert_eq!(entry.trustee, Trustee::Other);
             assert!(entry.grants);
@@ -1517,10 +1557,10 @@ mod tests {
     #[test]
     fn only_reading_and_running_counts_as_reading_only() {
         let dir = TempDir::new("datadir-rights");
-        // What is tried on is made in a folder that hands its own entries
-        // on, so that those are all it has and `icacls` can take them off.
-        // A temporary folder may hand on none: what is made in it then
-        // gets entries of the account's choosing, which stay.
+        // What is tried on is made in a folder that hands full rights on.
+        // That is what lets it be removed again, whatever it grants
+        // itself, and what `icacls /reset` below gives back to a folder. A
+        // temporary folder need not hand anything on.
         let within = dir.path().join("within");
         create(&within, LETS_USERS_IN).unwrap();
         // A new file each time: what is granted is added to what is
