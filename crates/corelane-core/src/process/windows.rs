@@ -66,10 +66,8 @@ pub struct Details {
     /// for this very process; `None` when Windows would not say. Like
     /// every bare id, it may have passed to another process since.
     pub parent: Option<u32>,
-    /// What Windows calls the program it runs: the full path of its
-    /// executable, such as `C:\Games\game.exe`, or the name alone of a
-    /// process that has no executable file. `None` when Windows would not
-    /// say.
+    /// What Windows calls the program it runs (see [`Image`]); `None` when
+    /// Windows would not say.
     pub image: Option<Image>,
     /// The session it runs in; `None` when Windows would not say.
     pub session: Option<u32>,
@@ -210,6 +208,22 @@ fn last_error() -> ProcessError {
     match unsafe { GetLastError() } {
         ERROR_ACCESS_DENIED => ProcessError::Denied,
         code => ProcessError::Os(code),
+    }
+}
+
+/// What a process is known by, going by the two forms in which Windows
+/// names the program it runs: `usual`, the full path in the form paths
+/// usually have, and `native`, the form the kernel uses. Either is `None`
+/// when Windows will not say.
+///
+/// The path in the usual form is what a process is known by wherever there
+/// is one. The few processes Windows makes without an executable file have
+/// none, and asking for it fails; only then is `native` asked for, and
+/// [`Image::without_file`] says whether it is the name of such a process.
+fn known_by(usual: Option<String>, native: impl FnOnce() -> Option<String>) -> Option<Image> {
+    match usual {
+        Some(path) => Some(Image::Path(path.into())),
+        None => Image::without_file(&native()?),
     }
 }
 
@@ -450,16 +464,10 @@ impl Handle {
     }
 
     /// What Windows calls the program this process runs; `None` when it
-    /// will not say.
-    ///
-    /// That is the full path of the executable, in the form paths usually
-    /// have (`C:\Games\game.exe`). The few processes Windows makes without
-    /// an executable file have no such path, and asking for it fails. What
-    /// is left then is the name Windows gives the program in the form the
-    /// kernel uses, and [`Image::known_by`] says whether that is the name
-    /// of such a process.
+    /// will not say. See [`known_by`] for what is made of the two forms
+    /// Windows has for that.
     fn image(&self) -> Option<Image> {
-        Image::known_by(self.image_name(PROCESS_NAME_WIN32), || {
+        known_by(self.image_name(PROCESS_NAME_WIN32), || {
             self.image_name(PROCESS_NAME_NATIVE)
         })
     }
@@ -948,6 +956,33 @@ mod tests {
         assert_eq!(image.file_name(), own.file_name());
         assert!(details.session.is_some());
         assert_eq!(details.session, session_of(std::process::id()));
+    }
+
+    #[test]
+    fn a_process_windows_has_no_path_for_is_known_by_its_bare_name() {
+        let native = |name: &'static str| move || Some(name.to_owned());
+        // No path in the usual form, which is what asking for the path of
+        // `vmmemWSL` comes to, and a bare name in the kernel's form.
+        assert_eq!(
+            known_by(None, native("vmmemWSL")),
+            Some(Image::Name("vmmemWSL".into()))
+        );
+        // No path and no name to speak of: `System`, or an ordinary
+        // program whose path could not be put in the usual form.
+        assert_eq!(known_by(None, native("")), None);
+        assert_eq!(
+            known_by(None, native(r"\Device\HarddiskVolume3\Games\game.exe")),
+            None
+        );
+        assert_eq!(known_by(None, || None), None);
+        // Where there is a path, that is what the process is known by, and
+        // the kernel's form is not asked for.
+        assert_eq!(
+            known_by(Some(r"C:\Games\game.exe".to_owned()), || {
+                panic!("the kernel's form was asked for")
+            }),
+            Some(Image::Path(r"C:\Games\game.exe".into()))
+        );
     }
 
     #[test]

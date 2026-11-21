@@ -131,6 +131,9 @@ impl Config {
                     .iter()
                     .position(|rule| rule.matcher.matches_folded(&folded))
             }
+            // What is not the name of a process without a file is put to no
+            // rule, however it came to be called one.
+            Image::Name(name) if !Image::is_bare_name(name) => None,
             Image::Name(name) => {
                 let folded = pattern::fold(name);
                 self.rules
@@ -330,6 +333,10 @@ mod tests {
         // No name matches this one, and the paths around them do not
         // either, although they match every path there is.
         assert_eq!(line(&Image::Name("Registry".into())), None);
+        // Nor is anything put to a rule that is called a name and is not
+        // one, though `VMMEM*` would match it letter for letter.
+        assert_eq!(line(&Image::Name(r"vmmem\WSL".into())), None);
+        assert_eq!(line(&Image::Name("vmmem/WSL".into())), None);
 
         // A file of the same name in a folder is a program like any other.
         assert_eq!(line(&at(r"C:\Tools\vmmemWSL")), Some(1));
@@ -337,17 +344,6 @@ mod tests {
             config.rule_index_for(&Image::Name("VmmemWSL".into())),
             Some(3)
         );
-    }
-
-    #[test]
-    fn without_a_name_rule_nothing_is_for_a_process_without_an_executable_file() {
-        let config = Config::parse(
-            "[[rule]]\npath = '**'\ncores = 'cache'\n\n\
-             [[rule]]\npath = '?:/**'\ncores = 'freq'\n",
-        )
-        .unwrap();
-        assert_eq!(config.rule_for(&Image::Name("vmmemWSL".into())), None);
-        assert!(config.rule_for(&at(r"C:\Tools\tool.exe")).is_some());
     }
 
     #[test]

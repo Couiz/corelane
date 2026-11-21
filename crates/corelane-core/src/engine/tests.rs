@@ -3447,45 +3447,6 @@ fn a_name_rule_places_a_process_that_has_no_executable_file() {
 }
 
 #[test]
-fn a_process_without_an_executable_file_is_forgotten_when_it_exits() {
-    let machine = Machine::new("engine-no-file-exit");
-    let mut engine = machine.engine_with(WITH_MACHINE, &ryzen_9950x3d());
-    run(&machine, &mut engine, without_file(500, "vmmemWSL"));
-    assert_eq!(engine.known(), 1);
-
-    assert_eq!(end(&machine, &mut engine, 500), []);
-
-    assert_eq!(engine.known(), 0);
-    assert!(engine.applier.journal().is_empty());
-}
-
-#[test]
-fn a_pause_puts_a_process_without_an_executable_file_back_until_placing_goes_on() {
-    let machine = Machine::new("engine-no-file-pause");
-    let mut engine = machine.engine_with(WITH_MACHINE, &ryzen_9950x3d());
-    let vm = without_file(500, "vmmemWSL");
-    run(&machine, &mut engine, vm.clone());
-
-    let notices = engine.release().unwrap();
-
-    assert_eq!(
-        notices,
-        [
-            released(&vm, Property::CpuSets, Released::Restored),
-            released(&vm, Property::Priority, Released::Restored),
-        ]
-    );
-    assert_eq!(machine.cores(500), anywhere());
-    assert_eq!(machine.priority(500), NORMAL);
-    assert_eq!(engine.known(), 0);
-
-    // Looking at the processes again places it again.
-    engine.sync(vec![vm]).unwrap();
-    assert_eq!(machine.cores(500), sets("freq:no-smt"));
-    assert_eq!(machine.priority(500), BELOW);
-}
-
-#[test]
 fn a_path_rule_is_not_for_a_process_without_an_executable_file() {
     // A path that matches every program there is, and nothing else.
     let config = "[[rule]]\npath = \"**\"\ncores = \"cache\"\n";

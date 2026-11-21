@@ -180,9 +180,7 @@ impl Setup {
     ///
     /// Nothing gets past this but a program with an executable file: the
     /// path of that file is what the questions below are asked of, and
-    /// there is no way to them without one. A process that has no file
-    /// is left alone before its session or anything else is looked at, so
-    /// that nothing found out about it later can have it moved.
+    /// there is no way to them without one.
     fn skip(&self, facts: &Facts) -> Option<Skip> {
         let path = match facts.image.as_ref() {
             Some(Image::Path(path)) => path,
@@ -247,10 +245,8 @@ pub struct Facts {
     /// The id of the process that started it, if that is known. Like every
     /// bare id, it may have passed to another process since.
     pub parent: Option<u32>,
-    /// What Windows calls the program it runs: the full path of its
-    /// executable, such as `C:\Games\game.exe`, or the name alone of a
-    /// process that has no executable file. `None` when Windows would not
-    /// say.
+    /// What Windows calls the program it runs (see [`Image`]); `None` when
+    /// Windows would not say.
     pub image: Option<Image>,
     /// The session it runs in; `None` when Windows would not say.
     pub session: Option<u32>,
@@ -1112,12 +1108,6 @@ impl<P: Processes> Engine<P> {
 
     /// What a process is to the engine, given the rule of the game that
     /// started it, if one did.
-    ///
-    /// A rule is looked for with whatever Windows calls the program, a
-    /// path or a name alone: the configuration knows which rules are for
-    /// which. A process no rule is for and no game started makes room only
-    /// if nothing in [`Setup::skip`] speaks against it, and that lets
-    /// through none but programs with an executable file.
     fn role_of(&self, facts: &Facts, game: Option<usize>) -> Role {
         if facts.process.pid == self.setup.host.pid {
             return Role::LeftAlone(Skip::Own);

@@ -92,8 +92,8 @@ name = "vmmemWSL"
 cores = ["freq", "e-cores"]
 ```
 
-This rule moves the whole virtual machine, and with it everything that runs
-inside WSL. corelane cannot place single Linux programs. Like every rule, it
+This rule moves the virtual machine as a whole: corelane cannot place single
+Linux programs. Like every rule, it
 [changes nothing](#groups-a-processor-does-not-have) on a processor that has
 none of its groups, and then writes nothing to the log either:
 `corelane validate` shows which processors the rule comes to on yours.

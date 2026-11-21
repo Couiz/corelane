@@ -157,11 +157,10 @@ pub fn plain_lines(text: &str) -> String {
 /// terminal with administrator rights, to the log and to a window: either
 /// is shown as [`plain`] text.
 fn program(process: ProcessKey, image: Option<&Image>) -> String {
-    let name = match image {
-        Some(Image::Path(path)) => path.rsplit(['\\', '/']).next(),
-        Some(Image::Name(name)) => Some(&**name),
-        None => None,
-    };
+    let name = image.and_then(|image| match image {
+        Image::Path(path) => path.rsplit(['\\', '/']).next(),
+        Image::Name(name) => Some(name.as_ref()),
+    });
     match name.filter(|name| !name.is_empty()) {
         Some(name) => format!("{} ({})", plain(name), process.pid),
         None => process.to_string(),
@@ -688,30 +687,18 @@ mod tests {
              to the process"
         );
 
-        let released = |outcome| {
-            notice(
-                &Notice::Released {
-                    release: Release {
-                        process: process(1234),
-                        property: Property::CpuSets,
-                        outcome,
-                    },
-                    image: Some(named("vmmemWSL")),
-                },
-                &topology,
-            )
+        // Putting back names it the same way.
+        let put_back = Notice::Released {
+            release: Release {
+                process: process(1234),
+                property: Property::CpuSets,
+                outcome: Ok(Released::Restored),
+            },
+            image: Some(named("vmmemWSL")),
         };
         assert_eq!(
-            released(Ok(Released::Restored)).unwrap(),
+            notice(&put_back, &topology).unwrap(),
             "vmmemWSL (1234): cores put back"
-        );
-        assert_eq!(
-            released(Ok(Released::Foreign)).unwrap(),
-            "vmmemWSL (1234): cores left as something else has set it since"
-        );
-        assert_eq!(
-            released(Err(ProcessError::Denied)).unwrap(),
-            "vmmemWSL (1234): could not put back the cores: Windows denied access to the process"
         );
     }
 

@@ -128,10 +128,8 @@ impl World {
     /// now on.
     fn name(&self, process: ProcessKey, image: &Image) {
         let mut running = self.running.lock().unwrap();
-        for facts in running.iter_mut() {
-            if facts.process == process {
-                facts.image = Some(image.clone());
-            }
+        if let Some(facts) = running.iter_mut().find(|facts| facts.process == process) {
+            facts.image = Some(image.clone());
         }
     }
 

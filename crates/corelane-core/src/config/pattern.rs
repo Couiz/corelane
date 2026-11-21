@@ -19,6 +19,7 @@
 use std::fmt;
 
 use super::{MAX_PATTERN_CHARS, case};
+use crate::process::Image;
 
 /// Which programs a rule is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,22 +225,17 @@ impl Matcher {
     /// such a process.
     #[must_use]
     pub fn matches_name(&self, name: &str) -> bool {
-        self.matches_name_folded(&fold(name))
+        Image::is_bare_name(name) && self.matches_name_folded(&fold(name))
     }
 
-    /// [`Matcher::matches_name`] for a name that went through [`fold`]
-    /// already.
+    /// [`Matcher::matches_name`] for a name that is known to be the name of
+    /// such a process and went through [`fold`] already.
     pub(super) fn matches_name_folded(&self, folded: &[char]) -> bool {
         match self {
-            Self::Name(pattern) => match pattern.parts.as_slice() {
-                // Folding has turned every separator into this one.
-                [Part::Text(name)] => {
-                    !folded.is_empty() && !folded.contains(&'\\') && wild(name, folded)
-                }
-                _ => false,
-            },
-            // The pattern is not looked at. Compared as paths are, `**`
-            // would match a name: it may stand for no folder at all.
+            Self::Name(pattern) => {
+                matches!(pattern.parts.as_slice(), [Part::Text(name)] if wild(name, folded))
+            }
+            // The pattern is not looked at: see the module documentation.
             Self::Path(_) => false,
         }
     }
