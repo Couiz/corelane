@@ -444,7 +444,7 @@ fn start_under(
 mod tests {
     use std::process::{Command, Stdio};
 
-    use corelane_core::process::System;
+    use corelane_core::process::{Image, System};
     use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, GetProcessId, TerminateProcess, WaitForSingleObject,
@@ -571,11 +571,10 @@ mod tests {
         let details = System.details(child.id()).unwrap();
 
         assert_eq!(details.parent, Some(parent.0.id()));
-        assert!(
-            details
-                .image
-                .is_some_and(|image| image.to_lowercase().ends_with(r"\ping.exe"))
-        );
+        assert!(matches!(
+            details.image,
+            Some(Image::Path(path)) if path.to_lowercase().ends_with(r"\ping.exe")
+        ));
     }
 
     #[test]
@@ -724,9 +723,10 @@ mod tests {
             .into_iter()
             .find(|pid| {
                 System.details(*pid).is_ok_and(|details| {
-                    details
-                        .image
-                        .is_some_and(|image| image.to_lowercase().ends_with(r"\winlogon.exe"))
+                    matches!(
+                        details.image,
+                        Some(Image::Path(path)) if path.to_lowercase().ends_with(r"\winlogon.exe")
+                    )
                 })
             })
             .expect("winlogon is running");

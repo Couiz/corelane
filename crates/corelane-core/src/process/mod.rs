@@ -11,6 +11,7 @@
 //! way to undo the change, and undoing is what this crate promises.
 
 use std::fmt;
+use std::sync::Arc;
 
 #[cfg(windows)]
 mod windows;
@@ -35,6 +36,51 @@ pub struct ProcessKey {
 impl fmt::Display for ProcessKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "process {}", self.pid)
+    }
+}
+
+/// What Windows calls the program a process runs.
+///
+/// Nearly every process runs an executable file, and is known by the full
+/// path of it. A few have none: Windows makes them itself, for work of its
+/// own, and has a name for each and nothing more. `vmmemWSL`, the virtual
+/// machine of WSL 2, is one of them; `Registry` and `MemCompression` are
+/// others.
+///
+/// The two are kept apart because such a name is not a path and must never
+/// be taken for one: a `path` rule is not for a process without a file,
+/// and `[background]` never moves one. There is no way to the text of an
+/// image but through one of the two, so whoever has an image in hand says
+/// which of them it deals with, and what it does about the other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Image {
+    /// The full path of the executable in its ordinary form, such as
+    /// `C:\Games\game.exe`.
+    Path(Arc<str>),
+    /// The name of a process that has no executable file, such as
+    /// `vmmemWSL`. [`Image::without_file`] makes one only of a name that
+    /// is not empty and has no `\` or `/` in it; a name that is otherwise
+    /// matches no rule.
+    Name(Arc<str>),
+}
+
+impl Image {
+    /// What a process is known by when Windows has no path for it in the
+    /// ordinary form, going by `native`: what Windows calls its program in
+    /// the form the kernel uses.
+    ///
+    /// For a program that has an executable file, that form is a path as
+    /// well, from the device up, such as
+    /// `\Device\HarddiskVolume3\Windows\System32\foo.exe`. Only a name
+    /// without a separator is the name of a process that has no file.
+    /// Anything else leaves the process unknown: an empty name, which is
+    /// what Windows has for `System`, and a path, which would be an
+    /// ordinary program whose path Windows could not put in the usual
+    /// form. No rule is tried on a guess at what such a program is.
+    #[must_use]
+    pub fn without_file(native: &str) -> Option<Self> {
+        let bare = !native.is_empty() && !native.contains(['\\', '/']);
+        bare.then(|| Self::Name(native.into()))
     }
 }
 
@@ -288,6 +334,29 @@ mod tests {
         assert_eq!(CpuSetIds::new([258, 256, 257, 256]).ids(), [256, 257, 258]);
         assert_eq!(Value::cpu_sets([]), Value::CpuSets(CpuSetIds::default()));
         assert_eq!(CpuSetIds::default().ids(), [0u32; 0]);
+    }
+
+    #[test]
+    fn only_a_name_without_a_separator_is_the_name_of_a_process_without_a_file() {
+        for name in ["vmmemWSL", "Registry", "MemCompression", "vmmem", "a b.c"] {
+            assert_eq!(
+                Image::without_file(name),
+                Some(Image::Name(name.into())),
+                "{name}"
+            );
+        }
+        for native in [
+            // What Windows has for `System` and `Secure System`.
+            "",
+            // An ordinary program, as the kernel names it.
+            r"\Device\HarddiskVolume3\Windows\System32\foo.exe",
+            r"\vmmemWSL",
+            r"vmmemWSL\",
+            "/bin/sh",
+            "bin/sh",
+        ] {
+            assert_eq!(Image::without_file(native), None, "{native}");
+        }
     }
 
     #[test]

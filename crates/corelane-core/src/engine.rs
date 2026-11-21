@@ -4,7 +4,10 @@
 //! the three promises a configuration makes:
 //!
 //! - **A rule places the programs it matches.** The first rule that matches
-//!   a program's path decides, as soon as the program starts.
+//!   a program decides, as soon as the program starts. A program is matched
+//!   by the path of its executable. One of the few processes that have no
+//!   executable file is matched by the name Windows knows it by, and so by
+//!   `name` rules only (see [`Image`]).
 //! - **A game brings along what it starts.** A process started by one that
 //!   a `game = true` rule placed is placed the same way, unless a rule of
 //!   its own says otherwise. A launcher that starts the real executable and
@@ -13,7 +16,8 @@
 //!   no rule matched are moved to its cores, all the time or only while a
 //!   game is running, and get back what they had when the last game is
 //!   gone. Programs that Windows, games or graphics drivers depend on are
-//!   left alone (see [`Skip`]).
+//!   left alone, and so is every process that has no executable file (see
+//!   [`Skip`]).
 //!
 //! The engine does not look at the operating system. What it knows about a
 //! process comes in as [`Facts`], what it does goes through an [`Applier`],
@@ -50,12 +54,11 @@
 //! takes as proof, and [`Engine::sync`] for how it finds its way again.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use crate::apply::{Applied, Applier, ApplyError, Release, Released};
 use crate::config::{Config, Matcher, PatternError, Placement, Priority, When};
 use crate::journal::{Change, JournalError};
-use crate::process::{ProcessError, ProcessKey, Processes, Property, Value};
+use crate::process::{Image, ProcessError, ProcessKey, Processes, Property, Value};
 use crate::topology::{Group, GroupExpr, Topology};
 
 /// File names of programs `[background]` never moves, whatever folder they
@@ -174,15 +177,26 @@ impl Setup {
     }
 
     /// Why `[background]` leaves a process alone, if it does.
+    ///
+    /// Nothing gets past this but a program with an executable file: the
+    /// path of that file is what the questions below are asked of, and
+    /// there is no way to them without one. A process that has no file
+    /// is left alone before its session or anything else is looked at, so
+    /// that nothing found out about it later can have it moved.
     fn skip(&self, facts: &Facts) -> Option<Skip> {
-        let (Some(image), Some(session)) = (facts.image.as_deref(), facts.session) else {
+        let path = match facts.image.as_ref() {
+            Some(Image::Path(path)) => path,
+            Some(Image::Name(_)) => return Some(Skip::NoFile),
+            None => return Some(Skip::Unknown),
+        };
+        let Some(session) = facts.session else {
             return Some(Skip::Unknown);
         };
         if session != self.host.session {
             Some(Skip::OtherSession)
-        } else if self.system.matches(image) {
+        } else if self.system.matches(path) {
             Some(Skip::System)
-        } else if self.listed.iter().any(|listed| listed.matches(image)) {
+        } else if self.listed.iter().any(|listed| listed.matches(path)) {
             Some(Skip::Listed)
         } else {
             None
@@ -233,9 +247,11 @@ pub struct Facts {
     /// The id of the process that started it, if that is known. Like every
     /// bare id, it may have passed to another process since.
     pub parent: Option<u32>,
-    /// The full path of its executable, such as `C:\Games\game.exe`; `None`
-    /// when Windows would not say.
-    pub image: Option<String>,
+    /// What Windows calls the program it runs: the full path of its
+    /// executable, such as `C:\Games\game.exe`, or the name alone of a
+    /// process that has no executable file. `None` when Windows would not
+    /// say.
+    pub image: Option<Image>,
     /// The session it runs in; `None` when Windows would not say.
     pub session: Option<u32>,
 }
@@ -245,9 +261,14 @@ pub struct Facts {
 pub enum Skip {
     /// It is the process the engine runs in.
     Own,
-    /// Its executable or its session could not be read, so there is no
+    /// What it runs or its session could not be read, so there is no
     /// telling what it is.
     Unknown,
+    /// It has no executable file: Windows made it for work of its own, as
+    /// it makes the virtual machine of WSL 2 and the process that keeps
+    /// the registry. Whatever session it is in, only a rule that names it
+    /// places it.
+    NoFile,
     /// It runs in another session than the engine: a service, or a program
     /// of another user.
     OtherSession,
@@ -285,8 +306,8 @@ pub enum Notice {
     Placed {
         /// The process.
         process: ProcessKey,
-        /// The path of its executable, if it was known.
-        image: Option<Arc<str>>,
+        /// What Windows calls the program it runs, if that was known.
+        image: Option<Image>,
         /// What asked for it.
         source: Source,
         /// The value.
@@ -298,8 +319,9 @@ pub enum Notice {
     Released {
         /// The change and what came of undoing it.
         release: Release,
-        /// The path of the executable of the process, if it is still known.
-        image: Option<Arc<str>>,
+        /// What Windows calls the program the process runs, if that is
+        /// still known.
+        image: Option<Image>,
     },
     /// `[background]` began to apply: a game started, or the engine did.
     BackgroundOn,
@@ -339,7 +361,8 @@ struct Asked {
 #[derive(Debug)]
 struct Tracked {
     role: Role,
-    image: Option<Arc<str>>,
+    /// What Windows calls the program it runs, if that could be read.
+    image: Option<Image>,
     session: Option<u32>,
     /// The id of the process that started it.
     parent: Option<u32>,
@@ -360,7 +383,7 @@ impl Tracked {
             process,
             sequence: self.sequence,
             parent: self.parent,
-            image: self.image.as_deref().map(str::to_owned),
+            image: self.image.clone(),
             session: self.session,
         }
     }
@@ -428,9 +451,9 @@ impl Setup {
         }
     }
 
-    /// The position of the rule that makes the program at `image` a game,
-    /// if the rule that decides about it does.
-    fn game_rule_for(&self, image: &str) -> Option<usize> {
+    /// The position of the rule that makes the program `image` a game, if
+    /// the rule that decides about it does.
+    fn game_rule_for(&self, image: &Image) -> Option<usize> {
         self.config
             .rule_index_for(image)
             .filter(|&index| self.config.rules()[index].game)
@@ -459,8 +482,9 @@ impl Setup {
 ///   along. Which of the two the engine hears of first makes no
 ///   difference: the proof is the same, and it is looked for both times.
 /// - **What was shown once holds.** The engine remembers the game a
-///   process belongs to by the executable of that game, not by the rule
-///   that placed it, and for as long as the process runs. So the process
+///   process belongs to by what Windows calls the program of that game
+///   (see [`Image`]), not by the rule that placed it, and for as long as
+///   the process runs. So the process
 ///   is still the game's when the game is gone, after a pause, and under
 ///   another configuration, as long as that one has the same program as a
 ///   game.
@@ -502,14 +526,16 @@ pub struct Engine<P> {
     /// The process that has each id.
     by_pid: BTreeMap<u32, ProcessKey>,
     /// The game each process was shown to belong to because of who started
-    /// it: the path of the executable of the process a `game = true` rule
-    /// placed, which started it or started what did.
+    /// it: what Windows calls the program of the process a `game = true`
+    /// rule placed, which started it or started what did. That is the path
+    /// of an executable, or a name alone where the game is a process
+    /// without one; a rule is looked for with it as with any other image.
     ///
     /// This is kept for a process whatever rule is for it, and when
     /// placing is paused, which makes the engine forget everything else
     /// about it. What it comes to is asked of the configuration in force
     /// each time. It is dropped when the process is gone.
-    lineage: BTreeMap<ProcessKey, Arc<str>>,
+    lineage: BTreeMap<ProcessKey, Image>,
     /// The highest place in the order of creation of any process the
     /// engine was told about. Windows had created at least that many
     /// processes by now.
@@ -664,12 +690,11 @@ impl<P: Processes> Engine<P> {
     ///   low priority only because corelane lowered the one that started
     ///   it, that goes on record first, as in [`Engine::started`].
     /// - A process it knows is looked at again with what the list says. One
-    ///   whose executable can be read now, or whose parent turns out to be
-    ///   a game that is still running, changes hands; what a process was
-    ///   given because a
-    ///   game started it stays, whether or not that game is still there.
-    ///   What was read about a process once is kept when the list leaves
-    ///   it out.
+    ///   whose executable, or whose name where it has no executable, can be
+    ///   read now, or whose parent turns out to be a game that is still
+    ///   running, changes hands; what a process was given because a game
+    ///   started it stays, whether or not that game is still there. What
+    ///   was read about a process once is kept when the list leaves it out.
     /// - A value that could not be taken back is tried again. That it
     ///   still cannot is said only if the reason is another than the last
     ///   time.
@@ -810,8 +835,8 @@ impl<P: Processes> Engine<P> {
         self.setup = setup;
         // The position of a rule in the old configuration says nothing in
         // the new one, so no role is kept. What was asked of each process
-        // is, and so is the game it belongs to, which is remembered by the
-        // path of an executable.
+        // is, and so is the game it belongs to, which is remembered by
+        // what Windows calls its program.
         let mut order: Vec<(Option<u64>, ProcessKey)> = Vec::new();
         for (process, tracked) in &mut self.known {
             tracked.role = Role::LeftAlone(Skip::Unknown);
@@ -916,7 +941,7 @@ impl<P: Processes> Engine<P> {
             process,
             Tracked {
                 role,
-                image: facts.image.map(Arc::from),
+                image: facts.image,
                 session: facts.session,
                 parent: facts.parent,
                 sequence: facts.sequence,
@@ -1031,9 +1056,7 @@ impl<P: Processes> Engine<P> {
             process,
             sequence: facts.sequence.or(tracked.sequence),
             parent: facts.parent.or(tracked.parent),
-            image: facts
-                .image
-                .or_else(|| tracked.image.as_deref().map(str::to_owned)),
+            image: facts.image.or_else(|| tracked.image.clone()),
             session: facts.session.or(tracked.session),
         };
         let role = self.derive_role(&facts);
@@ -1041,7 +1064,7 @@ impl<P: Processes> Engine<P> {
             return;
         };
         tracked.role = role;
-        tracked.image = facts.image.map(Arc::from);
+        tracked.image = facts.image;
         tracked.session = facts.session;
         tracked.parent = facts.parent;
         tracked.sequence = facts.sequence;
@@ -1088,13 +1111,19 @@ impl<P: Processes> Engine<P> {
 
     /// What a process is to the engine, given the rule of the game that
     /// started it, if one did.
+    ///
+    /// A rule is looked for with whatever Windows calls the program, a
+    /// path or a name alone: the configuration knows which rules are for
+    /// which. A process no rule is for and no game started makes room only
+    /// if nothing in [`Setup::skip`] speaks against it, and that lets
+    /// through none but programs with an executable file.
     fn role_of(&self, facts: &Facts, game: Option<usize>) -> Role {
         if facts.process.pid == self.setup.host.pid {
             return Role::LeftAlone(Skip::Own);
         }
         let own_rule = facts
             .image
-            .as_deref()
+            .as_ref()
             .and_then(|image| self.setup.config.rule_index_for(image));
         if let Some(rule) = own_rule {
             Role::Rule(rule)
@@ -1138,12 +1167,12 @@ impl<P: Processes> Engine<P> {
     }
 
     /// The game a process was started by, if it is shown to have been
-    /// started by one: the path of the executable of that game, or of the
-    /// game that one belongs to in turn.
+    /// started by one: what Windows calls the program of that game, or of
+    /// the game that one belongs to in turn.
     ///
     /// What shows it is said at [`Engine::creator_on_record`]; whether the
     /// process found there is running is asked here.
-    fn game_above(&self, facts: &Facts) -> Option<Arc<str>> {
+    fn game_above(&self, facts: &Facts) -> Option<Image> {
         let (holder, parent) = self.creator_on_record(facts.parent, facts.sequence)?;
         let game = match parent.role {
             // A game by a rule of its own: what it starts is placed like
@@ -1378,7 +1407,7 @@ impl<P: Processes> Engine<P> {
         Ok(())
     }
 
-    fn image(&self, process: ProcessKey) -> Option<Arc<str>> {
+    fn image(&self, process: ProcessKey) -> Option<Image> {
         self.known.get(&process)?.image.clone()
     }
 

@@ -40,6 +40,7 @@ pub use hotkey::{Hotkey, HotkeyError, Hotkeys, Key, Modifiers, Named};
 pub use pattern::{Matcher, Pattern, PatternError};
 pub use plan::{Placement, Plan};
 
+use crate::process::Image;
 use crate::topology::GroupExpr;
 
 /// A configuration to start from: every kind of rule, explained and
@@ -105,22 +106,38 @@ impl Config {
         &self.hotkeys
     }
 
-    /// The rule that decides where the program at `image_path` runs: the
-    /// first one that matches it.
+    /// The rule that decides where the program `image` runs: the first one
+    /// that matches it.
+    ///
+    /// A process that has no executable file is matched by its name alone,
+    /// so the first `name` rule that matches decides: the `path` rules
+    /// above it are passed over, since no `path` rule is for such a
+    /// process.
     #[must_use]
-    pub fn rule_for(&self, image_path: &str) -> Option<&Rule> {
-        self.rule_index_for(image_path)
-            .map(|index| &self.rules[index])
+    pub fn rule_for(&self, image: &Image) -> Option<&Rule> {
+        self.rule_index_for(image).map(|index| &self.rules[index])
     }
 
     /// The position in [`Config::rules`] of the rule [`Config::rule_for`]
     /// gives.
     #[must_use]
-    pub fn rule_index_for(&self, image_path: &str) -> Option<usize> {
-        let folded = pattern::fold(image_path);
-        self.rules
-            .iter()
-            .position(|rule| rule.matcher.matches_folded(&folded))
+    pub fn rule_index_for(&self, image: &Image) -> Option<usize> {
+        // A path and a name are different questions to a rule. Which one
+        // is asked is decided here and nowhere else, by what the image is.
+        match image {
+            Image::Path(path) => {
+                let folded = pattern::fold(path);
+                self.rules
+                    .iter()
+                    .position(|rule| rule.matcher.matches_folded(&folded))
+            }
+            Image::Name(name) => {
+                let folded = pattern::fold(name);
+                self.rules
+                    .iter()
+                    .position(|rule| rule.matcher.matches_name_folded(&folded))
+            }
+        }
     }
 }
 
@@ -216,6 +233,11 @@ mod tests {
 
     const EXAMPLE: &str = include_str!("../../../../examples/corelane.toml");
 
+    /// The program whose executable is at `path`.
+    fn at(path: &str) -> Image {
+        Image::Path(path.into())
+    }
+
     /// The starter as a person has it who removes the "# " in front of
     /// every line that belongs to a rule.
     fn starter_switched_on() -> String {
@@ -280,7 +302,7 @@ mod tests {
              [[rule]]\nname = '*.exe'\ncores = 'all'\n",
         )
         .unwrap();
-        let line = |path: &str| config.rule_for(path).map(|rule| rule.line);
+        let line = |path: &str| config.rule_for(&at(path)).map(|rule| rule.line);
         assert_eq!(line(r"C:\Games\game.exe"), Some(1));
         assert_eq!(line(r"D:\Elsewhere\GAME.EXE"), Some(1));
         assert_eq!(line(r"C:\Games\other.exe"), Some(5));
@@ -289,10 +311,50 @@ mod tests {
     }
 
     #[test]
+    fn a_process_without_an_executable_file_gets_the_first_name_rule_that_matches() {
+        let config = Config::parse(
+            "[[rule]]\npath = '**'\ncores = 'cache'\n\n\
+             [[rule]]\npath = '**/vmmemWSL'\ncores = 'cache'\n\n\
+             [[rule]]\nname = 'vmmemWSL.exe'\ncores = 'cache'\n\n\
+             [[rule]]\nname = 'VMMEM*'\ncores = 'freq'\n\n\
+             [[rule]]\nname = 'vmmemWSL'\ncores = 'all'\n\n\
+             [[rule]]\npath = '**/*'\ncores = 'cache'\n",
+        )
+        .unwrap();
+        let line = |image: &Image| config.rule_for(image).map(|rule| rule.line);
+
+        // Known by a name alone: the paths above the name are passed over,
+        // and the first name that matches decides, not the closest one.
+        assert_eq!(line(&Image::Name("vmmemWSL".into())), Some(13));
+        assert_eq!(line(&Image::Name("vmmem".into())), Some(13));
+        // No name matches this one, and the paths around them do not
+        // either, although they match every path there is.
+        assert_eq!(line(&Image::Name("Registry".into())), None);
+
+        // A file of the same name in a folder is a program like any other.
+        assert_eq!(line(&at(r"C:\Tools\vmmemWSL")), Some(1));
+        assert_eq!(
+            config.rule_index_for(&Image::Name("VmmemWSL".into())),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn without_a_name_rule_nothing_is_for_a_process_without_an_executable_file() {
+        let config = Config::parse(
+            "[[rule]]\npath = '**'\ncores = 'cache'\n\n\
+             [[rule]]\npath = '?:/**'\ncores = 'freq'\n",
+        )
+        .unwrap();
+        assert_eq!(config.rule_for(&Image::Name("vmmemWSL".into())), None);
+        assert!(config.rule_for(&at(r"C:\Tools\tool.exe")).is_some());
+    }
+
+    #[test]
     fn the_example_file_does_what_its_comments_say() {
         let config = Config::parse(EXAMPLE).unwrap();
         let cores = |path: &str| {
-            let rule = config.rule_for(path).unwrap();
+            let rule = config.rule_for(&at(path)).unwrap();
             let groups: Vec<String> = rule.cores.iter().map(ToString::to_string).collect();
             (groups.join(" "), rule.game)
         };
@@ -306,7 +368,7 @@ mod tests {
             ("freq e-cores".to_owned(), false)
         );
         assert_eq!(cores(r"C:\Apps\VoiceChat.exe"), ("all".to_owned(), false));
-        assert_eq!(config.rule_for(r"C:\Apps\browser.exe"), None);
+        assert_eq!(config.rule_for(&at(r"C:\Apps\browser.exe")), None);
         assert_eq!(config.background().unwrap().when, When::GameRunning);
 
         // Every rule finds cores on the processor the project is built around.

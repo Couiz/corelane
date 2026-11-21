@@ -48,7 +48,7 @@ use crate::datadir::{
 use crate::journal::{Journal, JournalError, OnRecord, Reserved};
 use crate::logfile::LogFile;
 use crate::paths::known_folder;
-use crate::process::System;
+use crate::process::{Image, System};
 use crate::watch::Watcher;
 
 // What is installed is two programs and nothing else. One that needed the
@@ -976,17 +976,18 @@ fn runs(path: &Path) -> bool {
 
 /// Whether a process of any of `programs` is running, as far as that can
 /// be told: a process that cannot be looked at, or that was started by
-/// another spelling of the path, is not found.
+/// another spelling of the path, is not found. A process without an
+/// executable file is at no path, whatever its name.
 fn any_runs(programs: &[&Path]) -> bool {
     let wanted: Vec<&str> = programs.iter().filter_map(|path| path.to_str()).collect();
     System.list().is_ok_and(|processes| {
         processes.into_iter().any(|pid| {
             System.details(pid).is_ok_and(|details| {
-                details.image.is_some_and(|image| {
-                    wanted
-                        .iter()
-                        .any(|wanted| image.eq_ignore_ascii_case(wanted))
-                })
+                matches!(
+                    details.image,
+                    Some(Image::Path(image))
+                        if wanted.iter().any(|wanted| image.eq_ignore_ascii_case(wanted))
+                )
             })
         })
     })
@@ -2124,8 +2125,10 @@ mod tests {
         let running = Waiting::start(&program, &system_directory().unwrap());
         // By the spelling Windows has for it, which is the one that is
         // looked for.
-        let image = System.details(running.0.id()).unwrap().image.unwrap();
-        let image = Path::new(&image);
+        let Some(Image::Path(image)) = System.details(running.0.id()).unwrap().image else {
+            panic!("a program with an executable file is known by its path");
+        };
+        let image = Path::new(&*image);
         let begun = Instant::now();
         assert!(!wait_for_end(
             &[&program, image],

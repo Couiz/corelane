@@ -6,6 +6,15 @@
 //! inside a path component; a component that is exactly `**` stands for any
 //! number of components, including none. Windows forbids `*` and `?` in file
 //! names, so a pattern never needs to escape them.
+//!
+//! A few processes have no executable file, and Windows knows each by a
+//! name alone (see [`Image`](crate::process::Image)). A name pattern is
+//! compared with that name the way it is compared with a file name. A path
+//! pattern matches no such process, whatever it says: there is no path to
+//! compare it with, and `**`, which may stand for no folder at all, must
+//! not come to stand for no path at all. That is why such a name has a
+//! question of its own, [`Matcher::matches_name`], and is never put to
+//! [`Matcher::matches`] as if it were a path one component long.
 
 use std::fmt;
 
@@ -14,9 +23,12 @@ use super::{MAX_PATTERN_CHARS, case};
 /// Which programs a rule is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Matcher {
-    /// The file name of the executable, such as `game.exe`.
+    /// The file name of the executable, such as `game.exe`, or the name of
+    /// a process that has no executable file, such as `vmmemWSL`.
     Name(Pattern),
     /// The full path of the executable, such as `**/steamapps/common/**`.
+    /// A process that has no executable file has no path, and is never
+    /// matched.
     Path(Pattern),
 }
 
@@ -181,7 +193,9 @@ impl Matcher {
     /// Whether the program at `image_path` is one this matcher is for.
     ///
     /// `image_path` is the full path of the executable in its ordinary form,
-    /// such as `C:\Games\game.exe`.
+    /// such as `C:\Games\game.exe`. The name of a process that has no
+    /// executable file is not a path, and belongs to
+    /// [`Matcher::matches_name`].
     #[must_use]
     pub fn matches(&self, image_path: &str) -> bool {
         self.matches_folded(&fold(image_path))
@@ -197,6 +211,36 @@ impl Matcher {
                 _ => false,
             },
             Self::Path(pattern) => parts_match(&pattern.parts, &components),
+        }
+    }
+
+    /// Whether a process that has no executable file, and that Windows
+    /// knows by `name` alone, is one this matcher is for.
+    ///
+    /// A name matcher compares `name` the way it compares a file name:
+    /// ignoring case, with `*` and `?`. A path matcher is for no such
+    /// process, whatever its pattern is. Nor is any matcher for a `name`
+    /// that is empty or has a separator in it: that is not the name of
+    /// such a process.
+    #[must_use]
+    pub fn matches_name(&self, name: &str) -> bool {
+        self.matches_name_folded(&fold(name))
+    }
+
+    /// [`Matcher::matches_name`] for a name that went through [`fold`]
+    /// already.
+    pub(super) fn matches_name_folded(&self, folded: &[char]) -> bool {
+        match self {
+            Self::Name(pattern) => match pattern.parts.as_slice() {
+                // Folding has turned every separator into this one.
+                [Part::Text(name)] => {
+                    !folded.is_empty() && !folded.contains(&'\\') && wild(name, folded)
+                }
+                _ => false,
+            },
+            // The pattern is not looked at. Compared as paths are, `**`
+            // would match a name: it may stand for no folder at all.
+            Self::Path(_) => false,
         }
     }
 }
@@ -329,6 +373,83 @@ mod tests {
         // A wildcard in a name never reaches into the folder.
         assert!(!name("*.exe").matches(r"C:\tool.exe\readme.txt"));
         assert!(name("*").matches(r"C:\anything"));
+    }
+
+    #[test]
+    fn a_name_matches_the_name_of_a_process_without_an_executable_file() {
+        let matcher = name("vmmemWSL");
+        assert!(matcher.matches_name("vmmemWSL"));
+        assert!(matcher.matches_name("VMMEMWSL"));
+        assert!(matcher.matches_name("vmmemwsl"));
+        // The whole name, as with a file name.
+        assert!(!matcher.matches_name("vmmem"));
+        assert!(!matcher.matches_name("vmmemWSL2"));
+        assert!(!matcher.matches_name("xvmmemWSL"));
+        // Such a name has no `.exe` at its end, and none is assumed.
+        assert!(!name("vmmemWSL.exe").matches_name("vmmemWSL"));
+        assert!(!matcher.matches_name("vmmemWSL.exe"));
+
+        // Wildcards work as they do on file names.
+        assert!(name("vmmem*").matches_name("vmmemWSL"));
+        assert!(name("vmmem*").matches_name("vmmem"));
+        assert!(name("*WSL").matches_name("vmmemWSL"));
+        assert!(name("vmmem???").matches_name("vmmemWSL"));
+        assert!(!name("vmmem??").matches_name("vmmemWSL"));
+        assert!(name("*").matches_name("Registry"));
+        assert!(!name("*.exe").matches_name("Registry"));
+
+        // And so does case, beyond ASCII and one character at a time.
+        assert!(name("ŻÓŁW").matches_name("żółw"));
+        assert!(name("?").matches_name("İ"));
+        assert!(!name("??").matches_name("İ"));
+        assert!(!name("STRASSE").matches_name("straße"));
+    }
+
+    #[test]
+    fn a_path_never_matches_a_process_without_an_executable_file() {
+        // Each of these matches a file of that name in some folder, and
+        // those that begin with `**` would match the bare name too if it
+        // were put to them as a path.
+        for text in [
+            "**",
+            "**/*",
+            "**/vmmemWSL",
+            "**/**",
+            "**/vmmem*",
+            "?:/**",
+            "C:/**",
+            "C:/vmmemWSL",
+            "//server/share/**",
+        ] {
+            let matcher = path(text);
+            assert!(!matcher.matches_name("vmmemWSL"), "{text}");
+            assert!(!matcher.matches_name("Registry"), "{text}");
+        }
+        assert!(path("**").matches("vmmemWSL"));
+        assert!(path("**/*").matches("vmmemWSL"));
+        assert!(path("**/vmmemWSL").matches("vmmemWSL"));
+    }
+
+    #[test]
+    fn what_is_not_a_bare_name_matches_nothing_as_one() {
+        // A path, in either form Windows has, is not the name of a process
+        // without an executable file, and no wildcard makes it one.
+        for text in [
+            "",
+            r"C:\Games\game.exe",
+            r"\Device\HarddiskVolume3\Games\game.exe",
+            "Games/game.exe",
+            r"\game.exe",
+            r"game.exe\",
+        ] {
+            for matcher in [name("*"), name("game.exe"), name("*game.exe*"), path("**")] {
+                assert!(
+                    !matcher.matches_name(text),
+                    "{} on {text:?}",
+                    matcher.as_str()
+                );
+            }
+        }
     }
 
     #[test]
