@@ -22,6 +22,7 @@ pub mod machine;
 pub mod output;
 #[cfg(windows)]
 pub mod paths;
+pub mod power;
 pub mod process;
 pub mod release;
 #[cfg(windows)]

@@ -14,6 +14,7 @@ use std::fmt;
 
 mod dump;
 mod group;
+mod state;
 #[cfg(test)]
 pub(crate) mod testing;
 #[cfg(windows)]
@@ -21,8 +22,9 @@ mod windows;
 
 pub use dump::{DumpError, DumpErrorKind};
 pub use group::{Group, GroupExpr, ParseGroupError, Selection, Unavailable};
+pub use state::{ClassRange, CpuSetState};
 #[cfg(windows)]
-pub use windows::{DetectError, detect, parked};
+pub use windows::{DetectError, cpu_set_states, detect};
 
 /// Number of logical processors a Windows processor group can hold.
 const GROUP_SIZE: u8 = 64;
