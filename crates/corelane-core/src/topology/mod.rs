@@ -269,11 +269,12 @@ impl Topology {
     }
 }
 
-/// Makes a processor name a single line of bounded length.
+/// Makes a processor name a single line of bounded length, of characters
+/// that are shown and do nothing else: see [`crate::text::plain`].
 fn tidy_name(name: &str) -> String {
     let spaced: String = name
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| if crate::text::acts(c) { ' ' } else { c })
         .collect();
     let single_spaced = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
     let kept: String = single_spaced.chars().take(MAX_NAME_CHARS).collect();
@@ -388,6 +389,8 @@ mod tests {
         assert_eq!(name("  AMD   Ryzen\t9 \n"), "AMD Ryzen 9");
         assert_eq!(name("a\nb\r\nc\0d\u{1b}e"), "a b c d e");
         assert_eq!(name("a\u{a0}\u{2028}b"), "a b");
+        // What turns the text around or hides in it is no part of a name.
+        assert_eq!(name("a\u{202e}b\u{200b}c\u{feff}"), "a b c");
         assert_eq!(name(" \t "), "");
 
         let long = "x".repeat(MAX_NAME_CHARS - 1) + " yz";

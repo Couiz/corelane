@@ -227,16 +227,18 @@ const MAX_MESSAGE_CHARS: usize = 400;
 impl fmt::Display for ConfigError {
     /// Writes `line L, column C: what is wrong`.
     ///
-    /// The file is untrusted and its text ends up in messages, so control
-    /// characters are replaced and the length is capped before anything
-    /// reaches a terminal.
+    /// The file is untrusted and its text ends up in messages, so whatever
+    /// acts on a terminal in place of being shown is replaced, as
+    /// [`crate::text::plain`] replaces it, and the length is capped before
+    /// anything reaches one.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "line {}, column {}: ", self.line, self.column)?;
-        let message = self.kind.to_string();
-        for c in message.chars().take(MAX_MESSAGE_CHARS) {
-            f.write_char(if c.is_control() { '\u{FFFD}' } else { c })?;
+        let message = crate::text::plain(&self.kind.to_string());
+        let mut characters = message.chars();
+        for character in characters.by_ref().take(MAX_MESSAGE_CHARS) {
+            f.write_char(character)?;
         }
-        if message.chars().count() > MAX_MESSAGE_CHARS {
+        if characters.next().is_some() {
             f.write_str("...")?;
         }
         Ok(())

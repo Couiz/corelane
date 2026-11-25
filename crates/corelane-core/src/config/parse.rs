@@ -1458,6 +1458,12 @@ when = "always"
         assert!(!message.chars().any(char::is_control), "{message:?}");
         assert!(message.starts_with("line 1, column 1: unknown key"));
 
+        // Nor does what turns the text around, or hides in it.
+        let errors = Config::parse("\"a\\u202Eb\\u200Bc\" = 1\n").unwrap_err();
+        let message = errors[0].to_string();
+        assert!(!message.contains(['\u{202e}', '\u{200b}']), "{message:?}");
+        assert!(message.contains("a\u{fffd}b\u{fffd}c"), "{message:?}");
+
         let long = format!("{} = 1\n", "k".repeat(5000));
         let message = Config::parse(&long).unwrap_err()[0].to_string();
         assert!(message.chars().count() < 500, "{}", message.len());

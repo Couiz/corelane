@@ -69,7 +69,7 @@ const REPLACEMENT: char = '\u{fffd}';
 /// These are the general categories `Cc`, `Zl`, `Zp` and `Cf` of Unicode
 /// 16, with the code points that are kept free inside the blocks of
 /// format characters, so that a later Unicode does not get one past this.
-fn acts(character: char) -> bool {
+pub(crate) fn acts(character: char) -> bool {
     // `Cc`: the C0 controls, DEL and the C1 controls, among them the
     // escape and the one-character form of the sequence introducer.
     character.is_control()
