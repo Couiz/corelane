@@ -1,7 +1,9 @@
-//! What the notification area shows, worked out from what corelane is
-//! doing. Nothing here touches Windows, so all of it can be tested.
+//! What the notification area shows and what corelane decides there,
+//! worked out from what corelane is doing. Nothing here touches Windows,
+//! so all of it can be tested.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use corelane_core::config::{Hotkey, Hotkeys};
 
@@ -177,6 +179,42 @@ impl Board {
 impl Default for Board {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Keeps something that anyone can ask for, as often as they like, from
+/// being done more often than once in a while.
+///
+/// The first time it is asked for it is done at once: the one who asks is
+/// most likely Windows, and has a reason. After that it is not done again
+/// until `apart` has passed, however often it is asked for; whoever uses
+/// this sees to it that what was asked for in between is not lost. So a
+/// flood of requests costs one piece of work in every `apart`, not one for
+/// each.
+#[derive(Debug, Clone, Copy)]
+pub struct Throttle {
+    apart: Duration,
+    /// When it was last done.
+    last: Option<Instant>,
+}
+
+impl Throttle {
+    /// One that lets a thing be done once in every `apart`.
+    #[must_use]
+    pub const fn new(apart: Duration) -> Self {
+        Self { apart, last: None }
+    }
+
+    /// Whether what is asked for at `now` is to be done at once. If it
+    /// is, it counts as done at `now`.
+    pub fn admit(&mut self, now: Instant) -> bool {
+        let due = self
+            .last
+            .is_none_or(|last| now.saturating_duration_since(last) >= self.apart);
+        if due {
+            self.last = Some(now);
+        }
+        due
     }
 }
 
@@ -958,6 +996,44 @@ mod tests {
             sequence[place + 1..].fill(0);
         }
         assert_eq!(sequences, 100_000);
+    }
+
+    #[test]
+    fn what_is_asked_for_in_a_flood_is_done_once_in_a_while() {
+        let apart = Duration::from_secs(2);
+        let start = Instant::now();
+        let at = |millis: u64| start + Duration::from_millis(millis);
+
+        // The first time at once, and then not for a while, however often
+        // it is asked for.
+        let mut throttle = Throttle::new(apart);
+        assert!(throttle.admit(at(0)));
+        let admitted = (1..2000).filter(|millis| throttle.admit(at(*millis)));
+        assert_eq!(admitted.count(), 0);
+        // Once the while is over, once more, counted from then.
+        assert!(throttle.admit(at(2000)));
+        assert!(!throttle.admit(at(3999)));
+        assert!(throttle.admit(at(4000)));
+
+        // A flood that goes on, ten to the millisecond for ten seconds:
+        // five times, not a hundred thousand.
+        let mut throttle = Throttle::new(apart);
+        let admitted = (0..100_000u64)
+            .filter(|tenths| throttle.admit(start + Duration::from_micros(tenths * 100)));
+        assert_eq!(admitted.count(), 5);
+
+        // What is asked for now and then is done each time.
+        let mut throttle = Throttle::new(apart);
+        assert!(
+            [0, 2500, 9000, 11_000]
+                .into_iter()
+                .all(|millis| throttle.admit(at(millis)))
+        );
+
+        // A time before the last one is not far enough from it.
+        let mut throttle = Throttle::new(apart);
+        assert!(throttle.admit(at(5000)));
+        assert!(!throttle.admit(at(1000)));
     }
 
     #[test]
