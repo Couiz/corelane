@@ -159,7 +159,10 @@ kept to about a megabyte, with the megabyte before that in `log.old.txt`.
   not.
 - The task is for the account that runs `corelane install`, so run it as
   yourself.
-- Running it again installs a newer corelane over an older one.
+- Running it again installs a newer corelane over an older one. A program
+  of the older one that is still running is moved out of the way, and goes
+  when Windows is next started. If installing fails part of the way, it says
+  what is in place by then.
 
 `corelane uninstall`, also from an elevated terminal, removes the task
 first, so that nothing starts corelane with administrator rights from then

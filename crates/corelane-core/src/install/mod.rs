@@ -26,7 +26,7 @@ use crate::journal::Record;
 mod windows;
 
 #[cfg(windows)]
-pub use windows::{Installation, Installed, Programs, install, installation, uninstall};
+pub use windows::{Installation, Programs, install, installation, uninstall};
 
 /// Name of the task Windows starts corelane by.
 pub const TASK: &str = "corelane";
@@ -63,6 +63,129 @@ pub enum Kept {
     /// aside there: what corelane changed is not known, and the record is
     /// all there is to go by.
     Damaged,
+}
+
+/// What came of installing.
+#[derive(Debug)]
+pub struct Installed {
+    /// Where the programs are now.
+    pub folder: PathBuf,
+    /// Whether corelane was started and is seen to be running. It starts
+    /// by itself at the next sign-in either way.
+    pub started: bool,
+    /// The programs of an older corelane that were still in use, and
+    /// so could not be replaced where they were.
+    pub displaced: Vec<Displaced>,
+}
+
+/// A program that was in use when a newer one was to take its place. A
+/// program that is running cannot be replaced or removed, but it can be
+/// moved, so it was moved out of the folder for the programs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Displaced {
+    /// Where it is now.
+    pub path: PathBuf,
+    /// Whether Windows removes it when it is next started. If not, it
+    /// stays there until someone deletes it.
+    pub goes_at_restart: bool,
+}
+
+impl fmt::Display for Displaced {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "A program that was installed before was still in use. It is now {}",
+            self.path.display()
+        )?;
+        f.write_str(if self.goes_at_restart {
+            " and goes when Windows is next started."
+        } else {
+            ", and Windows did not take the order to remove it when it is next started: \
+             delete it once it is no longer in use."
+        })
+    }
+}
+
+/// What is in the place of a program after an installation that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InPlace {
+    /// The program that was being installed.
+    New,
+    /// What was there before installing began.
+    Old,
+    /// Nothing.
+    Nothing,
+}
+
+/// What is in place after an installation that failed part of the way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HalfInstalled {
+    /// The folder for the programs.
+    pub folder: PathBuf,
+    /// Each program by name, with what is in its place in the folder.
+    pub programs: Vec<(&'static str, InPlace)>,
+    /// The programs of an older corelane that were moved out of the
+    /// folder.
+    pub displaced: Vec<Displaced>,
+    /// Whether a corelane was running and was asked to leave, which it
+    /// did. Nothing has started one since.
+    pub stopped: bool,
+}
+
+impl HalfInstalled {
+    /// Whether anything is different from when installing began.
+    #[must_use]
+    pub fn is_a_change(&self) -> bool {
+        self.stopped || !self.displaced.is_empty() || self.any_new()
+    }
+
+    fn any_new(&self) -> bool {
+        self.programs
+            .iter()
+            .any(|(_, in_place)| *in_place == InPlace::New)
+    }
+}
+
+impl fmt::Display for HalfInstalled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let folder = self.folder.display();
+        if self.any_new() || !self.displaced.is_empty() {
+            write!(f, "Installing stopped part of the way: in {folder}")?;
+            for (at, (name, in_place)) in self.programs.iter().enumerate() {
+                let last = at > 0 && at + 1 == self.programs.len();
+                let joined = if last { " and " } else { ", " };
+                let what = match in_place {
+                    InPlace::New => "is the new program",
+                    InPlace::Old => "is the one that was there before",
+                    InPlace::Nothing => "is not there",
+                };
+                write!(f, "{joined}{name} {what}")?;
+            }
+            f.write_str(".")?;
+            for displaced in &self.displaced {
+                write!(f, " {displaced}")?;
+            }
+            // Registering is the last step that can fail, so no failure
+            // comes after it.
+            f.write_str(
+                " No task was registered: if one was there before, it still is, and starts \
+                 what is in that folder.",
+            )?;
+        } else {
+            write!(
+                f,
+                "What is installed in {folder} was not changed, and neither was a task that \
+                 starts it when you sign in."
+            )?;
+        }
+        if self.stopped {
+            f.write_str(
+                " corelane was running and was asked to leave for this; it has not been \
+                 started again.",
+            )?;
+        }
+        f.write_str(" Run `corelane install` again to finish")
+    }
 }
 
 /// What came of removing.
@@ -412,6 +535,30 @@ pub enum InstallError {
     /// Removing failed for the reason inside, after the task that starts
     /// corelane at sign-in had been removed.
     TaskGone(Box<InstallError>),
+    /// Installing failed after it had changed something.
+    Partly {
+        /// Why it failed.
+        error: Box<InstallError>,
+        /// What is in place now.
+        now: HalfInstalled,
+    },
+}
+
+impl InstallError {
+    /// Why installing failed, together with what is in place now if that
+    /// is not what was in place when it began: whoever reads the one must
+    /// not have to guess the other.
+    #[cfg(any(windows, test))]
+    pub(crate) fn while_installing(error: Self, now: HalfInstalled) -> Self {
+        if now.is_a_change() {
+            Self::Partly {
+                error: Box::new(error),
+                now,
+            }
+        } else {
+            error
+        }
+    }
 }
 
 impl fmt::Display for InstallError {
@@ -451,6 +598,7 @@ impl fmt::Display for InstallError {
                 "{error}. corelane no longer starts when you sign in: the task that started it \
                  was removed before this went wrong"
             ),
+            Self::Partly { error, now } => write!(f, "{error}. {now}"),
         }
     }
 }
@@ -858,6 +1006,109 @@ mod tests {
         );
         assert!(!removed.task);
         assert!(removed.is_complete());
+    }
+
+    fn half_installed(programs: [InPlace; 2]) -> HalfInstalled {
+        HalfInstalled {
+            folder: PathBuf::from(r"C:\Program Files\corelane"),
+            programs: PROGRAMS.into_iter().zip(programs).collect(),
+            displaced: Vec::new(),
+            stopped: false,
+        }
+    }
+
+    fn denied() -> InstallError {
+        InstallError::Io {
+            doing: "replacing",
+            path: PathBuf::from(r"C:\Program Files\corelane\corelane-tray.exe"),
+            error: io::Error::from(io::ErrorKind::PermissionDenied),
+        }
+    }
+
+    #[test]
+    fn an_installation_that_failed_before_it_changed_anything_fails_as_before() {
+        // Nothing was there and nothing is, or what was there still is.
+        for programs in [[InPlace::Nothing; 2], [InPlace::Old; 2]] {
+            let now = half_installed(programs);
+            assert!(!now.is_a_change());
+            assert!(matches!(
+                InstallError::while_installing(InstallError::StillRunning, now),
+                InstallError::StillRunning
+            ));
+        }
+    }
+
+    #[test]
+    fn an_installation_that_failed_half_way_says_what_is_in_place() {
+        let now = half_installed([InPlace::New, InPlace::Old]);
+        assert!(now.is_a_change());
+        let error = InstallError::while_installing(denied(), now);
+        assert!(matches!(error, InstallError::Partly { .. }));
+        assert_eq!(
+            error.to_string(),
+            "replacing C:\\Program Files\\corelane\\corelane-tray.exe failed: permission \
+             denied. Installing stopped part of the way: in C:\\Program Files\\corelane, \
+             corelane.exe is the new program and corelane-tray.exe is the one that was there \
+             before. No task was registered: if one was there before, it still is, and starts \
+             what is in that folder. Run `corelane install` again to finish"
+        );
+
+        // Both are the new ones, and it was registering that failed.
+        let said = half_installed([InPlace::New; 2]).to_string();
+        assert!(said.starts_with(
+            "Installing stopped part of the way: in C:\\Program Files\\corelane, corelane.exe \
+             is the new program and corelane-tray.exe is the new program. No task was registered"
+        ));
+    }
+
+    #[test]
+    fn a_corelane_that_was_stopped_for_nothing_is_said_not_to_run() {
+        let now = HalfInstalled {
+            stopped: true,
+            ..half_installed([InPlace::Old; 2])
+        };
+        assert!(now.is_a_change());
+        assert_eq!(
+            now.to_string(),
+            "What is installed in C:\\Program Files\\corelane was not changed, and neither \
+             was a task that starts it when you sign in. corelane was running and was asked \
+             to leave for this; it has not been started again. Run `corelane install` again \
+             to finish"
+        );
+    }
+
+    #[test]
+    fn a_program_that_was_moved_out_of_the_way_is_said_to_be_where_it_is() {
+        let aside = PathBuf::from(r"C:\Windows\Temp\corelane-removed-1-0-corelane-tray.exe");
+        let goes = Displaced {
+            path: aside.clone(),
+            goes_at_restart: true,
+        };
+        assert_eq!(
+            goes.to_string(),
+            "A program that was installed before was still in use. It is now \
+             C:\\Windows\\Temp\\corelane-removed-1-0-corelane-tray.exe and goes when Windows \
+             is next started."
+        );
+        let stays = Displaced {
+            path: aside,
+            goes_at_restart: false,
+        };
+        assert!(stays.to_string().ends_with(
+            "corelane-tray.exe, and Windows did not take the order to remove it when it is \
+             next started: delete it once it is no longer in use."
+        ));
+
+        // The program that was moved out and could not be put back, when
+        // the new one could not take its place either.
+        let now = HalfInstalled {
+            displaced: vec![stays.clone()],
+            ..half_installed([InPlace::New, InPlace::Nothing])
+        };
+        assert!(now.is_a_change());
+        let said = now.to_string();
+        assert!(said.contains("corelane-tray.exe is not there. A program that was installed"));
+        assert!(said.contains(&stays.to_string()));
     }
 
     #[test]

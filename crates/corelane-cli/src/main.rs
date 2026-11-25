@@ -638,11 +638,7 @@ fn install() -> ExitCode {
                     Err(ReadError::NotFound)
                 )
             });
-            print(&install::installed(
-                &installed.folder,
-                installed.started,
-                configured,
-            ))
+            print(&install::installed(&installed, configured))
         }
         Err(error) => {
             complain!("error: {error}");

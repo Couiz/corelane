@@ -3,18 +3,25 @@
 //! The library does the work. What is here says what came of it.
 
 use std::fmt::Write as _;
-use std::path::Path;
 
-use corelane_core::install::{Kept, Left, ProgramsKept, Removed, WhyLeft};
+use corelane_core::install::{Installed, Kept, Left, ProgramsKept, Removed, WhyLeft};
 
 /// What is said after installing. `configured` is whether the account has
 /// a configuration, if that could be told.
-pub(crate) fn installed(folder: &Path, started: bool, configured: Option<bool>) -> String {
+pub(crate) fn installed(installed: &Installed, configured: Option<bool>) -> String {
+    let Installed {
+        folder,
+        started,
+        displaced,
+    } = installed;
     let mut out = format!(
         "corelane is installed in {} and starts whenever you sign in.\n",
         folder.display()
     );
-    out.push_str(if started {
+    for displaced in displaced {
+        let _ = writeln!(out, "{displaced}");
+    }
+    out.push_str(if *started {
         "It is running now: look for its icon in the notification area.\n"
     } else {
         "It was not seen to start just now. It starts when you next sign in, or when you start \
@@ -148,10 +155,11 @@ fn left_behind(Left { path, why }: &Left) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use corelane_core::apply::{Release, Released};
     use corelane_core::datadir::Unprotected;
+    use corelane_core::install::Displaced;
     use corelane_core::process::{ProcessError, ProcessKey, Property};
 
     use super::*;
@@ -160,10 +168,18 @@ mod tests {
         Path::new(r"C:\Program Files\corelane")
     }
 
+    fn in_place(started: bool) -> Installed {
+        Installed {
+            folder: folder().to_owned(),
+            started,
+            displaced: Vec::new(),
+        }
+    }
+
     #[test]
     fn installing_says_where_it_is_and_that_it_runs() {
         assert_eq!(
-            installed(folder(), true, Some(true)),
+            installed(&in_place(true), Some(true)),
             "corelane is installed in C:\\Program Files\\corelane and starts whenever you \
              sign in.\n\
              It is running now: look for its icon in the notification area.\n"
@@ -171,14 +187,37 @@ mod tests {
         // Whether there is a configuration could not be told: nothing is
         // said about it.
         assert_eq!(
-            installed(folder(), true, None),
-            installed(folder(), true, Some(true))
+            installed(&in_place(true), None),
+            installed(&in_place(true), Some(true))
+        );
+    }
+
+    #[test]
+    fn installing_says_where_a_program_that_was_in_use_is_now() {
+        let text = installed(
+            &Installed {
+                displaced: vec![Displaced {
+                    path: PathBuf::from(r"C:\Windows\Temp\corelane-removed-1-0-corelane.exe"),
+                    goes_at_restart: true,
+                }],
+                ..in_place(true)
+            },
+            Some(true),
+        );
+        assert_eq!(
+            text,
+            "corelane is installed in C:\\Program Files\\corelane and starts whenever you \
+             sign in.\n\
+             A program that was installed before was still in use. It is now \
+             C:\\Windows\\Temp\\corelane-removed-1-0-corelane.exe and goes when Windows is \
+             next started.\n\
+             It is running now: look for its icon in the notification area.\n"
         );
     }
 
     #[test]
     fn installing_says_what_is_still_to_do() {
-        let text = installed(folder(), false, Some(false));
+        let text = installed(&in_place(false), Some(false));
         assert!(text.contains("It was not seen to start just now."));
         assert!(text.ends_with(
             "Create one from a terminal that is not elevated:\n\n    \
