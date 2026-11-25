@@ -153,6 +153,14 @@ they are how people type:
   Windows that is the `AltGr` key, which types characters on many keyboards:
   `ą` on a Polish one, `@` on a German one.
 
+Two more are refused because they would never fire: Windows lets a program
+claim them, and then never tells it that they were pressed.
+
+- `Ctrl` with `Pause` or `ScrollLock`, whatever else is held. While `Ctrl` is
+  down, Windows takes either key for `Break`. Without `Ctrl` they are keys like
+  any other: `Alt+Pause` works.
+- `Ctrl+Alt+Delete`, which Windows keeps for itself.
+
 `pause` and `reload` cannot have the same combination. Everything else is
 yours to choose, so pick combinations nothing else needs.
 While a hotkey is corelane's, no program sees that combination any more, the

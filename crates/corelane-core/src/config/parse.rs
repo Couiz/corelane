@@ -458,7 +458,7 @@ mod tests {
     use std::fmt::Write as _;
 
     use super::*;
-    use crate::config::HotkeyError;
+    use crate::config::{HotkeyError, Named};
     use crate::topology::{Group, ParseGroupError};
 
     fn group(text: &str) -> GroupExpr {
@@ -1149,6 +1149,50 @@ when = "always"
     }
 
     #[test]
+    fn hotkeys_that_would_never_fire_are_problems_like_any_other() {
+        assert_eq!(
+            problems(
+                "[hotkeys]\npause = 'Ctrl+Pause'\nreload = \"Ctrl+Alt+Delete\"\n\n\
+                 [[rule]]\nname = 'a.exe'\ncores = 'nope'\n"
+            ),
+            [
+                (
+                    2,
+                    9,
+                    Kind::Hotkey {
+                        key: "pause",
+                        error: HotkeyError::Break(Named::Pause)
+                    }
+                ),
+                (
+                    3,
+                    10,
+                    Kind::Hotkey {
+                        key: "reload",
+                        error: HotkeyError::Reserved
+                    }
+                ),
+                (
+                    7,
+                    9,
+                    Kind::Group(ParseGroupError::UnknownGroup("nope".to_owned()))
+                ),
+            ]
+        );
+        assert_eq!(
+            problem("[hotkeys]\nreload = 'ctrl + scrolllock'\n"),
+            (
+                2,
+                10,
+                Kind::Hotkey {
+                    key: "reload",
+                    error: HotkeyError::Break(Named::ScrollLock)
+                }
+            )
+        );
+    }
+
+    #[test]
     fn one_key_combination_does_one_thing() {
         assert_eq!(
             problem("[hotkeys]\npause = 'Ctrl+Alt+F9'\nreload = 'alt+ctrl+f9'\n"),
@@ -1185,6 +1229,12 @@ when = "always"
         assert_eq!(
             hotkeys("[hotkeys]\nstop = 'Ctrl+Alt+F9'\n"),
             "line 2, column 1: unknown key 'stop' in [hotkeys]; expected pause or reload"
+        );
+        assert_eq!(
+            hotkeys("[hotkeys]\nreload = 'Ctrl+ScrollLock'\n"),
+            "line 2, column 10: 'reload': with Ctrl held, Windows takes ScrollLock for Break and \
+             the hotkey would never fire; use ScrollLock without Ctrl, like Alt+ScrollLock, or \
+             another key, like Ctrl+Alt+F9"
         );
         let text = |source: &str| -> Vec<String> {
             Config::parse(source)
