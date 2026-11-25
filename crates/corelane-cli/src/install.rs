@@ -3,6 +3,7 @@
 //! The library does the work. What is here says what came of it.
 
 use std::fmt::Write as _;
+use std::path::Path;
 
 use corelane_core::install::{Installed, Kept, Left, ProgramsKept, Removed, WhyLeft};
 
@@ -28,14 +29,39 @@ pub(crate) fn installed(installed: &Installed, configured: Option<bool>) -> Stri
          corelane-tray.exe in that folder.\n"
     });
     if configured == Some(false) {
-        let _ = writeln!(
-            out,
+        out.push_str(
             "There is no configuration yet, so it places nothing. Create one from a terminal \
-             that is not elevated:\n\n    \"{}\" init",
-            folder.join("corelane.exe").display()
+             that is not elevated",
         );
+        out.push_str(&how_to_run(&folder.join("corelane.exe"), "init"));
     }
     out
+}
+
+/// How `program` is started with `argument` from a terminal, as the rest
+/// of a sentence: a line to type, or one for each of the terminals that
+/// come with Windows where they do not take the same.
+///
+/// A path with a space in it must be quoted. Command Prompt then runs
+/// what is quoted; PowerShell takes it for a text and stumbles over what
+/// follows, unless `&` says that it is to be run.
+fn how_to_run(program: &Path, argument: &str) -> String {
+    let plain = program.to_str().filter(|path| {
+        path.chars()
+            .all(|character| character.is_ascii_alphanumeric() || r"\:._-".contains(character))
+    });
+    if let Some(path) = plain {
+        // Nothing either of them reads as anything but a name.
+        return format!(":\n\n    {path} {argument}\n");
+    }
+    let path = program.display().to_string();
+    // Between single quotes PowerShell takes every character for itself,
+    // except the quote, which is written twice.
+    let quoted = path.replace('\'', "''");
+    format!(
+        ". In PowerShell:\n\n    & '{quoted}' {argument}\n\nIn Command Prompt:\n\n    \
+         \"{path}\" {argument}\n"
+    )
 }
 
 /// What is said after removing. That the task is gone, or that there
@@ -219,10 +245,38 @@ mod tests {
     fn installing_says_what_is_still_to_do() {
         let text = installed(&in_place(false), Some(false));
         assert!(text.contains("It was not seen to start just now."));
+        // A line for each terminal: PowerShell, which Windows opens
+        // unless told otherwise, does not run a quoted path without `&`.
         assert!(text.ends_with(
-            "Create one from a terminal that is not elevated:\n\n    \
+            "Create one from a terminal that is not elevated. In PowerShell:\n\n    \
+             & 'C:\\Program Files\\corelane\\corelane.exe' init\n\n\
+             In Command Prompt:\n\n    \
              \"C:\\Program Files\\corelane\\corelane.exe\" init\n"
         ));
+    }
+
+    #[test]
+    fn a_path_that_needs_no_quotes_is_typed_the_same_everywhere() {
+        assert_eq!(
+            how_to_run(Path::new(r"D:\Tools\corelane-1.2\corelane.exe"), "init"),
+            ":\n\n    D:\\Tools\\corelane-1.2\\corelane.exe init\n"
+        );
+    }
+
+    #[test]
+    fn what_a_terminal_would_read_as_something_else_is_quoted() {
+        // Each of these means something to one of the terminals.
+        for odd in [' ', '&', '(', '\'', '$', ';', '%', '^', ',', '`'] {
+            let program = format!(r"C:\Programs{odd}\corelane\corelane.exe");
+            let said = how_to_run(Path::new(&program), "init");
+            let lines: Vec<&str> = said
+                .lines()
+                .filter_map(|line| line.strip_prefix("    "))
+                .collect();
+            let in_powershell = format!("& '{}' init", program.replace('\'', "''"));
+            let in_command_prompt = format!("\"{program}\" init");
+            assert_eq!(lines, [in_powershell, in_command_prompt], "{odd:?}");
+        }
     }
 
     #[test]
