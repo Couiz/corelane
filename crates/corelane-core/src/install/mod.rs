@@ -80,8 +80,8 @@ pub struct Removed {
     /// Windows is next started: where it is now, which is not where it
     /// was.
     pub after_restart: Vec<PathBuf>,
-    /// What could not be removed and stays.
-    pub left: Vec<PathBuf>,
+    /// What could not be removed and stays, and why.
+    pub left: Vec<Left>,
     /// The data directory, if it was kept, and why.
     pub data_kept: Option<(PathBuf, Kept)>,
 }
@@ -93,6 +93,32 @@ impl Removed {
     pub fn is_complete(&self) -> bool {
         self.programs_kept.is_none() && self.left.is_empty() && self.data_kept.is_none()
     }
+}
+
+/// Something that could not be removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Left {
+    /// Where it is.
+    pub path: PathBuf,
+    /// Why it stays.
+    pub why: WhyLeft,
+}
+
+/// Why something could not be removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WhyLeft {
+    /// It is a folder that still holds something: what is not
+    /// corelane's, which it does not remove, or what it could not remove.
+    NotEmpty,
+    /// It is a folder that is empty and in use. A program that has it as
+    /// its current folder, such as a terminal opened in it, does that.
+    InUse,
+    /// It is a program that was in use. It was moved out of its folder,
+    /// to here, but Windows did not take the order to remove it when it
+    /// is next started.
+    SetAside,
+    /// Windows would not remove it; the text is what it said.
+    Refused(String),
 }
 
 /// Why the programs were not removed.

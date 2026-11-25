@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
-    GetLastError, LocalFree,
+    ERROR_SHARING_VIOLATION, GetLastError, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
@@ -34,8 +34,8 @@ use windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles;
 use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, PostMessageW, WM_CLOSE};
 
 use super::{
-    FOLDER_PROTECTION, Folder, InstallError, Kept, PROGRAMS, Removal, Removed, TASK, TRAY,
-    TRAY_WINDOW_CLASS, TRAY_WINDOW_TITLE, remove, task,
+    FOLDER_PROTECTION, Folder, InstallError, Kept, Left, PROGRAMS, Removal, Removed, TASK, TRAY,
+    TRAY_WINDOW_CLASS, TRAY_WINDOW_TITLE, WhyLeft, remove, task,
 };
 use crate::apply::{Applier, Release};
 use crate::datadir::{
@@ -812,19 +812,70 @@ fn remove_programs(folder: &Path, removed: &mut Removed) {
             match fs::remove_file(&file) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => match set_aside(&file) {
+                Err(error) => match set_aside(&file) {
                     Some(aside) if remove_at_restart(&aside) => removed.after_restart.push(aside),
                     // Out of the folder, but still there after a restart.
-                    Some(aside) => removed.left.push(aside),
-                    None => removed.left.push(file),
+                    Some(aside) => removed.left.push(Left {
+                        path: aside,
+                        why: WhyLeft::SetAside,
+                    }),
+                    None => removed.left.push(Left {
+                        path: file,
+                        why: WhyLeft::Refused(error.to_string()),
+                    }),
                 },
             }
         }
     }
-    if fs::remove_dir(folder).is_err() {
-        // Something that is not corelane's is in it, or a program that
-        // could not be moved out still is.
-        removed.left.push(folder.to_owned());
+    remove_folder(folder, removed);
+}
+
+/// Removes a folder that corelane has taken its own files out of, or
+/// notes why it stays.
+fn remove_folder(folder: &Path, removed: &mut Removed) {
+    // Whoever runs this from inside the folder, as from a terminal that
+    // was opened where the programs are, would keep it in place.
+    step_out_of(folder);
+    let error = match fs::remove_dir(folder) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => error,
+        _ => return,
+    };
+    // Whether something is in it is looked at, not taken from what
+    // Windows said: of a folder that holds something and is in use as
+    // well, it only says the one.
+    let holds_something = error.kind() == io::ErrorKind::DirectoryNotEmpty
+        || fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_some());
+    let why = if holds_something {
+        WhyLeft::NotEmpty
+    } else if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.cast_signed()) {
+        // Someone has it open and does not let it be removed, which is
+        // how a program has its current folder.
+        WhyLeft::InUse
+    } else {
+        WhyLeft::Refused(error.to_string())
+    };
+    removed.left.push(Left {
+        path: folder.to_owned(),
+        why,
+    });
+}
+
+/// Makes the Windows directory the current folder of this process, if
+/// its current folder is `folder` or in it: Windows does not remove a
+/// folder that a program has as its current one. Nothing here goes by
+/// the current folder, and a program that is about to remove a folder
+/// has no business staying in it.
+fn step_out_of(folder: &Path) {
+    let inside = match (
+        std::env::current_dir().and_then(fs::canonicalize),
+        fs::canonicalize(folder),
+    ) {
+        (Ok(current), Ok(folder)) => current.starts_with(folder),
+        _ => false,
+    };
+    if inside && let Ok(system) = system_directory() {
+        // If it cannot be left, removing says that it is in use.
+        let _ = std::env::set_current_dir(system);
     }
 }
 
@@ -893,9 +944,7 @@ fn remove_data(data: DataDir, quiet: Quiet, removed: &mut Removed) {
     drop(quiet);
     // Let go of, or the directory could not be removed.
     drop(data);
-    if fs::remove_dir(&path).is_err() {
-        removed.left.push(path);
-    }
+    remove_folder(&path, removed);
 }
 
 #[cfg(test)]
@@ -1227,6 +1276,135 @@ mod tests {
         assert_ne!(second.0, aside.0);
         assert_eq!(fs::read_to_string(&aside.0).unwrap(), "program");
         assert_eq!(fs::read_to_string(&second.0).unwrap(), "another");
+    }
+
+    /// A program of Windows' own that has `folder` as its current folder
+    /// until it is dropped.
+    struct Inside(std::process::Child);
+
+    impl Inside {
+        fn start(folder: &Path) -> Self {
+            // `pause` waits for a key that never comes through the pipe.
+            let child = Command::new(system_directory().unwrap().join("cmd.exe"))
+                .args(["/c", "pause"])
+                .current_dir(folder)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            Self(child)
+        }
+    }
+
+    impl Drop for Inside {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn left(path: &Path, why: WhyLeft) -> Vec<Left> {
+        vec![Left {
+            path: path.to_owned(),
+            why,
+        }]
+    }
+
+    #[test]
+    fn a_folder_that_stays_stays_for_the_reason_that_is_given() {
+        let dir = TempDir::new("install-folder-stays");
+        let folder = dir.path().join("corelane");
+        fs::create_dir(&folder).unwrap();
+
+        // Something that is not corelane's is in it.
+        fs::write(folder.join("notes.txt"), "").unwrap();
+        let mut removed = Removed::default();
+        remove_folder(&folder, &mut removed);
+        assert_eq!(removed.left, left(&folder, WhyLeft::NotEmpty));
+        assert!(folder.join("notes.txt").is_file());
+        fs::remove_file(folder.join("notes.txt")).unwrap();
+
+        // Nothing is in it, but a program has it as its current folder,
+        // as the terminal does that corelane was removed from.
+        let inside = Inside::start(&folder);
+        let mut removed = Removed::default();
+        remove_folder(&folder, &mut removed);
+        assert_eq!(removed.left, left(&folder, WhyLeft::InUse));
+
+        // Both at once: what is in it is what is said, since that is
+        // what still keeps it once the program has left.
+        fs::write(folder.join("notes.txt"), "").unwrap();
+        let mut removed = Removed::default();
+        remove_folder(&folder, &mut removed);
+        assert_eq!(removed.left, left(&folder, WhyLeft::NotEmpty));
+        fs::remove_file(folder.join("notes.txt")).unwrap();
+
+        drop(inside);
+        let mut removed = Removed::default();
+        remove_folder(&folder, &mut removed);
+        assert_eq!(removed.left, []);
+        assert!(!folder.exists());
+
+        // One that is gone already is not one that stays.
+        remove_folder(&folder, &mut removed);
+        assert_eq!(removed.left, []);
+    }
+
+    /// Set, to the folder to leave, in the environment of the process
+    /// that the test below starts to change its current folder in.
+    const LEAVING_CHILD: &str = "CORELANE_TEST_LEAVING";
+
+    #[test]
+    fn a_folder_this_process_is_in_is_left_before_it_is_removed() {
+        // The current folder belongs to the whole process, and other
+        // tests run in this one. So it is changed in a process of its
+        // own: this test again, alone.
+        if let Some(folder) = std::env::var_os(LEAVING_CHILD) {
+            let folder = PathBuf::from(folder);
+            let deeper = folder.join("deeper");
+            std::env::set_current_dir(&deeper).unwrap();
+            // Somewhere else is nothing to leave.
+            step_out_of(&deeper.join("missing"));
+            assert!(same_place(&std::env::current_dir().unwrap(), &deeper));
+
+            // In the folder, or in one inside it.
+            let mut removed = Removed::default();
+            fs::remove_dir(&deeper).unwrap_err();
+            remove_folder(&deeper, &mut removed);
+            assert_eq!(removed.left, []);
+            assert!(!deeper.exists());
+            assert!(same_place(
+                &std::env::current_dir().unwrap(),
+                &system_directory().unwrap()
+            ));
+
+            fs::create_dir(&deeper).unwrap();
+            std::env::set_current_dir(&deeper).unwrap();
+            step_out_of(&folder);
+            assert!(same_place(
+                &std::env::current_dir().unwrap(),
+                &system_directory().unwrap()
+            ));
+            return;
+        }
+
+        let dir = TempDir::new("install-leave");
+        fs::create_dir(dir.path().join("deeper")).unwrap();
+        let name = concat!(
+            module_path!(),
+            "::a_folder_this_process_is_in_is_left_before_it_is_removed"
+        );
+        // Without the name of the crate, which is how tests are named.
+        let name = name.split_once("::").unwrap().1;
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(LEAVING_CHILD, dir.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{said}");
+        // It ran, and was not merely not found.
+        assert!(said.contains("1 passed"), "{said}");
     }
 
     #[test]
