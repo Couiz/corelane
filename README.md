@@ -113,6 +113,11 @@ Without `FILE`, `validate` and `run` use the configuration that `init`
 creates. Every command explains itself with `--help`. Only one corelane runs
 on a computer at a time, in the notification area or in a terminal.
 
+`init` writes to a folder of your own, so it is refused in a terminal that
+was elevated. Where every terminal has administrator rights, as with User
+Account Control switched off or under the built-in Administrator account,
+there is no other kind, and `init` works in any of them.
+
 ## In the notification area
 
 `corelane-tray` does what `corelane run` does, without a terminal. Start it

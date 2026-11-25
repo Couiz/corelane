@@ -6,6 +6,34 @@ use std::path::Path;
 
 use corelane_core::config::STARTER;
 
+/// Why `init` must not write from this process, if it must not.
+/// `elevated_from_limited` is whether the process was elevated, or why
+/// that could not be told.
+///
+/// The file goes into a folder of the account's own, which any program of
+/// the account can put a link in the way of. A process that was elevated
+/// has rights those programs do not have, and would write wherever such a
+/// link leads. That is the only case there is to refuse. Where every
+/// program of the account has administrator rights, as with User Account
+/// Control switched off or under the built-in Administrator account,
+/// whatever could put a link there could write to where it leads as well,
+/// and there is no ordinary terminal to send anyone to.
+pub(crate) fn refusal(elevated_from_limited: io::Result<bool>) -> Option<String> {
+    match elevated_from_limited {
+        Ok(false) => None,
+        Ok(true) => Some(
+            "init writes to your own settings and must not run from a terminal that was \
+             elevated; use an ordinary one"
+                .to_owned(),
+        ),
+        // Not known is no leave to write.
+        Err(error) => Some(format!(
+            "init writes to your own settings and must not run from a terminal that was \
+             elevated, and whether this one was could not be told: {error}"
+        )),
+    }
+}
+
 /// Creates a configuration to start from at `path`, and the folders above
 /// it if they are missing. A file that is there already is left as it is.
 pub(crate) fn create(path: &Path) -> Result<(), String> {
@@ -107,6 +135,25 @@ mod tests {
 
         assert!(error.contains("is there already"), "{error}");
         assert_eq!(fs::read_to_string(&path).unwrap(), "schema = 1\n");
+    }
+
+    #[test]
+    fn only_a_terminal_that_was_elevated_is_refused() {
+        // A process with no more rights than the rest of its account:
+        // without administrator rights, or with them where every program
+        // of the account has them.
+        assert_eq!(refusal(Ok(false)), None);
+        assert_eq!(
+            refusal(Ok(true)).unwrap(),
+            "init writes to your own settings and must not run from a terminal that was \
+             elevated; use an ordinary one"
+        );
+        // Not known is not taken for a "no".
+        let untold = refusal(Err(io::Error::from(io::ErrorKind::PermissionDenied))).unwrap();
+        assert!(
+            untold.contains("whether this one was could not be told: "),
+            "{untold}"
+        );
     }
 
     #[test]

@@ -263,6 +263,25 @@ fn readable_without_elevation(file: &File) -> io::Result<bool> {
     Ok(allowed != 0)
 }
 
+/// Whether this process was elevated: whether it runs with the full
+/// rights of an account whose other programs run with limited ones.
+///
+/// That is not the same as having administrator rights. With User Account
+/// Control switched off, under the built-in Administrator account and as
+/// the system, a process has them and so has every other program of the
+/// account: there is no other half, and this is `false`. It is `true`
+/// only where the account itself, through a program without those rights,
+/// could have arranged something for this process to act on.
+///
+/// # Errors
+///
+/// Returns an error when Windows will not say what rights this process
+/// runs with.
+#[cfg(windows)]
+pub fn elevated_from_limited() -> io::Result<bool> {
+    Ok(limited_token()?.is_some())
+}
+
 /// The limited rights of the account, if this process runs with its full
 /// ones; `None` if the account has no such other half.
 #[cfg(windows)]
@@ -444,12 +463,28 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn a_process_that_was_not_elevated_is_not_taken_for_one_that_was() {
+        // It can be told either way, and is told as the other half is
+        // found or not.
+        let elevated = elevated_from_limited().unwrap();
+        assert_eq!(elevated, limited_token().unwrap().is_some());
+        // Without administrator rights, as the tests are run by default,
+        // this process was not elevated. With them it may have been, or
+        // every program of the account has them.
+        if !crate::datadir::is_administrator() {
+            assert!(!elevated);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     #[ignore = "needs administrator rights"]
     fn elevated_a_file_the_account_cannot_read_by_itself_is_not_its_configuration() {
         let dir = TempDir::new("config-protected");
         let file = dir.path().join("config.toml");
         fs::write(&file, "schema = 1\n").unwrap();
         assert!(limited_token().unwrap().is_some());
+        assert!(elevated_from_limited().unwrap());
         assert_eq!(read_own(&file).unwrap(), "schema = 1\n");
 
         // Now only administrators and the system may read it, as a file
