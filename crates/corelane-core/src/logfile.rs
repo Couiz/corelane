@@ -41,6 +41,13 @@ pub const MAX_LOG_BYTES: u64 = 1024 * 1024;
 /// How much of the end of a log file [`tail`] looks at.
 const TAIL_BYTES: u64 = MAX_LOG_BYTES;
 
+/// Where the log kept in `dir` is, for telling someone who wants to read
+/// all of it.
+#[must_use]
+pub fn path_in(dir: &Path) -> PathBuf {
+    dir.join(CURRENT)
+}
+
 /// The log of one directory, open for writing at its end. There is one
 /// writer to a directory at a time.
 #[derive(Debug)]
@@ -286,6 +293,8 @@ mod tests {
         let mut log = LogFile::open(dir.path()).unwrap();
         writeln!(log, "one").unwrap();
         drop(log);
+        // It is where it is said to be.
+        assert_eq!(fs::read_to_string(path_in(dir.path())).unwrap(), "one\n");
 
         let mut log = LogFile::open(dir.path()).unwrap();
         writeln!(log, "two").unwrap();

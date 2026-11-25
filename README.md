@@ -142,6 +142,10 @@ combinations that work from inside a game.
 What corelane does is written to `log.txt` in `%ProgramData%\corelane`. The
 log names the programs you run, so only administrators can read it. It is
 kept to about a megabyte, with the megabyte before that in `log.old.txt`.
+Read it from an elevated terminal, for example with `notepad`, and do not
+open the folder in File Explorer: Explorer offers to give your account access
+for good, and corelane [refuses](#undoing-what-corelane-changed) a folder that
+lets in anyone but administrators.
 
 ## Installing and removing
 

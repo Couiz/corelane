@@ -870,10 +870,9 @@ impl App {
             Ok(lines) => self.tell(
                 Kind::Information,
                 &format!(
-                    "{}\n\nThe whole log is log.txt in {}. Reading it takes administrator \
-                     rights.",
+                    "{}\n\n{}",
                     lines.join("\n"),
-                    folder.display()
+                    model::reading_the_log(&logfile::path_in(folder))
                 ),
             ),
             Err(error) => self.tell(

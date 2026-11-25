@@ -1,6 +1,8 @@
 //! What the notification area shows, worked out from what corelane is
 //! doing. Nothing here touches Windows, so all of it can be tested.
 
+use std::path::Path;
+
 use corelane_core::config::{Hotkey, Hotkeys};
 
 /// What corelane is doing, as far as its icon tells.
@@ -455,6 +457,27 @@ pub fn brief(text: &str, most: usize) -> String {
         } else {
             "lines are"
         }
+    )
+}
+
+/// How to read all of the log, for someone who was shown the end of it.
+/// `log` is the log file.
+///
+/// The way that comes to mind first is a trap. The log is in corelane's
+/// data directory, which only administrators can open. File Explorer, in
+/// front of a folder like that, offers an administrator to continue, and
+/// then writes an entry for their account into the folder's access list
+/// for good. corelane refuses a data directory that grants anyone but
+/// Administrators and SYSTEM anything, so it would not start again until
+/// the folder was deleted. A program that has administrator rights itself
+/// reads the file without changing anything.
+#[must_use]
+pub fn reading_the_log(log: &Path) -> String {
+    format!(
+        "To read the whole log, run this in an elevated terminal:\n\nnotepad \"{}\"\n\nDo not \
+         open its folder in File Explorer instead. Explorer offers to give your account access \
+         for good, and corelane refuses to use a folder that lets in anyone but administrators.",
+        log.display()
     )
 }
 
@@ -1105,6 +1128,26 @@ mod tests {
             "one\n(3 more lines are in the log)"
         );
         assert_eq!(brief("", 3), "");
+    }
+
+    #[test]
+    fn the_whole_log_is_read_with_rights_not_by_opening_its_folder() {
+        let log = Path::new("data").join("log.txt");
+        let hint = reading_the_log(&log);
+        // A way that is safe, with the file named in full so that nobody
+        // has to go looking for it.
+        assert!(hint.starts_with("To read the whole log, run this in an elevated terminal:\n\n"));
+        assert!(hint.contains(&format!("\nnotepad \"{}\"\n", log.display())));
+        // And the way that is not, with what comes of it.
+        assert!(hint.contains("Do not open its folder in File Explorer"));
+        assert!(
+            hint.ends_with(
+                "corelane refuses to use a folder that lets in anyone but administrators."
+            )
+        );
+        // It does not send anyone to the folder to read the file there,
+        // as it used to.
+        assert!(!hint.contains("Reading it takes administrator rights"));
     }
 
     #[cfg(windows)]
