@@ -180,6 +180,48 @@ impl Default for Board {
     }
 }
 
+/// How serving ended when corelane left the notification area.
+///
+/// Leaving tells whoever serves to stop, which puts everything back, and
+/// waits for that, but not for ever: the person wants corelane gone, or
+/// Windows is shutting down. When the wait is given up the program ends
+/// all the same, and whoever serves ends with it, wherever it had got to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Parting {
+    /// Serving had ended, or nothing was being served.
+    Ended,
+    /// Serving had not ended when the wait for it was given up.
+    Unfinished,
+}
+
+impl Parting {
+    /// What the log says about it; `None` when there is nothing to add to
+    /// what whoever served said itself.
+    ///
+    /// Only what is known. Whether everything was put back, and whether
+    /// what was not is on record, is known to whoever serves and to
+    /// nobody else, and it was not heard from. What is known is what puts
+    /// things back whichever it is.
+    #[must_use]
+    pub fn last_words(self) -> Option<&'static str> {
+        match self {
+            Self::Ended => None,
+            Self::Unfinished => Some(
+                "corelane did not stop in time. What it had changed may still be in place: \
+                 start corelane again, or run `corelane reset`, to put it back.",
+            ),
+        }
+    }
+
+    /// Whether the program ends as one that failed. It does when it left
+    /// without knowing that everything was put back: whoever started it,
+    /// or looks at how it ended, is not told that all is well.
+    #[must_use]
+    pub fn is_failure(self) -> bool {
+        self == Self::Unfinished
+    }
+}
+
 /// Windows as far as hotkeys go: something that gives a key combination
 /// to one asker at a time.
 pub trait Registrar {
@@ -896,6 +938,22 @@ mod tests {
             sequence[place + 1..].fill(0);
         }
         assert_eq!(sequences, 100_000);
+    }
+
+    #[test]
+    fn leaving_that_gave_up_waiting_is_a_failure_and_says_only_what_is_known() {
+        assert!(!Parting::Ended.is_failure());
+        assert_eq!(Parting::Ended.last_words(), None);
+
+        assert!(Parting::Unfinished.is_failure());
+        let words = Parting::Unfinished.last_words().unwrap();
+        assert_eq!(
+            words,
+            "corelane did not stop in time. What it had changed may still be in place: start \
+             corelane again, or run `corelane reset`, to put it back."
+        );
+        // Nobody heard whether what was changed is on record.
+        assert!(!words.contains("on record"));
     }
 
     /// Hands out each key combination to one purpose at a time, as

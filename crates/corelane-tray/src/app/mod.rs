@@ -66,7 +66,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::icon;
-use crate::model::{self, Action, Board, Entry, Glyph, Notice, Press, Registrar, Status, Step};
+use crate::model::{
+    self, Action, Board, Entry, Glyph, Notice, Parting, Press, Registrar, Status, Step,
+};
 use crate::wide::{field, wide};
 
 /// Name of the window's class. Another program with administrator rights
@@ -531,6 +533,8 @@ struct App {
     busy: Cell<bool>,
     /// Whether serving was stopped for good and the log is closed.
     over: Cell<bool>,
+    /// How serving ended when it was stopped for good.
+    parting: Cell<Parting>,
 }
 
 impl App {
@@ -884,23 +888,25 @@ impl App {
 
     /// Stops serving, which puts everything back, takes the icon away and
     /// closes the log. Waits for the serving thread, but no longer than
-    /// `patience`.
+    /// `patience`; how that went is kept in `parting`.
     fn shut_down(&self, patience: Duration) {
         if self.over.replace(true) {
             return;
         }
-        if let Some(remote) = self.remote.borrow_mut().take() {
-            if remote.stop_and_wait(patience) {
-                // It has a last line to say, and says it at once.
-                if let Some(thread) = self.serving.borrow_mut().take() {
-                    let _ = thread.join();
-                }
-            } else {
-                self.shared.say(
-                    "corelane did not stop in time. What it changed is on record: start it \
-                     again, or run `corelane reset`, to put it back.",
-                );
+        let remote = self.remote.borrow_mut().take();
+        let parting = match remote {
+            Some(remote) if !remote.stop_and_wait(patience) => Parting::Unfinished,
+            Some(_) | None => Parting::Ended,
+        };
+        self.parting.set(parting);
+        if parting == Parting::Ended {
+            // It has a last line to say, and says it at once.
+            if let Some(thread) = self.serving.borrow_mut().take() {
+                let _ = thread.join();
             }
+        }
+        if let Some(words) = parting.last_words() {
+            self.shared.say(words);
         }
         self.remove_icon();
         // The hotkeys are given back: there is nothing left for them to do.
@@ -1097,7 +1103,8 @@ fn another_is_there() -> bool {
 }
 
 /// Runs corelane in the notification area until the person leaves it or
-/// signs out.
+/// signs out. Returns failure when it could not start, and when it left
+/// without having seen everything put back.
 #[must_use]
 pub fn run() -> ExitCode {
     let (data, log) = match open_log() {
@@ -1164,6 +1171,7 @@ pub fn run() -> ExitCode {
         shown: RefCell::new(None),
         busy: Cell::new(false),
         over: Cell::new(false),
+        parting: Cell::new(Parting::Ended),
     }));
     // SAFETY: the call takes no pointers; what is kept is read back in
     // `procedure`.
@@ -1185,11 +1193,12 @@ pub fn run() -> ExitCode {
         unsafe { DispatchMessageW(&raw const message) };
     }
 
-    {
+    let parting = {
         // SAFETY: as above.
         let app = unsafe { &*app };
         app.shut_down(LEAVING);
-    }
+        app.parting.get()
+    };
     // SAFETY: the call takes no pointers.
     if unsafe { IsWindow(window) } != 0 {
         // SAFETY: the call takes no pointers; from here on the window's
@@ -1201,5 +1210,12 @@ pub fn run() -> ExitCode {
     // SAFETY: the pointer came from a box, the window that knew it is gone
     // or has forgotten it, and it is not used after this.
     drop(unsafe { Box::from_raw(app) });
-    ExitCode::SUCCESS
+    // When this returns the program ends, and a serving thread that has
+    // not stopped ends with it, wherever it is. That is not a program that
+    // did what it was for.
+    if parting.is_failure() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
