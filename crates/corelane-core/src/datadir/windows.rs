@@ -135,12 +135,22 @@ pub struct DataDir {
 /// judged when it is opened, and one that others can change is not given.
 #[derive(Debug)]
 pub struct Located {
+    /// Where the directory was when it was judged.
+    path: PathBuf,
     /// Open on the directory that was judged, without keeping anyone from
     /// removing it.
     judged: File,
 }
 
 impl Located {
+    /// Where the directory was when it was judged: for naming it, or a
+    /// file of it, to a person. Nothing is to be opened by it, since what
+    /// is there by now may be another directory; see [`Located::open`].
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Opens a file of the directory for reading, without keeping anyone
     /// from writing to it, replacing it or removing it; `None` if the
     /// directory has no file by that name. `name` is a name and not a
@@ -585,7 +595,12 @@ impl DataDir {
         // Anyone may have put something at the path, so it is opened
         // without waiting for them. And the path is not gone by again:
         // what it leads to may be another directory by now.
-        Ok(Self::judged(path, look_at_without_waiting)?.map(|judged| Located { judged }))
+        Ok(
+            Self::judged(path, look_at_without_waiting)?.map(|judged| Located {
+                path: path.to_owned(),
+                judged,
+            }),
+        )
     }
 
     fn find_at(path: &Path) -> Result<Option<Self>, DataDirError> {
@@ -1182,9 +1197,11 @@ mod tests {
         fs::create_dir(&path).unwrap();
         fs::write(path.join("journal"), "kept").unwrap();
         let located = Located {
+            path: path.clone(),
             judged: look_at(&path).unwrap(),
         };
         assert!(!located.is_removed());
+        assert_eq!(located.path(), path);
 
         let opened = |name: &str| open_in(&located.judged, name);
         let mut held = opened("journal").unwrap().unwrap();
@@ -1489,6 +1506,52 @@ mod tests {
         // Looked for again, it is the one that is there now.
         let again = DataDir::locate_at(&path).unwrap().unwrap();
         assert!(again.open("journal").unwrap().is_some());
+    }
+
+    #[test]
+    #[ignore = "needs administrator rights"]
+    fn elevated_a_record_that_was_set_aside_is_seen_in_the_directory_that_was_judged() {
+        use crate::journal::{DAMAGED, Record};
+
+        admitted();
+        let temp = TempDir::new("datadir-on-record");
+        let path = temp.path().join("data");
+        drop(DataDir::open_at(&path).unwrap());
+        let located = DataDir::locate_at(&path).unwrap().unwrap();
+        // What the directory is called to a person.
+        assert_eq!(located.path(), path);
+        // The way someone looks who must not keep the directory in place.
+        let look = || Journal::peek(|name| located.open(name));
+        assert_eq!(look().unwrap().record(), Record::Empty);
+
+        // A journal nobody can read is set aside by the corelane that
+        // finds it. Whoever looks afterwards finds no journal, and is
+        // not to take that for nothing being left.
+        fs::write(path.join("journal"), "what is this\n").unwrap();
+        let (journal, problem) = Journal::open(&path).unwrap();
+        assert!(problem.is_some());
+        drop(journal);
+        let found = look().unwrap();
+        assert_eq!(found.listed, Ok(Vec::new()));
+        assert!(found.set_aside);
+        assert_eq!(found.record(), Record::Damaged);
+
+        // One that ordinary users may write to is not taken for there or
+        // for not there: it is what the whole directory is refused for.
+        let granted = Command::new("icacls")
+            .arg(path.join(DAMAGED))
+            .args(["/grant", "*S-1-5-32-545:(F)"])
+            .output()
+            .unwrap();
+        assert!(granted.status.success(), "{granted:?}");
+        let refused = look().unwrap_err();
+        assert_eq!(
+            refused.get_ref().unwrap().downcast_ref::<Exposed>(),
+            Some(&Exposed {
+                name: DAMAGED.to_owned(),
+                why: Unprotected::AccessList
+            })
+        );
     }
 
     /// Takes every entry of its own off what is at `path`. Its folder's are

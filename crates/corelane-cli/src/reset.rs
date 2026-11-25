@@ -6,9 +6,11 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::path::PathBuf;
 
 use corelane_core::apply::{Release, Released};
 use corelane_core::process::Property;
+use corelane_core::text::SETTLING_A_RECORD_SET_ASIDE;
 
 const NOTHING: &str = "Nothing to put back: corelane has no changes in place.\n";
 
@@ -17,9 +19,22 @@ const NOTHING: &str = "Nothing to put back: corelane has no changes in place.\n"
 pub(crate) struct Outcome {
     /// What to tell the user.
     pub(crate) text: String,
-    /// Whether every change was dealt with. If not, the ones that were not
-    /// are still on record, and another reset tries them again.
+    /// Whether nothing corelane changed is left: every change on record
+    /// was dealt with, and no record is there that could not be read. What
+    /// a reset could not put back is still on record, and another reset
+    /// tries it again.
     pub(crate) complete: bool,
+}
+
+/// A record of corelane's changes that could not be read, and was set
+/// aside.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct SetAside {
+    /// The file it was set aside as.
+    pub(crate) file: PathBuf,
+    /// What is wrong with it, if it was this reset that set it aside.
+    pub(crate) problem: Option<String>,
 }
 
 impl Outcome {
@@ -119,6 +134,42 @@ pub(crate) fn report(releases: &[Release]) -> Outcome {
     }
 }
 
+/// Says what came of undoing each change on record, and what there is to
+/// say of a record that could not be read, if one is set aside.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn outcome(releases: &[Release], set_aside: Option<&SetAside>) -> Outcome {
+    // Only a record that was read, with none set aside that was not, can
+    // say that nothing is left.
+    let Some(SetAside { file, problem }) = set_aside else {
+        return report(releases);
+    };
+    let mut text = if releases.is_empty() {
+        String::new()
+    } else {
+        report(releases).text
+    };
+    let file = file.display();
+    let _ = match problem {
+        Some(problem) => writeln!(
+            text,
+            "The record of corelane's changes could not be read ({problem}), so there is no \
+             telling what is left to put back. It was set aside as {file}. \
+             {SETTLING_A_RECORD_SET_ASIDE}"
+        ),
+        None => writeln!(
+            text,
+            "There is no telling what {} left to put back: an earlier record of corelane's \
+             changes could not be read, and was set aside as {file}. \
+             {SETTLING_A_RECORD_SET_ASIDE}",
+            if releases.is_empty() { "is" } else { "else is" }
+        ),
+    };
+    Outcome {
+        text,
+        complete: false,
+    }
+}
+
 #[cfg(windows)]
 pub(crate) use windows::run;
 
@@ -128,11 +179,11 @@ mod windows {
 
     use corelane_core::apply::Applier;
     use corelane_core::datadir::{DataDir, DataDirError};
-    use corelane_core::journal::{Journal, JournalError};
+    use corelane_core::journal::{self, Journal, JournalError};
     use corelane_core::process::System;
     use corelane_core::watch::Watcher;
 
-    use super::{Outcome, report};
+    use super::{Outcome, SetAside, outcome};
 
     const LEFTOVER_SESSION: &str =
         "Stopped listening for process starts, which an earlier run had left going.\n";
@@ -173,26 +224,29 @@ mod windows {
             }
             Err(error) => return Err(error.to_string()),
         };
-        // Opening has set an unreadable record aside and started an empty
-        // one. Going on would report that there is nothing to put back,
-        // when the truth is that there is no telling.
-        if let Some(problem) = problem {
-            return Err(format!(
-                "the record of corelane's changes could not be read ({problem}), so nothing \
-                 could be put back. Whatever corelane had changed stays as it is until those \
-                 programs are restarted. The record was moved to {}",
-                dir.join("journal.damaged").display()
-            ));
-        }
-        let releases = Applier::new(System, journal)
-            .release_all()
-            .map_err(|error| {
-                format!(
-                    "the programs were dealt with, but the record of changes could not be \
-                     updated: {error}"
-                )
-            })?;
-        Ok(report(&releases))
+        let mut applier = Applier::new(System, journal);
+        let releases = applier.release_all().map_err(|error| {
+            format!(
+                "the programs were dealt with, but the record of changes could not be \
+                 updated: {error}"
+            )
+        })?;
+        // Opening sets an unreadable record aside and starts an empty one,
+        // which lists nothing. That is no clean slate: not now, and not on
+        // any later reset that finds the record still set aside.
+        let unreadable = match problem {
+            Some(problem) => Some(Some(problem.to_string())),
+            None => applier
+                .journal()
+                .has_set_aside()
+                .map_err(|error| error.to_string())?
+                .then_some(None),
+        };
+        let set_aside = unreadable.map(|problem| SetAside {
+            file: dir.join(journal::DAMAGED),
+            problem,
+        });
+        Ok(outcome(&releases, set_aside.as_ref()))
     }
 
     #[cfg(test)]
@@ -201,7 +255,8 @@ mod windows {
         use std::process::{Child, Command, Stdio};
 
         use corelane_core::apply::Applied;
-        use corelane_core::process::{PriorityClass, Processes as _, Property, Value};
+        use corelane_core::process::{PriorityClass, ProcessKey, Processes as _, Property, Value};
+        use corelane_core::text::SETTLING_A_RECORD_SET_ASIDE;
 
         use super::super::NOTHING;
         use super::*;
@@ -248,6 +303,26 @@ mod windows {
             }
         }
 
+        /// A corelane that changes the priority of `process` and is gone
+        /// without putting it back. Returns what the process had.
+        fn leave_changed(dir: &Path, process: ProcessKey) -> Value {
+            let before = System.read(process, Property::Priority).unwrap();
+            let changed = if before == Value::Priority(PriorityClass::Idle) {
+                Value::Priority(PriorityClass::BelowNormal)
+            } else {
+                Value::Priority(PriorityClass::Idle)
+            };
+            let (journal, _) = Journal::open(dir).unwrap();
+            let mut applier = Applier::new(System, journal);
+            assert_eq!(
+                applier.apply(&[(process, changed.clone())]).unwrap(),
+                [Ok(Applied::Changed)]
+            );
+            drop(applier);
+            assert_eq!(System.read(process, Property::Priority), Ok(changed));
+            before
+        }
+
         #[test]
         fn an_empty_directory_has_nothing_to_put_back() {
             let temp = TempDir::new("empty");
@@ -259,23 +334,7 @@ mod windows {
             let temp = TempDir::new("left-behind");
             let waiting = Waiting::start();
             let process = System.key(waiting.0.id()).unwrap();
-            let before = System.read(process, Property::Priority).unwrap();
-            let changed = if before == Value::Priority(PriorityClass::Idle) {
-                Value::Priority(PriorityClass::BelowNormal)
-            } else {
-                Value::Priority(PriorityClass::Idle)
-            };
-
-            // A corelane that changes the process and is gone without
-            // putting anything back.
-            let (journal, _) = Journal::open(&temp.0).unwrap();
-            let mut applier = Applier::new(System, journal);
-            assert_eq!(
-                applier.apply(&[(process, changed.clone())]).unwrap(),
-                [Ok(Applied::Changed)]
-            );
-            drop(applier);
-            assert_eq!(System.read(process, Property::Priority), Ok(changed));
+            let before = leave_changed(&temp.0, process);
 
             let outcome = run_in(&temp.0).unwrap();
             assert_eq!(outcome.text, "Put back 1 setting of 1 program.\n");
@@ -295,22 +354,73 @@ mod windows {
         }
 
         #[test]
-        fn a_record_that_cannot_be_read_is_a_failure_and_is_kept() {
+        fn a_record_that_cannot_be_read_is_no_clean_slate_until_it_is_deleted() {
             let temp = TempDir::new("damaged");
+            let set_aside = temp.0.join("journal.damaged");
             std::fs::write(temp.0.join("journal"), "not a journal\n").unwrap();
-            let error = run_in(&temp.0).unwrap_err();
-            assert!(
-                error.starts_with(
-                    "the record of corelane's changes could not be read (line 1: the journal \
-                     does not start with corelane-journal), so nothing could be put back."
-                ),
-                "{error}"
-            );
-            assert!(error.ends_with("journal.damaged"), "{error}");
+
+            let outcome = run_in(&temp.0).unwrap();
+            assert!(!outcome.complete);
             assert_eq!(
-                std::fs::read_to_string(temp.0.join("journal.damaged")).unwrap(),
+                outcome.text,
+                format!(
+                    "The record of corelane's changes could not be read (line 1: the journal \
+                     does not start with corelane-journal), so there is no telling what is \
+                     left to put back. It was set aside as {}. {SETTLING_A_RECORD_SET_ASIDE}\n",
+                    set_aside.display()
+                )
+            );
+            assert_eq!(
+                std::fs::read_to_string(&set_aside).unwrap(),
                 "not a journal\n"
             );
+
+            // The record that took its place lists nothing. That is not
+            // taken for nothing being left, however often reset is run.
+            for _ in 0..2 {
+                let outcome = run_in(&temp.0).unwrap();
+                assert!(!outcome.complete);
+                assert_eq!(
+                    outcome.text,
+                    format!(
+                        "There is no telling what is left to put back: an earlier record of \
+                         corelane's changes could not be read, and was set aside as {}. \
+                         {SETTLING_A_RECORD_SET_ASIDE}\n",
+                        set_aside.display()
+                    )
+                );
+                assert!(!outcome.text.contains("Nothing to put back"));
+                // Nor does reset delete it by itself.
+                assert_eq!(
+                    std::fs::read_to_string(&set_aside).unwrap(),
+                    "not a journal\n"
+                );
+            }
+
+            // It is settled by whoever deletes the file.
+            std::fs::remove_file(&set_aside).unwrap();
+            assert_eq!(run_in(&temp.0), Ok(Outcome::nothing()));
+        }
+
+        #[test]
+        fn what_a_later_run_left_is_put_back_next_to_a_record_that_was_set_aside() {
+            let temp = TempDir::new("set-aside-and-left-behind");
+            std::fs::write(temp.0.join("journal.damaged"), "not a journal\n").unwrap();
+            let waiting = Waiting::start();
+            let process = System.key(waiting.0.id()).unwrap();
+            let before = leave_changed(&temp.0, process);
+
+            let outcome = run_in(&temp.0).unwrap();
+            assert_eq!(System.read(process, Property::Priority), Ok(before));
+            assert!(
+                outcome.text.starts_with(
+                    "Put back 1 setting of 1 program.\n\
+                     There is no telling what else is left to put back: an earlier record"
+                ),
+                "{}",
+                outcome.text
+            );
+            assert!(!outcome.complete);
         }
     }
 }
@@ -371,6 +481,77 @@ mod tests {
              \x20 process 14, priority: Windows error 87\n"
         );
         assert!(!outcome.complete);
+    }
+
+    fn set_aside(problem: Option<&str>) -> SetAside {
+        SetAside {
+            file: PathBuf::from(r"C:\ProgramData\corelane\journal.damaged"),
+            problem: problem.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn with_every_record_read_a_reset_says_what_it_put_back() {
+        assert_eq!(outcome(&[], None), Outcome::nothing());
+        let restored = [release(10, Property::CpuSets, Ok(Released::Restored))];
+        assert_eq!(outcome(&restored, None), report(&restored));
+    }
+
+    #[test]
+    fn a_record_that_could_not_be_read_is_never_nothing_to_put_back() {
+        const FILE: &str = r"C:\ProgramData\corelane\journal.damaged";
+
+        // Set aside by this reset: what was wrong with it is known.
+        let now = outcome(
+            &[],
+            Some(&set_aside(Some("line 3: the same change is listed twice"))),
+        );
+        assert_eq!(
+            now.text,
+            format!(
+                "The record of corelane's changes could not be read (line 3: the same change \
+                 is listed twice), so there is no telling what is left to put back. It was set \
+                 aside as {FILE}. {SETTLING_A_RECORD_SET_ASIDE}\n"
+            )
+        );
+        assert!(!now.complete);
+
+        // Set aside earlier, and still there.
+        let earlier = outcome(&[], Some(&set_aside(None)));
+        assert_eq!(
+            earlier.text,
+            format!(
+                "There is no telling what is left to put back: an earlier record of corelane's \
+                 changes could not be read, and was set aside as {FILE}. \
+                 {SETTLING_A_RECORD_SET_ASIDE}\n"
+            )
+        );
+        assert!(!earlier.complete);
+
+        // What a later record listed is put back and said, and is not all
+        // there may be.
+        let both = outcome(
+            &[release(10, Property::CpuSets, Ok(Released::Restored))],
+            Some(&set_aside(None)),
+        );
+        assert!(
+            both.text.starts_with(
+                "Put back 1 setting of 1 program.\nThere is no telling what else is left to \
+                 put back: an earlier record"
+            ),
+            "{}",
+            both.text
+        );
+        assert!(!both.complete);
+
+        for said in [now, earlier, both] {
+            assert!(!said.text.contains("Nothing to put back"), "{}", said.text);
+            // How it is settled, and that corelane leaves that to a person.
+            assert!(
+                said.text
+                    .contains("after Windows was restarted, delete that file")
+            );
+        }
     }
 
     #[test]

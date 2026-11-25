@@ -156,13 +156,25 @@ fn record(seen: &Seen) -> String {
             "What corelane has on record as changed and not put back could not be read: {}",
             unread.why()
         ),
+        // A record nobody could read is no clean slate, and what a later
+        // one lists is not all there may be.
+        Some(Ok(lines)) if lines.is_empty() && seen.set_aside.is_some() => {
+            "What corelane has on record as changed and not put back is not known: an earlier \
+             record could not be read and was set aside."
+                .to_owned()
+        }
         Some(Ok(lines)) if lines.is_empty() => {
             "Nothing is on record as changed by corelane and not put back.".to_owned()
         }
         Some(Ok(lines)) => format!(
             "On record as changed by corelane and not put back: {}, which `corelane status` \
-             lists.",
-            settings(lines.len())
+             lists.{}",
+            settings(lines.len()),
+            if seen.set_aside.is_some() {
+                " That may not be all: an earlier record could not be read and was set aside."
+            } else {
+                ""
+            }
         ),
     }
 }
@@ -206,6 +218,15 @@ fn problems(found: &Found) -> Vec<String> {
         );
         // Nor does `corelane reset` use it.
         return problems;
+    }
+    if let Some(file) = &seen.set_aside {
+        problems.push(format!(
+            "An earlier record of corelane's changes could not be read and was set aside as \
+             {}, so there is no telling what is left to put back. For as long as that file is \
+             there, `corelane reset` says so and `corelane uninstall` keeps corelane's files. {}",
+            file.display(),
+            corelane_core::text::SETTLING_A_RECORD_SET_ASIDE
+        ));
     }
     match &seen.on_record {
         Some(Ok(lines)) if !lines.is_empty() => {
@@ -771,6 +792,65 @@ mod tests {
                 .text
                 .contains("\nIts log could not be read: it is in use\n")
         );
+    }
+
+    #[test]
+    fn a_record_that_was_set_aside_is_for_a_person_to_settle() {
+        let with = |seen: Seen| Found { seen, ..found() };
+        let file = || Some(PathBuf::from(r"C:\ProgramData\corelane\journal.damaged"));
+        let settle = "An earlier record of corelane's changes could not be read and was set \
+                      aside as C:\\ProgramData\\corelane\\journal.damaged, so there is no telling \
+                      what is left to put back. For as long as that file is there, `corelane \
+                      reset` says so and `corelane uninstall` keeps corelane's files. Whatever \
+                      that record listed stays as corelane left it until those programs are \
+                      restarted. Once they have been, for instance after Windows was restarted, \
+                      delete that file: corelane does not delete it by itself.";
+
+        // The record that took its place lists nothing, which is not
+        // taken for nothing being left.
+        let set_aside = with(Seen {
+            on_record: Some(Ok(Vec::new())),
+            set_aside: file(),
+            ..found().seen
+        });
+        assert_eq!(problems(&set_aside), [settle]);
+        assert_eq!(
+            record(&set_aside.seen),
+            "What corelane has on record as changed and not put back is not known: an earlier \
+             record could not be read and was set aside."
+        );
+        let said = report(&set_aside);
+        assert_eq!(said.problems, 1);
+        assert!(!said.text.contains("Nothing is on record"));
+        assert!(!said.text.contains("Nothing was found that needs doing"));
+
+        // What a corelane that runs has changed since is on record, and
+        // is not all there may be.
+        let at_work = with(Seen {
+            set_aside: file(),
+            ..found().seen
+        });
+        assert_eq!(problems(&at_work), [settle]);
+        assert_eq!(
+            record(&at_work.seen),
+            "On record as changed by corelane and not put back: 1 setting, which `corelane \
+             status` lists. That may not be all: an earlier record could not be read and was \
+             set aside."
+        );
+        // With nobody running, what is on record wants putting back as
+        // well.
+        let nobody = with(Seen {
+            trays: Vec::new(),
+            set_aside: file(),
+            ..found().seen
+        });
+        let both = problems(&nobody);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0], settle);
+        assert!(both[1].contains("`corelane reset` does"), "{}", both[1]);
+
+        // Without one, nothing of this is said.
+        assert!(!report(&found()).text.contains("set aside"));
     }
 
     #[test]

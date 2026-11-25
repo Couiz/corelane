@@ -321,6 +321,15 @@ pub fn report(report: &crate::run::Report, topology: &Topology) -> Option<String
     }
 }
 
+/// What there is to do about a record of corelane's changes that could not
+/// be read and was set aside, for whoever has just been told which file
+/// that is: `corelane reset`, `corelane doctor`. corelane leaves the file
+/// where it is, because only a person can know that the programs it was
+/// about have been restarted.
+pub const SETTLING_A_RECORD_SET_ASIDE: &str = "Whatever that record listed stays as corelane left \
+    it until those programs are restarted. Once they have been, for instance after Windows was \
+    restarted, delete that file: corelane does not delete it by itself.";
+
 /// Says why a configuration file could not be read.
 #[must_use]
 pub fn unreadable(path: &Path, error: &ReadError) -> String {

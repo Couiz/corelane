@@ -227,6 +227,16 @@ else in, or holds a file that does. Such a folder is never repaired, because
 there is no telling what was put in it; delete it from an elevated terminal
 and corelane makes a new one.
 
+A record that cannot be read is set aside in that folder as
+`journal.damaged`, and corelane goes on with a new one. Nothing can be put
+back from it: the programs it listed keep what corelane gave them until they
+are restarted. For as long as that file is there, corelane does not take the
+slate for clean. `corelane reset` puts back what it can and says that there
+is no telling what else is left, `status` and `doctor` say so too, and
+`uninstall` keeps the folder. corelane never deletes the file by itself:
+delete it once those programs have been restarted, for instance after
+Windows was restarted.
+
 ## Building
 
 corelane targets 64-bit Windows 11. The Rust toolchain version is pinned in
