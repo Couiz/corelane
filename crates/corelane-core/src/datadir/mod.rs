@@ -28,6 +28,13 @@
 //! write to the directory now; they cannot tell that an administrator who
 //! found it open made it look right instead of deleting it.
 //!
+//! One fault is told from the rest: others being let in to read and for
+//! nothing else, which is what Explorer leaves when someone opens the
+//! directory in it and chooses "Continue". Nobody was able to put anything
+//! in, so there is nothing to delete; but the log names the programs its
+//! owner runs, so the directory is refused all the same, until the entry
+//! is taken away. See [`Unprotected::ReadByOthers`].
+//!
 //! What makes a directory acceptable is decided here, where no operating
 //! system is needed; reading that from a real directory is in `windows`.
 
@@ -118,9 +125,13 @@ pub enum Unprotected {
     Owner,
     /// It has no access list, so everyone may do everything with it.
     NoAccessList,
-    /// Its access list names someone other than Administrators and SYSTEM,
-    /// or holds something other than plain grants.
+    /// Its access list lets someone other than Administrators and SYSTEM
+    /// do more than read it, or holds something other than plain grants.
     AccessList,
+    /// Its access list lets someone other than Administrators and SYSTEM
+    /// read it and do nothing else, and there is nothing else wrong with
+    /// it. They may see what is in it, and cannot have changed it.
+    ReadByOthers,
     /// It is a directory whose access list stays with it: a file created in
     /// it would be protected by whatever its creator happens to default to.
     NotPassedOn,
@@ -136,6 +147,10 @@ impl fmt::Display for Unprotected {
             Self::AccessList => {
                 "its access list is not limited to plain grants for Administrators and SYSTEM"
             }
+            Self::ReadByOthers => {
+                "its access list lets someone other than Administrators and SYSTEM read it, \
+                 though not change it"
+            }
             Self::NotPassedOn => "its access list is not passed on to the files created in it",
         })
     }
@@ -144,6 +159,10 @@ impl fmt::Display for Unprotected {
 /// Decides whether something protected like this is out of the reach of
 /// everyone but administrators: owned by Administrators or SYSTEM, and
 /// granting access to no one else.
+///
+/// What only lets others read is refused like the rest, and told from it:
+/// [`Unprotected::ReadByOthers`] is the answer when that is all that is
+/// wrong, so that whoever is told can be told what it takes to put right.
 pub(crate) fn judge(protection: &Protection) -> Result<(), Unprotected> {
     if !protection.owner.is_trusted() {
         return Err(Unprotected::Owner);
@@ -151,13 +170,24 @@ pub(crate) fn judge(protection: &Protection) -> Result<(), Unprotected> {
     let Some(entries) = &protection.entries else {
         return Err(Unprotected::NoAccessList);
     };
-    if entries
-        .iter()
-        .all(|entry| entry.grants && entry.trustee.is_trusted())
-    {
-        Ok(())
+    // The whole list is gone through before the lesser fault is named: an
+    // entry further down may be the graver one.
+    let mut read_by_others = false;
+    for entry in entries {
+        if !entry.grants {
+            return Err(Unprotected::AccessList);
+        }
+        if !entry.trustee.is_trusted() {
+            if !entry.reads_only {
+                return Err(Unprotected::AccessList);
+            }
+            read_by_others = true;
+        }
+    }
+    if read_by_others {
+        Err(Unprotected::ReadByOthers)
     } else {
-        Err(Unprotected::AccessList)
+        Ok(())
     }
 }
 
@@ -205,19 +235,26 @@ pub(crate) fn judge_readable_directory(protection: &Protection) -> Result<(), Un
 /// files: out of the reach of everyone but administrators, as [`judge`]
 /// has it, and handing that on to the files created in it.
 ///
-/// A file gets the entries that are passed on and nothing else, and every
-/// entry here is a grant to Administrators or SYSTEM, so one that is passed
-/// on is enough. With none, Windows falls back on the defaults of whoever
-/// creates the file, which are not corelane's to vouch for.
+/// A file gets the entries that are passed on and nothing else, so one
+/// grant to Administrators or SYSTEM that is passed on is enough. With
+/// none, Windows falls back on the defaults of whoever creates the file,
+/// which are not corelane's to vouch for.
+///
+/// That is looked at before a directory is refused for being read by
+/// others. Files made in a directory that passes nothing on may be anyone's
+/// to change, which is the graver fault and not put right the same way.
 pub(crate) fn judge_directory(protection: &Protection) -> Result<(), Unprotected> {
-    judge(protection)?;
+    let judged = judge(protection);
+    if !matches!(judged, Ok(()) | Err(Unprotected::ReadByOthers)) {
+        return judged;
+    }
     let passed_on = protection
         .entries
         .iter()
         .flatten()
-        .any(|entry| entry.passed_on);
+        .any(|entry| entry.passed_on && entry.trustee.is_trusted());
     if passed_on {
-        Ok(())
+        judged
     } else {
         Err(Unprotected::NotPassedOn)
     }
@@ -314,7 +351,7 @@ pub(crate) fn program_data(recorded: &str, drive: &str) -> Result<String, DataDi
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DataDirError {
     /// The directory, or something in it, is not protected the way corelane
-    /// leaves it, so nothing in the directory can be trusted.
+    /// leaves it, so the directory is not used.
     Unprotected {
         /// The directory, or the file or folder in it that is at fault.
         path: PathBuf,
@@ -347,6 +384,20 @@ pub enum DataDirError {
 impl fmt::Display for DataDirError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            // Nobody was able to put anything in it, so it is not for
+            // deleting: that would cost the log, and a record of changes
+            // not yet put back, for nothing.
+            Self::Unprotected {
+                path,
+                why: why @ Unprotected::ReadByOthers,
+            } => write!(
+                f,
+                "{path} cannot be used as it is: {why}. Explorer leaves such an entry for \
+                 whoever opens the folder in it and chooses \"Continue\". Nothing needs \
+                 deleting: from an elevated prompt, `icacls \"{path}\"` shows who the entry is \
+                 for, and `icacls \"{path}\" /remove:g <who> /T` takes it away. Then try again",
+                path = path.display()
+            ),
             Self::Unprotected { path, why } => write!(
                 f,
                 "{} cannot be trusted: {why}. corelane does not leave things like this, and \
@@ -424,7 +475,7 @@ mod tests {
         assert_eq!(judge_readable(&installed), Ok(()));
         assert_eq!(judge_readable_directory(&installed), Ok(()));
         // The data directory is stricter: nobody else gets in at all.
-        assert_eq!(judge(&installed), Err(Unprotected::AccessList));
+        assert_eq!(judge(&installed), Err(Unprotected::ReadByOthers));
 
         // Anyone else who may do more than read and run could replace the
         // program.
@@ -521,6 +572,72 @@ mod tests {
             &[grant(Trustee::Administrators), kept(Trustee::Other)],
         );
         refused(&on_the_directory, Unprotected::AccessList);
+    }
+
+    #[test]
+    fn what_others_may_only_read_is_refused_for_that_and_nothing_graver() {
+        // What Explorer leaves when someone opens the directory in it and
+        // chooses "Continue": an entry of their own to read by, which the
+        // files get too.
+        let opened_in_explorer = protection(
+            Trustee::Administrators,
+            &[
+                grant(Trustee::System),
+                grant(Trustee::Administrators),
+                reading(Trustee::Other),
+            ],
+        );
+        refused(&opened_in_explorer, Unprotected::ReadByOthers);
+        // Wherever the entry is in the list, however many there are, and
+        // whether or not the files get it.
+        let several = protection(
+            Trustee::System,
+            &[
+                reading(Trustee::Other),
+                grant(Trustee::Administrators),
+                Entry {
+                    passed_on: false,
+                    ..reading(Trustee::Other)
+                },
+            ],
+        );
+        refused(&several, Unprotected::ReadByOthers);
+
+        // One entry that lets anyone else do more, or is not a plain grant,
+        // and it is the list that is refused, wherever that entry is.
+        let denial = Entry {
+            grants: false,
+            ..reading(Trustee::Other)
+        };
+        for graver in [grant(Trustee::Other), denial] {
+            for entries in [
+                [reading(Trustee::Other), graver, grant(Trustee::System)],
+                [graver, grant(Trustee::System), reading(Trustee::Other)],
+                [grant(Trustee::System), reading(Trustee::Other), graver],
+            ] {
+                refused(
+                    &protection(Trustee::Administrators, &entries),
+                    Unprotected::AccessList,
+                );
+            }
+        }
+        // Whose it is comes first here too.
+        refused(
+            &protection(Trustee::Other, &[reading(Trustee::Other)]),
+            Unprotected::Owner,
+        );
+
+        // A directory that hands no grant for administrators on is refused
+        // for that: the reader's entry being handed on protects no file.
+        let nothing_passed_on = protection(
+            Trustee::Administrators,
+            &[kept(Trustee::Administrators), reading(Trustee::Other)],
+        );
+        assert_eq!(judge(&nothing_passed_on), Err(Unprotected::ReadByOthers));
+        assert_eq!(
+            judge_directory(&nothing_passed_on),
+            Err(Unprotected::NotPassedOn)
+        );
     }
 
     #[test]
@@ -697,6 +814,21 @@ mod tests {
             "C:\\ProgramData\\corelane cannot be trusted: it belongs to someone other than \
              Administrators or SYSTEM. corelane does not leave things like this, and does not \
              repair them. Delete it from an elevated prompt and try again"
+        );
+        // What others can only read is not for deleting, and is not said
+        // to be.
+        let read = DataDirError::Unprotected {
+            path: PathBuf::from(r"C:\ProgramData\corelane"),
+            why: Unprotected::ReadByOthers,
+        };
+        assert_eq!(
+            read.to_string(),
+            "C:\\ProgramData\\corelane cannot be used as it is: its access list lets someone \
+             other than Administrators and SYSTEM read it, though not change it. Explorer \
+             leaves such an entry for whoever opens the folder in it and chooses \"Continue\". \
+             Nothing needs deleting: from an elevated prompt, `icacls \
+             \"C:\\ProgramData\\corelane\"` shows who the entry is for, and `icacls \
+             \"C:\\ProgramData\\corelane\" /remove:g <who> /T` takes it away. Then try again"
         );
         assert_eq!(
             DataDirError::Os {

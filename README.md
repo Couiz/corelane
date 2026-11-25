@@ -223,9 +223,14 @@ says so, and `corelane reset` tries it again.
 That record is kept in `%ProgramData%\corelane`. What it says is acted on with
 administrator rights, so corelane creates the folder for Administrators and
 SYSTEM only, and refuses to use one that belongs to anyone else, lets anyone
-else in, or holds a file that does. Such a folder is never repaired, because
-there is no telling what was put in it; delete it from an elevated terminal
-and corelane makes a new one.
+else in, or holds a file that does. corelane never repairs such a folder:
+
+- If anyone else could change it, there is no telling what was put in it.
+  Delete it from an elevated terminal and corelane makes a new one.
+- If they can only read it, they cannot have put anything in it, and nothing
+  needs deleting. Explorer leaves the folder like that when you open it there
+  and choose "Continue": it adds an entry for your account. corelane says so,
+  and names the `icacls` commands that show the entry and take it away.
 
 ## Building
 

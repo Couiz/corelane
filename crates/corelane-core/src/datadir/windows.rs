@@ -136,7 +136,7 @@ pub struct DataDir {
 ///
 /// What is in the directory is not judged when the directory is, as it is
 /// for a [`DataDir`]: that would be going by the path again. Each file is
-/// judged when it is opened, and one that others can change is not given.
+/// judged when it is opened, and one that others are let at is not given.
 #[derive(Debug)]
 pub struct Located {
     /// Open on the directory that was judged, without keeping anyone from
@@ -157,7 +157,7 @@ impl Located {
     /// left alone with it, and when Windows would not open it, which it
     /// will not once the directory has been removed. When the file was
     /// opened and is a link, or one that others than administrators can
-    /// change, the error holds an [`Exposed`] that says so.
+    /// change or read, the error holds an [`Exposed`] that says so.
     pub fn open(&self, name: &str) -> io::Result<Option<File>> {
         let Some(file) = open_in(&self.judged, name)? else {
             return Ok(None);
@@ -546,9 +546,10 @@ impl DataDir {
     /// [`DataDirError::CreatesAsOther`] when the files it creates would not
     /// belong to Administrators or SYSTEM, and
     /// [`DataDirError::Unprotected`] when a directory is there that others
-    /// could have written to, or that holds something they still can. Such
-    /// a directory is never repaired: corelane cannot know what was put in
-    /// it. Returns [`DataDirError::Os`] when Windows would not open what
+    /// are let into, or that holds something they are. Such a directory is
+    /// never repaired: where others could write, corelane cannot know what
+    /// was put in it, and where they can only read, taking that away is
+    /// for whoever gave it. Returns [`DataDirError::Os`] when Windows would not open what
     /// is there, which includes another program asking to be left alone
     /// with it: that is not waited for.
     pub fn open() -> Result<Self, DataDirError> {
@@ -1931,6 +1932,89 @@ mod tests {
         assert!(!passed_on("(GR,GE,DE)").reads_only);
     }
 
+    /// The entries of what is at `path`, read by its name. That takes no
+    /// more than owning it, and is all that whoever runs this has of a
+    /// directory that lets nobody in but administrators.
+    fn entries_at(path: &Path) -> Vec<Entry> {
+        use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
+
+        let name = wide(path.as_os_str()).unwrap();
+        let mut list: *mut ACL = null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: the path is terminated, and the pointers that are given
+        // are where the function leaves its answers. The list points into
+        // the descriptor, which it allocated.
+        let code = unsafe {
+            GetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &raw mut list,
+                null_mut(),
+                &raw mut descriptor,
+            )
+        };
+        assert_eq!(code, ERROR_SUCCESS, "{}", path.display());
+        let _descriptor = Local(descriptor);
+        assert!(!list.is_null());
+        // SAFETY: Windows returned the list inside the descriptor, which is
+        // still allocated.
+        unsafe { entries(list) }.unwrap()
+    }
+
+    #[test]
+    fn what_others_may_only_read_is_put_right_by_taking_their_entry_away() {
+        /// The users of the machine, as `icacls` takes them.
+        const USERS: &str = "*S-1-5-32-545";
+
+        let dir = TempDir::new("datadir-read");
+        // Made in a folder that hands full rights on, which is what lets
+        // this test look at the directory and remove it again although the
+        // directory itself lets nobody in but administrators.
+        let within = dir.path().join("within");
+        create(&within, LETS_USERS_IN).unwrap();
+        let data = Tried(within.join("data"));
+        // corelane's own protection but for the owner, who is whoever runs
+        // this and cannot make it Administrators without their rights. So
+        // the owner is put right in what was read: it is the list that is
+        // tried here.
+        create(&data.0, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)").unwrap();
+        let judged = || {
+            judge_directory(&Protection {
+                owner: Trustee::Administrators,
+                entries: Some(entries_at(&data.0)),
+            })
+        };
+        let icacls = |arguments: &[&str]| {
+            Command::new("icacls")
+                .arg(&data.0)
+                .args(arguments)
+                .output()
+                .unwrap()
+        };
+        assert_eq!(judged(), Ok(()));
+
+        // What Explorer adds for whoever opens the directory in it and
+        // chooses "Continue", here for all users.
+        let granted = icacls(&["/grant", &format!("{USERS}:(OI)(CI)(RX)")]);
+        assert!(granted.status.success(), "{granted:?}");
+        assert_eq!(judged(), Err(Unprotected::ReadByOthers));
+        // The command that is named to whoever is refused for it. What it
+        // returns is not gone by here: once the entry is off the directory
+        // it goes on to what is inside, which only an administrator is let
+        // into by then, and says so to anyone else.
+        icacls(&["/remove:g", USERS, "/T"]);
+        assert_eq!(judged(), Ok(()));
+
+        // Anything more than reading is not put right like that.
+        let granted = icacls(&["/grant", &format!("{USERS}:(OI)(CI)(RX,WD)")]);
+        assert!(granted.status.success(), "{granted:?}");
+        assert_eq!(judged(), Err(Unprotected::AccessList));
+        data.remove().unwrap();
+    }
+
     #[test]
     fn the_directory_belongs_under_the_folder_for_program_data() {
         let location = location().unwrap();
@@ -2220,6 +2304,31 @@ mod tests {
         let kept = temp.path().join("kept");
         create(&kept, "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)").unwrap();
         assert_eq!(refused(&kept), Unprotected::NotPassedOn);
+
+        // The right grants, and one for ordinary users to read by. Nothing
+        // can have been put in it, and it is refused for what it is.
+        let read = temp.path().join("read");
+        create(
+            &read,
+            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)",
+        )
+        .unwrap();
+        assert_eq!(refused(&read), Unprotected::ReadByOthers);
+        assert!(matches!(
+            DataDir::locate_at(&read),
+            Err(DataDirError::Unprotected {
+                why: Unprotected::ReadByOthers,
+                ..
+            })
+        ));
+        // With the entry taken away as the refusal says, it is used.
+        let put_right = Command::new("icacls")
+            .arg(&read)
+            .args(["/remove:g", "*S-1-5-32-545", "/T"])
+            .output()
+            .unwrap();
+        assert!(put_right.status.success(), "{put_right:?}");
+        assert!(DataDir::find_at(&read).unwrap().is_some());
     }
 
     #[test]
@@ -2250,6 +2359,24 @@ mod tests {
         ));
         fs::remove_file(&journal).unwrap();
         assert!(DataDir::find_at(&path).unwrap().is_some());
+
+        // A file ordinary users may read and not change is refused for
+        // that, and is none the worse once they no longer may.
+        fs::write(&journal, "kept").unwrap();
+        let icacls = |arguments: &[&str]| {
+            let ran = Command::new("icacls")
+                .arg(&journal)
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert!(ran.status.success(), "{arguments:?}: {ran:?}");
+        };
+        icacls(&["/grant", "*S-1-5-32-545:(R)"]);
+        assert_eq!(refusal(&path), (journal.clone(), Unprotected::ReadByOthers));
+        icacls(&["/remove:g", "*S-1-5-32-545", "/T"]);
+        assert!(DataDir::find_at(&path).unwrap().is_some());
+        assert_eq!(fs::read_to_string(&journal).unwrap(), "kept");
+        fs::remove_file(&journal).unwrap();
 
         // A folder that lets users in, and a link out of the directory.
         let folder = path.join("folder");
