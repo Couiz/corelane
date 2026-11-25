@@ -3,11 +3,24 @@
 //! The file may be anybody's. corelane reads it with administrator rights,
 //! from a place its owner controls, and what is at that place when it is
 //! opened need not be what was there a moment ago, nor a file at all. So
-//! nothing is concluded from looking at the path beforehand: the file is
-//! opened in a way that gives nothing away, and what was opened is looked
-//! at before a byte is read.
+//! nothing is concluded from looking at the path beforehand: the path is
+//! opened, and what was opened is looked at before a byte is read.
 //!
-//! What this does not bound is time. A file on a network share is read at
+//! Opening is not nothing, though. What it gives away, and to whom:
+//!
+//! - To a named pipe on this machine, who opened it and no more. Whoever
+//!   serves the pipe cannot act in the name of this process; `open` sees to
+//!   that.
+//! - To another machine, the account. A path can lead to one outright, as
+//!   `\\host\share\file` does, or through a link in the person's own
+//!   folder, and Windows signs in there as the account before anything here
+//!   has seen what was opened: that machine learns the account's name and
+//!   gets its answer to a sign-in challenge. This is not prevented, because
+//!   nothing would be gained. Any program of the same account can open the
+//!   same path without administrator rights and gives away as much, so the
+//!   rights this process has add nothing to it.
+//!
+//! What none of this bounds is time. A file on a network share is read at
 //! the pace of the share.
 
 use std::fmt;
