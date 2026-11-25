@@ -45,7 +45,7 @@ use corelane_core::config::{self, Config, Hotkey, Hotkeys, Modifiers, ReadError}
 use corelane_core::datadir::DataDir;
 use corelane_core::logfile::{self, LogFile};
 use corelane_core::output::Lines;
-use corelane_core::run::{self, Inbox, Recovered, Remote, Served};
+use corelane_core::run::{self, Inbox, Recovered, Remote, RunError, Served};
 use corelane_core::topology::{self, Topology};
 use corelane_core::{paths, text};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -1035,17 +1035,25 @@ impl App {
             return;
         }
         let remote = self.remote.borrow_mut().take();
-        let parting = match remote {
+        let mut parting = match remote {
             Some(remote) if !remote.stop_and_wait(patience) => Parting::Unfinished,
             Some(_) | None => Parting::Ended,
         };
-        self.parting.set(parting);
         if parting == Parting::Ended {
-            // It has a last line to say, and says it at once.
+            // It has a last line to say, and says it at once. What it
+            // comes back with says whether everything was put back.
             if let Some(thread) = self.serving.borrow_mut().take() {
-                let _ = thread.join();
+                let all_back = thread.join().is_ok_and(|served| {
+                    served.left == 0
+                        && !served
+                            .errors
+                            .iter()
+                            .any(|error| matches!(error, RunError::PutBack(_)))
+                });
+                parting = Parting::ended(all_back);
             }
         }
+        self.parting.set(parting);
         if let Some(words) = parting.last_words() {
             self.shared.say(words);
         }

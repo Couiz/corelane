@@ -228,11 +228,25 @@ impl Throttle {
 pub enum Parting {
     /// Serving had ended, or nothing was being served.
     Ended,
+    /// Serving had ended, and had said that not everything was put back,
+    /// or that the record of it could not be brought up to date.
+    NotAllBack,
     /// Serving had not ended when the wait for it was given up.
     Unfinished,
 }
 
 impl Parting {
+    /// How serving that did end left things: `all_back` is whether it put
+    /// everything back and has the record to show for it.
+    #[must_use]
+    pub fn ended(all_back: bool) -> Self {
+        if all_back {
+            Self::Ended
+        } else {
+            Self::NotAllBack
+        }
+    }
+
     /// What the log says about it; `None` when there is nothing to add to
     /// what whoever served said itself.
     ///
@@ -243,7 +257,8 @@ impl Parting {
     #[must_use]
     pub fn last_words(self) -> Option<&'static str> {
         match self {
-            Self::Ended => None,
+            // Whoever served has said how many settings stay on record.
+            Self::Ended | Self::NotAllBack => None,
             Self::Unfinished => Some(
                 "corelane did not stop in time. What it had changed may still be in place: \
                  start corelane again, or run `corelane reset`, to put it back.",
@@ -252,11 +267,12 @@ impl Parting {
     }
 
     /// Whether the program ends as one that failed. It does when it left
-    /// without knowing that everything was put back: whoever started it,
-    /// or looks at how it ended, is not told that all is well.
+    /// without knowing that everything was put back, and when it knows
+    /// that not everything was: whoever started it, or looks at how it
+    /// ended, is not told that all is well.
     #[must_use]
     pub fn is_failure(self) -> bool {
-        self == Self::Unfinished
+        self != Self::Ended
     }
 }
 
@@ -1034,6 +1050,17 @@ mod tests {
         let mut throttle = Throttle::new(apart);
         assert!(throttle.admit(at(5000)));
         assert!(!throttle.admit(at(1000)));
+    }
+
+    #[test]
+    fn leaving_with_something_not_put_back_is_a_failure_that_was_said_already() {
+        assert_eq!(Parting::ended(true), Parting::Ended);
+        assert!(!Parting::ended(true).is_failure());
+        let parting = Parting::ended(false);
+        assert_eq!(parting, Parting::NotAllBack);
+        assert!(parting.is_failure());
+        // Whoever served said what stays on record; it is not said twice.
+        assert_eq!(parting.last_words(), None);
     }
 
     #[test]
