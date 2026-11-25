@@ -303,8 +303,10 @@ pub fn report(report: &crate::run::Report, topology: &Topology) -> Option<String
     match report {
         Report::DamagedJournal(problem) => Some(format!(
             "warning: the record of an earlier run could not be read ({problem}) and was set \
-             aside; what it listed cannot be put back, and stays as it is until those programs \
-             are restarted"
+             aside as {} in corelane's data directory; what it listed cannot be put back, and \
+             stays as it is until those programs are restarted. `corelane doctor` says where \
+             that file is and when to delete it",
+            crate::journal::DAMAGED
         )),
         Report::Ready { processes } => Some(format!(
             "corelane is running and has looked at {processes} processes."
@@ -726,10 +728,20 @@ mod tests {
             line: 3,
             kind: FormatErrorKind::Duplicate,
         });
+        let said = report(&damaged, &topology).unwrap();
         assert!(
-            report(&damaged, &topology)
-                .unwrap()
-                .starts_with("warning: the record of an earlier run could not be read (line 3:")
+            said.starts_with("warning: the record of an earlier run could not be read (line 3:"),
+            "{said}"
+        );
+        // Whoever reads this in a log has the name of the file to look
+        // for, and where to ask what to do about it.
+        assert!(
+            said.ends_with(
+                "and was set aside as journal.damaged in corelane's data directory; what it \
+                 listed cannot be put back, and stays as it is until those programs are \
+                 restarted. `corelane doctor` says where that file is and when to delete it"
+            ),
+            "{said}"
         );
         assert!(report(&Report::LostReports, &topology).is_some());
         assert_eq!(
