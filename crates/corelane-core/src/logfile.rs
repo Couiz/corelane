@@ -16,6 +16,13 @@
 //! Losing a line of the log is no reason to stop what the log is about. A
 //! log that cannot be set aside is written to all the same, past its
 //! limit, and setting it aside is tried again with every line.
+//!
+//! The file can be deleted or given another name while it is written to:
+//! it is opened so that an administrator can clear it away. What is
+//! written then goes to a file that is no longer the log of the
+//! directory, and nobody finds it there. So when the log is full and is
+//! not where it was, it counts as set aside already and a new one is
+//! begun: the bounds hold for a log that was taken away too.
 
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write};
@@ -110,9 +117,14 @@ impl LogFile {
     fn begin_anew(&mut self) {
         if !self.set_aside {
             let _ = self.file.flush();
-            if fs::rename(self.dir.join(CURRENT), self.dir.join(PREVIOUS)).is_err() {
+            match fs::rename(self.dir.join(CURRENT), self.dir.join(PREVIOUS)) {
+                Ok(()) => {}
+                // Someone took the log away while it was written to. It
+                // is out of the way, which is all that setting it aside
+                // is for, and trying again would never find it.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 // Still the current log; written to past its limit.
-                return;
+                Err(_) => return,
             }
             self.set_aside = true;
         }
@@ -410,6 +422,50 @@ mod tests {
         writeln!(log, "third line").unwrap();
         assert_eq!(read(dir.path(), PREVIOUS), "first line\nsecond line\n");
         assert_eq!(read(dir.path(), CURRENT), "third line\n");
+    }
+
+    #[test]
+    fn a_log_that_was_deleted_while_open_gets_a_successor() {
+        let dir = TempDir::new("log-deleted");
+        let mut log = LogFile::with_limit(dir.path(), 20).unwrap();
+        writeln!(log, "first line").unwrap();
+        // Someone clears the log away while it is written to.
+        fs::remove_file(dir.path().join(CURRENT)).unwrap();
+
+        // Until it is full, lines go where the log was.
+        writeln!(log, "second").unwrap();
+        assert!(!dir.path().join(CURRENT).exists());
+
+        // Then a new log is begun, though there was none to set aside,
+        // and it is kept to its size from then on like any other.
+        writeln!(log, "third line").unwrap();
+        assert_eq!(read(dir.path(), CURRENT), "third line\n");
+        assert!(!dir.path().join(PREVIOUS).exists());
+        writeln!(log, "fourth line").unwrap();
+        assert_eq!(read(dir.path(), PREVIOUS), "third line\n");
+        assert_eq!(read(dir.path(), CURRENT), "fourth line\n");
+    }
+
+    #[test]
+    fn a_log_that_was_given_another_name_while_open_gets_a_successor() {
+        let dir = TempDir::new("log-renamed");
+        let mut log = LogFile::with_limit(dir.path(), 20).unwrap();
+        writeln!(log, "first line").unwrap();
+        let elsewhere = dir.path().join("kept by someone.txt");
+        fs::rename(dir.path().join(CURRENT), &elsewhere).unwrap();
+
+        writeln!(log, "second").unwrap();
+        writeln!(log, "third line").unwrap();
+        writeln!(log, "fourth line").unwrap();
+
+        // What was written before the log was full went with the file;
+        // nothing goes there after that.
+        assert_eq!(
+            fs::read_to_string(&elsewhere).unwrap(),
+            "first line\nsecond\n"
+        );
+        assert_eq!(read(dir.path(), PREVIOUS), "third line\n");
+        assert_eq!(read(dir.path(), CURRENT), "fourth line\n");
     }
 
     #[test]

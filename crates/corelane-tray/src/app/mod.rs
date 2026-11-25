@@ -1082,7 +1082,7 @@ fn open_log() -> Result<(Arc<DataDir>, Lines), NoStart> {
         log,
         _data: Arc::clone(&data),
     };
-    let lines = Lines::to(held)
+    let lines = Lines::to_log(held)
         .map_err(|error| failed(format!("a thread could not be started: {error}")))?;
     Ok((data, lines))
 }
