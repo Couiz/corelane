@@ -58,9 +58,9 @@ pub(crate) fn known_folder(id: &GUID) -> Result<PathBuf, u32> {
 ///
 /// A person edits this file without administrator rights, which is the
 /// point of keeping it here, and why what it says is never trusted: see
-/// [`crate::config`]. corelane itself does not write to it when it runs
-/// with administrator rights, because the folder is one its owner can put
-/// a link in the way of.
+/// [`crate::config`]. corelane itself does not write to it from a process
+/// that was elevated, see [`crate::config::elevated_from_limited`],
+/// because the folder is one its owner can put a link in the way of.
 ///
 /// # Errors
 ///

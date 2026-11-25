@@ -113,6 +113,11 @@ Without `FILE`, `validate` and `run` use the configuration that `init`
 creates. Every command explains itself with `--help`. Only one corelane runs
 on a computer at a time, in the notification area or in a terminal.
 
+`init` writes to a folder of your own, so it is refused in a terminal that
+was elevated. Where every terminal has administrator rights, as with User
+Account Control switched off or under the built-in Administrator account,
+there is no other kind, and `init` works in any of them.
+
 ## In the notification area
 
 `corelane-tray` does what `corelane run` does, without a terminal. Start it
@@ -226,6 +231,16 @@ SYSTEM only, and refuses to use one that belongs to anyone else, lets anyone
 else in, or holds a file that does. Such a folder is never repaired, because
 there is no telling what was put in it; delete it from an elevated terminal
 and corelane makes a new one.
+
+A record that cannot be read is set aside in that folder as
+`journal.damaged`, and corelane goes on with a new one. Nothing can be put
+back from it: the programs it listed keep what corelane gave them until they
+are restarted. For as long as that file is there, corelane does not take the
+slate for clean. `corelane reset` puts back what it can and says that there
+is no telling what else is left, `status` and `doctor` say so too, and
+`uninstall` keeps the folder. corelane never deletes the file by itself:
+delete it once those programs have been restarted, for instance after
+Windows was restarted.
 
 ## Building
 

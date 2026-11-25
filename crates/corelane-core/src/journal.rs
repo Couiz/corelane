@@ -45,8 +45,14 @@ const NO_SETS: &str = "-";
 const JOURNAL: &str = "journal";
 /// Where the next journal is written before it replaces the current one.
 const SCRATCH: &str = "journal.new";
-/// Where a journal that cannot be read is moved to.
-const DAMAGED: &str = "journal.damaged";
+/// Where a journal that cannot be read is moved to: its name in the
+/// directory.
+///
+/// corelane never removes it. For as long as it is there, what corelane
+/// had changed when it was written is not known, whatever the journal next
+/// to it lists: see [`Record::Damaged`]. It is for a person to delete it,
+/// once the programs corelane had changed have been restarted.
+pub const DAMAGED: &str = "journal.damaged";
 /// Held open and locked for as long as a [`Journal`] lives.
 const LOCK: &str = "lock";
 
@@ -364,6 +370,75 @@ pub enum Record {
     Damaged,
 }
 
+/// What a directory has on record, as someone finds it who only looks:
+/// what its journal lists, and whether an earlier journal was set aside
+/// as unreadable.
+///
+/// Everyone who has to say what is left to put back goes by this, so that
+/// they say the same: nobody takes a directory for a clean slate that
+/// holds a journal nobody could read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnRecord {
+    /// What the journal lists just now, or what is wrong with it. A
+    /// directory without a journal lists nothing.
+    pub listed: Result<Listed, FormatError>,
+    /// Whether a journal that could not be read was set aside here, as
+    /// [`DAMAGED`], and is still there. What corelane had changed then is
+    /// not known, whatever the journal lists now.
+    pub set_aside: bool,
+}
+
+impl OnRecord {
+    /// What it comes to.
+    #[must_use]
+    pub fn record(&self) -> Record {
+        match &self.listed {
+            _ if self.set_aside => Record::Damaged,
+            Err(_) => Record::Damaged,
+            Ok(listed) if listed.is_empty() => Record::Empty,
+            Ok(_) => Record::Pending,
+        }
+    }
+}
+
+/// Opens a file of `dir` for reading by its name there; `None` if there is
+/// no such file.
+fn open_in(dir: &Path, name: &str) -> io::Result<Option<File>> {
+    match File::open(dir.join(name)) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether a journal that could not be read was set aside in the directory
+/// `open` opens the files of, and is still there. One that is there and
+/// cannot be opened is an error: not a "no".
+fn set_aside(open: impl FnOnce(&str) -> io::Result<Option<File>>) -> io::Result<bool> {
+    Ok(open(DAMAGED)?.is_some())
+}
+
+/// Looks at what the directory `open` opens the files of has on record.
+fn look(open: impl Fn(&str) -> io::Result<Option<File>>) -> io::Result<OnRecord> {
+    // The journal first. Nothing is held here, so a corelane may start in
+    // between and set an unreadable journal aside: it is then found either
+    // here, as one that makes no sense, or below, as one that was set
+    // aside. The other way round it could be missed in both places.
+    let listed = match open(JOURNAL)? {
+        None => Ok(Listed::new()),
+        Some(file) => Journal::read_from(file)?.map(|changes| {
+            changes
+                .into_iter()
+                .map(|((process, property), change)| (process, property, change))
+                .collect()
+        }),
+    };
+    Ok(OnRecord {
+        listed,
+        set_aside: set_aside(&open)?,
+    })
+}
+
 /// The journal of a directory, held so that no corelane can use it, and
 /// left exactly as it is.
 ///
@@ -379,30 +454,20 @@ pub struct Reserved {
 }
 
 impl Reserved {
-    /// What the journal says. Nothing is moved, removed or written.
+    /// What the journal says: what [`OnRecord`] comes to for its
+    /// directory. Nothing is moved, removed or written.
     ///
     /// # Errors
     ///
     /// Returns [`JournalError::Io`] when the journal cannot be read at
     /// all.
     pub fn record(&self) -> Result<Record, JournalError> {
-        let io = |doing| move |error| JournalError::Io { doing, error };
-        let set_aside = self
-            .dir
-            .join(DAMAGED)
-            .try_exists()
-            .map_err(io("looking for a damaged journal"))?;
-        if set_aside {
-            return Ok(Record::Damaged);
-        }
-        Ok(
-            match Journal::read(&self.dir.join(JOURNAL)).map_err(io("reading the journal"))? {
-                None => Record::Empty,
-                Some(Ok(changes)) if changes.is_empty() => Record::Empty,
-                Some(Ok(_)) => Record::Pending,
-                Some(Err(_)) => Record::Damaged,
-            },
-        )
+        look(|name| open_in(&self.dir, name))
+            .map(|found| found.record())
+            .map_err(|error| JournalError::Io {
+                doing: "reading the journal",
+                error,
+            })
     }
 }
 
@@ -478,29 +543,36 @@ impl Journal {
         Ok((journal, Some(problem)))
     }
 
-    /// What the journal lists just now, for someone who only wants to
-    /// know. `open` is given the name of the journal in its directory and
-    /// opens it for reading, or says that there is no such file. Nothing
-    /// is held and nothing is changed, so this does not get in the way of
-    /// the corelane the journal belongs to, which replaces the file whole
-    /// whenever it saves.
+    /// What a directory has on record just now, for someone who only
+    /// wants to know. `open` is given the name of a file in the directory
+    /// and opens it for reading, or says that there is no such file.
+    /// Nothing is held and nothing is changed, so this does not get in the
+    /// way of the corelane the journal belongs to, which replaces the file
+    /// whole whenever it saves.
     ///
     /// # Errors
     ///
-    /// Returns an error when the journal is there and cannot be read, and
-    /// the inner error when it does not make sense.
-    pub fn peek(
-        open: impl FnOnce(&str) -> io::Result<Option<File>>,
-    ) -> io::Result<Result<Listed, FormatError>> {
-        let Some(file) = open(JOURNAL)? else {
-            return Ok(Ok(Vec::new()));
-        };
-        Ok(Self::read_from(file)?.map(|changes| {
-            changes
-                .into_iter()
-                .map(|((process, property), change)| (process, property, change))
-                .collect()
-        }))
+    /// Returns an error when a file of the record is there and cannot be
+    /// opened or read. That the journal does not make sense is no error:
+    /// it is what [`OnRecord::listed`] says then.
+    pub fn peek(open: impl Fn(&str) -> io::Result<Option<File>>) -> io::Result<OnRecord> {
+        look(open)
+    }
+
+    /// Whether a journal that could not be read was set aside in the
+    /// directory of this one, when it was opened or earlier, and is still
+    /// there: see [`DAMAGED`]. What this journal lists is then not all
+    /// that corelane may have left changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError::Io`] when what is there by that name cannot
+    /// be looked at.
+    pub fn has_set_aside(&self) -> Result<bool, JournalError> {
+        set_aside(|name| open_in(&self.dir, name)).map_err(|error| JournalError::Io {
+            doing: "looking for a journal that was set aside",
+            error,
+        })
     }
 
     /// Reads the journal file: `None` when there is none, otherwise the
@@ -788,12 +860,9 @@ corelane-journal 1
         let dir = TempDir::new("journal-peek");
         // The way someone who only looks opens a file of the directory.
         let peek = || {
-            Journal::peek(|name| match File::open(dir.path().join(name)) {
-                Ok(file) => Ok(Some(file)),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(error),
-            })
-            .unwrap()
+            let found = Journal::peek(|name| open_in(dir.path(), name)).unwrap();
+            assert!(!found.set_aside);
+            found.listed
         };
         assert_eq!(peek(), Ok(vec![]));
 
@@ -880,6 +949,96 @@ corelane-journal 1
         fs::remove_file(&file).unwrap();
         fs::write(dir.path().join(DAMAGED), "what was this\n").unwrap();
         assert_eq!(reserved.record().unwrap(), Record::Damaged);
+    }
+
+    #[test]
+    fn a_journal_that_was_set_aside_is_no_clean_slate_to_anyone() {
+        let dir = TempDir::new("journal-set-aside");
+        let peek = || Journal::peek(|name| open_in(dir.path(), name)).unwrap();
+        let reserved = || Journal::reserve(dir.path()).unwrap().record().unwrap();
+        fs::write(dir.path().join(JOURNAL), "what is this\n").unwrap();
+
+        // Whoever opens the journal sets it aside and is told so, now and
+        // for as long as it is there.
+        let (journal, problem) = Journal::open(dir.path()).unwrap();
+        assert!(problem.is_some());
+        assert!(journal.is_empty());
+        assert!(journal.has_set_aside().unwrap());
+        drop(journal);
+        let (mut journal, problem) = Journal::open(dir.path()).unwrap();
+        assert_eq!(problem, None);
+        assert!(journal.has_set_aside().unwrap());
+
+        // Whoever only looks finds no journal, and is not told that
+        // nothing is left to put back.
+        let found = peek();
+        assert_eq!(found.listed, Ok(vec![]));
+        assert!(found.set_aside);
+        assert_eq!(found.record(), Record::Damaged);
+
+        // What a later run lists is listed, and is not all there may be.
+        journal.record(key(1), sets(&[], &[256])).unwrap();
+        journal.save().unwrap();
+        let found = peek();
+        assert_eq!(found.listed.as_ref().map(Vec::len), Ok(1));
+        assert!(found.set_aside);
+        assert_eq!(found.record(), Record::Damaged);
+        assert!(journal.has_set_aside().unwrap());
+        drop(journal);
+        // Whoever reserves the journal comes to the same.
+        assert_eq!(reserved(), Record::Damaged);
+
+        // It is settled by a person, who deletes the file. Nothing else
+        // has removed it or changed it meanwhile.
+        assert_eq!(
+            fs::read_to_string(dir.path().join(DAMAGED)).unwrap(),
+            "what is this\n"
+        );
+        fs::remove_file(dir.path().join(DAMAGED)).unwrap();
+        let found = peek();
+        assert!(!found.set_aside);
+        assert_eq!(found.record(), Record::Pending);
+        assert_eq!(reserved(), Record::Pending);
+        assert!(!open(&dir).has_set_aside().unwrap());
+    }
+
+    #[test]
+    fn what_is_on_record_comes_to_one_of_three_things() {
+        let listed = |changes: &[(ProcessKey, Change)]| -> Listed {
+            changes
+                .iter()
+                .map(|(process, change)| (*process, change.before.property(), change.clone()))
+                .collect()
+        };
+        let unreadable = FormatError {
+            line: 0,
+            kind: FormatErrorKind::Unreadable,
+        };
+        let comes_to = |listed: Result<Listed, FormatError>, set_aside| {
+            OnRecord { listed, set_aside }.record()
+        };
+        assert_eq!(comes_to(Ok(vec![]), false), Record::Empty);
+        assert_eq!(comes_to(Ok(listed(&example())), false), Record::Pending);
+        assert_eq!(comes_to(Err(unreadable.clone()), false), Record::Damaged);
+        // One that was set aside counts whatever the journal says now.
+        assert_eq!(comes_to(Ok(vec![]), true), Record::Damaged);
+        assert_eq!(comes_to(Ok(listed(&example())), true), Record::Damaged);
+        assert_eq!(comes_to(Err(unreadable), true), Record::Damaged);
+    }
+
+    #[test]
+    fn a_journal_set_aside_that_cannot_be_looked_at_is_not_taken_for_none() {
+        let dir = TempDir::new("journal-set-aside-unseen");
+        fs::write(dir.path().join(JOURNAL), EXAMPLE).unwrap();
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        // The journal can be read, and what may have been set aside cannot
+        // be looked at: that is not known, and is not said to be nothing.
+        let found = Journal::peek(|name| match name {
+            DAMAGED => Err(denied()),
+            name => open_in(dir.path(), name),
+        });
+        assert_eq!(found.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(set_aside(|_| Err(denied())).is_err());
     }
 
     #[test]

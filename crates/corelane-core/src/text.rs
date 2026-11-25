@@ -52,14 +52,109 @@ pub fn cpu_list(processors: &[&LogicalProcessor], multi_group: bool) -> String {
     out
 }
 
+/// What is shown in place of a character that is not to be shown.
+const REPLACEMENT: char = '\u{fffd}';
+
+/// Whether a character acts on whatever shows it, in place of being shown:
+/// a control character, a line or paragraph separator, or a format
+/// character.
+///
+/// The names of programs and the lines of a log are not corelane's own
+/// words. Whoever can name a file can put any of these in the name, and a
+/// terminal, a log or a window that is given one obeys it: an escape
+/// sequence moves the cursor or rewrites what is on the screen, a line
+/// break begins a line corelane never wrote, and a control for the
+/// direction of text shows a name as another one.
+///
+/// These are the general categories `Cc`, `Zl`, `Zp` and `Cf` of Unicode
+/// 16, with the code points that are kept free inside the blocks of
+/// format characters, so that a later Unicode does not get one past this.
+fn acts(character: char) -> bool {
+    // `Cc`: the C0 controls, DEL and the C1 controls, among them the
+    // escape and the one-character form of the sequence introducer.
+    character.is_control()
+        || matches!(
+            character,
+            // Soft hyphen.
+            '\u{ad}'
+            // Signs of Arabic, Syriac and Kaithi that are drawn around
+            // what follows them.
+            | '\u{600}'..='\u{605}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8e2}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            // Arabic letter mark, which sets the direction of text.
+            | '\u{61c}'
+            // Mongolian vowel separator.
+            | '\u{180e}'
+            // Zero width space, joiners and marks of direction.
+            | '\u{200b}'..='\u{200f}'
+            // Line and paragraph separator, embeddings and overrides of
+            // direction.
+            | '\u{2028}'..='\u{202e}'
+            // Word joiner, invisible operators, isolates of direction and
+            // the deprecated format characters.
+            | '\u{2060}'..='\u{206f}'
+            // Byte order mark.
+            | '\u{feff}'
+            // Interlinear annotation.
+            | '\u{fff9}'..='\u{fffb}'
+            // Controls of Egyptian hieroglyphs, of shorthand and of
+            // musical notation.
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            // Tags, which are not shown at all.
+            | '\u{e0000}'..='\u{e007f}'
+        )
+}
+
+/// One line of text that came from outside corelane, as it is safe to
+/// show: on a terminal, in a log, in a window. Every control and format
+/// character, line breaks among them, is replaced by U+FFFD, so that what
+/// was given is shown as one line and does nothing else.
+#[must_use]
+pub fn plain(text: &str) -> String {
+    text.chars()
+        .map(|character| {
+            if acts(character) {
+                REPLACEMENT
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
+/// As [`plain`], for a text of several lines: the line feeds that end its
+/// lines stay. Whatever is put into such a text from outside corelane and
+/// must not begin a line of its own goes through [`plain`] first.
+#[must_use]
+pub fn plain_lines(text: &str) -> String {
+    text.chars()
+        .map(|character| match character {
+            '\n' => '\n',
+            other if acts(other) => REPLACEMENT,
+            other => other,
+        })
+        .collect()
+}
+
 /// What a process is called in a line: the file name of its executable and
 /// its id, or its id alone when the executable is not known.
+///
+/// The name is whatever the file was called by whoever put it there, and
+/// the line goes to a terminal with administrator rights, to the log and
+/// to a window: it is shown as [`plain`] text.
 fn program(process: ProcessKey, image: Option<&str>) -> String {
     let name = image
         .and_then(|image| image.rsplit(['\\', '/']).next())
         .filter(|name| !name.is_empty());
     match name {
-        Some(name) => format!("{name} ({})", process.pid),
+        Some(name) => format!("{} ({})", plain(name), process.pid),
         None => process.to_string(),
     }
 }
@@ -226,6 +321,15 @@ pub fn report(report: &crate::run::Report, topology: &Topology) -> Option<String
     }
 }
 
+/// What there is to do about a record of corelane's changes that could not
+/// be read and was set aside, for whoever has just been told which file
+/// that is: `corelane reset`, `corelane doctor`. corelane leaves the file
+/// where it is, because only a person can know that the programs it was
+/// about have been restarted.
+pub const SETTLING_A_RECORD_SET_ASIDE: &str = "Whatever that record listed stays as corelane left \
+    it until those programs are restarted. Once they have been, for instance after Windows was \
+    restarted, delete that file: corelane does not delete it by itself.";
+
 /// Says why a configuration file could not be read.
 #[must_use]
 pub fn unreadable(path: &Path, error: &ReadError) -> String {
@@ -355,6 +459,149 @@ mod tests {
             )
             .unwrap(),
             "process 1234: CPUs 16-31 (background)"
+        );
+    }
+
+    #[test]
+    fn what_acts_on_whatever_shows_it_is_replaced() {
+        // Every one of these can be in the name of a file.
+        for (acting, what) in [
+            ('\u{1b}', "escape"),
+            ('\u{7}', "bell"),
+            ('\r', "carriage return"),
+            ('\n', "line feed"),
+            ('\t', "tab"),
+            ('\u{7f}', "delete"),
+            ('\u{85}', "next line"),
+            ('\u{9b}', "control sequence introducer"),
+            ('\u{9d}', "operating system command"),
+            ('\u{ad}', "soft hyphen"),
+            ('\u{61c}', "Arabic letter mark"),
+            ('\u{200b}', "zero width space"),
+            ('\u{200e}', "left-to-right mark"),
+            ('\u{2028}', "line separator"),
+            ('\u{2029}', "paragraph separator"),
+            ('\u{202a}', "left-to-right embedding"),
+            ('\u{202e}', "right-to-left override"),
+            ('\u{2066}', "left-to-right isolate"),
+            ('\u{2069}', "pop directional isolate"),
+            ('\u{feff}', "byte order mark"),
+            ('\u{fff9}', "interlinear annotation anchor"),
+            ('\u{e0001}', "language tag"),
+            ('\u{e007f}', "cancel tag"),
+        ] {
+            assert_eq!(
+                plain(&format!("a{acting}b")),
+                "a\u{fffd}b",
+                "{what} ({:#x})",
+                u32::from(acting)
+            );
+        }
+        // The ends of each range of format characters, and what is next to
+        // them and is shown.
+        for (first, last) in [
+            ('\u{600}', '\u{605}'),
+            ('\u{890}', '\u{891}'),
+            ('\u{200b}', '\u{200f}'),
+            ('\u{2028}', '\u{202e}'),
+            ('\u{2060}', '\u{206f}'),
+            ('\u{fff9}', '\u{fffb}'),
+            ('\u{13430}', '\u{1343f}'),
+            ('\u{1bca0}', '\u{1bca3}'),
+            ('\u{1d173}', '\u{1d17a}'),
+            ('\u{e0000}', '\u{e007f}'),
+        ] {
+            let before = char::from_u32(u32::from(first) - 1).unwrap();
+            let after = char::from_u32(u32::from(last) + 1).unwrap();
+            assert!(acts(first) && acts(last), "{first:?} to {last:?}");
+            assert!(
+                !acts(before) && !acts(after),
+                "around {first:?} to {last:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_is_only_shown_stays_as_it_is() {
+        // Letters of any script, spaces that take up room, signs and
+        // pictures are what a name is made of.
+        let shown = "Zażółć gęślą jaźń 游戏 ゲーム لعبة \u{a0}\u{3000} (x86)-v1.2_final 🎮.exe";
+        assert_eq!(plain(shown), shown);
+        assert_eq!(plain_lines(shown), shown);
+        assert_eq!(plain(""), "");
+        // What stands in for a character that could not be read is one
+        // already.
+        assert_eq!(plain("a\u{fffd}b"), "a\u{fffd}b");
+    }
+
+    #[test]
+    fn a_text_of_several_lines_keeps_its_line_feeds_and_nothing_else() {
+        assert_eq!(
+            plain_lines("one\ntwo\r\nthree\u{2028}four\u{1b}[2J\n"),
+            "one\ntwo\u{fffd}\nthree\u{fffd}four\u{fffd}[2J\n"
+        );
+        // One line is one line, whatever is in it.
+        assert_eq!(plain("one\ntwo"), "one\u{fffd}two");
+    }
+
+    #[test]
+    fn the_name_of_a_program_cannot_take_over_what_shows_it() {
+        let topology = topology();
+        // An escape sequence that clears the screen, a line that corelane
+        // never wrote, and a name shown backwards as another one.
+        for (image, shown) in [
+            (
+                "C:\\Games\\a\u{1b}[2J\u{9b}2Jb.exe",
+                "a\u{fffd}[2J\u{fffd}2Jb.exe",
+            ),
+            (
+                "C:\\Games\\a.exe (1): cores put back\nb.exe",
+                "a.exe (1): cores put back\u{fffd}b.exe",
+            ),
+            (
+                "C:\\Games\\a\u{2028}b\u{2029}c.exe",
+                "a\u{fffd}b\u{fffd}c.exe",
+            ),
+            ("C:\\Games\\game\u{202e}txt.exe", "game\u{fffd}txt.exe"),
+        ] {
+            let line = placed(
+                &topology,
+                Some(image),
+                Source::Background,
+                Value::Priority(PriorityClass::Idle),
+                Ok(Applied::Changed),
+            )
+            .unwrap();
+            assert_eq!(line, format!("{shown} (1234): priority idle (background)"));
+            assert!(!line.chars().any(acts), "{line:?}");
+        }
+        // The same name wherever a program is named: when it is put back,
+        // and in what is on record.
+        let image = "C:\\Games\\a\u{1b}b.exe";
+        let released = notice(
+            &Notice::Released {
+                release: Release {
+                    process: process(77),
+                    property: Property::Priority,
+                    outcome: Ok(Released::Restored),
+                },
+                image: Some(Arc::from(image)),
+            },
+            &topology,
+        );
+        assert_eq!(released.unwrap(), "a\u{fffd}b.exe (77): priority put back");
+        let change = crate::journal::Change::new(
+            Value::Priority(PriorityClass::Normal),
+            Value::Priority(PriorityClass::Idle),
+        );
+        assert_eq!(
+            on_record(
+                process(77),
+                Sighting::Running(Some(image)),
+                &change,
+                &topology
+            ),
+            "a\u{fffd}b.exe (77): priority idle"
         );
     }
 

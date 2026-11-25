@@ -69,7 +69,9 @@ The file is corelane\\config.toml among your application settings, where
 kind of rule and switches none of them on. A configuration that is there
 already is left as it is.
 
-Run it from an ordinary terminal, not an elevated one.
+Run it from an ordinary terminal, not from one that was elevated. Where
+every terminal has administrator rights, as with User Account Control
+switched off, any of them will do.
 
 Usage: corelane init
 
@@ -482,28 +484,29 @@ fn config_file(named: Option<PathBuf>) -> Option<ConfigFile> {
     }
 }
 
-/// Whether this runs with administrator rights.
+/// Whether this process was elevated, and so has rights the other programs
+/// of its account do not have; or why that could not be told.
 #[cfg(windows)]
-fn elevated() -> bool {
-    corelane_core::datadir::is_administrator()
+fn elevated_from_limited() -> std::io::Result<bool> {
+    corelane_core::config::elevated_from_limited()
 }
 
-/// Whether this runs with administrator rights.
+/// Whether this process was elevated, and so has rights the other programs
+/// of its account do not have; or why that could not be told.
 #[cfg(not(windows))]
-fn elevated() -> bool {
-    false
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same shape as where Windows is asked"
+)]
+fn elevated_from_limited() -> std::io::Result<bool> {
+    Ok(false)
 }
 
 /// Creates a configuration to start from where `validate` and `run` look
 /// for one.
 fn init() -> ExitCode {
-    // The file goes into a folder its owner can put a link in the way of,
-    // which is nothing to write to with administrator rights.
-    if elevated() {
-        complain!(
-            "error: init writes to your own settings and must not run with administrator \
-             rights; use an ordinary terminal"
-        );
+    if let Some(why) = init::refusal(elevated_from_limited()) {
+        complain!("error: {why}");
         return ExitCode::FAILURE;
     }
     let file = match usual_config() {
