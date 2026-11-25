@@ -165,11 +165,19 @@ kept to about a megabyte, with the megabyte before that in `log.old.txt`.
 first, so that nothing starts corelane with administrator rights from then
 on, whatever it finds next. Then it stops corelane, which puts everything
 back, and removes the programs and corelane's own files in
-`%ProgramData%\corelane`. Those files are kept, and it says so, if they
-record changes that were not put back. A folder of programs that others than
-administrators have been let into is left exactly as it is, and it says so:
-what is in such a folder is not corelane's to remove. Your configuration
-stays where it is.
+`%ProgramData%\corelane`. Your configuration stays where it is.
+
+Changes that are still on record then, because corelane was ended without
+the chance to put them back, it puts back itself before it removes the
+programs. What stays, it says:
+
+- If a change cannot be put back, the record stays and so do the programs:
+  `corelane reset` tries again, and then `corelane uninstall` removes the
+  rest.
+- A record that cannot be read stays, to be looked at. The programs go.
+- A folder of programs that others than administrators have been let into
+  is left exactly as it is: what is in such a folder is not corelane's to
+  remove.
 
 Both commands ask a corelane in the notification area to leave. They cannot
 ask a `corelane run` in a terminal, and refuse while one runs: stop it with

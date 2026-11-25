@@ -37,6 +37,7 @@ use super::{
     FOLDER_PROTECTION, Folder, InstallError, Kept, PROGRAMS, Removal, Removed, TASK, TRAY,
     TRAY_WINDOW_CLASS, TRAY_WINDOW_TITLE, remove, task,
 };
+use crate::apply::{Applier, Release};
 use crate::datadir::{
     DataDir, Unprotected, inspect, is_administrator, judge_readable, judge_readable_directory, make,
 };
@@ -198,9 +199,11 @@ pub fn install() -> Result<Installed, InstallError> {
 /// Removes what [`install`] put in place: the task, the programs, and
 /// the data directory unless it still holds something worth keeping.
 ///
-/// The task goes first, whatever is found afterwards. What stays, and
-/// why, is in what is returned: programs in a folder that cannot be
-/// trusted are left as they are.
+/// The task goes first, whatever is found afterwards. Changes that are
+/// still on record are put back before anything else is removed. What
+/// stays, and why, is in what is returned: programs in a folder that
+/// cannot be trusted, and the programs and the record when a change
+/// could not be put back.
 ///
 /// # Errors
 ///
@@ -297,18 +300,74 @@ impl Removal for Uninstall<'_> {
         folder_found(&self.place.folder)
     }
 
+    fn record(&mut self) -> Result<Record, InstallError> {
+        match (&self.data, &self.quiet) {
+            (Some(data), Some(quiet)) => quiet
+                .journal
+                .record()
+                .map_err(|error| journal_error(error, data.path())),
+            // No data directory, or one that is not this installation's
+            // to look into, in a test.
+            _ => Ok(Record::Empty),
+        }
+    }
+
+    fn put_back(&mut self) -> Result<Option<Vec<Release>>, InstallError> {
+        let (Some(data), Some(quiet)) = (&self.data, self.quiet.take()) else {
+            return Ok(Some(Vec::new()));
+        };
+        let (journal, releases) = put_back(quiet.journal, data.path())?;
+        // The log is held on to throughout.
+        self.quiet = Some(Quiet { journal, ..quiet });
+        Ok(releases)
+    }
+
     fn remove_programs(&mut self, removed: &mut Removed) {
         remove_programs(&self.place.folder, removed);
     }
 
-    fn remove_data(&mut self, removed: &mut Removed) -> Result<(), InstallError> {
-        match (self.data.take(), self.quiet.take()) {
-            (Some(data), Some(quiet)) => remove_data(data, quiet, removed),
-            // No data directory, or one that is not this installation's
-            // to remove, in a test.
-            _ => Ok(()),
+    fn remove_data(&mut self, removed: &mut Removed) {
+        if let (Some(data), Some(quiet)) = (self.data.take(), self.quiet.take()) {
+            remove_data(data, quiet, removed);
         }
     }
+
+    fn keep_data(&mut self, why: Kept, removed: &mut Removed) {
+        if let Some(data) = &self.data {
+            removed.data_kept = Some((data.path().to_owned(), why));
+        }
+    }
+}
+
+/// Puts back what the journal in `dir` lists, the way `corelane reset`
+/// does, and returns what came of each change: `None` if the journal
+/// could not be read after all, and was set aside. With it comes the
+/// journal, held again.
+///
+/// A journal can only be worked from by whoever opens it, and it cannot
+/// be opened while it is held, so it is let go of before and after. A
+/// corelane in the notification area cannot start in those moments: the
+/// log it needs is held throughout. A `corelane run` could, and is then
+/// found running, with nothing removed but the task.
+fn put_back(
+    journal: Reserved,
+    dir: &Path,
+) -> Result<(Reserved, Option<Vec<Release>>), InstallError> {
+    let failed = |error| journal_error(error, dir);
+    drop(journal);
+    let (journal, problem) = Journal::open(dir).map_err(failed)?;
+    let releases = if problem.is_some() {
+        drop(journal);
+        None
+    } else {
+        // Dropped, and the journal with it, at the end of the statement.
+        Some(
+            Applier::new(System, journal)
+                .release_all()
+                .map_err(failed)?,
+        )
+    };
+    Ok((Journal::reserve(dir).map_err(failed)?, releases))
 }
 
 /// Removes the task Windows starts corelane by, and returns whether
@@ -815,31 +874,17 @@ fn remove_at_restart(path: &Path) -> bool {
     unsafe { MoveFileExW(path.as_ptr(), null(), MOVEFILE_DELAY_UNTIL_REBOOT) != 0 }
 }
 
-/// Removes the data directory, unless it holds something worth keeping:
-/// a record of what is still to be put back on running programs, or one
-/// that cannot be read.
+/// Removes the data directory, whose record holds nothing worth keeping.
 ///
 /// The files go while corelane is still kept from running, so none of
 /// them is one that a corelane started meanwhile has written. Only the
 /// directory itself goes after that, and only if it is empty: one that a
 /// newcomer has put something in stays, with what is in it.
-fn remove_data(data: DataDir, quiet: Quiet, removed: &mut Removed) -> Result<(), InstallError> {
+fn remove_data(data: DataDir, quiet: Quiet, removed: &mut Removed) {
     let path = data.path().to_owned();
-    let kept = match quiet
-        .journal
-        .record()
-        .map_err(|error| journal_error(error, &path))?
-    {
-        Record::Empty => None,
-        Record::Pending => Some(Kept::Pending),
-        Record::Damaged => Some(Kept::Damaged),
-    };
-    if let Some(why) = kept {
-        removed.data_kept = Some((path, why));
-        return Ok(());
-    }
-    let entries = fs::read_dir(&path).map_err(io("listing", &path))?;
-    for entry in entries.flatten() {
+    // What cannot be listed is not removed, and the directory, which is
+    // not empty then, stays and is reported.
+    for entry in fs::read_dir(&path).into_iter().flatten().flatten() {
         // corelane keeps files there and nothing else. A folder is not
         // its own, and stays, with the directory around it. The files
         // that are held here go when they are let go of.
@@ -851,7 +896,6 @@ fn remove_data(data: DataDir, quiet: Quiet, removed: &mut Removed) -> Result<(),
     if fs::remove_dir(&path).is_err() {
         removed.left.push(path);
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1080,6 +1124,74 @@ mod tests {
         assert!(file.parent().unwrap().is_dir());
         let name = format!("corelane-no-such-task-{}", std::process::id());
         assert!(!is_a_task(&task_file(&name).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn what_a_corelane_that_was_ended_left_changed_is_put_back() {
+        use crate::apply::{Applied, Released};
+        use crate::process::{Processes as _, Property};
+        use crate::testing::{Target, another_priority};
+
+        let dir = TempDir::new("install-put-back");
+        let target = Target::start();
+        let before = System.read(target.key, Property::Priority).unwrap();
+        let changed = another_priority(&before);
+
+        // A corelane that changes a program and is gone without putting
+        // anything back.
+        let (journal, _) = Journal::open(dir.path()).unwrap();
+        let mut applier = Applier::new(System, journal);
+        assert_eq!(
+            applier.apply(&[(target.key, changed.clone())]).unwrap(),
+            [Ok(Applied::Changed)]
+        );
+        drop(applier);
+        assert_eq!(System.read(target.key, Property::Priority), Ok(changed));
+
+        let journal = Journal::reserve(dir.path()).unwrap();
+        assert_eq!(journal.record().unwrap(), Record::Pending);
+        let (journal, releases) = put_back(journal, dir.path()).unwrap();
+        let releases = releases.unwrap();
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].process, target.key);
+        assert_eq!(releases[0].outcome, Ok(Released::Restored));
+        assert_eq!(System.read(target.key, Property::Priority), Ok(before));
+        // Nothing is left on record, and the journal is held as before.
+        assert_eq!(journal.record().unwrap(), Record::Empty);
+        assert!(matches!(
+            Journal::reserve(dir.path()),
+            Err(JournalError::InUse)
+        ));
+    }
+
+    #[test]
+    fn a_record_that_turns_out_unreadable_is_set_aside_and_nothing_is_put_back() {
+        let dir = TempDir::new("install-put-back-damaged");
+        fs::write(dir.path().join("journal"), "not a journal\n").unwrap();
+        let journal = Journal::reserve(dir.path()).unwrap();
+        let (journal, releases) = put_back(journal, dir.path()).unwrap();
+        assert_eq!(releases, None);
+        assert_eq!(journal.record().unwrap(), Record::Damaged);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("journal.damaged")).unwrap(),
+            "not a journal\n"
+        );
+    }
+
+    #[test]
+    fn a_journal_someone_took_meanwhile_is_a_corelane_that_runs() {
+        // What a `corelane run` that starts in the moment the journal is
+        // let go of comes to: the journal is another's when it is opened.
+        let dir = TempDir::new("install-put-back-taken");
+        let _running = Journal::open(dir.path()).unwrap();
+        // The journal that was let go of cannot be held here as well, so
+        // that of another directory stands in for it.
+        let other = TempDir::new("install-put-back-other");
+        let let_go = Journal::reserve(other.path()).unwrap();
+        assert!(matches!(
+            put_back(let_go, dir.path()),
+            Err(InstallError::StillRunning)
+        ));
     }
 
     #[test]

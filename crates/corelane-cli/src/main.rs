@@ -184,8 +184,9 @@ Remove what install put in place.
 
 The task that starts corelane goes first, whatever else is found. Then
 corelane is stopped, which puts back everything it changed, and its
-programs and its own files are removed. Your configuration is left where
-it is.
+programs and its own files are removed. Changes that a corelane which was
+ended left on record are put back first; the programs stay if one cannot
+be. Your configuration is left where it is.
 
 Needs an elevated terminal.
 

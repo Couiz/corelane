@@ -17,7 +17,10 @@ use std::fmt::{self, Write as _};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::apply::Release;
 use crate::datadir::{DataDirError, Unprotected};
+#[cfg(any(windows, test))]
+use crate::journal::Record;
 
 #[cfg(windows)]
 mod windows;
@@ -67,6 +70,10 @@ pub enum Kept {
 pub struct Removed {
     /// Whether there was a task to remove. It is gone.
     pub task: bool,
+    /// What came of the changes that were still on record, with no
+    /// corelane left to put them back: removing did that itself. Empty
+    /// when nothing was on record, which is the rule.
+    pub put_back: Vec<Release>,
     /// Why the programs were left where they are, if they were.
     pub programs_kept: Option<ProgramsKept>,
     /// What could not be removed while it is in use, and goes when
@@ -100,6 +107,9 @@ pub enum ProgramsKept {
         /// What is wrong with it.
         why: Unprotected,
     },
+    /// Changes are on record that could not be put back. `corelane reset`
+    /// tries them again, and it is one of the programs.
+    ForReset,
 }
 
 /// What the folder for the programs is found to be when corelane is to be
@@ -135,13 +145,25 @@ pub(crate) trait Removal {
     /// Looks at the folder for the programs, and changes nothing.
     fn folder(&mut self) -> Result<Folder, InstallError>;
 
+    /// What corelane has on record as changed and not put back. Nothing
+    /// is moved, removed or written.
+    fn record(&mut self) -> Result<Record, InstallError>;
+
+    /// Puts back what is on record, the way `corelane reset` does, and
+    /// returns what came of each change; `None` if the record could not
+    /// be read after all.
+    fn put_back(&mut self) -> Result<Option<Vec<Release>>, InstallError>;
+
     /// Removes the programs and their folder, and notes what goes later
     /// or not at all.
     fn remove_programs(&mut self, removed: &mut Removed);
 
-    /// Removes corelane's own files, unless they hold something worth
-    /// keeping, and notes what stays.
-    fn remove_data(&mut self, removed: &mut Removed) -> Result<(), InstallError>;
+    /// Removes corelane's own files and the directory they are in, and
+    /// notes what stays.
+    fn remove_data(&mut self, removed: &mut Removed);
+
+    /// Leaves corelane's own files where they are, and notes why.
+    fn keep_data(&mut self, why: Kept, removed: &mut Removed);
 }
 
 /// Removes corelane, one step after the other.
@@ -155,6 +177,14 @@ pub(crate) trait Removal {
 ///
 /// A folder that others can change is then left exactly as it is, and
 /// reported: there is no telling what is in it.
+///
+/// What is on record as changed and not put back is looked at before
+/// anything else is removed. A corelane that left when asked has put
+/// everything back; one that was ended has not, and nobody else will,
+/// so it is done here. What could not be put back keeps the programs
+/// installed as well as the record: `corelane reset` is one of them, and
+/// is what tries again. A record that cannot be read keeps nothing but
+/// itself: there is nothing in it that a program could act on.
 #[cfg(any(windows, test))]
 pub(crate) fn remove(steps: &mut impl Removal) -> Result<Removed, InstallError> {
     let mut removed = Removed {
@@ -173,14 +203,34 @@ pub(crate) fn remove(steps: &mut impl Removal) -> Result<Removed, InstallError> 
 #[cfg(any(windows, test))]
 fn remove_the_rest(steps: &mut impl Removal, removed: &mut Removed) -> Result<(), InstallError> {
     steps.quieten()?;
-    match steps.folder()? {
+    let folder = steps.folder()?;
+    let kept = match steps.record()? {
+        Record::Empty => None,
+        Record::Damaged => Some(Kept::Damaged),
+        Record::Pending => match steps.put_back()? {
+            None => Some(Kept::Damaged),
+            Some(releases) => {
+                let some_left = releases.iter().any(|release| release.outcome.is_err());
+                removed.put_back = releases;
+                some_left.then_some(Kept::Pending)
+            }
+        },
+    };
+    match folder {
         Folder::Missing => {}
-        Folder::Fit => steps.remove_programs(removed),
         Folder::Unfit { path, why } => {
             removed.programs_kept = Some(ProgramsKept::Untrusted { path, why });
         }
+        Folder::Fit if kept == Some(Kept::Pending) => {
+            removed.programs_kept = Some(ProgramsKept::ForReset);
+        }
+        Folder::Fit => steps.remove_programs(removed),
     }
-    steps.remove_data(removed)
+    match kept {
+        Some(why) => steps.keep_data(why, removed),
+        None => steps.remove_data(removed),
+    }
+    Ok(())
 }
 
 /// Why a task could not be described.
@@ -393,6 +443,8 @@ impl From<DataDirError> for InstallError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::apply::Released;
+    use crate::process::{ProcessError, ProcessKey, Property};
 
     const ACCOUNT: &str = "S-1-5-21-1111111111-2222222222-3333333333-1001";
 
@@ -495,6 +547,9 @@ mod tests {
         /// Whether corelane stops.
         stops: bool,
         folder: Folder,
+        record: Record,
+        /// What comes of putting back what is on record.
+        put_back: Option<Vec<Release>>,
     }
 
     impl Steps {
@@ -505,6 +560,8 @@ mod tests {
                 task: Ok(true),
                 stops: true,
                 folder: Folder::Fit,
+                record: Record::Empty,
+                put_back: Some(Vec::new()),
             }
         }
     }
@@ -529,13 +586,35 @@ mod tests {
             Ok(self.folder.clone())
         }
 
+        fn record(&mut self) -> Result<Record, InstallError> {
+            self.taken.push("record");
+            Ok(self.record)
+        }
+
+        fn put_back(&mut self) -> Result<Option<Vec<Release>>, InstallError> {
+            self.taken.push("put back");
+            Ok(self.put_back.clone())
+        }
+
         fn remove_programs(&mut self, _: &mut Removed) {
             self.taken.push("remove programs");
         }
 
-        fn remove_data(&mut self, _: &mut Removed) -> Result<(), InstallError> {
+        fn remove_data(&mut self, _: &mut Removed) {
             self.taken.push("remove data");
-            Ok(())
+        }
+
+        fn keep_data(&mut self, why: Kept, removed: &mut Removed) {
+            self.taken.push("keep data");
+            removed.data_kept = Some((PathBuf::from(r"C:\ProgramData\corelane"), why));
+        }
+    }
+
+    fn release(pid: u32, outcome: Result<Released, ProcessError>) -> Release {
+        Release {
+            process: ProcessKey { pid, created: 1 },
+            property: Property::CpuSets,
+            outcome,
         }
     }
 
@@ -556,12 +635,114 @@ mod tests {
                 "disarm",
                 "quieten",
                 "folder",
+                "record",
                 "remove programs",
                 "remove data"
             ]
         );
         assert!(removed.task);
+        assert_eq!(removed.put_back, []);
         assert!(removed.is_complete());
+    }
+
+    #[test]
+    fn what_is_on_record_is_put_back_before_the_programs_are_removed() {
+        let put_back = vec![
+            release(10, Ok(Released::Restored)),
+            release(11, Ok(Released::Foreign)),
+            release(12, Ok(Released::Gone)),
+        ];
+        let mut steps = Steps {
+            record: Record::Pending,
+            put_back: Some(put_back.clone()),
+            ..Steps::installed()
+        };
+        let removed = remove(&mut steps).unwrap();
+        assert_eq!(
+            steps.taken,
+            [
+                "disarm",
+                "quieten",
+                "folder",
+                "record",
+                "put back",
+                "remove programs",
+                "remove data"
+            ]
+        );
+        // Every one of them was dealt with, so nothing is kept for it.
+        assert_eq!(removed.put_back, put_back);
+        assert!(removed.is_complete());
+    }
+
+    #[test]
+    fn what_cannot_be_put_back_keeps_the_programs_that_can_try_again() {
+        let put_back = vec![
+            release(10, Ok(Released::Restored)),
+            release(13, Err(ProcessError::Denied)),
+        ];
+        let mut steps = Steps {
+            record: Record::Pending,
+            put_back: Some(put_back.clone()),
+            ..Steps::installed()
+        };
+        let removed = remove(&mut steps).unwrap();
+        // The task is gone; the programs and the record are not touched.
+        assert_eq!(
+            steps.taken,
+            [
+                "disarm",
+                "quieten",
+                "folder",
+                "record",
+                "put back",
+                "keep data"
+            ]
+        );
+        assert!(removed.task);
+        assert_eq!(removed.put_back, put_back);
+        assert_eq!(removed.programs_kept, Some(ProgramsKept::ForReset));
+        assert!(matches!(removed.data_kept, Some((_, Kept::Pending))));
+        assert!(!removed.is_complete());
+
+        // A folder that cannot be trusted is not left for that reason:
+        // nothing in it is said to be there to run.
+        let mut steps = Steps {
+            folder: unfit(),
+            record: Record::Pending,
+            put_back: Some(put_back),
+            ..Steps::installed()
+        };
+        let removed = remove(&mut steps).unwrap();
+        assert!(matches!(
+            removed.programs_kept,
+            Some(ProgramsKept::Untrusted { .. })
+        ));
+        assert!(matches!(removed.data_kept, Some((_, Kept::Pending))));
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_is_kept_and_keeps_nothing_else() {
+        // Found unreadable at once, or only when it was opened to be
+        // worked from.
+        for (record, put_back, looked_at) in [
+            (Record::Damaged, Some(Vec::new()), vec!["record"]),
+            (Record::Pending, None, vec!["record", "put back"]),
+        ] {
+            let mut steps = Steps {
+                record,
+                put_back,
+                ..Steps::installed()
+            };
+            let removed = remove(&mut steps).unwrap();
+            let mut taken = vec!["disarm", "quieten", "folder"];
+            taken.extend(looked_at);
+            taken.extend(["remove programs", "keep data"]);
+            assert_eq!(steps.taken, taken);
+            assert_eq!(removed.programs_kept, None);
+            assert!(matches!(removed.data_kept, Some((_, Kept::Damaged))));
+            assert!(!removed.is_complete());
+        }
     }
 
     #[test]
@@ -572,7 +753,10 @@ mod tests {
         };
         let removed = remove(&mut steps).unwrap();
         // The task went first, and the programs were not touched.
-        assert_eq!(steps.taken, ["disarm", "quieten", "folder", "remove data"]);
+        assert_eq!(
+            steps.taken,
+            ["disarm", "quieten", "folder", "record", "remove data"]
+        );
         assert!(removed.task);
         assert_eq!(
             removed.programs_kept,
@@ -642,7 +826,10 @@ mod tests {
             ..Steps::installed()
         };
         let removed = remove(&mut steps).unwrap();
-        assert_eq!(steps.taken, ["disarm", "quieten", "folder", "remove data"]);
+        assert_eq!(
+            steps.taken,
+            ["disarm", "quieten", "folder", "record", "remove data"]
+        );
         assert!(!removed.task);
         assert!(removed.is_complete());
     }

@@ -37,6 +37,7 @@ pub(crate) fn installed(folder: &Path, started: bool, configured: Option<bool>) 
 pub(crate) fn removed(removed: &Removed) -> String {
     let Removed {
         task,
+        put_back,
         programs_kept,
         after_restart,
         left,
@@ -58,6 +59,15 @@ pub(crate) fn removed(removed: &Removed) -> String {
              could be removed.\n"
         }
     });
+    if !put_back.is_empty() {
+        // A corelane that left when asked has put everything back. This
+        // is what one that was ended left behind.
+        out.push_str(
+            "Changes to running programs were still on record, with no corelane left to put \
+             them back:\n",
+        );
+        out.push_str(&crate::reset::report(put_back).text);
+    }
     match programs_kept {
         Some(ProgramsKept::Untrusted { path, why }) => {
             let _ = writeln!(
@@ -68,6 +78,10 @@ pub(crate) fn removed(removed: &Removed) -> String {
                 path.display()
             );
         }
+        Some(ProgramsKept::ForReset) => out.push_str(
+            "The programs stay installed, so that `corelane reset` is there to try again. Run \
+             it, then `corelane uninstall` again.\n",
+        ),
         None => {}
     }
     for path in after_restart {
@@ -86,12 +100,17 @@ pub(crate) fn removed(removed: &Removed) -> String {
     }
     match data_kept {
         Some((path, Kept::Pending)) => {
-            let _ = writeln!(
+            let _ = write!(
                 out,
-                "{} is kept: it says what is still to be put back on running programs. Run \
-                 `corelane reset`, then uninstall again.",
+                "{} is kept: it says what is still to be put back on running programs.",
                 path.display()
             );
+            // Said already where the programs were kept for it.
+            out.push_str(if *programs_kept == Some(ProgramsKept::ForReset) {
+                "\n"
+            } else {
+                " Run `corelane reset`, then uninstall again.\n"
+            });
         }
         Some((path, Kept::Damaged)) => {
             let _ = writeln!(
@@ -113,7 +132,9 @@ pub(crate) fn removed(removed: &Removed) -> String {
 mod tests {
     use std::path::PathBuf;
 
+    use corelane_core::apply::{Release, Released};
     use corelane_core::datadir::Unprotected;
+    use corelane_core::process::{ProcessError, ProcessKey, Property};
 
     use super::*;
 
@@ -195,6 +216,64 @@ mod tests {
         assert!(damaged.contains(r"C:\ProgramData\corelane is kept: the record of what"));
         assert!(damaged.contains("delete the folder when you no longer want it."));
         assert!(!damaged.contains("corelane reset"));
+    }
+
+    fn release(pid: u32, outcome: Result<Released, ProcessError>) -> Release {
+        Release {
+            process: ProcessKey { pid, created: 1 },
+            property: Property::CpuSets,
+            outcome,
+        }
+    }
+
+    #[test]
+    fn what_was_put_back_while_removing_is_said() {
+        let text = removed(&Removed {
+            task: true,
+            put_back: vec![
+                release(10, Ok(Released::Restored)),
+                release(11, Ok(Released::Gone)),
+            ],
+            ..Removed::default()
+        });
+        assert_eq!(
+            text,
+            "corelane no longer starts when you sign in, and its programs are removed.\n\
+             Changes to running programs were still on record, with no corelane left to put \
+             them back:\n\
+             Put back 1 setting of 1 program.\n\
+             1 setting belonged to programs that have exited.\n\
+             Your configuration is yours and stays where it is.\n"
+        );
+    }
+
+    #[test]
+    fn what_could_not_be_put_back_is_said_with_what_tries_it_again() {
+        let data = PathBuf::from(r"C:\ProgramData\corelane");
+        let text = removed(&Removed {
+            task: true,
+            put_back: vec![
+                release(10, Ok(Released::Restored)),
+                release(13, Err(ProcessError::Denied)),
+            ],
+            programs_kept: Some(ProgramsKept::ForReset),
+            data_kept: Some((data, Kept::Pending)),
+            ..Removed::default()
+        });
+        assert_eq!(
+            text,
+            "corelane no longer starts when you sign in. Not all of it could be removed.\n\
+             Changes to running programs were still on record, with no corelane left to put \
+             them back:\n\
+             Put back 1 setting of 1 program.\n\
+             Could not put back 1 setting; run reset again to retry:\n\
+             \x20 process 13, CPU Sets: Windows denied access to the process\n\
+             The programs stay installed, so that `corelane reset` is there to try again. Run \
+             it, then `corelane uninstall` again.\n\
+             C:\\ProgramData\\corelane is kept: it says what is still to be put back on \
+             running programs.\n\
+             Your configuration is yours and stays where it is.\n"
+        );
     }
 
     #[test]
