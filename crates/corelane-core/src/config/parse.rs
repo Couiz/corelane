@@ -2,7 +2,9 @@
 //!
 //! The TOML parser produces a tree with the position of every key and value.
 //! Walking that tree by hand, instead of deserialising into the model, keeps
-//! positions for every message and lets one pass report all problems.
+//! positions for every message and lets one pass report what is wrong with
+//! every key and value, not only with the first. What it holds back is a
+//! problem that another one may be the cause of: see [`Walker::root`].
 
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
@@ -385,12 +387,13 @@ impl Walker<'_> {
             self.error(value.span().start, Kind::NoCores);
             return None;
         }
+        // As with the rules of a file, what is within the limit is checked
+        // all the same, so that it is not found wanting one run later.
         if let Some(extra) = items.get(MAX_FALLBACKS) {
             self.error(extra.span().start, Kind::TooManyFallbacks);
-            return None;
         }
-        let mut groups = Vec::with_capacity(items.len());
-        for item in items {
+        let mut groups = Vec::with_capacity(items.len().min(MAX_FALLBACKS));
+        for item in items.into_iter().take(MAX_FALLBACKS) {
             let Some(text) = self.string(item, "cores", CORES) else {
                 continue;
             };
@@ -442,8 +445,13 @@ impl Walker<'_> {
         let matcher = match (name, path) {
             (Some(name), None) => self.pattern(name, "name", Matcher::name),
             (None, Some(path)) => self.pattern(path, "path", Matcher::path),
-            (Some(_), Some(_)) => {
+            (Some(name), Some(path)) => {
                 self.error(at, Kind::TwoMatchers);
+                // Which of the two stays is not for corelane to say, so
+                // what is wrong with either is said now, not once the
+                // other is gone.
+                self.pattern(name, "name", Matcher::name);
+                self.pattern(path, "path", Matcher::path);
                 None
             }
             (None, None) => {
@@ -475,7 +483,9 @@ impl Walker<'_> {
         })
     }
 
-    fn background(&mut self, value: &Value<'_>) -> Option<Background> {
+    /// Reads `[background]`. `no_game` says that every rule of the file was
+    /// read and none of them is a game.
+    fn background(&mut self, value: &Value<'_>, no_game: bool) -> Option<Background> {
         let at = value.span().start;
         let errors_before = self.errors.len();
         let DeValue::Table(table) = value.get_ref() else {
@@ -483,6 +493,7 @@ impl Walker<'_> {
             return None;
         };
         let [cores, when] = self.fields(table, Section::Background);
+        let keys_known = self.errors.len() == errors_before;
         let cores = if let Some(cores) = cores {
             self.cores(cores)
         } else {
@@ -497,6 +508,13 @@ impl Walker<'_> {
             Some(when) => self.word(when, "when"),
             None => Some(When::default()),
         };
+        // A table that waits for a game no rule marks would never do
+        // anything. That is only said where it is known what the table
+        // waits for: a key that is not known may be `when`, misspelt. What
+        // else is wrong with the table, or with the file, has no bearing.
+        if no_game && keys_known && when == Some(When::GameRunning) {
+            self.error(at, Kind::BackgroundWithoutGame);
+        }
         if self.errors.len() != errors_before {
             return None;
         }
@@ -539,8 +557,19 @@ impl Walker<'_> {
         hotkeys
     }
 
+    /// Reads the file as a whole.
+    ///
+    /// Every problem found is reported, with one exception: that
+    /// `[background]` waits for a game which no rule marks is held back
+    /// unless every rule was read. A rule that was dropped for a problem of
+    /// its own may be the game, and so may a rule under a key that is not
+    /// known here, such as `rule` misspelt. Saying "mark the games" of a file
+    /// that marks them would send its writer looking for a second mistake
+    /// where there is one.
     fn root(&mut self, table: &DeTable<'_>) -> Config {
+        let errors_before = self.errors.len();
         let [schema, rule, background, hotkeys] = self.fields(table, Section::Top);
+        let mut rules_read = self.errors.len() == errors_before;
         let mut config = Config {
             rules: Vec::new(),
             background: None,
@@ -553,19 +582,13 @@ impl Walker<'_> {
             self.schema(schema);
         }
         if let Some(rule) = rule {
+            let errors_before = self.errors.len();
             config.rules = self.rules(rule);
+            rules_read &= self.errors.len() == errors_before;
         }
         if let Some(background) = background {
-            config.background = self.background(background);
-            // Only worth saying about a file that is otherwise sound: a rule
-            // that failed to parse may be the game that is missing here.
-            let waits_for_game = config
-                .background
-                .as_ref()
-                .is_some_and(|background| background.when == When::GameRunning);
-            if waits_for_game && self.errors.is_empty() && !config.rules.iter().any(|r| r.game) {
-                self.error(background.span().start, Kind::BackgroundWithoutGame);
-            }
+            let no_game = rules_read && !config.rules.iter().any(|rule| rule.game);
+            config.background = self.background(background, no_game);
         }
         config
     }
@@ -744,6 +767,12 @@ when = "always"
                 after_backslash: false
             }
         );
+
+        // Nothing else is said of such a file: what the rest of it means is
+        // not known until it is TOML.
+        let (line, _, kind) = problem("schema = 2\n[[rule]]\nname = game.exe\ncores = 'nope'\n");
+        assert_eq!(line, 3);
+        assert!(matches!(kind, Kind::Syntax { .. }), "{kind:?}");
     }
 
     /// The message for the only problem of a rule whose second line is
@@ -939,6 +968,48 @@ when = "always"
     }
 
     #[test]
+    fn a_rule_with_two_matchers_has_both_of_them_checked() {
+        // Whichever is kept, it is known to be wrong before the next run.
+        assert_eq!(
+            problems("[[rule]]\nname = 'Games/a.exe'\npath = 'steamapps/**'\ncores = 'all'\n"),
+            [
+                (1, 1, Kind::TwoMatchers),
+                (
+                    2,
+                    8,
+                    Kind::Pattern {
+                        key: "name",
+                        error: PatternError::NameIsPath
+                    }
+                ),
+                (
+                    3,
+                    8,
+                    Kind::Pattern {
+                        key: "path",
+                        error: PatternError::PathNotAnchored
+                    }
+                ),
+            ]
+        );
+        assert_eq!(
+            problems("[[rule]]\nname = 'a.exe'\npath = 7\ncores = 'all'\n"),
+            [
+                (1, 1, Kind::TwoMatchers),
+                (
+                    3,
+                    8,
+                    Kind::WrongType {
+                        key: "path",
+                        expected: TEXT,
+                        found: "a whole number"
+                    }
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn a_rule_needs_cores() {
         assert_eq!(
             problem("[[rule]]\nname = 'a.exe'\n"),
@@ -1065,6 +1136,30 @@ when = "always"
     }
 
     #[test]
+    fn the_groups_within_the_limit_are_checked_in_a_list_that_is_too_long() {
+        let mut groups: Vec<String> = (0..=MAX_FALLBACKS).map(|n| format!("'ccd{n}'")).collect();
+        groups[1] = "'vcache'".to_owned();
+        groups[3] = "'ccd0'".to_owned();
+        // What is past the limit is not looked at.
+        groups[MAX_FALLBACKS] = "'nope'".to_owned();
+        let kinds: Vec<Kind> = problems(&format!(
+            "[[rule]]\nname = 'a.exe'\ncores = [{}]\n",
+            groups.join(", ")
+        ))
+        .into_iter()
+        .map(|(_, _, kind)| kind)
+        .collect();
+        assert_eq!(
+            kinds,
+            [
+                Kind::Group(ParseGroupError::UnknownGroup("vcache".to_owned())),
+                Kind::RepeatedGroup("ccd0".to_owned()),
+                Kind::TooManyFallbacks,
+            ]
+        );
+    }
+
+    #[test]
     fn words_must_be_known() {
         assert_eq!(
             problem("[[rule]]\nname = 'a.exe'\ncores = 'all'\npriority = 'high'\n"),
@@ -1134,15 +1229,85 @@ when = "always"
             problem("[[rule]]\nname = 'a.exe'\ncores = 'all'\n\n[background]\ncores = 'freq'\n"),
             (5, 1, Kind::BackgroundWithoutGame)
         );
-        // Not reported on top of other problems: the broken rule may be the game.
+        assert!(Config::parse("[background]\ncores = 'freq'\nwhen = 'always'\n").is_ok());
+    }
+
+    /// The lines of the problems in `text`, and whether one of them is that
+    /// `[background]` has no game to wait for.
+    fn lines_and_no_game(text: &str) -> (Vec<usize>, bool) {
+        let found = problems(text);
+        let no_game = found
+            .iter()
+            .any(|(_, _, kind)| *kind == Kind::BackgroundWithoutGame);
+        (found.iter().map(|(line, _, _)| *line).collect(), no_game)
+    }
+
+    #[test]
+    fn a_background_without_a_game_is_reported_with_problems_it_has_nothing_to_do_with() {
+        // A hotkey and the schema say nothing about which rules are games.
         assert_eq!(
             problems(
-                "[[rule]]\nname = 'a.exe'\ncores = 'nope'\ngame = true\n[background]\ncores = 'freq'\n"
-            )
-            .len(),
-            1
+                "schema = 2\n[[rule]]\nname = 'a.exe'\ncores = 'all'\n\n\
+                 [background]\ncores = 'freq'\n\n[hotkeys]\npause = 'P'\n"
+            ),
+            [
+                (1, 10, Kind::UnsupportedSchema("2".to_owned())),
+                (6, 1, Kind::BackgroundWithoutGame),
+                (
+                    10,
+                    9,
+                    Kind::Hotkey {
+                        key: "pause",
+                        error: HotkeyError::NeedsModifier
+                    }
+                ),
+            ]
         );
-        assert!(Config::parse("[background]\ncores = 'freq'\nwhen = 'always'\n").is_ok());
+        // Neither does what else is wrong with the table itself.
+        assert_eq!(
+            lines_and_no_game("[background]\ncores = 'nope'\nwhen = 'game-running'\n"),
+            (vec![1, 2], true)
+        );
+        assert_eq!(lines_and_no_game("[background]\n"), (vec![1, 1], true));
+    }
+
+    #[test]
+    fn a_background_without_a_game_is_held_back_while_a_problem_may_be_the_cause() {
+        let background = "[background]\ncores = 'freq'\n";
+        for (others, lines) in [
+            // A rule with a problem may be the game, whether or not it says so.
+            (
+                "[[rule]]\nname = 'a.exe'\ncores = 'nope'\ngame = true\n",
+                [3],
+            ),
+            (
+                "[[rule]]\nname = 'a.exe'\ncores = 'all'\ngmae = true\n",
+                [4],
+            ),
+            ("rule = 'a.exe'\n", [1]),
+            // So may a rule under a key that is `rule` misspelt.
+            (
+                "[[rules]]\nname = 'a.exe'\ncores = 'all'\ngame = true\n",
+                [1],
+            ),
+        ] {
+            let found = lines_and_no_game(&format!("{others}{background}"));
+            assert_eq!(found, (lines.to_vec(), false), "{others}");
+        }
+        // A key of the table that is not known may be `when`, and a `when`
+        // that is not a word it takes says nothing either.
+        assert_eq!(
+            lines_and_no_game("[background]\ncores = 'freq'\nwhne = 'always'\n"),
+            (vec![3], false)
+        );
+        assert_eq!(
+            lines_and_no_game("[background]\ncores = 'freq'\nwhen = 'allways'\n"),
+            (vec![3], false)
+        );
+        assert_eq!(
+            lines_and_no_game("[background]\ncores = 'freq'\nwhen = 1\n"),
+            (vec![3], false)
+        );
     }
 
     #[test]

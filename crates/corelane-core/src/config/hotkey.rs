@@ -553,6 +553,8 @@ mod tests {
         assert_eq!(error("Ctrl+Control+P"), HotkeyError::Repeated("Ctrl"));
         assert_eq!(error("Ctrl+P+Q"), HotkeyError::AfterKey("Q".to_owned()));
         assert_eq!(error("Ctrl+P+Alt"), HotkeyError::AfterKey("Alt".to_owned()));
+        // Of two things wrong, the first one read is the one reported.
+        assert_eq!(error("Ctrl+Ctrl+Escape"), HotkeyError::Repeated("Ctrl"));
         for unknown in ["Escape", "F0", "F25", "F01", "PP", "10", "Ä", "Ctrl-P"] {
             assert_eq!(
                 error(&format!("Ctrl+{unknown}")),

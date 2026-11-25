@@ -289,8 +289,8 @@ On AMD Ryzen 9 9950X3D 16-Core Processor:
   38    everything else         freq            CPUs 16-31  while a game is running
 ```
 
-Problems are listed with their position, all at once rather than one per run
-(a file with more than a hundred gets the first hundred and a count of the
+Problems are listed with their position, together rather than one per run (a
+file with more than a hundred gets the first hundred and a count of the
 rest):
 
 ```console
@@ -301,6 +301,22 @@ broken.toml: line 4, column 12: 'priority' cannot be 'high'; expected below-norm
 ```
 
 The exit code is 0 for a valid file and 1 otherwise.
+
+A few problems only show once another one is out of the way:
+
+- A file that is not valid TOML, such as one with a quotation mark that is
+  never closed or a key that is set twice, gets that one problem. Until it is
+  put right there is no telling what the rest of the file says.
+- A value with more than one thing wrong with it gets the first:
+  `"Ctrl+Ctrl+Escape"` is told that `Ctrl` is named twice, and only the next
+  time that `Escape` is no key corelane knows.
+- That `[background]` waits for a game no rule marks is held back while
+  something else may be the reason. A rule with a problem of its own may be
+  the game, and so may one in a table whose name corelane does not know; a key
+  of `[background]` that it does not know may be `when`.
+- What is past a [limit](#strictness-and-limits) is not looked at: the rules
+  and the core groups beyond the most there may be, and all of a file that is
+  too large.
 
 ## Sharing a configuration
 
