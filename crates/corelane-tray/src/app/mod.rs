@@ -39,7 +39,7 @@ use corelane_core::config::{self, Config, Hotkey, Hotkeys, Modifiers, ReadError}
 use corelane_core::datadir::DataDir;
 use corelane_core::logfile::{self, LogFile};
 use corelane_core::output::Lines;
-use corelane_core::run::{self, Inbox, Remote};
+use corelane_core::run::{self, Inbox, Remote, Served};
 use corelane_core::topology::{self, Topology};
 use corelane_core::{paths, text};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -325,8 +325,9 @@ fn edit() -> Option<(Kind, String)> {
 }
 
 /// Serves until told to stop or until it cannot go on, and leaves the
-/// status saying which.
-fn serve(config: Config, topology: &Topology, inbox: &Inbox, shared: &Shared) {
+/// status saying which. What went wrong, and how much could not be put
+/// back, is said in the log and returned.
+fn serve(config: Config, topology: &Topology, inbox: &Inbox, shared: &Shared) -> Served {
     let served = run::serve(config, inbox, |report| {
         if let Some(line) = text::report(&report, topology) {
             shared.say(&line);
@@ -335,18 +336,29 @@ fn serve(config: Config, topology: &Topology, inbox: &Inbox, shared: &Shared) {
             shared.set(status);
         }
     });
-    let why = match served {
-        Ok(()) => {
+    for error in &served.errors {
+        shared.say(&format!("error: {error}"));
+    }
+    let why = match served.errors.first() {
+        None => {
             shared.say("corelane has stopped.");
             "it was told to stop".to_owned()
         }
-        Err(error) => {
-            let why = error.to_string();
-            shared.say(&format!("error: {why}"));
-            why
-        }
+        Some(error) => error.to_string(),
     };
+    if served.left > 0 {
+        shared.say(&left_on_record(served.left));
+    }
     shared.set(Status::Stopped(why));
+    served
+}
+
+/// What the log says when changes could not be put back.
+fn left_on_record(changes: usize) -> String {
+    format!(
+        "settings that could not be put back and stay on record: {changes}. Start corelane \
+         again, or run `corelane reset`, to try again."
+    )
 }
 
 /// Windows, asked for hotkeys for a window.
@@ -512,7 +524,9 @@ struct App {
     /// The means to tell the serving thread what to do, while there is
     /// one.
     remote: RefCell<Option<Remote>>,
-    serving: RefCell<Option<JoinHandle<()>>>,
+    /// The serving thread. It returns how serving ended: what went wrong,
+    /// and how much could not be put back.
+    serving: RefCell<Option<JoinHandle<Served>>>,
     /// Where a thread on an errand leaves what it found, and where that is
     /// picked up.
     errands: (Sender<Back>, Receiver<Back>),

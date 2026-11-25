@@ -1,7 +1,8 @@
 //! Tests of serving: the loop against a machine that is made up, and its
 //! parts against the machine the tests run on.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{self, Receiver};
 
@@ -28,6 +29,8 @@ const SESSION: u32 = 1;
 #[derive(Default)]
 struct Fake {
     values: Mutex<BTreeMap<(ProcessKey, Property), Value>>,
+    /// The processes that are not to be changed any more.
+    guarded: Mutex<BTreeSet<ProcessKey>>,
 }
 
 impl Fake {
@@ -51,6 +54,12 @@ impl Fake {
     fn cores(&self, process: ProcessKey) -> Value {
         self.values.lock().unwrap()[&(process, Property::CpuSets)].clone()
     }
+
+    /// Has every change to a process refused from now on, as something
+    /// that guards a process does.
+    fn guard(&self, process: ProcessKey) {
+        self.guarded.lock().unwrap().insert(process);
+    }
 }
 
 impl Processes for Fake {
@@ -64,6 +73,9 @@ impl Processes for Fake {
     }
 
     fn write(&self, process: ProcessKey, value: &Value) -> Result<(), ProcessError> {
+        if self.guarded.lock().unwrap().contains(&process) {
+            return Err(ProcessError::Denied);
+        }
         let mut values = self.values.lock().unwrap();
         let slot = values
             .get_mut(&(process, value.property()))
@@ -222,14 +234,14 @@ fn wait_until_over(reports: &Receiver<Report>) {
     }
 }
 
-/// Runs the loop over a made-up machine on a thread of its own while
-/// `test` plays the machine, and returns what the loop came to. Every
-/// process is looked at again after `look_again`.
+/// Serves a made-up machine on a thread of its own while `test` plays the
+/// machine, and returns how serving ended. Every process is looked at
+/// again after `look_again`.
 fn pumping(
     world: &World,
     look_again: Duration,
     test: impl FnOnce(&SyncSender<Input>, &Receiver<Report>),
-) -> Result<(), RunError> {
+) -> Served {
     let pace = Pace {
         look_again,
         lost_again: LOST_AGAIN,
@@ -242,8 +254,20 @@ fn pumping_at(
     world: &World,
     pace: Pace,
     test: impl FnOnce(&SyncSender<Input>, &Receiver<Report>),
-) -> Result<(), RunError> {
+) -> Served {
     let dir = TempDir::new("run-pump");
+    pumping_in(dir.path(), world, pace, test).0
+}
+
+/// [`pumping_at`] with the journal in a directory the test knows. It also
+/// returns the reports `test` left unread: those of everything being put
+/// back at the end, after whatever came before them.
+fn pumping_in(
+    dir: &Path,
+    world: &World,
+    pace: Pace,
+    test: impl FnOnce(&SyncSender<Input>, &Receiver<Report>),
+) -> (Served, Vec<Report>) {
     let inbox = Inbox::new();
     let (sender, stopper) = (inbox.sender.clone(), inbox.remote());
     let (told, reports) = mpsc::channel();
@@ -256,13 +280,11 @@ fn pumping_at(
             };
             let prepare = |config: Config| Setup::new(config, &ryzen_9950x3d(), host.clone());
             let setup = prepare(Config::parse(CONFIG).unwrap()).unwrap();
-            let (journal, _) = Journal::open(dir.path()).unwrap();
-            let (mut engine, _) = Engine::new(setup, Applier::new(&world.fake, journal)).unwrap();
-            let served = pump(&mut engine, world, &inbox, pace, &prepare, &mut |report| {
+            let (journal, _) = Journal::open(dir).unwrap();
+            let (engine, _) = Engine::new(setup, Applier::new(&world.fake, journal)).unwrap();
+            pump_and_stop(engine, world, &inbox, pace, &prepare, &mut |report| {
                 let _ = told.send(report);
-            });
-            engine.stop().unwrap();
-            served
+            })
         });
         {
             // Whatever the test does, even if it panics, the loop is not
@@ -270,8 +292,19 @@ fn pumping_at(
             let _stop = StopAtTheEnd(stopper);
             test(&sender, &reports);
         }
-        pumping.join().unwrap()
+        let served = pumping.join().unwrap();
+        // The thread is gone, and with it the last of those who report.
+        (served, reports.iter().collect())
     })
+}
+
+impl Served {
+    /// Fails the test unless serving went on until it was asked to stop,
+    /// and then put everything back.
+    #[track_caller]
+    fn ended_well(&self) {
+        assert!(self.errors.is_empty() && self.left == 0, "{self:?}");
+    }
 }
 
 #[test]
@@ -287,7 +320,7 @@ fn every_process_is_looked_at_when_serving_starts() {
     });
 
     // A stop is how serving ends well, and everything is put back.
-    assert!(served.is_ok(), "{served:?}");
+    served.ended_well();
     assert_eq!(world.fake.cores(game.process), Value::cpu_sets([]));
     assert_eq!(world.fake.cores(browser.process), Value::cpu_sets([]));
 }
@@ -323,7 +356,7 @@ fn a_reported_start_is_placed_and_a_reported_exit_is_acted_on() {
             matches!(report, Report::Notice(Notice::BackgroundOff)).then_some(())
         });
     })
-    .unwrap();
+    .ended_well();
 }
 
 #[test]
@@ -356,7 +389,7 @@ fn the_look_at_every_process_does_not_wait_for_a_quiet_moment() {
             });
         });
     })
-    .unwrap();
+    .ended_well();
 }
 
 #[test]
@@ -374,7 +407,7 @@ fn lost_reports_make_the_engine_look_before_it_believes_the_next() {
         wait_for(reports, lost);
         wait_for(reports, |report| moved(report, editor.process));
     })
-    .unwrap();
+    .ended_well();
 }
 
 fn lost(report: &Report) -> Option<()> {
@@ -431,7 +464,7 @@ fn reports_that_keep_being_lost_do_not_keep_the_engine_from_the_reports() {
         // started, and for the first loss.
         assert_eq!(world.looks.load(Ordering::Relaxed), 2);
     })
-    .unwrap();
+    .ended_well();
 }
 
 #[test]
@@ -466,7 +499,7 @@ fn lost_reports_that_wait_their_turn_are_looked_into_without_another_report() {
         );
         wait_for(reports, |report| moved(report, editor.process));
     })
-    .unwrap();
+    .ended_well();
 }
 
 #[test]
@@ -505,7 +538,7 @@ fn reports_lost_while_paused_ask_for_nothing_when_placing_goes_on() {
         assert_eq!(said, 0);
         assert_eq!(world.looks.load(Ordering::Relaxed), looks);
     })
-    .unwrap();
+    .ended_well();
 }
 
 #[test]
@@ -522,7 +555,87 @@ fn reports_that_ended_end_serving() {
         wait_until_over(reports);
     });
 
-    assert!(matches!(served, Err(RunError::WatchEnded)), "{served:?}");
+    assert!(
+        matches!(served.errors.as_slice(), [RunError::WatchEnded]),
+        "{served:?}"
+    );
+    // Everything was put back all the same.
+    assert_eq!(served.left, 0);
+}
+
+/// A pace at which nothing is looked at again while a test runs.
+fn unhurried() -> Pace {
+    Pace {
+        look_again: Duration::from_secs(60),
+        lost_again: LOST_AGAIN,
+    }
+}
+
+#[test]
+fn what_could_not_be_put_back_when_serving_ended_is_counted_and_said() {
+    let world = World::default();
+    let browser = world.start(100, "browser.exe");
+    let game = world.start(200, "game.exe");
+    let dir = TempDir::new("run-left");
+
+    let (served, last) = pumping_in(dir.path(), &world, unhurried(), |_, reports| {
+        wait_for(reports, ready);
+        // From here on Windows will not let the game be changed.
+        world.fake.guard(game.process);
+    });
+
+    // Serving was asked to stop, and nothing else went wrong...
+    assert!(served.errors.is_empty(), "{served:?}");
+    // ...but the game keeps the cores it was given, which is counted...
+    assert_eq!(served.left, 1);
+    assert_eq!(world.fake.cores(game.process), sets("cache"));
+    assert_eq!(world.fake.cores(browser.process), Value::cpu_sets([]));
+    // ...and said...
+    let said = last.iter().any(|report| {
+        matches!(
+            report,
+            Report::Notice(Notice::Released { release, .. })
+                if release.process == game.process
+                    && release.outcome == Err(ProcessError::Denied)
+        )
+    });
+    assert!(said, "{last:?}");
+    // ...and stays on record, for the next run to try again.
+    let (journal, _) = Journal::open(dir.path()).unwrap();
+    assert_eq!(journal.len(), 1);
+    assert!(journal.get(game.process, Property::CpuSets).is_some());
+}
+
+#[test]
+fn neither_what_ended_serving_nor_what_went_wrong_after_it_is_left_out() {
+    let world = World::default();
+    let game = world.start(200, "game.exe");
+    let dir = TempDir::new("run-two-errors");
+
+    let (served, _) = pumping_in(dir.path(), &world, unhurried(), |inbox, reports| {
+        wait_for(reports, ready);
+        // A folder where the journal's scratch file belongs makes every
+        // save fail from here on.
+        fs::create_dir(dir.path().join("journal.new")).unwrap();
+        // And then the reports end, which ends serving.
+        world.ended.store(true, Ordering::Relaxed);
+        inbox.send(idle_report()).unwrap();
+        wait_until_over(reports);
+    });
+
+    assert!(
+        matches!(
+            served.errors.as_slice(),
+            [
+                RunError::WatchEnded,
+                RunError::PutBack(JournalError::Io { .. })
+            ]
+        ),
+        "{served:?}"
+    );
+    // The game was put back all the same: only the record of it is not
+    // up to date.
+    assert_eq!(world.fake.cores(game.process), Value::cpu_sets([]));
 }
 
 #[test]
@@ -675,7 +788,7 @@ fn a_stop_asked_for_beforehand_ends_serving_before_it_begins_to_wait() {
     // them, serving starts and stops at once. Either way it has ended, and
     // has left no session behind.
     assert!(
-        matches!(served, Ok(()) | Err(RunError::Watch(_))),
+        matches!(served.errors.as_slice(), [] | [RunError::Watch(_)]),
         "{served:?}"
     );
     assert!(stopper.stop_and_wait(Duration::from_millis(10)));
@@ -690,13 +803,13 @@ fn a_stop_asked_for_beforehand_ends_serving_before_it_begins_to_wait() {
 /// still going.
 struct Serving {
     stopper: Remote,
-    thread: Option<JoinHandle<Result<(), RunError>>>,
+    thread: Option<JoinHandle<Served>>,
     dir: TempDir,
     session: String,
 }
 
 impl Serving {
-    fn stop(&mut self) -> Option<Result<(), RunError>> {
+    fn stop(&mut self) -> Option<Served> {
         let _ = self.stopper.stop_and_wait(Duration::from_secs(20));
         self.thread.take()?.join().ok()
     }
@@ -777,7 +890,7 @@ fn elevated_serving_places_programs_and_puts_them_back() {
     assert_eq!(System.read(late.key, Property::Priority), Ok(wanted));
 
     // Stopping puts both back, and leaves no session behind.
-    serving.stop().unwrap().unwrap();
+    serving.stop().unwrap().ended_well();
     assert_eq!(
         System.read(early.key, Property::Priority),
         Ok(before.clone())
@@ -841,7 +954,7 @@ fn a_pause_puts_everything_back_until_placing_goes_on() {
         assert_eq!(world.fake.cores(game.process), sets("cache"));
         assert_eq!(world.fake.cores(browser.process), sets("freq"));
     })
-    .unwrap();
+    .ended_well();
 }
 
 #[test]
@@ -871,7 +984,7 @@ fn a_new_configuration_takes_effect_at_once() {
         assert_eq!(world.fake.cores(game.process), sets("ccd1"));
         assert_eq!(world.fake.cores(browser.process), Value::cpu_sets([]));
     })
-    .unwrap();
+    .ended_well();
 
     // A stop still puts back what the game had before any of it.
     assert_eq!(world.fake.cores(game.process), Value::cpu_sets([]));
@@ -906,7 +1019,7 @@ fn a_configuration_that_comes_in_while_paused_waits_for_placing_to_go_on() {
         });
         assert_eq!(world.fake.cores(game.process), sets("ccd1"));
     })
-    .unwrap();
+    .ended_well();
 }
 
 #[test]
@@ -986,5 +1099,5 @@ fn nothing_is_said_to_apply_while_paused() {
         wait_for(reports, |report| moved(report, browser.process));
         assert_eq!(world.fake.cores(browser.process), sets("freq"));
     })
-    .unwrap();
+    .ended_well();
 }

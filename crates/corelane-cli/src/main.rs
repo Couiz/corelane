@@ -100,6 +100,10 @@ Without FILE, the configuration that `corelane init` creates is used.
 
 Needs an elevated terminal. Only one corelane can run at a time.
 
+The exit code is 1 when it could not start or could not go on, and when
+something could not be put back: that stays on record, and `corelane reset`
+tries it again.
+
 Usage: corelane run [FILE]
 
 Options:
@@ -542,7 +546,8 @@ fn validate(file: Option<PathBuf>) -> ExitCode {
 }
 
 /// Places programs as a configuration file says until Ctrl+C. What happens
-/// goes to standard output as it happens.
+/// goes to standard output as it happens. The exit code says whether it
+/// went on until it was asked to stop and then put everything back.
 fn run(file: Option<PathBuf>) -> ExitCode {
     let Some(config) = config_file(file).and_then(|file| load(&file)) else {
         return ExitCode::FAILURE;

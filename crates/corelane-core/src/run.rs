@@ -5,7 +5,8 @@
 //! journal in it, starts listening for process starts and exits, and hands
 //! what it hears to an [`Engine`], with what Windows says about each
 //! process. When it returns, everything the engine changed has been put
-//! back.
+//! back, as far as Windows let it be: what it returns says how many
+//! changes were not, and stay on record in the journal.
 //!
 //! Reports of starts and exits are a hint, not a record: Windows may drop
 //! them. So the engine is not left to them alone. Every process is gone
@@ -268,6 +269,11 @@ pub enum RunError {
     Processes(ProcessError),
     /// A thread could not be started.
     Thread(io::Error),
+    /// Everything was put back when serving ended, as far as Windows let
+    /// it be, but the journal could not be brought up to date with that.
+    /// It lists changes that are no longer in place, which the next run
+    /// or `corelane reset` finds out.
+    PutBack(JournalError),
 }
 
 impl fmt::Display for RunError {
@@ -285,6 +291,11 @@ impl fmt::Display for RunError {
             ),
             Self::Processes(error) => write!(f, "could not list the running processes: {error}"),
             Self::Thread(error) => write!(f, "could not start a thread: {error}"),
+            Self::PutBack(error) => write!(
+                f,
+                "the programs were dealt with, but the record of changes could not be updated: \
+                 {error}"
+            ),
         }
     }
 }
@@ -309,6 +320,34 @@ from! {
     WatchError => Watch,
 }
 
+/// How serving ended.
+#[derive(Debug)]
+pub struct Served {
+    /// What went wrong, in the order it did: why serving could not start
+    /// or could not go on, and then why the journal could not be brought
+    /// up to date when everything was put back. Nothing, when serving went
+    /// on until it was asked to stop.
+    pub errors: Vec<RunError>,
+    /// How many changes Windows would not let be put back when serving
+    /// ended. They stay on record in the journal, for the next run or for
+    /// `corelane reset` to try again. Each was also told to `report`.
+    ///
+    /// What a journal that could not be brought up to date still lists is
+    /// not counted: [`RunError::PutBack`] in `errors` stands for that.
+    pub left: usize,
+}
+
+impl Served {
+    /// Serving that ended with `error` before any change of its own was
+    /// left on record.
+    fn failed(error: RunError) -> Self {
+        Self {
+            errors: vec![error],
+            left: 0,
+        }
+    }
+}
+
 /// Places processes as `config` says until a [`Remote`] of `inbox` asks
 /// for a stop, and then puts everything back.
 ///
@@ -316,17 +355,17 @@ from! {
 /// that serves, between one process and the next, so it must not wait for
 /// anything: while it does, nothing is placed, and a stop is not heard.
 ///
-/// # Errors
-///
-/// Returns a [`RunError`] when serving cannot start or cannot go on.
-/// Everything that was changed is put back first, as far as that is still
-/// possible; what is not is on record in the journal for the next run or
-/// for `corelane reset`.
-pub fn serve(config: Config, inbox: &Inbox, report: impl FnMut(Report)) -> Result<(), RunError> {
+/// However serving ends, also when it cannot go on, everything that was
+/// changed is put back first, as far as that is still possible. What is
+/// not is on record in the journal for the next run or for `corelane
+/// reset`, and [`Served`] says how much that is and what went wrong.
+pub fn serve(config: Config, inbox: &Inbox, report: impl FnMut(Report)) -> Served {
     // Told to those who wait even if the directory cannot be opened.
     let _ending = Ending(Arc::clone(&inbox.ended));
-    let data = DataDir::open()?;
-    serve_in(data.path(), None, config, inbox, report)
+    match DataDir::open() {
+        Ok(data) => serve_in(data.path(), None, config, inbox, report),
+        Err(error) => Served::failed(error.into()),
+    }
 }
 
 /// [`serve`] with the journal and the watcher's lock in `dir`, and with a
@@ -337,8 +376,24 @@ fn serve_in(
     config: Config,
     inbox: &Inbox,
     mut report: impl FnMut(Report),
-) -> Result<(), RunError> {
+) -> Served {
     let _ending = Ending(Arc::clone(&inbox.ended));
+    start_and_serve(dir, session, config, inbox, &mut report).unwrap_or_else(Served::failed)
+}
+
+/// Gets everything ready and serves.
+///
+/// # Errors
+///
+/// Returns a [`RunError`] when serving cannot start. No process was
+/// changed then.
+fn start_and_serve(
+    dir: &Path,
+    session: Option<&str>,
+    config: Config,
+    inbox: &Inbox,
+    report: &mut impl FnMut(Report),
+) -> Result<Served, RunError> {
     let topology = topology::detect()?;
     let host = host()?;
     let prepare = |config: Config| Setup::new(config, &topology, host.clone());
@@ -353,12 +408,12 @@ fn serve_in(
         Some(name) => Watcher::start_named(dir, name)?,
         None => Watcher::start(dir)?,
     };
-    let (mut engine, recovered) = Engine::new(setup, Applier::new(System, journal))?;
-    tell(&mut report, recovered);
+    let (engine, recovered) = Engine::new(setup, Applier::new(System, journal))?;
+    tell(report, recovered);
     let forwarding = Forwarding::start(events, inbox.sender.clone())?;
 
-    let served = pump(
-        &mut engine,
+    let served = pump_and_stop(
+        engine,
         &Windows(&watcher),
         inbox,
         Pace {
@@ -366,21 +421,63 @@ fn serve_in(
             lost_again: LOST_AGAIN,
         },
         &prepare,
-        &mut report,
+        report,
     );
-    // However serving ended, everything is put back, as far as it goes.
-    let stopped = engine.stop().map(|notices| tell(&mut report, notices));
     // The session first, which ends the reports at their source; then the
     // thread that hands them on has nothing left to wait for.
     drop(watcher);
     forwarding.end();
-    served.and(stopped.map_err(RunError::from))
+    Ok(served)
+}
+
+/// Feeds the engine until serving ends, and then has it put everything
+/// back, however serving ended. Neither what ended serving nor what went
+/// wrong after that is left out of what this comes to.
+fn pump_and_stop<P: Processes>(
+    mut engine: Engine<P>,
+    surroundings: &impl Surroundings,
+    inbox: &Inbox,
+    pace: Pace,
+    prepare: &impl Fn(Config) -> Result<Setup, PatternError>,
+    report: &mut impl FnMut(Report),
+) -> Served {
+    let mut errors = Vec::new();
+    errors.extend(pump(&mut engine, surroundings, inbox, pace, prepare, report).err());
+    // However serving ended, everything is put back, as far as it goes.
+    let left = match engine.stop() {
+        Ok(notices) => {
+            let left = not_put_back(&notices);
+            tell(report, notices);
+            left
+        }
+        Err(error) => {
+            errors.push(RunError::PutBack(error));
+            0
+        }
+    };
+    Served { errors, left }
 }
 
 fn tell(report: &mut impl FnMut(Report), notices: Vec<Notice>) {
     for notice in notices {
         report(Report::Notice(notice));
     }
+}
+
+/// How many of the changes these notices are about could not be put back.
+/// That is how many of them the journal still lists: a change leaves it
+/// when it is put back, when someone else has changed the value since, and
+/// when its process is gone.
+fn not_put_back(notices: &[Notice]) -> usize {
+    notices
+        .iter()
+        .filter(|notice| match notice {
+            Notice::Recovered(release) | Notice::Released { release, .. } => {
+                release.outcome.is_err()
+            }
+            Notice::Placed { .. } | Notice::BackgroundOn | Notice::BackgroundOff => false,
+        })
+        .count()
 }
 
 /// The thread that hands the watcher's reports to the inbox.
