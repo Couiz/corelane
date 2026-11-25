@@ -522,7 +522,8 @@ struct App {
     /// read the same file, and one that does not come back is not followed
     /// by more.
     away: Cell<bool>,
-    /// The hotkeys Windows has given this window.
+    /// The hotkeys Windows has given this window. They are had while
+    /// corelane serves and given back when it has stopped.
     bound: Cell<Hotkeys>,
     /// Whether the icon is in the notification area.
     placed: Cell<bool>,
@@ -745,9 +746,22 @@ impl App {
         taken
     }
 
+    /// Takes in that the status changed: the hotkeys go back to Windows
+    /// if nothing is served any more, and the icon shows what is so now.
+    fn changed(&self) {
+        let status = self.shared.status();
+        let bound = model::held_in(&status, self.bound.get(), &mut Windows(self.window));
+        self.bound.set(bound);
+        self.show();
+    }
+
     /// Asks Windows for the hotkeys a configuration names, in place of
     /// those it has given so far. One that another program has is left
     /// out, and said in the log.
+    ///
+    /// This is for a configuration that is about to be served or is being
+    /// served: the hotkeys are had from the start of serving until
+    /// [`App::changed`] finds that it stopped.
     fn bind(&self, asked: Hotkeys) {
         let (bound, refused) = model::rebind(&asked, &mut Windows(self.window));
         self.bound.set(bound);
@@ -949,7 +963,7 @@ impl App {
                 Some(0)
             }
             CHANGED => {
-                self.show();
+                self.changed();
                 Some(0)
             }
             BACK => {

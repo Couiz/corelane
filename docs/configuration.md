@@ -157,6 +157,8 @@ they are how people type:
 yours to choose, so pick combinations nothing else needs.
 While a hotkey is corelane's, no program sees that combination any more, the
 one in front included: with `pause = "Ctrl+C"` you could no longer copy.
+corelane has its hotkeys while it is running or paused. When it is not
+running, they are back with your programs until it is started again.
 
 A combination that another program or Windows itself has registered as a
 hotkey of its own is left to it: corelane says so in its log, and the menu

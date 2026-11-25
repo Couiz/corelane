@@ -261,6 +261,24 @@ pub fn rebind(asked: &Hotkeys, registrar: &mut impl Registrar) -> (Hotkeys, Vec<
     (bound, refused)
 }
 
+/// The hotkeys that are still had once the status is `status`, of those
+/// that were `bound`: all of them while corelane serves, and none when it
+/// has stopped, for then they are given back.
+///
+/// A combination that is had reaches no other program, the game in front
+/// included. That is worth it while pressing one does something. When
+/// nothing is served there is nobody to pause and nobody to hand a
+/// configuration to, so the keys would be taken from every program for
+/// nothing. They are asked for again, with [`rebind`], when corelane is
+/// started.
+pub fn held_in(status: &Status, bound: Hotkeys, registrar: &mut impl Registrar) -> Hotkeys {
+    if !matches!(status, Status::Stopped(_)) || bound.is_empty() {
+        return bound;
+    }
+    let (kept, _) = rebind(&Hotkeys::default(), registrar);
+    kept
+}
+
 /// What can be chosen from the menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -377,7 +395,9 @@ impl Press {
     pub fn action(self, status: &Status) -> Option<Action> {
         match (self, status) {
             // Nothing is being placed, so there is nothing to pause and
-            // nobody to hand a configuration to.
+            // nobody to hand a configuration to. The hotkeys are given
+            // back then, see [`held_in`]; this is for a press that was
+            // already on its way.
             (_, Status::Stopped(_)) => None,
             (Self::Pause, Status::Paused) => Some(Action::Resume),
             (Self::Pause, Status::Starting | Status::Running) => Some(Action::Pause),
@@ -1023,6 +1043,49 @@ mod tests {
         // Once they are free, asking again gets them.
         windows.taken_by_others.clear();
         assert_eq!(rebind(&asked, &mut windows), (asked, vec![]));
+    }
+
+    #[test]
+    fn hotkeys_are_given_back_when_corelane_stops_and_had_again_when_it_starts() {
+        let mut windows = Fake::default();
+        let asked = keys(Some("Ctrl+Alt+F9"), Some("Ctrl+Alt+F10"));
+        let (bound, _) = rebind(&asked, &mut windows);
+
+        // They stay for as long as something is served.
+        for status in [Status::Starting, Status::Running, Status::Paused] {
+            assert_eq!(held_in(&status, bound, &mut windows), asked, "{status:?}");
+            assert_eq!(windows.held.len(), 2, "{status:?}");
+        }
+
+        // Once nothing is, Windows has them back, for any program to have.
+        let bound = held_in(&stopped(), bound, &mut windows);
+        assert_eq!(bound, Hotkeys::default());
+        assert_eq!(windows.held.len(), 0);
+        let other = keys(Some("Ctrl+Alt+F9"), None).pause.unwrap();
+        assert!(windows.claim(Press::Pause, other));
+        windows.release(Press::Pause);
+
+        // Still stopped: there is nothing more to give back.
+        assert_eq!(held_in(&stopped(), bound, &mut windows), Hotkeys::default());
+
+        // corelane is started again, and has them again.
+        assert_eq!(rebind(&asked, &mut windows), (asked, vec![]));
+        assert_eq!(windows.held.len(), 2);
+    }
+
+    #[test]
+    fn only_the_hotkeys_that_were_given_are_given_back() {
+        let mut windows = Fake::default();
+        let f9: Hotkey = "Ctrl+Alt+F9".parse().unwrap();
+        windows.taken_by_others.push(f9);
+        let asked = keys(Some("Ctrl+Alt+F9"), Some("Ctrl+Alt+F10"));
+        let (bound, refused) = rebind(&asked, &mut windows);
+        assert_eq!(refused, [f9]);
+
+        assert_eq!(held_in(&stopped(), bound, &mut windows), Hotkeys::default());
+        assert_eq!(windows.held.len(), 0);
+        // What another program has, it still has.
+        assert_eq!(windows.taken_by_others, [f9]);
     }
 
     fn keys(pause: Option<&str>, reload: Option<&str>) -> Hotkeys {
