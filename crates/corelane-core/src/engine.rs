@@ -28,7 +28,9 @@
 //! still there when the engine hears of the process: one whose parent has
 //! exited by then, when the engine starts or because a launcher was gone
 //! within a moment of starting it, has nobody to be the child of, and
-//! needs a rule of its own.
+//! needs a rule of its own. What was shown once holds: the engine
+//! remembers which game a process belongs to for as long as the process
+//! runs, through a pause and a change of configuration.
 //!
 //! Reports of starts and exits can be late, incomplete or missing, and ids
 //! are handed on from one process to the next. The engine is built not to
@@ -400,6 +402,14 @@ impl Setup {
             _ => None,
         }
     }
+
+    /// The position of the rule that makes the program at `image` a game,
+    /// if the rule that decides about it does.
+    fn game_rule_for(&self, image: &str) -> Option<usize> {
+        self.config
+            .rule_index_for(image)
+            .filter(|&index| self.config.rules()[index].game)
+    }
 }
 
 /// Places processes as a configuration says, and remembers which ones are
@@ -422,6 +432,12 @@ impl Setup {
 ///   know by an id a process that exited unreported; so a launcher that
 ///   exits the moment it has started the game does not bring the game
 ///   along.
+/// - **What was shown once holds.** The engine remembers the game a
+///   process belongs to by the executable of that game, not by the rule
+///   that placed it, and for as long as the process runs. So the process
+///   is still the game's when the game is gone, after a pause, and under
+///   another configuration, as long as that one has the same program as a
+///   game.
 /// - **What is in place is what the journal says.** The engine keeps no
 ///   account of its own of the values it gave. A process is changed when
 ///   what it should have differs from what the journal holds for it, and a
@@ -438,6 +454,15 @@ pub struct Engine<P> {
     known: BTreeMap<ProcessKey, Tracked>,
     /// The process that has each id.
     by_pid: BTreeMap<u32, ProcessKey>,
+    /// The game each process was shown to belong to because of who started
+    /// it: the path of the executable of the process a `game = true` rule
+    /// placed, which started it or started what did.
+    ///
+    /// This is kept for a process whatever rule is for it, and when
+    /// placing is paused, which makes the engine forget everything else
+    /// about it. What it comes to is asked of the configuration in force
+    /// each time. It is dropped when the process is gone.
+    lineage: BTreeMap<ProcessKey, Arc<str>>,
     /// Whether `[background]` applies at the moment.
     background_on: bool,
     /// Values that could not be taken back. They are tried again when the
@@ -469,6 +494,7 @@ impl<P: Processes> Engine<P> {
             applier,
             known: BTreeMap::new(),
             by_pid: BTreeMap::new(),
+            lineage: BTreeMap::new(),
             background_on: false,
             stuck: BTreeSet::new(),
             stray_failures: BTreeSet::new(),
@@ -551,6 +577,8 @@ impl<P: Processes> Engine<P> {
     ///   What was read about a process once is kept when the list leaves
     ///   it out.
     /// - A value that could not be taken back is tried again.
+    /// - Which game a process belonged to before placing was paused is
+    ///   dropped once the operating system confirms the process is gone.
     ///
     /// # Errors
     ///
@@ -595,6 +623,12 @@ impl<P: Processes> Engine<P> {
                 self.admit(facts);
             }
         }
+        // What is left of the processes a pause made the engine forget.
+        // The ones that are back on record are dropped with their record;
+        // the others are dropped here, on the same proof.
+        let (known, applier) = (&self.known, &self.applier);
+        self.lineage
+            .retain(|process, _| known.contains_key(process) || !applier.has_exited(*process));
         self.settle(true, &mut notices)?;
         self.take_back_strays(&mut notices)?;
         Ok(notices)
@@ -646,8 +680,11 @@ impl<P: Processes> Engine<P> {
     /// to be another is replaced, with what the process had before
     /// corelane still on record to go back to.
     ///
-    /// A process that a game started before this is the game's afterwards
-    /// only if the game is still running.
+    /// A process that a game started stays the game's if the new
+    /// configuration still has the program that was the game as one,
+    /// whether or not that game is still running, and is placed the way
+    /// the new configuration places the game. A rule of its own decides
+    /// first, as ever.
     ///
     /// # Errors
     ///
@@ -655,8 +692,9 @@ impl<P: Processes> Engine<P> {
     pub fn reconfigure(&mut self, setup: Setup) -> Result<Vec<Notice>, JournalError> {
         self.setup = setup;
         // The position of a rule in the old configuration says nothing in
-        // the new one, so no role is kept; what was asked of each process
-        // is.
+        // the new one, so no role is kept. What was asked of each process
+        // is, and so is the game it belongs to, which is remembered by the
+        // path of an executable.
         let mut order: Vec<(Option<u64>, ProcessKey)> = Vec::new();
         for (process, tracked) in &mut self.known {
             tracked.role = Role::LeftAlone(Skip::Unknown);
@@ -677,8 +715,7 @@ impl<P: Processes> Engine<P> {
                 image: tracked.image.as_deref().map(str::to_owned),
                 session: tracked.session,
             };
-            let game = self.game_above(&facts);
-            let role = self.role_of(&facts, game);
+            let role = self.derive_role(&facts);
             if let Some(tracked) = self.known.get_mut(&process) {
                 tracked.role = role;
             }
@@ -691,6 +728,10 @@ impl<P: Processes> Engine<P> {
     /// Undoes everything the engine changed and forgets every process, but
     /// stays usable: this is how placing is paused. The next
     /// [`Engine::sync`] places every process anew.
+    ///
+    /// One thing is not forgotten: which game a process belongs to. The
+    /// game that started it may be gone by the time placing goes on, and
+    /// then nothing else could tell.
     ///
     /// # Errors
     ///
@@ -708,8 +749,8 @@ impl<P: Processes> Engine<P> {
         Ok(notices)
     }
 
-    /// Forgets what the engine knows of the processes, and nothing that is
-    /// in the journal.
+    /// Forgets what the engine knows of the processes, except which game
+    /// each belongs to, and nothing that is in the journal.
     fn forget_everyone(&mut self) {
         self.known.clear();
         self.by_pid.clear();
@@ -748,8 +789,7 @@ impl<P: Processes> Engine<P> {
             }
             self.forget(holder);
         }
-        let game = self.game_above(&facts);
-        let role = self.role_of(&facts, game);
+        let role = self.derive_role(&facts);
         self.known.insert(
             process,
             Tracked {
@@ -772,7 +812,6 @@ impl<P: Processes> Engine<P> {
         let Some(tracked) = self.known.get(&process) else {
             return;
         };
-        let before = tracked.role;
         // Nothing of this ever changes for a process, so what was read
         // once holds when it cannot be read again.
         let facts = Facts {
@@ -784,14 +823,7 @@ impl<P: Processes> Engine<P> {
                 .or_else(|| tracked.image.as_deref().map(str::to_owned)),
             session: facts.session.or(tracked.session),
         };
-        let game = self.game_above(&facts);
-        let role = match (before, self.role_of(&facts, game)) {
-            // Once a game's, always a game's: that the game is gone makes
-            // it no less part of the game. Only a rule of its own takes it
-            // away.
-            (Role::GameChild(rule), now) if !matches!(now, Role::Rule(_)) => Role::GameChild(rule),
-            (_, now) => now,
-        };
+        let role = self.derive_role(&facts);
         let Some(tracked) = self.known.get_mut(&process) else {
             return;
         };
@@ -811,10 +843,34 @@ impl<P: Processes> Engine<P> {
         if self.by_pid.get(&process.pid) == Some(&process) {
             self.by_pid.remove(&process.pid);
         }
+        self.lineage.remove(&process);
         for property in Property::ALL {
             self.stuck.remove(&(process, property));
         }
         self.applier.forget_exited(process);
+    }
+
+    /// Works out what a process is to the engine from what is known now.
+    ///
+    /// Which game it belongs to is taken from the process that started it
+    /// where that can be shown, and from what was shown earlier where it
+    /// cannot: once a game's, always a game's. That the game is gone makes
+    /// the process no less part of it, and neither does a pause. The
+    /// process that started it comes first so that both agree for as long
+    /// as both are there, should that one turn out to be a game by a rule
+    /// of its own.
+    ///
+    /// Either way the game is a program, and whether that program is a
+    /// game is for the configuration in force to say.
+    fn derive_role(&mut self, facts: &Facts) -> Role {
+        if let Some(game) = self.game_above(facts) {
+            self.lineage.insert(facts.process, game);
+        }
+        let game = self
+            .lineage
+            .get(&facts.process)
+            .and_then(|image| self.setup.game_rule_for(image));
+        self.role_of(facts, game)
     }
 
     /// What a process is to the engine, given the rule of the game that
@@ -838,8 +894,9 @@ impl<P: Processes> Engine<P> {
         }
     }
 
-    /// The position of the rule that placed the game a process was started
-    /// by, if it is shown to have been started by one.
+    /// The game a process was started by, if it is shown to have been
+    /// started by one: the path of the executable of that game, or of the
+    /// game that one belongs to in turn.
     ///
     /// The process the engine knows by the parent's id is the parent if it
     /// was created before the other and is running now. It then has had
@@ -857,14 +914,20 @@ impl<P: Processes> Engine<P> {
     /// list of running processes, which is put together one process at a
     /// time while ids go on changing hands. So the operating system is
     /// asked about that very process, each time.
-    fn game_above(&self, facts: &Facts) -> Option<usize> {
+    fn game_above(&self, facts: &Facts) -> Option<Arc<str>> {
         let holder = *self.by_pid.get(&facts.parent?)?;
         let parent = self.known.get(&holder)?;
         if parent.sequence? >= facts.sequence? {
             return None;
         }
-        let rule = self.setup.game_rule(parent.role)?;
-        self.applier.is_running(holder).then_some(rule)
+        let game = match parent.role {
+            // A game by a rule of its own: what it starts is placed like
+            // it, whatever game it belongs to itself.
+            Role::Rule(index) if self.setup.config.rules()[index].game => parent.image.clone()?,
+            Role::GameChild(_) => self.lineage.get(&holder)?.clone(),
+            _ => return None,
+        };
+        self.applier.is_running(holder).then_some(game)
     }
 
     /// Whether `[background]` should apply, going by the games that are

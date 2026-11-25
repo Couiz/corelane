@@ -83,10 +83,16 @@ Rules with `game = true` are what [`[background]`](#background) waits for.
 - A game counts as running until the last of those processes is gone. If one
   stays behind after you close the game, the background stays where it was
   moved until that process exits too.
+- A process corelane has taken for a game's stays the game's for as long as
+  it runs, also after the game that started it has exited. Pausing and
+  resuming does not change that. Neither does reloading the configuration, as
+  long as the program that was the game is still a game in it: the process is
+  then placed as the new configuration places that game.
 - corelane only takes a process for a game's if the game is still running
-  when it learns of the process, a fraction of a second after the process
-  starts. A launcher that exits the moment it has started the real executable
-  does not bring it along; give that executable a rule of its own.
+  when it learns of the process: a fraction of a second after the process
+  starts, or when corelane itself starts, since it remembers nothing from one
+  run to the next. A launcher that exits the moment it has started the real
+  executable does not bring it along; give that executable a rule of its own.
 
 ### `priority`
 

@@ -521,10 +521,11 @@ fn facts(details: Details, reported: Option<u32>) -> Facts {
 /// report: on a machine where something starts every few seconds, waiting
 /// for a quiet moment would mean never looking.
 ///
-/// While placing is paused the engine knows no process and is told of
-/// none: nothing is placed, so nothing needs to be known. Going on starts
-/// with a look at every process, as serving does. `prepare` makes a
-/// configuration that comes in ready for this machine.
+/// While placing is paused the engine has no process on record and is told
+/// of none: nothing is placed, so nothing needs to be known but which game
+/// a process belongs to, and that the engine keeps. Going on starts with a
+/// look at every process, as serving does. `prepare` makes a configuration
+/// that comes in ready for this machine.
 fn pump<P: Processes>(
     engine: &mut Engine<P>,
     surroundings: &impl Surroundings,

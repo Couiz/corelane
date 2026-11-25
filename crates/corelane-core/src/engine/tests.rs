@@ -2115,7 +2115,7 @@ fn a_configuration_without_rules_takes_everything_back() {
 }
 
 #[test]
-fn a_games_child_stays_the_games_through_a_reload_while_the_game_runs() {
+fn a_games_child_stays_the_games_through_a_reload() {
     let machine = Machine::new("engine-reconfigure-child");
     let mut engine = machine.engine();
     run(&machine, &mut engine, program(200, "game.exe"));
@@ -2135,12 +2135,172 @@ fn a_games_child_stays_the_games_through_a_reload_while_the_game_runs() {
     assert_eq!(machine.cores(210), sets("ccd1"));
     assert_eq!(machine.priority(210), NORMAL);
 
-    // Once the game is gone, a reload has nothing to tell that the helper
-    // was the game's, and it is a program like any other.
+    // That the game is gone makes the helper no less the game's: it is
+    // placed as the configuration that comes in places the game.
     end(&machine, &mut engine, 200);
     engine.reconfigure(setup(CONFIG, &ryzen_9950x3d())).unwrap();
-    assert_eq!(machine.cores(210), anywhere());
+    assert_eq!(machine.cores(210), sets("cache"));
+    assert_eq!(machine.priority(210), ABOVE);
+    assert!(engine.background_applies());
+}
+
+/// A launcher that a rule makes a game, the real executable it started,
+/// and a browser, with the launcher gone again: what is left when a game
+/// is started through a launcher that does not stay.
+fn after_the_launcher(machine: &Machine, engine: &mut Engine<&Fake>) -> (Facts, Facts) {
+    let browser = program(100, "browser.exe");
+    let real = child_of(200, program(210, "game-win64.exe"));
+    run(machine, engine, browser.clone());
+    run(machine, engine, program(200, "game.exe"));
+    run(machine, engine, real.clone());
+    end(machine, engine, 200);
+    assert_eq!(machine.cores(210), sets("cache"));
+    assert_eq!(machine.cores(100), sets("freq"));
+    (browser, real)
+}
+
+#[test]
+fn the_same_configuration_again_leaves_a_game_without_its_launcher_alone() {
+    let machine = Machine::new("engine-reconfigure-orphan");
+    let mut engine = machine.engine();
+    after_the_launcher(&machine, &mut engine);
+
+    let notices = engine.reconfigure(setup(CONFIG, &ryzen_9950x3d())).unwrap();
+
+    // Only what differs is touched, and nothing differs.
+    assert_eq!(notices, []);
+    assert_eq!(machine.cores(210), sets("cache"));
+    assert_eq!(machine.priority(210), ABOVE);
+    assert_eq!(machine.cores(100), sets("freq"));
+    assert!(engine.background_applies());
+}
+
+#[test]
+fn a_games_child_is_the_games_for_as_long_as_the_program_is_a_game() {
+    /// [`CONFIG`] with the rule for `game.exe` no longer a game's.
+    const NO_GAME: &str = r#"
+[[rule]]
+name = "game.exe"
+cores = "cache"
+
+[[rule]]
+name = "launcher.exe"
+cores = "cache"
+game = true
+
+[background]
+cores = "freq"
+"#;
+    let machine = Machine::new("engine-reconfigure-no-game");
+    let mut engine = machine.engine();
+    let (browser, real) = after_the_launcher(&machine, &mut engine);
+
+    // The program that started it is no game any more, so it is a program
+    // like any other, and no game is running.
+    let notices = engine
+        .reconfigure(setup(NO_GAME, &ryzen_9950x3d()))
+        .unwrap();
+    assert_eq!(
+        notices,
+        [
+            Notice::BackgroundOff,
+            released(&browser, Property::CpuSets, Released::Restored),
+            released(&real, Property::CpuSets, Released::Restored),
+            released(&real, Property::Priority, Released::Restored),
+        ]
+    );
     assert!(!engine.background_applies());
+
+    // What started it has not changed, only what the configuration makes
+    // of it: once the program is a game again, so is what it started.
+    engine.reconfigure(setup(CONFIG, &ryzen_9950x3d())).unwrap();
+    assert_eq!(machine.cores(210), sets("cache"));
+    assert_eq!(machine.priority(210), ABOVE);
+    assert_eq!(machine.cores(100), sets("freq"));
+}
+
+#[test]
+fn a_rule_of_its_own_beats_the_game_after_a_reload_too() {
+    /// [`CONFIG`] with a rule for the executable the launcher starts.
+    const OWN_RULE: &str = r#"
+[[rule]]
+name = "game.exe"
+cores = "cache"
+priority = "above-normal"
+game = true
+
+[[rule]]
+name = "game-win64.exe"
+cores = "ccd1"
+
+[background]
+cores = "freq"
+"#;
+    let machine = Machine::new("engine-reconfigure-own-rule");
+    let mut engine = machine.engine();
+    after_the_launcher(&machine, &mut engine);
+
+    engine
+        .reconfigure(setup(OWN_RULE, &ryzen_9950x3d()))
+        .unwrap();
+
+    assert_eq!(machine.cores(210), sets("ccd1"));
+    assert_eq!(machine.priority(210), NORMAL);
+    // Its rule does not make it a game, and the launcher is gone.
+    assert!(!engine.background_applies());
+    assert_eq!(machine.cores(100), anywhere());
+}
+
+#[test]
+fn a_child_follows_the_process_that_started_it_while_that_one_is_there() {
+    /// [`CONFIG`] with a rule that makes a game of what the game starts.
+    const SECOND_GAME: &str = r#"
+[[rule]]
+name = "game.exe"
+cores = "cache"
+priority = "above-normal"
+game = true
+
+[[rule]]
+name = "second.exe"
+cores = "ccd1"
+game = true
+
+[background]
+cores = "freq"
+"#;
+    let machine = Machine::new("engine-reconfigure-chain");
+    let mut engine = machine.engine();
+    run(&machine, &mut engine, program(200, "game.exe"));
+    run(
+        &machine,
+        &mut engine,
+        child_of(200, program(210, "second.exe")),
+    );
+    run(
+        &machine,
+        &mut engine,
+        child_of(210, program(220, "helper.exe")),
+    );
+    assert_eq!(machine.cores(220), sets("cache"));
+
+    // What started the helper is a game by a rule of its own now, and the
+    // helper is placed like it, as one that starts after this would be.
+    engine
+        .reconfigure(setup(SECOND_GAME, &ryzen_9950x3d()))
+        .unwrap();
+    assert_eq!(machine.cores(210), sets("ccd1"));
+    assert_eq!(machine.cores(220), sets("ccd1"));
+    assert_eq!(machine.priority(220), NORMAL);
+
+    // And it stays with that one when both of the others are gone.
+    end(&machine, &mut engine, 200);
+    end(&machine, &mut engine, 210);
+    engine
+        .reconfigure(setup(SECOND_GAME, &ryzen_9950x3d()))
+        .unwrap();
+    assert_eq!(machine.cores(220), sets("ccd1"));
+    assert!(engine.background_applies());
 }
 
 #[test]
@@ -2166,6 +2326,106 @@ fn releasing_puts_everything_back_and_leaves_the_engine_usable() {
     assert_eq!(machine.cores(100), sets("freq"));
     assert_eq!(machine.cores(200), sets("cache"));
     assert_eq!(machine.priority(200), ABOVE);
+}
+
+#[test]
+fn a_games_child_is_the_games_again_after_a_pause() {
+    let machine = Machine::new("engine-release-child");
+    let mut engine = machine.engine();
+    let (browser, real) = after_the_launcher(&machine, &mut engine);
+    // What the game started in turn, and a program started by the browser.
+    let helper = child_of(210, program(220, "crash-handler.exe"));
+    let tab = child_of(100, program(110, "browser-helper.exe"));
+    run(&machine, &mut engine, helper.clone());
+    run(&machine, &mut engine, tab.clone());
+
+    // Placing is paused: everything is put back.
+    engine.release().unwrap();
+    assert_eq!(engine.known(), 0);
+    for pid in [100, 110, 210, 220] {
+        assert_eq!(machine.cores(pid), anywhere(), "process {pid}");
+    }
+    assert_eq!(machine.priority(210), NORMAL);
+
+    // It goes on, long after the launcher has exited: everything is where
+    // it was before the pause.
+    let running = vec![browser, tab, real.clone(), helper.clone()];
+    let notices = engine.sync(running.clone()).unwrap();
+
+    let source = Source::Game { line: GAME_LINE };
+    assert_eq!(
+        notices[..5],
+        [
+            placed(&real, source, sets("cache"), Ok(Applied::Changed)),
+            placed(&real, source, ABOVE, Ok(Applied::Changed)),
+            placed(&helper, source, sets("cache"), Ok(Applied::Changed)),
+            placed(&helper, source, ABOVE, Ok(Applied::Changed)),
+            Notice::BackgroundOn,
+        ]
+    );
+    assert!(engine.background_applies());
+    assert_eq!(machine.cores(100), sets("freq"));
+    assert_eq!(machine.cores(110), sets("freq"));
+    // And the game still counts as running until the last of them is gone.
+    assert_eq!(engine.sync(running).unwrap(), []);
+    end(&machine, &mut engine, 210);
+    assert!(engine.background_applies());
+    end(&machine, &mut engine, 220);
+    assert!(!engine.background_applies());
+}
+
+#[test]
+fn a_configuration_taken_while_paused_decides_about_a_games_child() {
+    let machine = Machine::new("engine-release-reconfigure");
+    let mut engine = machine.engine();
+    let (browser, real) = after_the_launcher(&machine, &mut engine);
+
+    // A configuration comes in while placing is paused, and is handed
+    // over just before placing goes on.
+    engine.release().unwrap();
+    engine
+        .reconfigure(setup(CHANGED, &ryzen_9950x3d()))
+        .unwrap();
+    engine.sync(vec![browser, real]).unwrap();
+
+    // The launcher's program is a game in it, on other cores.
+    assert_eq!(machine.cores(210), sets("ccd1"));
+    assert_eq!(machine.priority(210), NORMAL);
+    assert_eq!(machine.cores(100), sets("freq"));
+}
+
+#[test]
+fn what_is_remembered_through_a_pause_is_dropped_with_the_process() {
+    let machine = Machine::new("engine-release-bounded");
+    let mut engine = machine.engine();
+    let (browser, real) = after_the_launcher(&machine, &mut engine);
+    let helper = child_of(210, program(220, "crash-handler.exe"));
+    run(&machine, &mut engine, helper.clone());
+    assert_eq!(engine.lineage.len(), 2);
+
+    // One of the game's processes exits while placing is paused, when
+    // nobody is told of exits.
+    engine.release().unwrap();
+    assert_eq!(engine.lineage.len(), 2);
+    machine.fake.exit(220);
+    engine.sync(vec![browser.clone(), real.clone()]).unwrap();
+    assert_eq!(
+        engine.lineage.keys().collect::<Vec<_>>(),
+        [&real.process],
+        "only what is still running is remembered"
+    );
+
+    // A process that cannot be shown to be gone is kept in mind, like the
+    // record of any other...
+    engine.release().unwrap();
+    machine.fake.exit(210);
+    machine.fake.closed.borrow_mut().insert(210);
+    engine.sync(vec![browser.clone()]).unwrap();
+    assert_eq!(engine.lineage.len(), 1);
+    // ...and dropped as soon as it can.
+    machine.fake.closed.borrow_mut().clear();
+    engine.sync(vec![browser]).unwrap();
+    assert!(engine.lineage.is_empty());
 }
 
 #[test]
