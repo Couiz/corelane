@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use corelane_core::config::Config;
+use corelane_core::datadir::{Exposed, Unprotected};
 use corelane_core::text;
 
 use crate::validate;
@@ -61,11 +62,35 @@ pub(crate) enum Programs {
     Missing,
 }
 
+/// What it takes before corelane uses a data directory it refuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Remedy {
+    /// Someone else was able to change it, or what is made in it: nothing
+    /// in it can be told from what they put there, so it is deleted.
+    Delete,
+    /// Someone else can read it and was never able to change it: the entry
+    /// that lets them is taken out of the access list of the directory
+    /// here, and nothing is lost.
+    TakeEntryAway(PathBuf),
+}
+
+impl Remedy {
+    /// What it takes when this is what is wrong with the directory at
+    /// `directory`, or with a file in it.
+    fn against(why: Unprotected, directory: &Path) -> Self {
+        match why {
+            Unprotected::ReadByOthers => Self::TakeEntryAway(directory.to_owned()),
+            _ => Self::Delete,
+        }
+    }
+}
+
 /// Why what corelane has on record could not be given.
 #[derive(Debug)]
 pub(crate) enum Unread {
-    /// The data directory is one corelane refuses to use; why.
-    Refused(String),
+    /// The data directory is one corelane refuses to use; why, and what it
+    /// takes before corelane does.
+    Refused(String, Remedy),
     /// The record is there and makes no sense; how.
     Damaged(String),
     /// It could not be read, which says nothing about what is in it; why.
@@ -73,26 +98,35 @@ pub(crate) enum Unread {
 }
 
 impl Unread {
-    /// Why a file of the data directory could not be read. One that was
-    /// looked at and is not out of the reach of others is refused, as the
-    /// whole directory is by a corelane that starts; anything else says
-    /// nothing about the file.
+    /// Why a file of the data directory at `directory` could not be read.
+    /// One that was looked at and is not out of the reach of others is
+    /// refused, as the whole directory is by a corelane that starts;
+    /// anything else says nothing about the file.
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub(crate) fn of(error: &std::io::Error) -> Self {
+    pub(crate) fn of(error: &std::io::Error, directory: &Path) -> Self {
         let why = error.to_string();
-        if let Some(inner) = error.get_ref()
-            && inner.is::<corelane_core::datadir::Exposed>()
+        match error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<Exposed>())
         {
-            Self::Refused(why)
-        } else {
-            Self::Unknown(why)
+            Some(exposed) => Self::Refused(why, Remedy::against(exposed.why, directory)),
+            None => Self::Unknown(why),
         }
     }
 
     /// Why, in words.
     pub(crate) fn why(&self) -> &str {
         match self {
-            Self::Refused(why) | Self::Damaged(why) | Self::Unknown(why) => why,
+            Self::Refused(why, _) | Self::Damaged(why) | Self::Unknown(why) => why,
+        }
+    }
+
+    /// What it takes before corelane uses its data directory, if this is
+    /// about a directory it refuses.
+    pub(crate) fn remedy(&self) -> Option<&Remedy> {
+        match self {
+            Self::Refused(_, remedy) => Some(remedy),
+            Self::Damaged(_) | Self::Unknown(_) => None,
         }
     }
 }
@@ -335,7 +369,7 @@ mod windows {
     use corelane_core::text::Sighting;
     use corelane_core::{install, logfile, paths, text, topology};
 
-    use super::{Configured, Programs, Seen, Unread, rival};
+    use super::{Configured, Programs, Remedy, Seen, Unread, rival};
 
     /// How many lines of the log are shown.
     const LATELY: usize = 5;
@@ -369,10 +403,13 @@ mod windows {
                 // corelane has not run here, or has been removed.
                 Ok(None) => seen.on_record = Some(Ok(Vec::new())),
                 Err(error) => {
-                    let why = error.to_string();
+                    let said = error.to_string();
                     seen.on_record = Some(Err(match error {
-                        DataDirError::Unprotected { .. } => Unread::Refused(why),
-                        _ => Unread::Unknown(why),
+                        // The directory itself: `locate` looks no further.
+                        DataDirError::Unprotected { path, why } => {
+                            Unread::Refused(said, Remedy::against(why, &path))
+                        }
+                        _ => Unread::Unknown(said),
                     }));
                 }
             }
@@ -442,10 +479,10 @@ mod windows {
                 let set_aside = found.set_aside.then(|| data.path().join(journal::DAMAGED));
                 (on_record(found.listed), set_aside)
             }
-            Err(error) => (Err(Unread::of(&error)), None),
+            Err(error) => (Err(Unread::of(&error, data.path())), None),
         };
-        let lately =
-            logfile::tail_with(|name| data.open(name), LATELY).map_err(|error| Unread::of(&error));
+        let lately = logfile::tail_with(|name| data.open(name), LATELY)
+            .map_err(|error| Unread::of(&error, data.path()));
         // What Windows says of a file in a directory that is gone is not
         // what went wrong.
         if (on_record.is_err() || lately.is_err()) && data.is_removed() {
@@ -518,24 +555,51 @@ mod tests {
     fn a_file_that_was_looked_at_and_refused_is_told_from_one_that_was_not_read() {
         use std::io;
 
-        use corelane_core::datadir::{Exposed, Unprotected};
+        let directory = Path::new(r"C:\ProgramData\corelane");
+        let exposed = |why| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                Exposed {
+                    name: "journal".to_owned(),
+                    why,
+                },
+            )
+        };
 
         // What `Located::open` gives for a file others can change, which
-        // a corelane that starts refuses the whole directory for.
-        let exposed = io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            Exposed {
-                name: "journal".to_owned(),
-                why: Unprotected::AccessList,
-            },
-        );
-        let Unread::Refused(why) = Unread::of(&exposed) else {
+        // a corelane that starts refuses the whole directory for. Nothing
+        // in that directory can be trusted after it.
+        let changed = exposed(Unprotected::AccessList);
+        let Unread::Refused(why, remedy) = Unread::of(&changed, directory) else {
             panic!("a file that was refused was taken for one that was not read");
         };
         assert!(
             why.starts_with("journal is not out of the reach of others: "),
             "{why}"
         );
+        assert_eq!(remedy, Remedy::Delete);
+
+        // A file others can only read is refused too, and takes less to
+        // put right: nobody was able to put anything in it.
+        let read = Unread::of(&exposed(Unprotected::ReadByOthers), directory);
+        assert_eq!(
+            read.remedy(),
+            Some(&Remedy::TakeEntryAway(directory.to_owned()))
+        );
+        // Whatever else is wrong with it, they were able to.
+        for why in [
+            Unprotected::Link,
+            Unprotected::NotADirectory,
+            Unprotected::Owner,
+            Unprotected::NoAccessList,
+            Unprotected::NotPassedOn,
+        ] {
+            assert_eq!(
+                Unread::of(&exposed(why), directory).remedy(),
+                Some(&Remedy::Delete),
+                "{why:?}"
+            );
+        }
 
         // Windows not letting the file be opened is of the same kind, and
         // says nothing about the file.
@@ -546,10 +610,9 @@ mod tests {
             io::Error::from(io::ErrorKind::ResourceBusy),
             io::Error::new(io::ErrorKind::PermissionDenied, "something else"),
         ] {
-            assert!(
-                matches!(Unread::of(&unread), Unread::Unknown(_)),
-                "{unread}"
-            );
+            let unread = Unread::of(&unread, directory);
+            assert!(matches!(unread, Unread::Unknown(_)), "{unread:?}");
+            assert_eq!(unread.remedy(), None);
         }
     }
 
