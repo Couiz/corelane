@@ -168,17 +168,32 @@ lets in anyone but administrators.
   not.
 - The task is for the account that runs `corelane install`, so run it as
   yourself.
-- Running it again installs a newer corelane over an older one.
+- Running it again installs a newer corelane over an older one. A program
+  of the older one that is still running is moved out of the way, and goes
+  when Windows is next started. If installing fails part of the way, it says
+  what is in place by then.
 
-`corelane uninstall`, also from an elevated terminal, stops corelane, which
-puts everything back, and removes the task, the programs and corelane's own
-files in `%ProgramData%\corelane`. Those files are kept, and it says so, if
-they record changes that were not put back. Your configuration stays where it
-is.
+`corelane uninstall`, also from an elevated terminal, removes the task
+first, so that nothing starts corelane with administrator rights from then
+on, whatever it finds next. Then it stops corelane, which puts everything
+back, and removes the programs and corelane's own files in
+`%ProgramData%\corelane`. Your configuration stays where it is.
+
+Changes that are still on record then, because corelane was ended without
+the chance to put them back, it puts back itself before it removes the
+programs. What stays, it says:
+
+- If a change cannot be put back, the record stays and so do the programs:
+  `corelane reset` tries again, and then `corelane uninstall` removes the
+  rest.
+- A record that cannot be read stays, to be looked at. The programs go.
+- A folder of programs that others than administrators have been let into
+  is left exactly as it is: what is in such a folder is not corelane's to
+  remove.
 
 Both commands ask a corelane in the notification area to leave. They cannot
 ask a `corelane run` in a terminal, and refuse while one runs: stop it with
-Ctrl+C first.
+Ctrl+C first. `uninstall` has removed the task by then, and says so.
 
 ## Checking a download
 

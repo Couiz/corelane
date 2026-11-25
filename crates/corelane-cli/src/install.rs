@@ -5,41 +5,79 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use corelane_core::install::Kept;
+use corelane_core::install::{Installed, Kept, Left, ProgramsKept, Removed, WhyLeft};
 
 /// What is said after installing. `configured` is whether the account has
 /// a configuration, if that could be told.
-pub(crate) fn installed(folder: &Path, started: bool, configured: Option<bool>) -> String {
+pub(crate) fn installed(installed: &Installed, configured: Option<bool>) -> String {
+    let Installed {
+        folder,
+        started,
+        displaced,
+    } = installed;
     let mut out = format!(
         "corelane is installed in {} and starts whenever you sign in.\n",
         folder.display()
     );
-    out.push_str(if started {
+    for displaced in displaced {
+        let _ = writeln!(out, "{displaced}");
+    }
+    out.push_str(if *started {
         "It is running now: look for its icon in the notification area.\n"
     } else {
         "It was not seen to start just now. It starts when you next sign in, or when you start \
          corelane-tray.exe in that folder.\n"
     });
     if configured == Some(false) {
-        let _ = writeln!(
-            out,
+        out.push_str(
             "There is no configuration yet, so it places nothing. Create one from a terminal \
-             that is not elevated:\n\n    \"{}\" init",
-            folder.join("corelane.exe").display()
+             that is not elevated",
         );
+        out.push_str(&how_to_run(&folder.join("corelane.exe"), "init"));
     }
     out
 }
 
-/// What is said after removing.
-pub(crate) fn removed(
-    task: bool,
-    after_restart: &[&Path],
-    left: &[&Path],
-    data_kept: Option<(&Path, Kept)>,
-) -> String {
+/// How `program` is started with `argument` from a terminal, as the rest
+/// of a sentence: a line to type, or one for each of the terminals that
+/// come with Windows where they do not take the same.
+///
+/// A path with a space in it must be quoted. Command Prompt then runs
+/// what is quoted; PowerShell takes it for a text and stumbles over what
+/// follows, unless `&` says that it is to be run.
+fn how_to_run(program: &Path, argument: &str) -> String {
+    let plain = program.to_str().filter(|path| {
+        path.chars()
+            .all(|character| character.is_ascii_alphanumeric() || r"\:._-".contains(character))
+    });
+    if let Some(path) = plain {
+        // Nothing either of them reads as anything but a name.
+        return format!(":\n\n    {path} {argument}\n");
+    }
+    let path = program.display().to_string();
+    // Between single quotes PowerShell takes every character for itself,
+    // except the quote, which is written twice.
+    let quoted = path.replace('\'', "''");
+    format!(
+        ". In PowerShell:\n\n    & '{quoted}' {argument}\n\nIn Command Prompt:\n\n    \
+         \"{path}\" {argument}\n"
+    )
+}
+
+/// What is said after removing. That the task is gone, or that there
+/// was none, comes first: it is what decides whether anything starts
+/// with administrator rights at the next sign-in.
+pub(crate) fn removed(removed: &Removed) -> String {
+    let Removed {
+        task,
+        put_back,
+        programs_kept,
+        after_restart,
+        left,
+        data_kept,
+    } = removed;
     let mut out = String::new();
-    out.push_str(match (task, left.is_empty()) {
+    out.push_str(match (task, programs_kept.is_none() && left.is_empty()) {
         (true, true) => {
             "corelane no longer starts when you sign in, and its programs are removed.\n"
         }
@@ -54,6 +92,31 @@ pub(crate) fn removed(
              could be removed.\n"
         }
     });
+    if !put_back.is_empty() {
+        // A corelane that left when asked has put everything back. This
+        // is what one that was ended left behind.
+        out.push_str(
+            "Changes to running programs were still on record, with no corelane left to put \
+             them back:\n",
+        );
+        out.push_str(&crate::reset::report(put_back).text);
+    }
+    match programs_kept {
+        Some(ProgramsKept::Untrusted { path, why }) => {
+            let _ = writeln!(
+                out,
+                "{} is left exactly as it is, because it cannot be trusted: {why}. What is in \
+                 a folder that others can change is not corelane's to remove. Delete the \
+                 folder from an elevated terminal.",
+                path.display()
+            );
+        }
+        Some(ProgramsKept::ForReset) => out.push_str(
+            "The programs stay installed, so that `corelane reset` is there to try again. Run \
+             it, then `corelane uninstall` again.\n",
+        ),
+        None => {}
+    }
     for path in after_restart {
         let _ = writeln!(
             out,
@@ -61,21 +124,22 @@ pub(crate) fn removed(
             path.display()
         );
     }
-    for path in left {
-        let _ = writeln!(
-            out,
-            "{} could not be removed and stays; it may hold something that is not corelane's.",
-            path.display()
-        );
+    for stays in left {
+        out.push_str(&left_behind(stays));
     }
     match data_kept {
         Some((path, Kept::Pending)) => {
-            let _ = writeln!(
+            let _ = write!(
                 out,
-                "{} is kept: it says what is still to be put back on running programs. Run \
-                 `corelane reset`, then uninstall again.",
+                "{} is kept: it says what is still to be put back on running programs.",
                 path.display()
             );
+            // Said already where the programs were kept for it.
+            out.push_str(if *programs_kept == Some(ProgramsKept::ForReset) {
+                "\n"
+            } else {
+                " Run `corelane reset`, then uninstall again.\n"
+            });
         }
         Some((path, Kept::Damaged)) => {
             let _ = writeln!(
@@ -93,18 +157,55 @@ pub(crate) fn removed(
     out
 }
 
+/// What is said about something that could not be removed: the reason
+/// it stays for, and not a guess at one.
+fn left_behind(Left { path, why }: &Left) -> String {
+    let path = path.display();
+    match why {
+        WhyLeft::NotEmpty => format!(
+            "{path} could not be removed and stays: something is still in it, which is not \
+             corelane's or could not be removed either.\n"
+        ),
+        WhyLeft::InUse => format!(
+            "{path} could not be removed and stays: it is empty, but in use. A terminal that \
+             has it as its current folder keeps it so; leave the folder there, then delete \
+             it.\n"
+        ),
+        WhyLeft::SetAside => format!(
+            "This program was in use. It is now {path}, and Windows did not take the order to \
+             remove it when it is next started: delete it once it is no longer in use.\n"
+        ),
+        WhyLeft::Refused(said) => format!("{path} could not be removed and stays: {said}\n"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
+    use corelane_core::apply::{Release, Released};
+    use corelane_core::datadir::Unprotected;
+    use corelane_core::install::Displaced;
+    use corelane_core::process::{ProcessError, ProcessKey, Property};
+
     use super::*;
 
     fn folder() -> &'static Path {
         Path::new(r"C:\Program Files\corelane")
     }
 
+    fn in_place(started: bool) -> Installed {
+        Installed {
+            folder: folder().to_owned(),
+            started,
+            displaced: Vec::new(),
+        }
+    }
+
     #[test]
     fn installing_says_where_it_is_and_that_it_runs() {
         assert_eq!(
-            installed(folder(), true, Some(true)),
+            installed(&in_place(true), Some(true)),
             "corelane is installed in C:\\Program Files\\corelane and starts whenever you \
              sign in.\n\
              It is running now: look for its icon in the notification area.\n"
@@ -112,33 +213,94 @@ mod tests {
         // Whether there is a configuration could not be told: nothing is
         // said about it.
         assert_eq!(
-            installed(folder(), true, None),
-            installed(folder(), true, Some(true))
+            installed(&in_place(true), None),
+            installed(&in_place(true), Some(true))
+        );
+    }
+
+    #[test]
+    fn installing_says_where_a_program_that_was_in_use_is_now() {
+        let text = installed(
+            &Installed {
+                displaced: vec![Displaced {
+                    path: PathBuf::from(r"C:\Windows\Temp\corelane-removed-1-0-corelane.exe"),
+                    goes_at_restart: true,
+                }],
+                ..in_place(true)
+            },
+            Some(true),
+        );
+        assert_eq!(
+            text,
+            "corelane is installed in C:\\Program Files\\corelane and starts whenever you \
+             sign in.\n\
+             A program that was installed before was still in use. It is now \
+             C:\\Windows\\Temp\\corelane-removed-1-0-corelane.exe and goes when Windows is \
+             next started.\n\
+             It is running now: look for its icon in the notification area.\n"
         );
     }
 
     #[test]
     fn installing_says_what_is_still_to_do() {
-        let text = installed(folder(), false, Some(false));
+        let text = installed(&in_place(false), Some(false));
         assert!(text.contains("It was not seen to start just now."));
+        // A line for each terminal: PowerShell, which Windows opens
+        // unless told otherwise, does not run a quoted path without `&`.
         assert!(text.ends_with(
-            "Create one from a terminal that is not elevated:\n\n    \
+            "Create one from a terminal that is not elevated. In PowerShell:\n\n    \
+             & 'C:\\Program Files\\corelane\\corelane.exe' init\n\n\
+             In Command Prompt:\n\n    \
              \"C:\\Program Files\\corelane\\corelane.exe\" init\n"
         ));
     }
 
     #[test]
-    fn removing_says_what_is_gone_and_what_stays() {
+    fn a_path_that_needs_no_quotes_is_typed_the_same_everywhere() {
         assert_eq!(
-            removed(true, &[], &[], None),
+            how_to_run(Path::new(r"D:\Tools\corelane-1.2\corelane.exe"), "init"),
+            ":\n\n    D:\\Tools\\corelane-1.2\\corelane.exe init\n"
+        );
+    }
+
+    #[test]
+    fn what_a_terminal_would_read_as_something_else_is_quoted() {
+        // Each of these means something to one of the terminals.
+        for odd in [' ', '&', '(', '\'', '$', ';', '%', '^', ',', '`'] {
+            let program = format!(r"C:\Programs{odd}\corelane\corelane.exe");
+            let said = how_to_run(Path::new(&program), "init");
+            let lines: Vec<&str> = said
+                .lines()
+                .filter_map(|line| line.strip_prefix("    "))
+                .collect();
+            let in_powershell = format!("& '{}' init", program.replace('\'', "''"));
+            let in_command_prompt = format!("\"{program}\" init");
+            assert_eq!(lines, [in_powershell, in_command_prompt], "{odd:?}");
+        }
+    }
+
+    #[test]
+    fn removing_says_what_is_gone_and_what_stays() {
+        let gone = Removed {
+            task: true,
+            ..Removed::default()
+        };
+        assert_eq!(
+            removed(&gone),
             "corelane no longer starts when you sign in, and its programs are removed.\n\
              Your configuration is yours and stays where it is.\n"
         );
-        assert!(removed(false, &[], &[], None).starts_with("corelane was not set to start"));
+        assert!(removed(&Removed::default()).starts_with("corelane was not set to start"));
 
-        let own = Path::new(r"C:\Windows\Temp\corelane-removed-1-corelane.exe");
-        let data = Path::new(r"C:\ProgramData\corelane");
-        let text = removed(true, &[own], &[data], Some((data, Kept::Pending)));
+        let own = PathBuf::from(r"C:\Windows\Temp\corelane-removed-1-corelane.exe");
+        let data = PathBuf::from(r"C:\ProgramData\corelane");
+        let text = removed(&Removed {
+            task: true,
+            after_restart: vec![own],
+            left: vec![left(&data, WhyLeft::NotEmpty)],
+            data_kept: Some((data.clone(), Kept::Pending)),
+            ..Removed::default()
+        });
         assert!(text.contains(
             "This program was in use. It is now C:\\Windows\\Temp\\corelane-removed-1-corelane.exe \
              and goes when Windows is next started.\n"
@@ -149,13 +311,144 @@ mod tests {
         assert!(text.starts_with(
             "corelane no longer starts when you sign in. Not all of it could be removed.\n"
         ));
-        assert!(removed(false, &[], &[data], None).starts_with(
+        let some_left = removed(&Removed {
+            left: vec![left(&data, WhyLeft::NotEmpty)],
+            ..Removed::default()
+        });
+        assert!(some_left.starts_with(
             "corelane was not set to start when you sign in. Not all of what was left"
         ));
 
-        let damaged = removed(true, &[], &[], Some((data, Kept::Damaged)));
+        let damaged = removed(&Removed {
+            task: true,
+            data_kept: Some((data, Kept::Damaged)),
+            ..Removed::default()
+        });
         assert!(damaged.contains(r"C:\ProgramData\corelane is kept: the record of what"));
         assert!(damaged.contains("delete the folder when you no longer want it."));
         assert!(!damaged.contains("corelane reset"));
+    }
+
+    fn left(path: &Path, why: WhyLeft) -> Left {
+        Left {
+            path: path.to_owned(),
+            why,
+        }
+    }
+
+    #[test]
+    fn what_stays_is_said_with_the_reason_it_stays_for() {
+        let programs = folder();
+        let text = removed(&Removed {
+            task: true,
+            left: vec![
+                left(
+                    &programs.join("corelane.exe"),
+                    WhyLeft::Refused("Access is denied. (os error 5)".to_owned()),
+                ),
+                left(programs, WhyLeft::NotEmpty),
+                left(Path::new(r"C:\ProgramData\corelane"), WhyLeft::InUse),
+                left(
+                    Path::new(r"C:\Windows\Temp\corelane-removed-1-0-corelane-tray.exe"),
+                    WhyLeft::SetAside,
+                ),
+            ],
+            ..Removed::default()
+        });
+        assert_eq!(
+            text,
+            "corelane no longer starts when you sign in. Not all of it could be removed.\n\
+             C:\\Program Files\\corelane\\corelane.exe could not be removed and stays: \
+             Access is denied. (os error 5)\n\
+             C:\\Program Files\\corelane could not be removed and stays: something is still \
+             in it, which is not corelane's or could not be removed either.\n\
+             C:\\ProgramData\\corelane could not be removed and stays: it is empty, but in \
+             use. A terminal that has it as its current folder keeps it so; leave the folder \
+             there, then delete it.\n\
+             This program was in use. It is now \
+             C:\\Windows\\Temp\\corelane-removed-1-0-corelane-tray.exe, and Windows did not \
+             take the order to remove it when it is next started: delete it once it is no \
+             longer in use.\n\
+             Your configuration is yours and stays where it is.\n"
+        );
+    }
+
+    fn release(pid: u32, outcome: Result<Released, ProcessError>) -> Release {
+        Release {
+            process: ProcessKey { pid, created: 1 },
+            property: Property::CpuSets,
+            outcome,
+        }
+    }
+
+    #[test]
+    fn what_was_put_back_while_removing_is_said() {
+        let text = removed(&Removed {
+            task: true,
+            put_back: vec![
+                release(10, Ok(Released::Restored)),
+                release(11, Ok(Released::Gone)),
+            ],
+            ..Removed::default()
+        });
+        assert_eq!(
+            text,
+            "corelane no longer starts when you sign in, and its programs are removed.\n\
+             Changes to running programs were still on record, with no corelane left to put \
+             them back:\n\
+             Put back 1 setting of 1 program.\n\
+             1 setting belonged to programs that have exited.\n\
+             Your configuration is yours and stays where it is.\n"
+        );
+    }
+
+    #[test]
+    fn what_could_not_be_put_back_is_said_with_what_tries_it_again() {
+        let data = PathBuf::from(r"C:\ProgramData\corelane");
+        let text = removed(&Removed {
+            task: true,
+            put_back: vec![
+                release(10, Ok(Released::Restored)),
+                release(13, Err(ProcessError::Denied)),
+            ],
+            programs_kept: Some(ProgramsKept::ForReset),
+            data_kept: Some((data, Kept::Pending)),
+            ..Removed::default()
+        });
+        assert_eq!(
+            text,
+            "corelane no longer starts when you sign in. Not all of it could be removed.\n\
+             Changes to running programs were still on record, with no corelane left to put \
+             them back:\n\
+             Put back 1 setting of 1 program.\n\
+             Could not put back 1 setting; run reset again to retry:\n\
+             \x20 process 13, CPU Sets: Windows denied access to the process\n\
+             The programs stay installed, so that `corelane reset` is there to try again. Run \
+             it, then `corelane uninstall` again.\n\
+             C:\\ProgramData\\corelane is kept: it says what is still to be put back on \
+             running programs.\n\
+             Your configuration is yours and stays where it is.\n"
+        );
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_trusted_is_said_to_stay_with_the_task_gone() {
+        let text = removed(&Removed {
+            task: true,
+            programs_kept: Some(ProgramsKept::Untrusted {
+                path: folder().to_owned(),
+                why: Unprotected::AccessList,
+            }),
+            ..Removed::default()
+        });
+        assert_eq!(
+            text,
+            "corelane no longer starts when you sign in. Not all of it could be removed.\n\
+             C:\\Program Files\\corelane is left exactly as it is, because it cannot be \
+             trusted: its access list is not limited to plain grants for Administrators and \
+             SYSTEM. What is in a folder that others can change is not corelane's to remove. \
+             Delete the folder from an elevated terminal.\n\
+             Your configuration is yours and stays where it is.\n"
+        );
     }
 }
