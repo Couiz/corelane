@@ -241,6 +241,75 @@ pub(crate) fn admit(administrator: bool, creates_as: Trustee) -> Result<(), Data
     }
 }
 
+/// How the record Windows keeps of where its folders are names the drive
+/// Windows is installed on.
+const SYSTEM_DRIVE: &str = "%SystemDrive%";
+
+/// The drive of a folder that is named in full, as `C:` is the drive of
+/// `C:\Windows`; `None` when the folder is named any other way.
+pub(crate) fn drive_of(folder: &str) -> Option<&str> {
+    let (drive, rest) = folder.split_at_checked(2)?;
+    let named_in_full = matches!(drive.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic())
+        && rest.starts_with('\\');
+    named_in_full.then_some(drive)
+}
+
+/// Works out where the machine keeps program data: from `recorded`, which
+/// is what Windows has on record about that, as it is kept, and from
+/// `drive`, the drive Windows is installed on.
+///
+/// The record is `%SystemDrive%\ProgramData` as a rule. Windows fills in
+/// the variable from the environment of whichever process asks, and that
+/// is handed down by whoever started the process. Here the drive is filled
+/// in with one that was not learnt from the environment, and nothing else
+/// is filled in at all.
+///
+/// # Errors
+///
+/// Returns [`DataDirError::Unlocated`] when the record leaves anything
+/// else to be filled in, and when what it comes to is not a folder named
+/// in full: a drive, and then names with one `\` before each. Anything
+/// else leads somewhere that depends on where this process was started, or
+/// off this machine.
+pub(crate) fn program_data(recorded: &str, drive: &str) -> Result<String, DataDirError> {
+    let unlocated = || DataDirError::Unlocated {
+        recorded: recorded.to_owned(),
+    };
+    // The names of variables are the same in capitals and in small letters.
+    let mut filled = String::with_capacity(recorded.len());
+    let mut rest = recorded;
+    while let Some(at) = rest
+        .as_bytes()
+        .windows(SYSTEM_DRIVE.len())
+        .position(|window| window.eq_ignore_ascii_case(SYSTEM_DRIVE.as_bytes()))
+    {
+        // What was found is plain letters, so text is not cut in the middle
+        // of a character on either side of it.
+        filled.push_str(&rest[..at]);
+        filled.push_str(drive);
+        rest = &rest[at + SYSTEM_DRIVE.len()..];
+    }
+    filled.push_str(rest);
+    // What is left between two of these would be the environment's to fill
+    // in.
+    if filled.contains('%') {
+        return Err(unlocated());
+    }
+    // A `\` at the end names the same folder.
+    let folder = filled.strip_suffix('\\').unwrap_or(&filled);
+    let Some(names) = drive_of(folder).and_then(|drive| folder[drive.len()..].strip_prefix('\\'))
+    else {
+        return Err(unlocated());
+    };
+    // Not empty, not `.` or `..`, and not a way to a stream.
+    let is_a_name =
+        |name: &str| !name.bytes().all(|byte| byte == b'.') && !name.contains(['/', ':']);
+    if !names.split('\\').all(is_a_name) {
+        return Err(unlocated());
+    }
+    Ok(folder.to_owned())
+}
+
 /// Why the data directory cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DataDirError {
@@ -259,6 +328,13 @@ pub enum DataDirError {
     /// belong to someone other than Administrators or SYSTEM, so what it
     /// wrote to the directory could not be trusted afterwards.
     CreatesAsOther,
+    /// Where the machine keeps program data cannot be told from what
+    /// Windows has on record about it without leaving something to the
+    /// environment this process was started with.
+    Unlocated {
+        /// The record, as it is kept.
+        recorded: String,
+    },
     /// Windows refused a step, with its error code.
     Os {
         /// What was being done.
@@ -283,6 +359,13 @@ impl fmt::Display for DataDirError {
             Self::CreatesAsOther => f.write_str(
                 "this process creates files that belong to someone other than Administrators \
                  or SYSTEM, so corelane could not trust what it writes to its data directory",
+            ),
+            Self::Unlocated { recorded } => write!(
+                f,
+                "Windows has \"{recorded}\" on record as its folder for program data. corelane \
+                 only goes by a folder that is named in full on a drive of this machine, with \
+                 {SYSTEM_DRIVE} for the drive at most: anything else would be for the \
+                 environment it was started with to fill in"
             ),
             Self::Os { doing, code } => write!(f, "{doing} failed with Windows error {code}"),
         }
@@ -516,6 +599,94 @@ mod tests {
     }
 
     #[test]
+    fn the_folder_for_program_data_is_on_the_drive_windows_is_on() {
+        let on = |recorded, drive| program_data(recorded, drive);
+        assert_eq!(
+            on(r"%SystemDrive%\ProgramData", "C:").as_deref(),
+            Ok(r"C:\ProgramData")
+        );
+        // The drive is taken as it is given, and the name of the variable
+        // however it is written.
+        assert_eq!(
+            on(r"%SYSTEMDRIVE%\ProgramData", "d:").as_deref(),
+            Ok(r"d:\ProgramData")
+        );
+        assert_eq!(
+            on(r"%systemdrive%\Program Data\Machine\", "C:").as_deref(),
+            Ok(r"C:\Program Data\Machine")
+        );
+        // A record that names the folder outright needs nothing filled in.
+        assert_eq!(
+            on(r"E:\Café\ProgramData", "C:").as_deref(),
+            Ok(r"E:\Café\ProgramData")
+        );
+    }
+
+    #[test]
+    fn a_record_that_leaves_more_to_the_environment_is_not_gone_by() {
+        for recorded in [
+            // Other variables, whatever Windows itself would make of them.
+            r"%ProgramData%",
+            r"%ALLUSERSPROFILE%",
+            r"%SystemRoot%\..\ProgramData",
+            r"%SystemDrive%\%USERNAME%",
+            r"%HOMEDRIVE%\ProgramData",
+            r"%SystemDrive\ProgramData",
+            r"C:\100%\ProgramData",
+            // Relative to wherever the process was started.
+            "",
+            "ProgramData",
+            r"\ProgramData",
+            r"C:ProgramData",
+            r"%SystemDrive%ProgramData",
+            r"C:",
+            r"%SystemDrive%",
+            r"%SystemDrive%\",
+            r"C:\ProgramData\..\Users\Public",
+            r"C:\.\ProgramData",
+            r"C:\ProgramData\.",
+            r"C:\\ProgramData",
+            r"C:\ProgramData\\",
+            // Not a folder on a drive of this machine.
+            r"\\server\share\ProgramData",
+            r"\\?\C:\ProgramData",
+            r"\??\C:\ProgramData",
+            r"C:/ProgramData",
+            r"C:\ProgramData:stream",
+            r"1:\ProgramData",
+            r"é:\ProgramData",
+        ] {
+            assert_eq!(
+                program_data(recorded, "C:"),
+                Err(DataDirError::Unlocated {
+                    recorded: recorded.to_owned()
+                }),
+                "{recorded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_folder_named_in_full_has_a_drive() {
+        assert_eq!(drive_of(r"C:\Windows"), Some("C:"));
+        assert_eq!(drive_of(r"d:\"), Some("d:"));
+        for other in [
+            "",
+            "C",
+            "C:",
+            "C:Windows",
+            r"\Windows",
+            r"\\server\share\Windows",
+            r"\\?\C:\Windows",
+            r"1:\Windows",
+            r"é:\Windows",
+            "C:/Windows",
+        ] {
+            assert_eq!(drive_of(other), None, "{other:?}");
+        }
+    }
+
+    #[test]
     fn errors_say_what_to_do() {
         let error = DataDirError::Unprotected {
             path: PathBuf::from(r"C:\ProgramData\corelane"),
@@ -534,6 +705,16 @@ mod tests {
             }
             .to_string(),
             "opening the data directory failed with Windows error 32"
+        );
+        assert_eq!(
+            DataDirError::Unlocated {
+                recorded: r"%ProgramData%".to_owned()
+            }
+            .to_string(),
+            "Windows has \"%ProgramData%\" on record as its folder for program data. corelane \
+             only goes by a folder that is named in full on a drive of this machine, with \
+             %SystemDrive% for the drive at most: anything else would be for the environment \
+             it was started with to fill in"
         );
     }
 }

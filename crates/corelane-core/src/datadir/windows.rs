@@ -29,8 +29,9 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_BUSY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME,
-    ERROR_INVALID_OWNER, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GetLastError, LocalFree, NTSTATUS,
+    ERROR_ALREADY_EXISTS, ERROR_BAD_PATHNAME, ERROR_BUSY, ERROR_FILE_NOT_FOUND,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DATA, ERROR_INVALID_NAME, ERROR_INVALID_OWNER,
+    ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GetLastError, LocalFree, NTSTATUS,
     OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_NAME_TOO_LONG,
     STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OPLOCK_BREAK_IN_PROGRESS, UNICODE_STRING,
 };
@@ -54,13 +55,16 @@ use windows_sys::Win32::Storage::FileSystem::{
     QueryDosDeviceW, READ_CONTROL, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::System::Registry::{
+    HKEY_LOCAL_MACHINE, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
+    RegGetValueW,
+};
+use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows_sys::Win32::UI::Shell::FOLDERID_ProgramData;
-
-use crate::paths::known_folder;
 
 use super::{
-    DataDirError, Entry, Exposed, Protection, Trustee, Unprotected, admit, judge, judge_directory,
+    DataDirError, Entry, Exposed, Protection, Trustee, Unprotected, admit, drive_of, judge,
+    judge_directory, program_data,
 };
 
 /// Name of the directory, inside the machine's folder for program data.
@@ -776,17 +780,109 @@ fn require_fit_process() -> Result<(), DataDirError> {
     }
 }
 
-/// Where the data directory belongs on this machine.
+/// Where the data directory belongs on this machine: in the folder the
+/// machine keeps program data in.
 ///
-/// Windows is asked for the folder rather than the environment, which is
-/// handed down by whoever started this process and says what they like.
+/// The environment has no say in where that is. It is handed down by
+/// whoever started this process and says what they like, and whoever
+/// decided where this directory is would decide which journal is acted on
+/// with administrator rights, and could keep two corelanes from finding
+/// each other's locks. That rules out asking Windows for the folder as
+/// well: Windows has it on record with a variable for the drive, and fills
+/// that in from the environment of whoever asks. So the record is read as
+/// it is kept, and the drive is the one Windows itself is on.
 fn location() -> Result<PathBuf, DataDirError> {
-    known_folder(&FOLDERID_ProgramData)
-        .map(|folder| folder.join(NAME))
-        .map_err(|code| DataDirError::Os {
-            doing: "finding the folder for program data",
-            code,
-        })
+    let recorded = recorded_program_data()?;
+    let folder = program_data(&recorded, &system_drive()?)?;
+    Ok(Path::new(&folder).join(NAME))
+}
+
+/// The drive Windows is installed on, such as `C:`, as Windows has it and
+/// not as the environment names it.
+fn system_drive() -> Result<String, DataDirError> {
+    const FINDING: &str = "finding the drive Windows is on";
+    const ROOM: u32 = 512;
+    let failed = |code| DataDirError::Os {
+        doing: FINDING,
+        code,
+    };
+
+    let mut folder = [0u16; ROOM as usize];
+    // SAFETY: the buffer is valid for a write of as many units as it is
+    // said to have.
+    let length = unsafe { GetSystemWindowsDirectoryW(folder.as_mut_ptr(), ROOM) } as usize;
+    if length == 0 {
+        return Err(last_error(FINDING));
+    }
+    // More than there was room for is how much room it would have taken.
+    let written = folder
+        .get(..length)
+        .ok_or(failed(ERROR_INSUFFICIENT_BUFFER))?;
+    let folder = String::from_utf16(written).map_err(|_| failed(ERROR_BAD_PATHNAME))?;
+    drive_of(&folder)
+        .map(str::to_owned)
+        .ok_or(failed(ERROR_BAD_PATHNAME))
+}
+
+/// What Windows has on record as the folder the machine keeps program data
+/// in, as it is kept: `%SystemDrive%\ProgramData` as a rule, with the
+/// variable not filled in. Only administrators can change the record.
+fn recorded_program_data() -> Result<String, DataDirError> {
+    // Room for the longest path Windows takes without being asked to.
+    recorded_program_data_in(260)
+}
+
+/// [`recorded_program_data`], read into room for `room` units of text to
+/// begin with, and into as much as it takes after that.
+fn recorded_program_data_in(room: usize) -> Result<String, DataDirError> {
+    const READING: &str = "reading where Windows keeps program data";
+    const KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
+    const VALUE: &str = "ProgramData";
+    /// Text, with or without variables in it, handed over as it is kept:
+    /// left to itself, the function would fill the variables in from the
+    /// environment. Read where a 64-bit Windows keeps it, whatever this
+    /// program was built as.
+    const AS_KEPT: u32 =
+        RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND | RRF_SUBKEY_WOW6464KEY;
+    let failed = |code| DataDirError::Os {
+        doing: READING,
+        code,
+    };
+    let terminated = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+
+    let (key, value) = (terminated(KEY), terminated(VALUE));
+    let mut text = vec![0u16; room];
+    loop {
+        let room = u32::try_from(text.len() * 2).map_err(|_| failed(ERROR_MORE_DATA))?;
+        let mut bytes = room;
+        // SAFETY: the two names end with a NUL, `text` is valid for a write
+        // of `bytes` bytes and aligned for the text that is written to it,
+        // and `bytes` is valid for a read and a write.
+        let code = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key.as_ptr(),
+                value.as_ptr(),
+                AS_KEPT,
+                null_mut(),
+                text.as_mut_ptr().cast(),
+                &raw mut bytes,
+            )
+        };
+        match code {
+            ERROR_SUCCESS => {
+                // `bytes` is what was written, and the text ends at the
+                // first terminator.
+                let written = text.get(..bytes as usize / 2).unwrap_or(&text);
+                let end = written.iter().position(|&unit| unit == 0);
+                let written = &written[..end.unwrap_or(written.len())];
+                return String::from_utf16(written).map_err(|_| failed(ERROR_INVALID_DATA));
+            }
+            // `bytes` is the room it takes.
+            ERROR_MORE_DATA if bytes > room => text.resize((bytes as usize).div_ceil(2), 0),
+            code => return Err(failed(code)),
+        }
+    }
 }
 
 /// Creates the directory with the protection `sddl` describes, unless
@@ -1081,15 +1177,17 @@ unsafe fn entries(list: *const ACL) -> Result<Vec<Entry>, DataDirError> {
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     use windows_sys::Win32::Security::Authorization::SetNamedSecurityInfoW;
     use windows_sys::Win32::Security::{
         PROTECTED_DACL_SECURITY_INFORMATION, UNPROTECTED_DACL_SECURITY_INFORMATION,
     };
+    use windows_sys::Win32::UI::Shell::FOLDERID_ProgramData;
 
     use super::*;
     use crate::journal::Journal;
+    use crate::paths::known_folder;
     use crate::testing::TempDir;
 
     /// A protection that is corelane's own but for a grant to ordinary
@@ -1665,6 +1763,82 @@ mod tests {
         assert!(location.is_absolute(), "{}", location.display());
         assert_eq!(location.file_name(), Some(OsStr::new(NAME)));
         assert!(location.parent().unwrap().is_dir());
+        // Where nobody has put anything in the environment's place, that is
+        // the folder Windows itself comes to.
+        assert_eq!(
+            location.parent(),
+            known_folder(&FOLDERID_ProgramData).ok().as_deref()
+        );
+        // And it is spelled the way the opening that waits for nobody takes
+        // it.
+        assert!(look_at_without_waiting(location.parent().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn the_record_is_read_whole_however_little_room_it_is_given_at_first() {
+        let recorded = recorded_program_data().unwrap();
+        assert_ne!(recorded, "");
+        assert!(!recorded.contains('\0'), "{recorded:?}");
+        for room in [0, 1, recorded.len(), recorded.len() + 1] {
+            assert_eq!(
+                recorded_program_data_in(room).as_ref(),
+                Ok(&recorded),
+                "{room}"
+            );
+        }
+    }
+
+    /// Set in the environment of this test program when it is started again
+    /// to say where the data directory belongs: the file to say it in.
+    const SAYS_WHERE: &str = "CORELANE_TEST_SAYS_WHERE";
+
+    /// Not a test of anything: when started by the test below, in an
+    /// environment of that test's choosing, this writes down where the
+    /// data directory belongs.
+    #[test]
+    fn child_that_says_where_the_directory_belongs() {
+        let Some(file) = std::env::var_os(SAYS_WHERE) else {
+            return;
+        };
+        fs::write(file, format!("{:?}", location())).unwrap();
+    }
+
+    #[test]
+    fn the_environment_has_no_say_in_where_the_directory_belongs() {
+        const CHILD: &str = "datadir::windows::tests::child_that_says_where_the_directory_belongs";
+
+        let temp = TempDir::new("datadir-environment");
+        let here = format!("{:?}", Ok::<_, DataDirError>(location().unwrap()));
+        // What Windows goes by when it is asked for the folder, in small
+        // letters, on another machine and on a drive there is none of; and
+        // the names the environment has for the folder itself and for the
+        // one Windows is in.
+        for (number, changed) in [
+            &[("SystemDrive", "c:")][..],
+            &[("SystemDrive", r"\\localhost\C$")],
+            &[("SystemDrive", "0:")],
+            &[
+                ("ProgramData", r"C:\Users\Public"),
+                ("ALLUSERSPROFILE", r"C:\Users\Public"),
+            ],
+            &[("SystemRoot", r"D:\Elsewhere"), ("windir", r"D:\Elsewhere")],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let said = temp.path().join(format!("said-{number}"));
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", CHILD])
+                .env(SAYS_WHERE, &said)
+                .envs(changed.iter().copied())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{changed:?}: {status}");
+            assert_eq!(fs::read_to_string(&said).unwrap(), here, "{changed:?}");
+        }
     }
 
     #[test]

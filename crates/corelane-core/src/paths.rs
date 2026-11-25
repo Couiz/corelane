@@ -1,8 +1,20 @@
 //! Where things are on this machine.
 //!
-//! Folders are asked of Windows, never read from the environment: the
-//! environment is handed down by whoever started the process and says what
-//! they like.
+//! Folders are asked of Windows rather than read from the environment,
+//! which is handed down by whoever started the process and says what they
+//! like. That does not keep the environment out of every answer. Windows
+//! has some folders on record with a variable in the path, and fills the
+//! variable in from the environment of whoever asks:
+//!
+//! - The folder for a person's settings, where the configuration is looked
+//!   for, follows `USERPROFILE`. The configuration is not trusted wherever
+//!   it is found: see [`crate::config`].
+//! - The folder for program data follows `SystemDrive`. corelane's data
+//!   directory, which what it does with administrator rights rests on, is
+//!   therefore not found here: see [`crate::datadir`].
+//! - The folder for programs, which corelane is installed in, followed
+//!   none of `SystemDrive`, `ProgramFiles` and `ProgramW6432` when that
+//!   was tried on Windows 11.
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt as _;
@@ -20,6 +32,10 @@ const CONFIG: [&str; 2] = ["corelane", "config.toml"];
 
 /// The folder Windows keeps for a purpose, for the account this process
 /// runs as. The error is the code Windows gave.
+///
+/// Whether the environment has a say in the answer depends on the folder:
+/// see the top of this file before going by one for anything that is
+/// trusted.
 pub(crate) fn known_folder(id: &GUID) -> Result<PathBuf, u32> {
     /// Memory that `CoTaskMemFree` gives back.
     struct Returned(*mut u16);
