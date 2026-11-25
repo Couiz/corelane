@@ -9,8 +9,9 @@
 //! protection of corelane's choosing, and neither it nor anything in it is
 //! used unless only administrators can change it.
 //!
-//! What the task says is decided here, where no operating system is
-//! needed; copying files and talking to Windows is in `windows`.
+//! What the task says, and what is removed in which order, is decided
+//! here, where no operating system is needed; copying files and talking to
+//! Windows is in `windows`.
 
 use std::fmt::{self, Write as _};
 use std::io;
@@ -22,7 +23,7 @@ use crate::datadir::{DataDirError, Unprotected};
 mod windows;
 
 #[cfg(windows)]
-pub use windows::{Installation, Installed, Programs, Removed, install, installation, uninstall};
+pub use windows::{Installation, Installed, Programs, install, installation, uninstall};
 
 /// Name of the task Windows starts corelane by.
 pub const TASK: &str = "corelane";
@@ -59,6 +60,127 @@ pub enum Kept {
     /// aside there: what corelane changed is not known, and the record is
     /// all there is to go by.
     Damaged,
+}
+
+/// What came of removing.
+#[derive(Debug, Default)]
+pub struct Removed {
+    /// Whether there was a task to remove. It is gone.
+    pub task: bool,
+    /// Why the programs were left where they are, if they were.
+    pub programs_kept: Option<ProgramsKept>,
+    /// What could not be removed while it is in use, and goes when
+    /// Windows is next started: where it is now, which is not where it
+    /// was.
+    pub after_restart: Vec<PathBuf>,
+    /// What could not be removed and stays.
+    pub left: Vec<PathBuf>,
+    /// The data directory, if it was kept, and why.
+    pub data_kept: Option<(PathBuf, Kept)>,
+}
+
+impl Removed {
+    /// Whether nothing of corelane stays that removing is there to take
+    /// away. What goes when Windows is next started counts as gone.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.programs_kept.is_none() && self.left.is_empty() && self.data_kept.is_none()
+    }
+}
+
+/// Why the programs were not removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProgramsKept {
+    /// Their folder could be changed by someone who is not an
+    /// administrator, so what is in it is not known to be corelane's, and
+    /// is not corelane's to remove.
+    Untrusted {
+        /// The folder.
+        path: PathBuf,
+        /// What is wrong with it.
+        why: Unprotected,
+    },
+}
+
+/// What the folder for the programs is found to be when corelane is to be
+/// removed from it.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Folder {
+    /// There is none.
+    Missing,
+    /// Only administrators can change it: what is in it is corelane's.
+    Fit,
+    /// Others could change it.
+    Unfit {
+        /// The folder.
+        path: PathBuf,
+        /// What is wrong with it.
+        why: Unprotected,
+    },
+}
+
+/// The steps of removing corelane, each of which takes Windows. Which of
+/// them are taken, and in which order, is up to [`remove`].
+#[cfg(any(windows, test))]
+pub(crate) trait Removal {
+    /// Removes the task that starts corelane at sign-in, and returns
+    /// whether there was one.
+    fn disarm(&mut self) -> Result<bool, InstallError>;
+
+    /// Sees to it that no corelane runs, and that none starts before the
+    /// rest is done.
+    fn quieten(&mut self) -> Result<(), InstallError>;
+
+    /// Looks at the folder for the programs, and changes nothing.
+    fn folder(&mut self) -> Result<Folder, InstallError>;
+
+    /// Removes the programs and their folder, and notes what goes later
+    /// or not at all.
+    fn remove_programs(&mut self, removed: &mut Removed);
+
+    /// Removes corelane's own files, unless they hold something worth
+    /// keeping, and notes what stays.
+    fn remove_data(&mut self, removed: &mut Removed) -> Result<(), InstallError>;
+}
+
+/// Removes corelane, one step after the other.
+///
+/// The task goes first, before anything else is so much as looked at.
+/// It is what starts a program from the folder with administrator rights
+/// at the next sign-in, so nothing that is found afterwards may leave it
+/// in place: least of all a folder that others can change, or a corelane
+/// that will not stop. Removing it disturbs nothing, a running corelane
+/// included.
+///
+/// A folder that others can change is then left exactly as it is, and
+/// reported: there is no telling what is in it.
+#[cfg(any(windows, test))]
+pub(crate) fn remove(steps: &mut impl Removal) -> Result<Removed, InstallError> {
+    let mut removed = Removed {
+        task: steps.disarm()?,
+        ..Removed::default()
+    };
+    match remove_the_rest(steps, &mut removed) {
+        Ok(()) => Ok(removed),
+        // Whoever reads why it failed must not take it that everything
+        // is as it was.
+        Err(error) if removed.task => Err(InstallError::TaskGone(Box::new(error))),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn remove_the_rest(steps: &mut impl Removal, removed: &mut Removed) -> Result<(), InstallError> {
+    steps.quieten()?;
+    match steps.folder()? {
+        Folder::Missing => {}
+        Folder::Fit => steps.remove_programs(removed),
+        Folder::Unfit { path, why } => {
+            removed.programs_kept = Some(ProgramsKept::Untrusted { path, why });
+        }
+    }
+    steps.remove_data(removed)
 }
 
 /// Why a task could not be described.
@@ -211,6 +333,9 @@ pub enum InstallError {
         /// What `schtasks` printed.
         said: String,
     },
+    /// Removing failed for the reason inside, after the task that starts
+    /// corelane at sign-in had been removed.
+    TaskGone(Box<InstallError>),
 }
 
 impl fmt::Display for InstallError {
@@ -245,6 +370,11 @@ impl fmt::Display for InstallError {
             Self::Scheduler { doing, said } => {
                 write!(f, "{doing} failed; Task Scheduler said: {said}")
             }
+            Self::TaskGone(error) => write!(
+                f,
+                "{error}. corelane no longer starts when you sign in: the task that started it \
+                 was removed before this went wrong"
+            ),
         }
     }
 }
@@ -354,6 +484,167 @@ mod tests {
             );
         }
         assert!(task(&program(), "S-1-5-18").is_ok());
+    }
+
+    /// Steps that only note that they were taken, and come out the way
+    /// the test says.
+    struct Steps {
+        taken: Vec<&'static str>,
+        /// Whether there is a task, or why it cannot be removed.
+        task: Result<bool, InstallError>,
+        /// Whether corelane stops.
+        stops: bool,
+        folder: Folder,
+    }
+
+    impl Steps {
+        /// An installation with nothing wrong with it.
+        fn installed() -> Self {
+            Self {
+                taken: Vec::new(),
+                task: Ok(true),
+                stops: true,
+                folder: Folder::Fit,
+            }
+        }
+    }
+
+    impl Removal for Steps {
+        fn disarm(&mut self) -> Result<bool, InstallError> {
+            self.taken.push("disarm");
+            std::mem::replace(&mut self.task, Ok(false))
+        }
+
+        fn quieten(&mut self) -> Result<(), InstallError> {
+            self.taken.push("quieten");
+            if self.stops {
+                Ok(())
+            } else {
+                Err(InstallError::StillRunning)
+            }
+        }
+
+        fn folder(&mut self) -> Result<Folder, InstallError> {
+            self.taken.push("folder");
+            Ok(self.folder.clone())
+        }
+
+        fn remove_programs(&mut self, _: &mut Removed) {
+            self.taken.push("remove programs");
+        }
+
+        fn remove_data(&mut self, _: &mut Removed) -> Result<(), InstallError> {
+            self.taken.push("remove data");
+            Ok(())
+        }
+    }
+
+    fn unfit() -> Folder {
+        Folder::Unfit {
+            path: PathBuf::from(r"C:\Program Files\corelane"),
+            why: Unprotected::AccessList,
+        }
+    }
+
+    #[test]
+    fn the_task_is_removed_before_anything_else_is_looked_at() {
+        let mut steps = Steps::installed();
+        let removed = remove(&mut steps).unwrap();
+        assert_eq!(
+            steps.taken,
+            [
+                "disarm",
+                "quieten",
+                "folder",
+                "remove programs",
+                "remove data"
+            ]
+        );
+        assert!(removed.task);
+        assert!(removed.is_complete());
+    }
+
+    #[test]
+    fn a_folder_others_can_change_is_left_as_it_is_with_the_task_gone() {
+        let mut steps = Steps {
+            folder: unfit(),
+            ..Steps::installed()
+        };
+        let removed = remove(&mut steps).unwrap();
+        // The task went first, and the programs were not touched.
+        assert_eq!(steps.taken, ["disarm", "quieten", "folder", "remove data"]);
+        assert!(removed.task);
+        assert_eq!(
+            removed.programs_kept,
+            Some(ProgramsKept::Untrusted {
+                path: PathBuf::from(r"C:\Program Files\corelane"),
+                why: Unprotected::AccessList,
+            })
+        );
+        assert!(!removed.is_complete());
+    }
+
+    #[test]
+    fn a_corelane_that_does_not_stop_keeps_its_programs_but_not_its_task() {
+        let mut steps = Steps {
+            stops: false,
+            folder: unfit(),
+            ..Steps::installed()
+        };
+        let error = remove(&mut steps).unwrap_err();
+        assert_eq!(steps.taken, ["disarm", "quieten"]);
+        assert!(matches!(
+            &error,
+            InstallError::TaskGone(inner) if matches!(**inner, InstallError::StillRunning)
+        ));
+        // Why it failed, and that not everything is as it was.
+        let said = error.to_string();
+        assert!(said.starts_with("corelane is running and did not stop"));
+        assert!(said.ends_with(
+            "try again. corelane no longer starts when you sign in: the task that started it \
+             was removed before this went wrong"
+        ));
+
+        // Where there was no task, nothing has changed, and nothing is
+        // said about one.
+        let mut steps = Steps {
+            task: Ok(false),
+            stops: false,
+            ..Steps::installed()
+        };
+        assert!(matches!(
+            remove(&mut steps),
+            Err(InstallError::StillRunning)
+        ));
+    }
+
+    #[test]
+    fn nothing_is_removed_while_the_task_cannot_be() {
+        let mut steps = Steps {
+            task: Err(InstallError::Scheduler {
+                doing: "removing the task",
+                said: "no".to_owned(),
+            }),
+            ..Steps::installed()
+        };
+        assert!(matches!(
+            remove(&mut steps),
+            Err(InstallError::Scheduler { .. })
+        ));
+        assert_eq!(steps.taken, ["disarm"]);
+    }
+
+    #[test]
+    fn where_there_is_no_folder_there_are_no_programs_to_remove() {
+        let mut steps = Steps {
+            task: Ok(false),
+            folder: Folder::Missing,
+            ..Steps::installed()
+        };
+        let removed = remove(&mut steps).unwrap();
+        assert_eq!(steps.taken, ["disarm", "quieten", "folder", "remove data"]);
+        assert!(!removed.task);
+        assert!(removed.is_complete());
     }
 
     #[test]

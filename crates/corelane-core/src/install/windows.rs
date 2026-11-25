@@ -34,8 +34,8 @@ use windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles;
 use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, PostMessageW, WM_CLOSE};
 
 use super::{
-    FOLDER_PROTECTION, InstallError, Kept, PROGRAMS, TASK, TRAY, TRAY_WINDOW_CLASS,
-    TRAY_WINDOW_TITLE, task,
+    FOLDER_PROTECTION, Folder, InstallError, Kept, PROGRAMS, Removal, Removed, TASK, TRAY,
+    TRAY_WINDOW_CLASS, TRAY_WINDOW_TITLE, remove, task,
 };
 use crate::datadir::{
     DataDir, Unprotected, inspect, is_administrator, judge_readable, judge_readable_directory, make,
@@ -75,21 +75,6 @@ pub struct Installed {
     pub started: bool,
 }
 
-/// What came of removing.
-#[derive(Debug, Default)]
-pub struct Removed {
-    /// Whether there was a task to remove.
-    pub task: bool,
-    /// What could not be removed while it is in use, and goes when
-    /// Windows is next started: where it is now, which is not where it
-    /// was.
-    pub after_restart: Vec<PathBuf>,
-    /// What could not be removed and stays.
-    pub left: Vec<PathBuf>,
-    /// The data directory, if it was kept, and why.
-    pub data_kept: Option<(PathBuf, Kept)>,
-}
-
 /// How much of the programs is in their folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Programs {
@@ -122,14 +107,9 @@ pub struct Installation {
 #[must_use]
 pub fn installation() -> Option<Installation> {
     let place = Place::usual().ok()?;
-    let task = task_file(&place.task).ok().and_then(|file| {
-        match fs::symlink_metadata(&file) {
-            // A folder by the name is not a task.
-            Ok(metadata) => Some(metadata.is_file()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(false),
-            Err(_) => None,
-        }
-    });
+    let task = task_file(&place.task)
+        .ok()
+        .and_then(|file| is_a_task(&file).ok());
     Some(Installation {
         programs: programs_in(&place.folder),
         folder: place.folder,
@@ -218,13 +198,17 @@ pub fn install() -> Result<Installed, InstallError> {
 /// Removes what [`install`] put in place: the task, the programs, and
 /// the data directory unless it still holds something worth keeping.
 ///
+/// The task goes first, whatever is found afterwards. What stays, and
+/// why, is in what is returned: programs in a folder that cannot be
+/// trusted are left as they are.
+///
 /// # Errors
 ///
 /// Returns an [`InstallError`] when this process has no administrator
-/// rights, when corelane is running and does not stop, when the folder
-/// cannot be trusted, or when a step fails. corelane is stopped first;
-/// nothing of the installation is changed before the first three are
-/// known to be in order.
+/// rights, when the task cannot be removed, when corelane is running and
+/// does not stop, or when a step fails. Nothing is changed without
+/// administrator rights or while the task cannot be removed; an error
+/// after that is an [`InstallError::TaskGone`] if there was a task.
 pub fn uninstall() -> Result<Removed, InstallError> {
     uninstall_at(&Place::usual()?)
 }
@@ -279,43 +263,79 @@ fn uninstall_at(place: &Place) -> Result<Removed, InstallError> {
     if !is_administrator() {
         return Err(InstallError::NeedsAdministrator);
     }
-    let data = DataDir::find()?;
-    let quiet = match &data {
-        Some(data) => quieten(place, data)?,
-        None => None,
-    };
-    // Everything is looked at before anything is changed.
-    let folder = folder_is_there(&place.folder)?;
-    let task_file = task_file(&place.task)?;
-    let registered = is_there(&task_file)?;
+    remove(&mut Uninstall {
+        place,
+        data: None,
+        quiet: None,
+    })
+}
 
-    let mut removed = Removed::default();
-    // The task first: from here on nothing starts what is being removed.
-    if registered {
-        schtasks(
-            "removing the task",
-            &[
-                OsStr::new("/Delete"),
-                OsStr::new("/TN"),
-                OsStr::new(&place.task),
-                OsStr::new("/F"),
-            ],
-        )?;
-        if is_there(&task_file)? {
-            return Err(InstallError::Scheduler {
-                doing: "removing the task",
-                said: "it is still there".to_owned(),
-            });
+/// What removing takes on Windows. The order is not decided here: see
+/// [`remove`].
+struct Uninstall<'p> {
+    place: &'p Place,
+    /// The data directory, once corelane is quiet, if there is one.
+    data: Option<DataDir>,
+    /// What keeps corelane from starting, from then on.
+    quiet: Option<Quiet>,
+}
+
+impl Removal for Uninstall<'_> {
+    fn disarm(&mut self) -> Result<bool, InstallError> {
+        disarm(&self.place.task)
+    }
+
+    fn quieten(&mut self) -> Result<(), InstallError> {
+        self.data = DataDir::find()?;
+        if let Some(data) = &self.data {
+            self.quiet = quieten(self.place, data)?;
         }
-        removed.task = true;
+        Ok(())
     }
-    if folder {
-        remove_programs(&place.folder, &mut removed);
+
+    fn folder(&mut self) -> Result<Folder, InstallError> {
+        folder_found(&self.place.folder)
     }
-    if let (Some(data), Some(quiet)) = (data, quiet) {
-        remove_data(data, quiet, &mut removed)?;
+
+    fn remove_programs(&mut self, removed: &mut Removed) {
+        remove_programs(&self.place.folder, removed);
     }
-    Ok(removed)
+
+    fn remove_data(&mut self, removed: &mut Removed) -> Result<(), InstallError> {
+        match (self.data.take(), self.quiet.take()) {
+            (Some(data), Some(quiet)) => remove_data(data, quiet, removed),
+            // No data directory, or one that is not this installation's
+            // to remove, in a test.
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Removes the task Windows starts corelane by, and returns whether
+/// there was one.
+fn disarm(task: &str) -> Result<bool, InstallError> {
+    const DOING: &str = "removing the task";
+    let file = task_file(task)?;
+    let registered = || is_a_task(&file).map_err(io("looking for", &file));
+    if !registered()? {
+        return Ok(false);
+    }
+    schtasks(
+        DOING,
+        &[
+            OsStr::new("/Delete"),
+            OsStr::new("/TN"),
+            OsStr::new(task),
+            OsStr::new("/F"),
+        ],
+    )?;
+    if registered()? {
+        return Err(InstallError::Scheduler {
+            doing: DOING,
+            said: "it is still there".to_owned(),
+        });
+    }
+    Ok(true)
 }
 
 /// corelane kept from running: the two things a corelane needs before it
@@ -368,26 +388,27 @@ fn same_place(one: &Path, other: &Path) -> bool {
     }
 }
 
-/// Whether something is at `path`: `Ok(false)` only when Windows says
-/// that nothing is. That it could not be told is an error, not an answer.
-fn is_there(path: &Path) -> Result<bool, InstallError> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
+/// Whether `file`, which is where Task Scheduler keeps a task, is one:
+/// `Ok(false)` only when Windows says that nothing is there, or that a
+/// folder is. Task Scheduler keeps the tasks of a folder of tasks in a
+/// folder of that name, which is no task, and cannot be removed as one.
+/// That it could not be told is an error, not an answer.
+fn is_a_task(file: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(file) {
+        Ok(metadata) => Ok(metadata.is_file()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(io("looking for", path)(error)),
+        Err(error) => Err(error),
     }
 }
 
-/// Refuses what could be changed by someone who is not an administrator:
-/// the folder for the programs, or something in it.
-fn check(path: &Path, folder: bool) -> Result<(), InstallError> {
-    let (attributes, protection) = inspect(path).map_err(|code| InstallError::Os {
-        doing: "looking at what is installed",
-        code,
-    })?;
+/// Looks at what is at `path` and says whether only administrators can
+/// change it: the folder for the programs, or something in it. The outer
+/// error is the code Windows gave when it could not be looked at.
+fn judged(path: &Path, folder: bool) -> Result<Result<(), Unprotected>, u32> {
+    let (attributes, protection) = inspect(path)?;
     // A link was looked at itself rather than followed, and is refused:
     // where it leads is up to whoever made it.
-    let judged = if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    Ok(if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         Err(Unprotected::Link)
     } else if folder && attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
         Err(Unprotected::NotADirectory)
@@ -395,11 +416,21 @@ fn check(path: &Path, folder: bool) -> Result<(), InstallError> {
         judge_readable_directory(&protection)
     } else {
         judge_readable(&protection)
-    };
-    judged.map_err(|why| InstallError::Unprotected {
-        path: path.to_owned(),
-        why,
     })
+}
+
+/// Refuses what could be changed by someone who is not an administrator:
+/// the folder for the programs, or something in it.
+fn check(path: &Path, folder: bool) -> Result<(), InstallError> {
+    judged(path, folder)
+        .map_err(|code| InstallError::Os {
+            doing: "looking at what is installed",
+            code,
+        })?
+        .map_err(|why| InstallError::Unprotected {
+            path: path.to_owned(),
+            why,
+        })
 }
 
 /// Refuses a folder that holds something others could change. Folders in
@@ -413,13 +444,18 @@ fn check_contents(folder: &Path) -> Result<(), InstallError> {
     Ok(())
 }
 
-/// Whether the folder for the programs is there. One that is there and
-/// cannot be trusted is an error: what is in a folder others can change
-/// is not corelane's to remove.
-fn folder_is_there(folder: &Path) -> Result<bool, InstallError> {
-    match inspect(folder) {
-        Ok(_) => check(folder, true).map(|()| true),
-        Err(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => Ok(false),
+/// What the folder for the programs is found to be, for removing what
+/// is in it. One that cannot be trusted is an answer, not an error: what
+/// is in a folder others can change is not corelane's to remove, and
+/// everything else is removed all the same.
+fn folder_found(folder: &Path) -> Result<Folder, InstallError> {
+    match judged(folder, true) {
+        Ok(Ok(())) => Ok(Folder::Fit),
+        Ok(Err(why)) => Ok(Folder::Unfit {
+            path: folder.to_owned(),
+            why,
+        }),
+        Err(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => Ok(Folder::Missing),
         Err(code) => Err(InstallError::Os {
             doing: "looking for the folder of the programs",
             code,
@@ -821,6 +857,7 @@ fn remove_data(data: DataDir, quiet: Quiet, removed: &mut Removed) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::install::ProgramsKept;
     use crate::testing::TempDir;
 
     fn is_elevated() -> bool {
@@ -994,19 +1031,45 @@ mod tests {
     }
 
     #[test]
-    fn nothing_there_is_told_from_not_being_able_to_tell() {
-        let dir = TempDir::new("install-there");
-        assert!(is_there(dir.path()).unwrap());
-        assert!(!is_there(&dir.path().join("missing")).unwrap());
+    fn no_task_is_told_from_not_being_able_to_tell() {
+        let dir = TempDir::new("install-task");
+        let file = dir.path().join("corelane");
+        assert!(!is_a_task(&file).unwrap());
+        fs::write(&file, "").unwrap();
+        assert!(is_a_task(&file).unwrap());
         // A name Windows cannot make sense of is an error, not a "no".
-        assert!(is_there(&dir.path().join("a\0b")).is_err());
+        assert!(is_a_task(&dir.path().join("a\0b")).is_err());
+    }
 
-        assert!(!folder_is_there(&dir.path().join("missing")).unwrap());
-        // A folder that is there and is the account's own is refused, so
-        // that nothing in it is removed.
+    #[test]
+    fn a_folder_of_tasks_by_the_name_is_not_a_task() {
+        // Where Task Scheduler keeps the tasks of a folder called
+        // corelane. Taken for a task, it could not be removed as one,
+        // and removing would end there.
+        let dir = TempDir::new("install-task-folder");
+        let folder = dir.path().join("corelane");
+        fs::create_dir(&folder).unwrap();
+        assert!(!is_a_task(&folder).unwrap());
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_trusted_is_found_to_be_just_that() {
+        let dir = TempDir::new("install-folder");
+        assert_eq!(
+            folder_found(&dir.path().join("missing")).unwrap(),
+            Folder::Missing
+        );
+        // A folder that is there and is the account's own is no error:
+        // it is told apart, so that nothing in it is removed while the
+        // rest of corelane is.
+        match folder_found(dir.path()).unwrap() {
+            Folder::Unfit { path, .. } => assert_eq!(path, dir.path()),
+            other => panic!("{other:?}"),
+        }
+        // That it could not be looked at is an error, not an answer.
         assert!(matches!(
-            folder_is_there(dir.path()),
-            Err(InstallError::Unprotected { .. })
+            folder_found(&dir.path().join("a\0b")),
+            Err(InstallError::Os { .. })
         ));
     }
 
@@ -1016,7 +1079,7 @@ mod tests {
         assert!(file.ends_with(r"Tasks\corelane"));
         assert!(file.parent().unwrap().is_dir());
         let name = format!("corelane-no-such-task-{}", std::process::id());
-        assert!(!is_there(&task_file(&name).unwrap()).unwrap());
+        assert!(!is_a_task(&task_file(&name).unwrap()).unwrap());
     }
 
     #[test]
@@ -1185,5 +1248,30 @@ mod tests {
         // Removing what is not there is no error.
         let again = uninstall_at(&place.0).unwrap();
         assert!(!again.task);
+        assert!(again.is_complete());
+
+        // A folder that others were let into after installing: the task
+        // goes all the same, and nothing in the folder is touched.
+        install_at(&place.0, source.path()).unwrap();
+        let opened_up = Command::new(system_directory().unwrap().join("icacls.exe"))
+            .arg(&place.0.folder)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)(M)"])
+            .output()
+            .unwrap();
+        assert!(opened_up.status.success());
+        let removed = uninstall_at(&place.0).unwrap();
+        assert!(removed.task);
+        assert_eq!(query(), None);
+        assert_eq!(
+            removed.programs_kept,
+            Some(ProgramsKept::Untrusted {
+                path: place.0.folder.clone(),
+                why: Unprotected::AccessList,
+            })
+        );
+        assert!(!removed.is_complete());
+        for program in PROGRAMS {
+            assert!(place.0.folder.join(program).is_file());
+        }
     }
 }

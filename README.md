@@ -161,15 +161,19 @@ kept to about a megabyte, with the megabyte before that in `log.old.txt`.
   yourself.
 - Running it again installs a newer corelane over an older one.
 
-`corelane uninstall`, also from an elevated terminal, stops corelane, which
-puts everything back, and removes the task, the programs and corelane's own
-files in `%ProgramData%\corelane`. Those files are kept, and it says so, if
-they record changes that were not put back. Your configuration stays where it
-is.
+`corelane uninstall`, also from an elevated terminal, removes the task
+first, so that nothing starts corelane with administrator rights from then
+on, whatever it finds next. Then it stops corelane, which puts everything
+back, and removes the programs and corelane's own files in
+`%ProgramData%\corelane`. Those files are kept, and it says so, if they
+record changes that were not put back. A folder of programs that others than
+administrators have been let into is left exactly as it is, and it says so:
+what is in such a folder is not corelane's to remove. Your configuration
+stays where it is.
 
 Both commands ask a corelane in the notification area to leave. They cannot
 ask a `corelane run` in a terminal, and refuse while one runs: stop it with
-Ctrl+C first.
+Ctrl+C first. `uninstall` has removed the task by then, and says so.
 
 ## Checking a download
 

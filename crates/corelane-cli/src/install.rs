@@ -5,7 +5,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use corelane_core::install::Kept;
+use corelane_core::install::{Kept, ProgramsKept, Removed};
 
 /// What is said after installing. `configured` is whether the account has
 /// a configuration, if that could be told.
@@ -31,15 +31,19 @@ pub(crate) fn installed(folder: &Path, started: bool, configured: Option<bool>) 
     out
 }
 
-/// What is said after removing.
-pub(crate) fn removed(
-    task: bool,
-    after_restart: &[&Path],
-    left: &[&Path],
-    data_kept: Option<(&Path, Kept)>,
-) -> String {
+/// What is said after removing. That the task is gone, or that there
+/// was none, comes first: it is what decides whether anything starts
+/// with administrator rights at the next sign-in.
+pub(crate) fn removed(removed: &Removed) -> String {
+    let Removed {
+        task,
+        programs_kept,
+        after_restart,
+        left,
+        data_kept,
+    } = removed;
     let mut out = String::new();
-    out.push_str(match (task, left.is_empty()) {
+    out.push_str(match (task, programs_kept.is_none() && left.is_empty()) {
         (true, true) => {
             "corelane no longer starts when you sign in, and its programs are removed.\n"
         }
@@ -54,6 +58,18 @@ pub(crate) fn removed(
              could be removed.\n"
         }
     });
+    match programs_kept {
+        Some(ProgramsKept::Untrusted { path, why }) => {
+            let _ = writeln!(
+                out,
+                "{} is left exactly as it is, because it cannot be trusted: {why}. What is in \
+                 a folder that others can change is not corelane's to remove. Delete the \
+                 folder from an elevated terminal.",
+                path.display()
+            );
+        }
+        None => {}
+    }
     for path in after_restart {
         let _ = writeln!(
             out,
@@ -95,6 +111,10 @@ pub(crate) fn removed(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use corelane_core::datadir::Unprotected;
+
     use super::*;
 
     fn folder() -> &'static Path {
@@ -129,16 +149,26 @@ mod tests {
 
     #[test]
     fn removing_says_what_is_gone_and_what_stays() {
+        let gone = Removed {
+            task: true,
+            ..Removed::default()
+        };
         assert_eq!(
-            removed(true, &[], &[], None),
+            removed(&gone),
             "corelane no longer starts when you sign in, and its programs are removed.\n\
              Your configuration is yours and stays where it is.\n"
         );
-        assert!(removed(false, &[], &[], None).starts_with("corelane was not set to start"));
+        assert!(removed(&Removed::default()).starts_with("corelane was not set to start"));
 
-        let own = Path::new(r"C:\Windows\Temp\corelane-removed-1-corelane.exe");
-        let data = Path::new(r"C:\ProgramData\corelane");
-        let text = removed(true, &[own], &[data], Some((data, Kept::Pending)));
+        let own = PathBuf::from(r"C:\Windows\Temp\corelane-removed-1-corelane.exe");
+        let data = PathBuf::from(r"C:\ProgramData\corelane");
+        let text = removed(&Removed {
+            task: true,
+            after_restart: vec![own],
+            left: vec![data.clone()],
+            data_kept: Some((data.clone(), Kept::Pending)),
+            ..Removed::default()
+        });
         assert!(text.contains(
             "This program was in use. It is now C:\\Windows\\Temp\\corelane-removed-1-corelane.exe \
              and goes when Windows is next started.\n"
@@ -149,13 +179,42 @@ mod tests {
         assert!(text.starts_with(
             "corelane no longer starts when you sign in. Not all of it could be removed.\n"
         ));
-        assert!(removed(false, &[], &[data], None).starts_with(
+        let left = removed(&Removed {
+            left: vec![data.clone()],
+            ..Removed::default()
+        });
+        assert!(left.starts_with(
             "corelane was not set to start when you sign in. Not all of what was left"
         ));
 
-        let damaged = removed(true, &[], &[], Some((data, Kept::Damaged)));
+        let damaged = removed(&Removed {
+            task: true,
+            data_kept: Some((data, Kept::Damaged)),
+            ..Removed::default()
+        });
         assert!(damaged.contains(r"C:\ProgramData\corelane is kept: the record of what"));
         assert!(damaged.contains("delete the folder when you no longer want it."));
         assert!(!damaged.contains("corelane reset"));
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_trusted_is_said_to_stay_with_the_task_gone() {
+        let text = removed(&Removed {
+            task: true,
+            programs_kept: Some(ProgramsKept::Untrusted {
+                path: folder().to_owned(),
+                why: Unprotected::AccessList,
+            }),
+            ..Removed::default()
+        });
+        assert_eq!(
+            text,
+            "corelane no longer starts when you sign in. Not all of it could be removed.\n\
+             C:\\Program Files\\corelane is left exactly as it is, because it cannot be \
+             trusted: its access list is not limited to plain grants for Administrators and \
+             SYSTEM. What is in a folder that others can change is not corelane's to remove. \
+             Delete the folder from an elevated terminal.\n\
+             Your configuration is yours and stays where it is.\n"
+        );
     }
 }

@@ -182,9 +182,10 @@ Options:
 const UNINSTALL_USAGE: &str = "\
 Remove what install put in place.
 
-corelane is stopped, which puts back everything it changed. Then the task
-that starts it, its programs and its own files are removed. Your
-configuration is left where it is.
+The task that starts corelane goes first, whatever else is found. Then
+corelane is stopped, which puts back everything it changed, and its
+programs and its own files are removed. Your configuration is left where
+it is.
 
 Needs an elevated terminal.
 
@@ -654,19 +655,8 @@ fn install() -> ExitCode {
 fn uninstall() -> ExitCode {
     match corelane_core::install::uninstall() {
         Ok(removed) => {
-            fn paths(paths: &[PathBuf]) -> Vec<&std::path::Path> {
-                paths.iter().map(PathBuf::as_path).collect()
-            }
-            let printed = print(&install::removed(
-                removed.task,
-                &paths(&removed.after_restart),
-                &paths(&removed.left),
-                removed
-                    .data_kept
-                    .as_ref()
-                    .map(|(path, why)| (path.as_path(), *why)),
-            ));
-            if removed.left.is_empty() && removed.data_kept.is_none() {
+            let printed = print(&install::removed(&removed));
+            if removed.is_complete() {
                 printed
             } else {
                 ExitCode::FAILURE
