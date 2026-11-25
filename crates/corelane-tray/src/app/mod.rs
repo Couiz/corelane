@@ -39,7 +39,7 @@ use corelane_core::config::{self, Config, Hotkey, Hotkeys, Modifiers, ReadError}
 use corelane_core::datadir::DataDir;
 use corelane_core::logfile::{self, LogFile};
 use corelane_core::output::Lines;
-use corelane_core::run::{self, Inbox, Remote, Served};
+use corelane_core::run::{self, Inbox, Recovered, Remote, Served};
 use corelane_core::topology::{self, Topology};
 use corelane_core::{paths, text};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -281,16 +281,62 @@ enum Back {
 }
 
 impl Errand {
-    fn run(self) -> Back {
+    fn run(self, shared: &Shared) -> Back {
         match self {
-            Self::Start => Back::Start(load().and_then(|config| {
-                let topology = topology::detect()
-                    .map_err(|error| format!("could not read the processor topology: {error}"))?;
-                Ok((config, topology))
-            })),
+            Self::Start => {
+                let found = load().and_then(|config| {
+                    let topology = topology::detect().map_err(|error| {
+                        format!("could not read the processor topology: {error}")
+                    })?;
+                    Ok((config, topology))
+                });
+                if found.is_err() {
+                    // Nothing will be served, and it is serving that puts
+                    // back what a corelane that did not get to stop left
+                    // changed.
+                    recover(shared);
+                }
+                Back::Start(found)
+            }
             Self::Reload(by) => Back::Reload(load(), by),
             Self::Edit => Back::Edit(edit()),
         }
+    }
+}
+
+/// Puts back what a corelane that did not get to stop left changed, and
+/// says in the log what came of it. Serving does that first of all; this
+/// is for when there is nothing to serve with, which is no reason to leave
+/// programs as that corelane left them.
+///
+/// This waits for the disk and for Windows: it is not for the window's
+/// thread.
+fn recover(shared: &Shared) {
+    // Only for the words. Without it the programs are put back all the
+    // same, and no more is said than that the record was gone through.
+    let topology = topology::detect().ok();
+    let mut unsaid = false;
+    let recovered = run::recover(|report| match &topology {
+        Some(topology) => {
+            if let Some(line) = text::report(&report, topology) {
+                shared.say(&line);
+            }
+        }
+        None => unsaid = true,
+    });
+    if unsaid {
+        shared.say(
+            "the record an earlier corelane left of its changes was gone through; the processor \
+             could not be read, so what came of each is not said here",
+        );
+    }
+    match recovered {
+        // Another corelane has the record, and looks after it.
+        Ok(Recovered::Done { left: 0 } | Recovered::InUse) => {}
+        Ok(Recovered::Done { left }) => shared.say(&left_on_record(left)),
+        Err(error) => shared.say(&format!(
+            "error: what an earlier corelane may have left changed could not be seen to: {error}"
+        )),
     }
 }
 
@@ -793,7 +839,7 @@ impl App {
             .name("corelane-errand".to_owned())
             .spawn(move || {
                 // If nobody waits for it any more, there is nobody to tell.
-                let _ = found.send(errand.run());
+                let _ = found.send(errand.run(&shared));
                 shared.wake(BACK);
             });
         if let Err(error) = sent {

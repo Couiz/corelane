@@ -8,6 +8,11 @@
 //! back, as far as Windows let it be: what it returns says how many
 //! changes were not, and stay on record in the journal.
 //!
+//! What a run that did not get to stop left changed is put back before any
+//! of that, as soon as the journal is open: nothing that serving needs
+//! besides, and may not get, stands in the way of it. [`recover`] does
+//! that and no more, for whoever has nothing to serve with.
+//!
 //! Reports of starts and exits are a hint, not a record: Windows may drop
 //! them. So the engine is not left to them alone. Every process is gone
 //! over when serving starts, when reports are known to have been lost, and
@@ -329,8 +334,10 @@ pub struct Served {
     /// on until it was asked to stop.
     pub errors: Vec<RunError>,
     /// How many changes Windows would not let be put back when serving
-    /// ended. They stay on record in the journal, for the next run or for
-    /// `corelane reset` to try again. Each was also told to `report`.
+    /// ended: its own, or those of an earlier run if it did not get as
+    /// far as placing anything. They stay on record in the journal, for
+    /// the next run or for `corelane reset` to try again. Each was also
+    /// told to `report`.
     ///
     /// What a journal that could not be brought up to date still lists is
     /// not counted: [`RunError::PutBack`] in `errors` stands for that.
@@ -338,18 +345,21 @@ pub struct Served {
 }
 
 impl Served {
-    /// Serving that ended with `error` before any change of its own was
-    /// left on record.
-    fn failed(error: RunError) -> Self {
+    /// Serving that ended with `error` before it placed anything, with
+    /// `left` changes of an earlier run still on record.
+    fn failed(error: RunError, left: usize) -> Self {
         Self {
             errors: vec![error],
-            left: 0,
+            left,
         }
     }
 }
 
 /// Places processes as `config` says until a [`Remote`] of `inbox` asks
 /// for a stop, and then puts everything back.
+///
+/// What a run that did not get to stop left changed is put back first of
+/// all, whether or not serving can start after that.
 ///
 /// `report` is told what happens on the way. It is called on the thread
 /// that serves, between one process and the next, so it must not wait for
@@ -364,7 +374,7 @@ pub fn serve(config: Config, inbox: &Inbox, report: impl FnMut(Report)) -> Serve
     let _ending = Ending(Arc::clone(&inbox.ended));
     match DataDir::open() {
         Ok(data) => serve_in(data.path(), None, config, inbox, report),
-        Err(error) => Served::failed(error.into()),
+        Err(error) => Served::failed(error.into(), 0),
     }
 }
 
@@ -378,38 +388,150 @@ fn serve_in(
     mut report: impl FnMut(Report),
 ) -> Served {
     let _ending = Ending(Arc::clone(&inbox.ended));
-    start_and_serve(dir, session, config, inbox, &mut report).unwrap_or_else(Served::failed)
+    // Before anything that serving needs and may not get: programs are
+    // not left as a run that died left them because the processor cannot
+    // be read, or because nothing can be listened for.
+    let (applier, recovered) = match take_over(dir, System, &mut report) {
+        Ok(taken) => taken,
+        Err(error) => return Served::failed(error, 0),
+    };
+    let served = start_and_serve(
+        dir,
+        session,
+        config,
+        inbox,
+        applier,
+        &recovered,
+        &mut report,
+    );
+    match served {
+        Ok(served) => served,
+        // Nothing was placed, so what is on record is what could not be
+        // put back just now.
+        Err(error) => Served::failed(error, not_put_back(&recovered)),
+    }
 }
 
-/// Gets everything ready and serves.
+/// What came of [`recover`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recovered {
+    /// Everything the journal listed was dealt with.
+    Done {
+        /// How many changes Windows would not let be put back. They stay
+        /// on record, to be tried again.
+        left: usize,
+    },
+    /// Another corelane has the journal, and looks after what is in it.
+    InUse,
+}
+
+/// Puts back what a corelane that did not get to stop left changed, and
+/// does nothing else: no program is placed.
+///
+/// [`serve`] does this itself, first of all. This is for whoever has
+/// nothing to serve with: a configuration that is missing or cannot be
+/// used is no reason to leave programs as they were left.
+///
+/// `report` is told what the journal was found to be and what came of
+/// each change in it. The data directory is not created for this: where
+/// there is none, there is no journal, and nothing to put back.
+///
+/// This reads and writes files and changes processes. It takes a moment,
+/// and may take longer; it is not for a thread that must not wait.
+///
+/// # Errors
+///
+/// Returns a [`RunError`] when the data directory or the journal cannot
+/// be used. That another corelane has the journal is not one: see
+/// [`Recovered::InUse`].
+pub fn recover(mut report: impl FnMut(Report)) -> Result<Recovered, RunError> {
+    match DataDir::find()? {
+        Some(data) => recover_in(data.path(), &mut report),
+        None => Ok(Recovered::Done { left: 0 }),
+    }
+}
+
+/// [`recover`] with the journal in `dir`.
+fn recover_in(dir: &Path, report: &mut impl FnMut(Report)) -> Result<Recovered, RunError> {
+    match take_over(dir, System, report) {
+        // The journal is let go of here, for the next corelane.
+        Ok((_, recovered)) => Ok(Recovered::Done {
+            left: not_put_back(&recovered),
+        }),
+        Err(RunError::Journal(JournalError::InUse)) => Ok(Recovered::InUse),
+        Err(error) => Err(error),
+    }
+}
+
+/// Opens the journal in `dir`, which keeps every other corelane from it,
+/// and puts back everything it lists: what a run that did not get to stop
+/// left changed. `report` is told what the journal was found to be and
+/// what came of each change.
+///
+/// Returns the journal, in the hands of what changes processes, and what
+/// was told about the changes. What could not be put back is still in the
+/// journal.
+///
+/// This needs the journal and nothing else.
+fn take_over<P: Processes>(
+    dir: &Path,
+    processes: P,
+    report: &mut impl FnMut(Report),
+) -> Result<(Applier<P>, Vec<Notice>), RunError> {
+    let (journal, damaged) = Journal::open(dir)?;
+    if let Some(problem) = damaged {
+        report(Report::DamagedJournal(problem));
+    }
+    let mut applier = Applier::new(processes, journal);
+    let recovered: Vec<Notice> = applier
+        .release_all()?
+        .into_iter()
+        .map(Notice::Recovered)
+        .collect();
+    tell(report, recovered.clone());
+    Ok((applier, recovered))
+}
+
+/// What is worth telling of the notices `again`, when `told` was told a
+/// moment ago: everything but what only repeats it.
+fn news(again: Vec<Notice>, told: &[Notice]) -> Vec<Notice> {
+    again
+        .into_iter()
+        .filter(|notice| !told.contains(notice))
+        .collect()
+}
+
+/// Gets everything ready and serves, with the journal that `applier` has
+/// and that `recovered` was told about already.
 ///
 /// # Errors
 ///
 /// Returns a [`RunError`] when serving cannot start. No process was
-/// changed then.
+/// placed then.
 fn start_and_serve(
     dir: &Path,
     session: Option<&str>,
     config: Config,
     inbox: &Inbox,
+    applier: Applier<System>,
+    recovered: &[Notice],
     report: &mut impl FnMut(Report),
 ) -> Result<Served, RunError> {
     let topology = topology::detect()?;
     let host = host()?;
     let prepare = |config: Config| Setup::new(config, &topology, host.clone());
     let setup = prepare(config)?;
-    let (journal, damaged) = Journal::open(dir)?;
-    if let Some(problem) = damaged {
-        report(Report::DamagedJournal(problem));
-    }
     // Before the first look at the processes, so that none starts unseen
     // between that look and the first report.
     let (watcher, events) = match session {
         Some(name) => Watcher::start_named(dir, name)?,
         None => Watcher::start(dir)?,
     };
-    let (engine, recovered) = Engine::new(setup, Applier::new(System, journal))?;
-    tell(report, recovered);
+    // The engine starts by putting back what its journal lists, which by
+    // now is only what could not be put back a moment ago. That it still
+    // cannot be is not said twice.
+    let (engine, again) = Engine::new(setup, applier)?;
+    tell(report, news(again, recovered));
     let forwarding = Forwarding::start(events, inbox.sender.clone())?;
 
     let served = pump_and_stop(

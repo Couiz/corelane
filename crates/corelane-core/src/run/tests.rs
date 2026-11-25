@@ -7,9 +7,11 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{self, Receiver};
 
 use super::*;
+use crate::apply::{Applied, Release, Released};
 use crate::engine::Source;
+use crate::journal::Change;
 use crate::process::{PriorityClass, ProcessKey, Property, Value};
-use crate::testing::{Target, TempDir};
+use crate::testing::{Target, TempDir, another_priority};
 use crate::topology::testing::ryzen_9950x3d;
 
 const CONFIG: &str = r#"
@@ -796,6 +798,182 @@ fn a_stop_asked_for_beforehand_ends_serving_before_it_begins_to_wait() {
         Watcher::stop_leftover_named(dir.path(), &name),
         Ok(true)
     ));
+}
+
+/// What a corelane that changes a program of its own and is gone without
+/// putting anything back leaves in `dir`: the program, the priority it
+/// had, and the one it was given.
+fn left_by_a_run_that_died(dir: &Path) -> (Target, Value, Value) {
+    let target = Target::start();
+    let before = System.read(target.key, Property::Priority).unwrap();
+    let changed = another_priority(&before);
+    let (journal, _) = Journal::open(dir).unwrap();
+    let mut applier = Applier::new(System, journal);
+    assert_eq!(
+        applier.apply(&[(target.key, changed.clone())]).unwrap(),
+        [Ok(Applied::Changed)]
+    );
+    drop(applier);
+    (target, before, changed)
+}
+
+/// How often `reports` say that what an earlier run left of `process` was
+/// put back.
+fn recoveries(reports: &[Report], process: ProcessKey) -> usize {
+    reports
+        .iter()
+        .filter(|report| {
+            matches!(
+                report,
+                Report::Notice(Notice::Recovered(release))
+                    if release.process == process
+                        && release.outcome == Ok(Released::Restored)
+            )
+        })
+        .count()
+}
+
+#[test]
+fn what_an_earlier_run_left_is_put_back_even_if_serving_cannot_start() {
+    let dir = TempDir::new("run-leftovers");
+    let (target, before, changed) = left_by_a_run_that_died(dir.path());
+    assert_eq!(System.read(target.key, Property::Priority), Ok(changed));
+
+    let inbox = Inbox::new();
+    inbox.remote().stop();
+    let config = Config::parse("").unwrap();
+    let name = session("leftovers");
+    let mut reports = Vec::new();
+    let served = serve_in(dir.path(), Some(&name), config, &inbox, |report| {
+        reports.push(report);
+    });
+
+    // Without administrator rights nothing can be listened for, and
+    // serving does not start; with them, it starts and stops at once.
+    assert!(
+        matches!(served.errors.as_slice(), [] | [RunError::Watch(_)]),
+        "{served:?}"
+    );
+    // Either way the program has back what it had, which is said once,
+    // and nothing stays on record.
+    assert_eq!(System.read(target.key, Property::Priority), Ok(before));
+    assert_eq!(recoveries(&reports, target.key), 1, "{reports:?}");
+    assert_eq!(served.left, 0);
+    let (journal, _) = Journal::open(dir.path()).unwrap();
+    assert!(journal.is_empty());
+    let _ = Watcher::stop_leftover_named(dir.path(), &name);
+}
+
+#[test]
+fn what_an_earlier_run_left_can_be_put_back_without_serving() {
+    let dir = TempDir::new("run-recover");
+    let (target, before, _) = left_by_a_run_that_died(dir.path());
+
+    let mut reports = Vec::new();
+    let recovered = recover_in(dir.path(), &mut |report| reports.push(report)).unwrap();
+
+    assert_eq!(recovered, Recovered::Done { left: 0 });
+    assert_eq!(System.read(target.key, Property::Priority), Ok(before));
+    assert_eq!(recoveries(&reports, target.key), 1, "{reports:?}");
+    // The journal is empty, and free for the next corelane.
+    let (journal, _) = Journal::open(dir.path()).unwrap();
+    assert!(journal.is_empty());
+}
+
+#[test]
+fn a_journal_another_corelane_has_is_left_to_it() {
+    let dir = TempDir::new("run-recover-in-use");
+    let (target, _, changed) = left_by_a_run_that_died(dir.path());
+    let (running, _) = Journal::open(dir.path()).unwrap();
+
+    let mut reports = Vec::new();
+    let recovered = recover_in(dir.path(), &mut |report| reports.push(report)).unwrap();
+
+    // Not an error, and nothing was done: that corelane looks after it.
+    assert_eq!(recovered, Recovered::InUse);
+    assert!(reports.is_empty(), "{reports:?}");
+    assert_eq!(System.read(target.key, Property::Priority), Ok(changed));
+    assert_eq!(running.len(), 1);
+}
+
+#[test]
+fn a_journal_that_cannot_be_read_is_said_to_be_when_putting_back() {
+    let dir = TempDir::new("run-recover-damaged");
+    fs::write(dir.path().join("journal"), "what is this\n").unwrap();
+
+    let mut reports = Vec::new();
+    let recovered = recover_in(dir.path(), &mut |report| reports.push(report)).unwrap();
+
+    assert_eq!(recovered, Recovered::Done { left: 0 });
+    assert!(
+        matches!(reports.as_slice(), [Report::DamagedJournal(_)]),
+        "{reports:?}"
+    );
+}
+
+#[test]
+fn what_cannot_be_put_back_at_the_start_is_counted_and_kept_on_record() {
+    let dir = TempDir::new("run-recover-left");
+    let fake = Fake::default();
+    let (browser, game) = (
+        ProcessKey {
+            pid: 100,
+            created: 100,
+        },
+        ProcessKey {
+            pid: 200,
+            created: 200,
+        },
+    );
+    fake.start(browser);
+    fake.start(game);
+    // A run that moved both and is gone without putting anything back.
+    let (journal, _) = Journal::open(dir.path()).unwrap();
+    let mut applier = Applier::new(&fake, journal);
+    let moved = [(browser, sets("freq")), (game, sets("cache"))];
+    assert_eq!(applier.apply(&moved).unwrap(), [Ok(Applied::Changed); 2]);
+    drop(applier);
+    // Windows will not let the game be changed any more.
+    fake.guard(game);
+
+    let mut reports = Vec::new();
+    let (applier, recovered) =
+        take_over(dir.path(), &fake, &mut |report| reports.push(report)).unwrap();
+
+    assert_eq!(fake.cores(browser), Value::cpu_sets([]));
+    assert_eq!(fake.cores(game), sets("cache"));
+    assert_eq!(not_put_back(&recovered), 1);
+    assert_eq!(reports.len(), 2, "{reports:?}");
+    // What could not be put back is what the journal still lists.
+    assert_eq!(applier.journal().len(), 1);
+    assert_eq!(
+        applier.journal().get(game, Property::CpuSets),
+        Some(&Change::new(Value::cpu_sets([]), sets("cache")))
+    );
+}
+
+#[test]
+fn what_was_told_a_moment_ago_is_not_told_again() {
+    let release = |pid, outcome| {
+        Notice::Recovered(Release {
+            process: ProcessKey { pid, created: 1 },
+            property: Property::CpuSets,
+            outcome,
+        })
+    };
+    let told = [
+        release(1, Ok(Released::Restored)),
+        release(2, Err(ProcessError::Denied)),
+        release(3, Err(ProcessError::Denied)),
+    ];
+    // The second try comes to the same for one program, and to something
+    // else for the other.
+    let again = vec![
+        release(2, Err(ProcessError::Denied)),
+        release(3, Ok(Released::Restored)),
+    ];
+
+    assert_eq!(news(again, &told), [release(3, Ok(Released::Restored))]);
 }
 
 /// Serving on a thread of its own, for a test. However the test ends,
