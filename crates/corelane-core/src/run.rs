@@ -9,8 +9,13 @@
 //!
 //! Reports of starts and exits are a hint, not a record: Windows may drop
 //! them. So the engine is not left to them alone. Every process is gone
-//! over when serving starts, whenever reports are known to have been lost,
-//! and at a fixed interval regardless of how busy the machine is.
+//! over when serving starts, when reports are known to have been lost, and
+//! at a fixed interval regardless of how busy the machine is.
+//!
+//! Going over every process takes longer than a report takes to arrive. So
+//! when reports are lost because they come too fast, it is done at a
+//! measured pace, with the reports dealt with in between: otherwise each
+//! look would lose the reports that the next look is for.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +42,16 @@ use crate::watch::{ProcessEvent, Subject, WatchError, Watcher};
 /// should. Reports that Windows itself dropped leave no trace, and this is
 /// what bounds how long one stays missed.
 const LOOK_AGAIN: Duration = Duration::from_secs(30);
+
+/// How long the engine goes by reports alone after it went over every
+/// process because reports were lost, before it does so again for the same
+/// reason.
+///
+/// Reports are lost when they come faster than they are dealt with, and a
+/// look at every process is the slowest thing the engine does. Looking
+/// again whenever more were lost would keep it from the reports for as
+/// long as they keep coming, and say so in the log each time.
+const LOST_AGAIN: Duration = Duration::from_secs(1);
 
 /// Most reports and requests that wait to be dealt with.
 const QUEUE: usize = 4096;
@@ -346,7 +361,10 @@ fn serve_in(
         &mut engine,
         &Windows(&watcher),
         inbox,
-        LOOK_AGAIN,
+        Pace {
+            look_again: LOOK_AGAIN,
+            lost_again: LOST_AGAIN,
+        },
         &prepare,
         &mut report,
     );
@@ -514,12 +532,28 @@ fn facts(details: Details, reported: Option<u32>) -> Facts {
     }
 }
 
+/// How often the engine goes over every process while it serves.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    /// How long after the last time it does so whatever happens.
+    look_again: Duration,
+    /// How long it goes by reports alone after it did so because reports
+    /// were lost, before it does so again for that reason.
+    lost_again: Duration,
+}
+
 /// Feeds the engine until it is asked to stop.
 ///
 /// Every process is gone over at the start, when reports were lost, and
-/// every `look_again`, counted from the last time and not from the last
-/// report: on a machine where something starts every few seconds, waiting
-/// for a quiet moment would mean never looking.
+/// every `pace.look_again`, counted from the last time and not from the
+/// last report: on a machine where something starts every few seconds,
+/// waiting for a quiet moment would mean never looking.
+///
+/// Reports that were lost are looked into at once, before the next report
+/// is believed, unless that was done less than `pace.lost_again` ago. Then
+/// it waits until that time is up, and the reports that come meanwhile are
+/// dealt with as they come. While reports are lost over and over, that
+/// makes one look, and one [`Report::LostReports`], every `lost_again`.
 ///
 /// While placing is paused the engine knows no process and is told of
 /// none: nothing is placed, so nothing needs to be known. Going on starts
@@ -529,7 +563,7 @@ fn pump<P: Processes>(
     engine: &mut Engine<P>,
     surroundings: &impl Surroundings,
     inbox: &Inbox,
-    look_again: Duration,
+    pace: Pace,
     prepare: &impl Fn(Config) -> Result<Setup, PatternError>,
     report: &mut impl FnMut(Report),
 ) -> Result<(), RunError> {
@@ -540,9 +574,20 @@ fn pump<P: Processes>(
     let mut paused = false;
     // A configuration that came in while paused.
     let mut waiting: Option<Setup> = None;
-    let mut look_at = Instant::now() + look_again;
+    let mut look_at = Instant::now() + pace.look_again;
+    // Whether reports were lost since every process was last gone over,
+    // and the earliest that it is done again for that.
+    let mut lost = false;
+    let mut lost_look_at = Instant::now();
     loop {
-        let wait = look_at.saturating_duration_since(Instant::now());
+        // Reports that were lost are not left waiting for the next report
+        // to come in.
+        let next = if lost {
+            look_at.min(lost_look_at)
+        } else {
+            look_at
+        };
+        let wait = next.saturating_duration_since(Instant::now());
         let input = inbox.receiver.recv_timeout(wait);
         if inbox.stop.load(Ordering::Relaxed) {
             return Ok(());
@@ -550,21 +595,33 @@ fn pump<P: Processes>(
         if surroundings.reports_ended() {
             return Err(RunError::WatchEnded);
         }
-        // Before anything else is believed: what was lost may be what the
-        // next report builds on.
-        let lost = surroundings.lost_reports();
-        let due = Instant::now() >= look_at;
+        lost |= surroundings.lost_reports();
+        let now = Instant::now();
+        let due = now >= look_at;
         if due {
             // Moved on even while paused, when there is nothing to look
             // at: a time that stays in the past would mean no waiting.
-            look_at = Instant::now() + look_again;
+            look_at = now + pace.look_again;
         }
-        if !paused && (lost || due) {
-            if lost {
+        if paused {
+            // No process is known, so none was missed: going on starts
+            // with a look at every one of them.
+            lost = false;
+        } else if due || (lost && now >= lost_look_at) {
+            // Before anything else is believed: what was lost may be what
+            // the next report builds on.
+            let was_lost = std::mem::take(&mut lost);
+            if was_lost {
                 report(Report::LostReports);
             }
             go_over(engine, surroundings, report)?;
-            look_at = Instant::now() + look_again;
+            // Counted from the end of the look. However long it took, the
+            // reports get their turn before the next one.
+            let now = Instant::now();
+            look_at = now + pace.look_again;
+            if was_lost {
+                lost_look_at = now + pace.lost_again;
+            }
         }
         // A report taken out before that look is older than the look. It
         // is still told: the engine ignores what it knows already.
@@ -591,7 +648,7 @@ fn pump<P: Processes>(
                     tell(report, engine.reconfigure(setup)?);
                 }
                 go_over(engine, surroundings, report)?;
-                look_at = Instant::now() + look_again;
+                look_at = Instant::now() + pace.look_again;
                 continue;
             }
             Ok(Input::Reload(config)) => {

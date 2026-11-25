@@ -2,6 +2,7 @@
 //! parts against the machine the tests run on.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{self, Receiver};
 
 use super::*;
@@ -80,6 +81,8 @@ struct World {
     running: Mutex<Vec<Facts>>,
     lost: AtomicBool,
     ended: AtomicBool,
+    /// How often it was asked what is running.
+    looks: AtomicUsize,
 }
 
 impl World {
@@ -112,6 +115,7 @@ impl World {
 
 impl Surroundings for World {
     fn running(&self) -> Result<Vec<Facts>, ProcessError> {
+        self.looks.fetch_add(1, Ordering::Relaxed);
         Ok(self.running.lock().unwrap().clone())
     }
 
@@ -219,10 +223,24 @@ fn wait_until_over(reports: &Receiver<Report>) {
 }
 
 /// Runs the loop over a made-up machine on a thread of its own while
-/// `test` plays the machine, and returns what the loop came to.
+/// `test` plays the machine, and returns what the loop came to. Every
+/// process is looked at again after `look_again`.
 fn pumping(
     world: &World,
     look_again: Duration,
+    test: impl FnOnce(&SyncSender<Input>, &Receiver<Report>),
+) -> Result<(), RunError> {
+    let pace = Pace {
+        look_again,
+        lost_again: LOST_AGAIN,
+    };
+    pumping_at(world, pace, test)
+}
+
+/// [`pumping`] at a pace that is the test's to choose altogether.
+fn pumping_at(
+    world: &World,
+    pace: Pace,
     test: impl FnOnce(&SyncSender<Input>, &Receiver<Report>),
 ) -> Result<(), RunError> {
     let dir = TempDir::new("run-pump");
@@ -240,16 +258,9 @@ fn pumping(
             let setup = prepare(Config::parse(CONFIG).unwrap()).unwrap();
             let (journal, _) = Journal::open(dir.path()).unwrap();
             let (mut engine, _) = Engine::new(setup, Applier::new(&world.fake, journal)).unwrap();
-            let served = pump(
-                &mut engine,
-                world,
-                &inbox,
-                look_again,
-                &prepare,
-                &mut |report| {
-                    let _ = told.send(report);
-                },
-            );
+            let served = pump(&mut engine, world, &inbox, pace, &prepare, &mut |report| {
+                let _ = told.send(report);
+            });
             engine.stop().unwrap();
             served
         });
@@ -360,10 +371,139 @@ fn lost_reports_make_the_engine_look_before_it_believes_the_next() {
         world.lost.store(true, Ordering::Relaxed);
         inbox.send(idle_report()).unwrap();
 
-        wait_for(reports, |report| {
-            matches!(report, Report::LostReports).then_some(())
-        });
+        wait_for(reports, lost);
         wait_for(reports, |report| moved(report, editor.process));
+    })
+    .unwrap();
+}
+
+fn lost(report: &Report) -> Option<()> {
+    matches!(report, Report::LostReports).then_some(())
+}
+
+#[test]
+fn reports_that_keep_being_lost_do_not_keep_the_engine_from_the_reports() {
+    let world = World::default();
+    let browser = world.start(100, "browser.exe");
+    // So long that it does not come round while the test runs: whatever
+    // is seen below, no second look for lost reports is behind it.
+    let pace = Pace {
+        look_again: Duration::from_secs(60),
+        lost_again: Duration::from_secs(60),
+    };
+
+    pumping_at(&world, pace, |inbox, reports| {
+        wait_for(reports, ready);
+        // The first loss is looked into at once.
+        world.lost.store(true, Ordering::Relaxed);
+        inbox.send(idle_report()).unwrap();
+        wait_for(reports, lost);
+
+        // Then reports come thick and fast, and more are lost with each
+        // one that is dealt with.
+        for _ in 0..500 {
+            world.lost.store(true, Ordering::Relaxed);
+            inbox.send(idle_report()).unwrap();
+        }
+        // Among them, a game starts. Its report is acted on as it comes,
+        // not when every process is next looked at.
+        let game = world.start(200, "game.exe");
+        world.lost.store(true, Ordering::Relaxed);
+        let started = ProcessEvent::Started {
+            process: Subject {
+                pid: 200,
+                created: Some(200),
+            },
+            parent: None,
+        };
+        inbox.send(Input::Event(started)).unwrap();
+
+        // Until the browser is moved out of the game's way, nothing more
+        // is said about lost reports...
+        let mut said_again = 0;
+        wait_for(reports, |report| {
+            said_again += usize::from(lost(report).is_some());
+            moved(report, browser.process)
+        });
+        assert_eq!(said_again, 0);
+        assert_eq!(world.fake.cores(game.process), sets("cache"));
+        // ...and every process was looked at twice in all: when serving
+        // started, and for the first loss.
+        assert_eq!(world.looks.load(Ordering::Relaxed), 2);
+    })
+    .unwrap();
+}
+
+#[test]
+fn lost_reports_that_wait_their_turn_are_looked_into_without_another_report() {
+    let world = World::default();
+    world.start(100, "game.exe");
+    let pace = Pace {
+        look_again: Duration::from_secs(60),
+        lost_again: Duration::from_millis(300),
+    };
+
+    pumping_at(&world, pace, |inbox, reports| {
+        wait_for(reports, ready);
+        let before = Instant::now();
+        world.lost.store(true, Ordering::Relaxed);
+        inbox.send(idle_report()).unwrap();
+        wait_for(reports, lost);
+
+        // An editor starts, and the report of it is lost, right after
+        // every process was looked at. Nothing else is reported after
+        // that.
+        let editor = world.start(300, "editor.exe");
+        world.lost.store(true, Ordering::Relaxed);
+        inbox.send(idle_report()).unwrap();
+
+        // It is found all the same, once the time is up and not before.
+        wait_for(reports, lost);
+        assert!(
+            before.elapsed() >= pace.lost_again,
+            "{:?}",
+            before.elapsed()
+        );
+        wait_for(reports, |report| moved(report, editor.process));
+    })
+    .unwrap();
+}
+
+#[test]
+fn reports_lost_while_paused_ask_for_nothing_when_placing_goes_on() {
+    let world = World::default();
+    world.start(100, "game.exe");
+
+    pumping(&world, Duration::from_secs(60), |inbox, reports| {
+        wait_for(reports, ready);
+        inbox.send(Input::Pause).unwrap();
+        wait_for(reports, |report| {
+            is(report, |report| matches!(report, Report::Paused))
+        });
+        world.lost.store(true, Ordering::Relaxed);
+        inbox.send(idle_report()).unwrap();
+        inbox.send(Input::Resume).unwrap();
+        wait_for(reports, |report| {
+            is(report, |report| matches!(report, Report::Resumed))
+        });
+        // Going on looks at every process anyway, and places the game
+        // again. A report that follows finds nothing left over from the
+        // pause to look into.
+        wait_for(reports, |report| {
+            is(report, |report| {
+                matches!(report, Report::Notice(Notice::Placed { process, .. }) if process.pid == 100)
+            })
+        });
+        let looks = world.looks.load(Ordering::Relaxed);
+        inbox.send(idle_report()).unwrap();
+        inbox.send(Input::Pause).unwrap();
+        let mut said = 0;
+        wait_for(reports, |report| {
+            said += usize::from(lost(report).is_some());
+            is(report, |report| matches!(report, Report::Paused))
+        });
+        assert_eq!(said, 0);
+        assert_eq!(world.looks.load(Ordering::Relaxed), looks);
     })
     .unwrap();
 }
