@@ -727,7 +727,7 @@ impl App {
             }
             Action::Edit => self.send(Errand::Edit),
             Action::Activity => self.activity(),
-            Action::Exit => self.exit(),
+            Action::Exit => self.leave(LEAVING),
         }
     }
 
@@ -918,9 +918,10 @@ impl App {
         self.shared.finish();
     }
 
-    /// Leaves: the window goes, and with it the program.
-    fn exit(&self) {
-        self.shut_down(LEAVING);
+    /// Leaves: serving is stopped and given `patience` to put everything
+    /// back, and then the window goes, and with it the program.
+    fn leave(&self, patience: Duration) {
+        self.shut_down(patience);
         // SAFETY: the window is this thread's own.
         unsafe { DestroyWindow(self.window) };
     }
@@ -965,14 +966,26 @@ impl App {
                 Some(0)
             }
             WM_CLOSE => {
-                self.exit();
+                self.leave(LEAVING);
                 Some(0)
             }
             // Signing out and shutting down are never held up.
             WM_QUERYENDSESSION => Some(1),
             WM_ENDSESSION => {
+                // With nothing here the session is not ending after all,
+                // and corelane stays.
                 if wparam != 0 {
-                    self.shut_down(ENDING);
+                    // As a rule Windows ends the program soon after this
+                    // returns, but not always: the same is sent to have a
+                    // program close while its files are replaced, and a
+                    // shutdown can be called off after it. So the program
+                    // goes by itself once serving is stopped and the log
+                    // closed, which takes no time worth the name on top
+                    // of those. Staying would leave it behind with no
+                    // icon, deaf to everything, its files in use, and
+                    // nothing to keep a second corelane from starting
+                    // beside it.
+                    self.leave(ENDING);
                 }
                 Some(0)
             }
