@@ -76,10 +76,15 @@ pub(crate) fn report(folder: &str, looked: &Looked) -> Report {
              not use those that are not.\n",
         );
     } else if same + absent != all {
-        text.push_str(
+        // A file is here that could not be read. What was checked is only
+        // vouched for if anything was.
+        text.push_str(if same == 0 {
+            "None of the files of the release could be checked, so nothing here is known to \
+             be as signed.\n"
+        } else {
             "At least one file of the release could not be checked. What was checked is as \
-             signed.\n",
-        );
+             signed.\n"
+        });
     } else if same == 0 {
         text.push_str("None of the files of the release was here when it was looked for.\n");
     } else if absent == 0 {
@@ -234,6 +239,31 @@ Whatever else is in the folder was not looked at.
         );
         assert!(said.text.ends_with("Do not use those that are not.\n"));
         assert!(!said.good);
+    }
+
+    #[test]
+    fn what_was_not_checked_is_not_vouched_for() {
+        let unread = || Standing::Unread("Access is denied.".to_owned());
+        // Whether every file that is here could not be read, or the rest
+        // were not here: nothing was checked.
+        for files in [
+            [unread(), unread(), unread()],
+            [unread(), Standing::Absent, Standing::Absent],
+            [Standing::Absent, unread(), unread()],
+        ] {
+            let said = report(".", &looked(files));
+            assert!(
+                said.text.ends_with(
+                    "\nNone of the files of the release could be checked, so nothing here is \
+                     known to be as signed.\n"
+                ),
+                "{}",
+                said.text
+            );
+            assert!(!said.text.contains("What was checked is as signed"));
+            assert!(!said.text.contains("bytes  as signed"));
+            assert!(!said.good);
+        }
     }
 
     #[test]
