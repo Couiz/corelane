@@ -23,6 +23,8 @@
 //! measured pace, with the reports dealt with in between: otherwise each
 //! look would lose the reports that the next look is for.
 
+mod session_end;
+
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
@@ -31,6 +33,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use std::{fmt, io, thread};
 
+use session_end::SessionEnd;
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::core::BOOL;
@@ -66,8 +69,10 @@ const QUEUE: usize = 4096;
 /// again.
 const FULL_INBOX: Duration = Duration::from_millis(5);
 
-/// How long the closing of the console waits for everything to be put
-/// back. Windows ends the process a few seconds after it asks.
+/// How long the closing of the console, a logoff and a shutdown wait for
+/// everything to be put back. Windows waits five seconds for a program's
+/// answer to each of them before it takes the program to be stuck, and may
+/// end it as soon as it has answered.
 const CLOSING: Duration = Duration::from_secs(4);
 
 /// What reaches the engine while it serves.
@@ -928,16 +933,36 @@ fn host() -> Result<Host, RunError> {
 /// What Ctrl+C and its like ask to stop.
 static ON_BREAK: OnceLock<Remote> = OnceLock::new();
 
-/// Makes Ctrl+C, Ctrl+Break, the closing of the console window, a logoff
-/// and a shutdown ask `stopper` for a stop. They then wait a few seconds
-/// for serving to end, because Windows ends the process once the last
-/// three are answered.
+/// What hears that the session is ending, kept for as long as the program
+/// runs.
+static ON_SESSION_END: OnceLock<SessionEnd> = OnceLock::new();
+
+/// Makes what ends a program in a terminal ask `stopper` for a stop
+/// instead, so that everything is put back first:
+///
+/// - **Ctrl+C, Ctrl+Break and the closing of the console window** come to
+///   the console's control handler. It waits a few seconds for serving to
+///   end before it answers, because Windows ends the process once the
+///   closing of the window is answered.
+/// - **A logoff and a shutdown** come to a window that is never shown,
+///   which waits the same way. Windows tells the control handler of them
+///   only in a program that has loaded neither user32.dll nor gdi32.dll,
+///   and corelane loads the first; any other program hears of them through
+///   its windows, or not at all. The handler acts on them all the same,
+///   should they come.
+/// - **A request to close that window**, which is how one program asks
+///   another to leave, is a request to stop like Ctrl+C.
+///
+/// What ends the process without asking, such as Task Manager's "End
+/// task", is not heard by anything. The changes are then on record for
+/// the next run or for `corelane reset`.
 ///
 /// It can be set up once in a process; later calls change nothing.
 ///
 /// # Errors
 ///
-/// Returns an error when Windows refuses to register the handler.
+/// Returns an error when Windows refuses to register the handler or to
+/// make the window, or when the window's thread cannot be started.
 pub fn stop_on_break(stopper: Remote) -> io::Result<()> {
     /// Called by Windows on a thread of its own.
     unsafe extern "system" fn on_break(_kind: u32) -> BOOL {
@@ -952,12 +977,16 @@ pub fn stop_on_break(stopper: Remote) -> io::Result<()> {
         }
     }
 
-    let _ = ON_BREAK.set(stopper);
+    if ON_BREAK.set(stopper.clone()).is_err() {
+        return Ok(());
+    }
     // SAFETY: the handler is a function that lives as long as the program
     // and touches only what is safe to touch from any thread.
     if unsafe { SetConsoleCtrlHandler(Some(on_break), 1) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    // Only one call gets this far, so there is no other to keep.
+    let _ = ON_SESSION_END.set(SessionEnd::start(stopper, CLOSING)?);
     Ok(())
 }
 

@@ -89,8 +89,9 @@ mod windows {
     /// Says why serving could not even be tried.
     fn serve_until_stopped(config: Config, topology: &Topology) -> Result<Vec<String>, String> {
         let inbox = Inbox::new();
-        run::stop_on_break(inbox.remote())
-            .map_err(|error| format!("could not listen for Ctrl+C: {error}"))?;
+        run::stop_on_break(inbox.remote()).map_err(|error| {
+            format!("could not listen for Ctrl+C and for the end of the session: {error}")
+        })?;
         let mut lines = Lines::to(std::io::stdout())
             .map_err(|error| format!("could not start writing output: {error}"))?;
         let served = run::serve(config, &inbox, |report| {
