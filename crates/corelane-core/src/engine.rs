@@ -482,9 +482,14 @@ pub struct Engine<P> {
     /// Values that could not be taken back. They are tried again when the
     /// engine goes over every process, not at every start and exit.
     stuck: BTreeSet<(ProcessKey, Property)>,
-    /// Values of processes the engine does not know that could not be
-    /// taken back the last time it tried, so as to say so only once.
-    stray_failures: BTreeSet<(ProcessKey, Property)>,
+    /// The reason last said for each value on record that could not be
+    /// taken back, whether or not the engine knows its process. Trying
+    /// again goes on; saying so again waits for another reason.
+    ///
+    /// Only values the journal holds are in here. Once one went back or
+    /// is no longer on record, the next that will not go back is news
+    /// again.
+    unreturned: BTreeMap<(ProcessKey, Property), ProcessError>,
 }
 
 impl<P: Processes> Engine<P> {
@@ -511,7 +516,7 @@ impl<P: Processes> Engine<P> {
             lineage: BTreeMap::new(),
             background_on: false,
             stuck: BTreeSet::new(),
-            stray_failures: BTreeSet::new(),
+            unreturned: BTreeMap::new(),
         };
         Ok((engine, recovered))
     }
@@ -597,7 +602,9 @@ impl<P: Processes> Engine<P> {
     ///   game started it stays, whether or not that game is still there.
     ///   What was read about a process once is kept when the list leaves
     ///   it out.
-    /// - A value that could not be taken back is tried again.
+    /// - A value that could not be taken back is tried again. That it
+    ///   still cannot is said only if the reason is another than the last
+    ///   time.
     /// - Which game a process belonged to before placing was paused is
     ///   dropped once the operating system confirms the process is gone.
     ///
@@ -662,7 +669,8 @@ impl<P: Processes> Engine<P> {
     /// dropped. Without this they would never be looked at again, and
     /// would fill the journal in the end.
     ///
-    /// What cannot be taken back is tried again every time, and said once.
+    /// What cannot be taken back is tried again every time, and said once
+    /// for each reason it is given (see [`Engine::take_note`]).
     fn take_back_strays(&mut self, notices: &mut Vec<Notice>) -> Result<(), JournalError> {
         let strays: BTreeSet<ProcessKey> = self
             .applier
@@ -672,23 +680,35 @@ impl<P: Processes> Engine<P> {
             .filter(|process| !self.known.contains_key(process))
             .collect();
         if strays.is_empty() {
-            self.stray_failures.clear();
             return Ok(());
         }
         let strays: Vec<ProcessKey> = strays.into_iter().collect();
-        let mut failures = BTreeSet::new();
         for release in self.applier.release(&strays)? {
-            let key = (release.process, release.property);
-            if release.outcome.is_err() {
-                failures.insert(key);
-                if self.stray_failures.contains(&key) {
-                    continue;
-                }
+            if self.take_note(&release) {
+                notices.push(self.released(release));
             }
-            notices.push(self.released(release));
         }
-        self.stray_failures = failures;
         Ok(())
+    }
+
+    /// Keeps account of what came of taking a value back, and returns
+    /// whether it is news.
+    ///
+    /// A value that will not go back is tried again every time the engine
+    /// goes over every process, for as long as its process lives. Saying
+    /// so every time would fill the log with one line over and over. So a
+    /// failure is news once, and again only when the reason is another
+    /// one, or when the value went back in between and a later one will
+    /// not. Everything that is not a failure is news.
+    fn take_note(&mut self, release: &Release) -> bool {
+        let value = (release.process, release.property);
+        match release.outcome {
+            Ok(_) => {
+                self.unreturned.remove(&value);
+                true
+            }
+            Err(reason) => self.unreturned.insert(value, reason) != Some(reason),
+        }
     }
 
     /// Takes a new configuration in place of the one the engine has, and
@@ -748,6 +768,10 @@ impl<P: Processes> Engine<P> {
     /// game that started it may be gone by the time placing goes on, and
     /// then nothing else could tell.
     ///
+    /// Everything that could not be put back is said here, whether or not
+    /// it was said before: this is the account of the pause. It is not
+    /// said again when placing goes on, unless for another reason.
+    ///
     /// # Errors
     ///
     /// As for [`Engine::stop`]. What could not be put back stays in the
@@ -756,16 +780,19 @@ impl<P: Processes> Engine<P> {
     /// is gone.
     pub fn release(&mut self) -> Result<Vec<Notice>, JournalError> {
         let releases = self.applier.release_all()?;
-        let notices = releases
-            .into_iter()
-            .map(|release| self.released(release))
-            .collect();
+        let mut notices = Vec::with_capacity(releases.len());
+        for release in releases {
+            // News or not, it is said.
+            self.take_note(&release);
+            notices.push(self.released(release));
+        }
         self.forget_everyone();
         Ok(notices)
     }
 
     /// Forgets what the engine knows of the processes, except which game
-    /// each belongs to, and nothing that is in the journal.
+    /// each belongs to. Nothing that is in the journal is forgotten, nor
+    /// what was said about it.
     fn forget_everyone(&mut self) {
         self.known.clear();
         self.by_pid.clear();
@@ -1027,7 +1054,14 @@ impl<P: Processes> Engine<P> {
                 Notice::BackgroundOff
             });
         }
-        self.reconcile(true, notices)
+        self.reconcile(true, notices)?;
+        // A value that is no longer on record is no longer to be taken
+        // back, whatever was said about it: its process is gone, or it
+        // went back while placing was paused.
+        let journal = self.applier.journal();
+        self.unreturned
+            .retain(|(process, property), _| journal.get(*process, *property).is_some());
+        Ok(())
     }
 
     /// Compares what processes should have with what the journal holds for
@@ -1183,7 +1217,9 @@ impl<P: Processes> Engine<P> {
                         self.stuck.insert((release.process, property));
                     }
                 }
-                notices.push(self.released(release));
+                if self.take_note(&release) {
+                    notices.push(self.released(release));
+                }
             }
         }
         for process in gone {

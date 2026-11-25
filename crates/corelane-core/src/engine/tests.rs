@@ -45,6 +45,9 @@ struct Fake {
     values: RefCell<BTreeMap<(ProcessKey, Property), Value>>,
     /// Ids of processes that refuse every change.
     refusing: RefCell<BTreeSet<u32>>,
+    /// What those processes refuse with, if not with
+    /// [`ProcessError::Denied`].
+    refusal: Cell<Option<ProcessError>>,
     /// How many of the next changes are refused, whichever process they
     /// are for.
     refuse_next: Cell<u32>,
@@ -91,7 +94,7 @@ impl Processes for Fake {
             .get_mut(&(process, value.property()))
             .ok_or(ProcessError::Gone)?;
         if self.refusing.borrow().contains(&process.pid) {
-            return Err(ProcessError::Denied);
+            return Err(self.refusal.get().unwrap_or(ProcessError::Denied));
         }
         if self.refuse_next.get() > 0 {
             self.refuse_next.set(self.refuse_next.get() - 1);
@@ -1252,6 +1255,141 @@ fn a_program_that_would_not_move_back_is_asked_again_later() {
     assert_eq!(machine.cores(100), anywhere());
     // Once is enough.
     assert_eq!(engine.sync(vec![browser, editor]).unwrap(), []);
+}
+
+#[test]
+fn a_program_that_will_not_move_back_is_said_once() {
+    let machine = Machine::new("engine-stuck-once");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    run(&machine, &mut engine, browser.clone());
+    run(&machine, &mut engine, program(200, "game.exe"));
+    machine.fake.refusing.borrow_mut().insert(100);
+    assert_eq!(
+        end(&machine, &mut engine, 200),
+        [
+            Notice::BackgroundOff,
+            not_released(&browser, Property::CpuSets, ProcessError::Denied),
+        ]
+    );
+
+    // It is tried every time everything is gone over, for as long as the
+    // browser runs, and that is not said every time.
+    for _ in 0..3 {
+        assert_eq!(engine.sync(vec![browser.clone()]).unwrap(), []);
+        assert_eq!(machine.cores(100), sets("freq"));
+    }
+
+    // Another reason is news, once.
+    let full = ProcessError::Os(1450);
+    machine.fake.refusal.set(Some(full));
+    assert_eq!(
+        engine.sync(vec![browser.clone()]).unwrap(),
+        [not_released(&browser, Property::CpuSets, full)]
+    );
+    assert_eq!(engine.sync(vec![browser.clone()]).unwrap(), []);
+    // And so is the first one, when it is the reason again.
+    machine.fake.refusal.set(None);
+    assert_eq!(
+        engine.sync(vec![browser.clone()]).unwrap(),
+        [not_released(
+            &browser,
+            Property::CpuSets,
+            ProcessError::Denied
+        )]
+    );
+    assert_eq!(engine.sync(vec![browser.clone()]).unwrap(), []);
+
+    // That it went back at last is said.
+    machine.fake.refusing.borrow_mut().clear();
+    assert_eq!(
+        engine.sync(vec![browser.clone()]).unwrap(),
+        [released(&browser, Property::CpuSets, Released::Restored)]
+    );
+
+    // After that, the same reason as before is news again.
+    run(&machine, &mut engine, program(300, "game.exe"));
+    assert_eq!(machine.cores(100), sets("freq"));
+    machine.fake.refusing.borrow_mut().insert(100);
+    assert_eq!(
+        end(&machine, &mut engine, 300),
+        [
+            Notice::BackgroundOff,
+            not_released(&browser, Property::CpuSets, ProcessError::Denied),
+        ]
+    );
+    assert_eq!(engine.sync(vec![browser]).unwrap(), []);
+}
+
+#[test]
+fn each_value_that_will_not_go_back_is_said_once() {
+    let machine = Machine::new("engine-stuck-once-each");
+    let mut engine = machine.engine();
+    let game = program(200, "game.exe");
+    run(&machine, &mut engine, game.clone());
+    // Started by the game, and unreadable at first: placed as the game's,
+    // cores and priority.
+    let voice = child_of(200, program(210, "voice.exe"));
+    let unreadable = Facts {
+        image: None,
+        ..voice.clone()
+    };
+    run(&machine, &mut engine, unreadable);
+
+    // Its own rule asks for nothing, but it gives nothing back.
+    machine.fake.refusing.borrow_mut().insert(210);
+    let running = vec![game, voice.clone()];
+    assert_eq!(
+        engine.sync(running.clone()).unwrap(),
+        [
+            not_released(&voice, Property::CpuSets, ProcessError::Denied),
+            not_released(&voice, Property::Priority, ProcessError::Denied),
+        ]
+    );
+    assert_eq!(engine.sync(running.clone()).unwrap(), []);
+    assert_eq!(engine.sync(running).unwrap(), []);
+}
+
+#[test]
+fn what_was_said_before_a_pause_is_not_said_again_after_it() {
+    let machine = Machine::new("engine-stuck-once-pause");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    run(&machine, &mut engine, browser.clone());
+    run(&machine, &mut engine, program(200, "game.exe"));
+    machine.fake.refusing.borrow_mut().insert(100);
+    end(&machine, &mut engine, 200);
+    let stuck = not_released(&browser, Property::CpuSets, ProcessError::Denied);
+
+    // The pause gives its own account of what did not go back...
+    assert_eq!(engine.release().unwrap(), [stuck]);
+    // ...and going on finds nothing new to say about it,
+    assert_eq!(engine.sync(vec![browser.clone()]).unwrap(), []);
+    assert_eq!(engine.sync(vec![browser.clone()]).unwrap(), []);
+    // until it goes back.
+    machine.fake.refusing.borrow_mut().clear();
+    assert_eq!(
+        engine.sync(vec![browser.clone()]).unwrap(),
+        [released(&browser, Property::CpuSets, Released::Restored)]
+    );
+    // Nothing is kept about a value that is no longer on record.
+    assert!(engine.unreturned.is_empty());
+}
+
+#[test]
+fn what_is_said_of_a_value_is_forgotten_with_its_process() {
+    let machine = Machine::new("engine-stuck-once-gone");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    run(&machine, &mut engine, browser.clone());
+    run(&machine, &mut engine, program(200, "game.exe"));
+    machine.fake.refusing.borrow_mut().insert(100);
+    end(&machine, &mut engine, 200);
+    assert_eq!(engine.unreturned.len(), 1);
+
+    end(&machine, &mut engine, 100);
+
+    assert!(engine.unreturned.is_empty());
 }
 
 #[test]
@@ -2621,7 +2759,12 @@ fn what_is_on_record_for_a_program_no_list_has_is_taken_back() {
     run(&machine, &mut engine, browser.clone());
     run(&machine, &mut engine, program(200, "game.exe"));
     machine.fake.refusing.borrow_mut().insert(100);
-    engine.release().unwrap();
+    // The pause says that the browser would not go back.
+    let notices = engine.release().unwrap();
+    assert_eq!(
+        notices[0],
+        not_released(&browser, Property::CpuSets, ProcessError::Denied)
+    );
     machine.fake.exit(200);
     assert_eq!(machine.cores(100), sets("freq"));
     let stray = |outcome| Notice::Released {
@@ -2633,14 +2776,19 @@ fn what_is_on_record_for_a_program_no_list_has_is_taken_back() {
         image: None,
     };
 
-    // It still refuses: tried every time, said once.
+    // It still refuses: tried every time, and not said a second time.
+    for _ in 0..3 {
+        assert_eq!(engine.sync(Vec::new()).unwrap(), []);
+        assert_eq!(machine.cores(100), sets("freq"));
+    }
+    assert_eq!(engine.known(), 0);
+    // Another reason is said, once as well.
+    machine.fake.refusal.set(Some(ProcessError::Unsupported));
     assert_eq!(
         engine.sync(Vec::new()).unwrap(),
-        [stray(Err(ProcessError::Denied))]
+        [stray(Err(ProcessError::Unsupported))]
     );
     assert_eq!(engine.sync(Vec::new()).unwrap(), []);
-    assert_eq!(engine.sync(Vec::new()).unwrap(), []);
-    assert_eq!(engine.known(), 0);
 
     // Once it lets itself be changed, it gets back what it had.
     machine.fake.refusing.borrow_mut().clear();
@@ -2650,6 +2798,42 @@ fn what_is_on_record_for_a_program_no_list_has_is_taken_back() {
     );
     assert_eq!(machine.cores(100), anywhere());
     assert_eq!(engine.sync(Vec::new()).unwrap(), []);
+}
+
+#[test]
+fn what_a_dead_run_left_on_a_program_no_list_has_is_said_once() {
+    let machine = Machine::new("engine-stray-recovery-alive");
+    let browser = program(100, "browser.exe");
+    {
+        let mut engine = machine.engine();
+        run(&machine, &mut engine, browser.clone());
+        run(&machine, &mut engine, program(200, "game.exe"));
+    }
+    machine.fake.exit(200);
+    machine.fake.refusing.borrow_mut().insert(100);
+    let (mut engine, _) = Engine::new(setup(CONFIG, &ryzen_9950x3d()), machine.applier()).unwrap();
+    let stray = |outcome| Notice::Released {
+        release: Release {
+            process: browser.process,
+            property: Property::CpuSets,
+            outcome,
+        },
+        image: None,
+    };
+
+    // The browser is in no list, and will not go back: the engine that
+    // found it on record says so once, and goes on trying.
+    assert_eq!(
+        engine.sync(Vec::new()).unwrap(),
+        [stray(Err(ProcessError::Denied))]
+    );
+    assert_eq!(engine.sync(Vec::new()).unwrap(), []);
+    assert_eq!(engine.sync(Vec::new()).unwrap(), []);
+    machine.fake.refusing.borrow_mut().clear();
+    assert_eq!(
+        engine.sync(Vec::new()).unwrap(),
+        [stray(Ok(Released::Restored))]
+    );
 }
 
 #[test]
