@@ -58,7 +58,11 @@ pub(super) fn parse(text: &str) -> Result<Config, Vec<ConfigError>> {
             }
             Err(error) => {
                 let at = error.span().map_or(0, |span| span.start);
-                walker.error(at, Kind::Syntax(error.message().to_owned()));
+                let kind = Kind::Syntax {
+                    message: error.message().to_owned(),
+                    after_backslash: follows_backslash_in_quotes(text, at),
+                };
+                walker.error(at, kind);
             }
         }
     }
@@ -131,6 +135,120 @@ impl<'t> Locator<'t> {
         self.offset = offset;
         (self.line, self.column)
     }
+}
+
+/// Whether `offset` lies in a double-quoted string of a TOML text, after a
+/// backslash of that string.
+///
+/// TOML reads a backslash in double quotes as the start of an escape, so a
+/// Windows path written there stops being valid at the first backslash that
+/// starts none, or at the end of the line when its last one swallows the
+/// closing quotation mark. Which of those the TOML parser complains about,
+/// and in which words, is its own affair and may change with its version, so
+/// this goes by the text. It divides the text into the pieces TOML is made
+/// of, as the language defines them, until it comes to the one `offset` is
+/// in: a quotation mark in a comment or between apostrophes opens nothing.
+fn follows_backslash_in_quotes(text: &str, offset: usize) -> bool {
+    /// What ends a word that is not in quotes. Quotation marks do not.
+    const BREAKS: &[u8] = b".=,[]{} \t#\r\n";
+
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while let Some(first) = bytes.get(start)
+        && start <= offset
+    {
+        let rest = &bytes[start..];
+        let length = match first {
+            b'"' => {
+                let (length, closed) = double_quoted(rest);
+                let end = start + length;
+                // A string that is not closed is found wanting where it
+                // breaks off, one past its last byte.
+                if offset < end || (offset == end && !closed) {
+                    return bytes[start..offset].contains(&b'\\');
+                }
+                length
+            }
+            b'\'' => single_quoted(rest),
+            b'#' => rest
+                .iter()
+                .position(|byte| matches!(byte, b'\r' | b'\n'))
+                .unwrap_or(rest.len()),
+            _ if BREAKS.contains(first) => 1,
+            _ => rest
+                .iter()
+                .position(|byte| BREAKS.contains(byte))
+                .unwrap_or(rest.len()),
+        };
+        start += length;
+    }
+    false
+}
+
+/// The length of the string that `text` begins with, which opens with one
+/// quotation mark or with three, and whether the string is closed.
+///
+/// One that opens with a single mark ends with the line at the latest. A
+/// backslash keeps a quotation mark or a backslash after it from meaning
+/// anything.
+fn double_quoted(text: &[u8]) -> (usize, bool) {
+    const THREE: &[u8] = b"\"\"\"";
+
+    let lines = text.starts_with(THREE);
+    let mut at = if lines { THREE.len() } else { 1 };
+    while let Some(byte) = text.get(at) {
+        match byte {
+            b'\\' if matches!(text.get(at + 1), Some(b'\\' | b'"')) => at += 2,
+            b'"' if !lines => return (at + 1, true),
+            b'"' if text[at..].starts_with(THREE) => {
+                return (
+                    at + THREE.len() + marks_before_the_end(&text[at..], b'"'),
+                    true,
+                );
+            }
+            b'\n' if !lines => return (at, false),
+            _ => at += 1,
+        }
+    }
+    (text.len(), false)
+}
+
+/// The length of the string that `text` begins with, which opens with one
+/// apostrophe or with three. Nothing between apostrophes means anything
+/// but the apostrophes that close the string.
+fn single_quoted(text: &[u8]) -> usize {
+    const THREE: &[u8] = b"'''";
+
+    if text.starts_with(THREE) {
+        let body = &text[THREE.len()..];
+        return match body.windows(THREE.len()).position(|bytes| bytes == THREE) {
+            Some(at) => {
+                let closing = THREE.len() + at;
+                closing + THREE.len() + marks_before_the_end(&text[closing..], b'\'')
+            }
+            None => text.len(),
+        };
+    }
+    match text
+        .iter()
+        .skip(1)
+        .position(|byte| matches!(byte, b'\'' | b'\n'))
+    {
+        Some(at) if text[at + 1] == b'\'' => at + 2,
+        Some(at) => at + 1,
+        None => text.len(),
+    }
+}
+
+/// A string of several lines may end with one or two of its quotes right
+/// before the three that close it. `text` begins with the first three in a
+/// row; this is how many more belong to the string.
+fn marks_before_the_end(text: &[u8], mark: u8) -> usize {
+    text.iter()
+        .skip(3)
+        .take(2)
+        .take_while(|byte| **byte == mark)
+        .count()
 }
 
 /// The TOML type of a value, as a phrase.
@@ -615,21 +733,52 @@ when = "always"
     fn invalid_toml_is_reported_where_the_parser_found_it() {
         let (line, column, kind) = problem("[[rule]]\nname = game.exe\n");
         assert_eq!((line, column), (2, 8));
-        assert!(matches!(kind, Kind::Syntax(_)), "{kind:?}");
+        assert!(matches!(kind, Kind::Syntax { .. }), "{kind:?}");
 
         let (line, _, kind) = problem("[[rule]]\nname = 'a'\nname = 'b'\n");
         assert_eq!(line, 3);
-        assert_eq!(kind, Kind::Syntax("duplicate key".to_owned()));
+        assert_eq!(
+            kind,
+            Kind::Syntax {
+                message: "duplicate key".to_owned(),
+                after_backslash: false
+            }
+        );
+    }
+
+    /// The message for the only problem of a rule whose second line is
+    /// `line`, which must be a problem with the TOML itself on that line.
+    fn syntax_message(line: &str) -> String {
+        let errors = Config::parse(&format!("[[rule]]\n{line}\ncores = 'all'\n")).unwrap_err();
+        assert_eq!(errors.len(), 1, "{line}: {errors:?}");
+        assert_eq!(errors[0].line, 2, "{line}");
+        assert!(matches!(errors[0].kind, Kind::Syntax { .. }), "{line}");
+        errors[0].to_string()
     }
 
     #[test]
     fn a_windows_path_in_double_quotes_gets_a_hint() {
-        let errors =
-            Config::parse("[[rule]]\npath = \"C:\\Games\\game.exe\"\ncores = 'all'\n").unwrap_err();
-        assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].line, 2);
-        let message = errors[0].to_string();
-        assert!(message.contains("single quotes"), "{message}");
+        for line in [
+            // No escape begins with `G`.
+            r#"path = "C:\Games\game.exe""#,
+            // `U`, `u` and `x` begin one, and want digits after them.
+            r#"path = "C:\Users\me\Games\**""#,
+            r#"path = "C:\utils\tool.exe""#,
+            r#"path = "C:\xampp\php\php.exe""#,
+            // The last backslash takes the closing quotation mark with it.
+            r#"path = "C:\Games\""#,
+            r#"path = "D:\""#,
+            r#"path = """C:\Games\**""""#,
+        ] {
+            let message = syntax_message(line);
+            assert!(
+                message.ends_with(
+                    "; write Windows paths in single quotes, like 'C:\\Games\\**', or with \
+                     forward slashes"
+                ),
+                "{line}: {message}"
+            );
+        }
 
         // Escapes that happen to be valid turn into control characters.
         assert_eq!(
@@ -643,6 +792,79 @@ when = "always"
                 }
             )
         );
+    }
+
+    #[test]
+    fn the_hint_about_windows_paths_is_only_given_where_a_backslash_is_at_fault() {
+        for line in [
+            // Nothing in quotes at all.
+            "name = game.exe",
+            // Double quotes without a backslash.
+            r#"name = "game.exe"#,
+            r#"name = "game.exe" cores"#,
+            // A backslash where it is only a backslash.
+            r"path = 'C:\Games\**' cores",
+            r"path = 'C:\Games\**",
+            // A path written as TOML wants it, and a mistake after it.
+            r#"path = "C:\\Games\\**" cores"#,
+            r#"path = "C:/Games/**" cores # not "C:\Games\**""#,
+        ] {
+            let message = syntax_message(line);
+            assert!(!message.contains("single quotes"), "{line}: {message}");
+        }
+    }
+
+    #[test]
+    fn what_follows_a_backslash_in_double_quotes_is_told_from_the_text() {
+        // Whether the first `^` of `marked` is at such a place, in the text
+        // without the mark.
+        let follows = |marked: &str| {
+            let offset = marked.find('^').unwrap();
+            follows_backslash_in_quotes(&marked.replacen('^', "", 1), offset)
+        };
+
+        // In double quotes, from the backslash on, the closing mark included.
+        assert!(follows(r#"path = "C:\^Games""#));
+        assert!(follows(r#"path = "C:\Games^""#));
+        assert!(!follows(r#"path = "C:^\Games""#));
+        assert!(!follows(r#"path = ^"C:\Games""#));
+        assert!(!follows(r#"path = "C:\Games"^"#));
+        assert!(!follows(r#"path = "C:\Games" ^oops"#));
+        assert!(!follows(r#"name = "game^.exe""#));
+        // A string that is not closed breaks off at the end of its line, or
+        // of the text.
+        assert!(follows("path = \"C:\\Games\\\"^\ncores = 'all'\n"));
+        assert!(follows(r#"path = "C:\Games^"#));
+        assert!(!follows("path = \"C:\\Games\\\"\n^cores = 'all'\n"));
+        assert!(!follows("path = \"C:\\Games\\\"\ncores = \"^all\"\n"));
+        // An escaped quotation mark or backslash closes nothing.
+        assert!(follows(r#"x = "a\"b^c""#));
+        assert!(!follows(r#"x = "a\\"^"#));
+        assert!(!follows(r#"x = "a\\" "b^c""#));
+
+        // Between apostrophes a backslash is a backslash and a quotation
+        // mark opens nothing.
+        assert!(!follows(r"path = 'C:\^Games'"));
+        assert!(!follows(r#"x = 'a"b\' y = ^1"#));
+        assert!(follows(r#"x = 'a"b' y = "c\^d""#));
+        assert!(!follows("x = '''a\n\"b\\''''' y = ^1"));
+        assert!(follows("x = '''a\n\"b\\''''' y = \"c\\^d\""));
+        // Neither does one in a comment, or inside a word.
+        assert!(!follows("# \"C:\\Games\nname = ^game.exe"));
+        assert!(follows("# it's \"here\npath = \"C:\\^Games\""));
+        assert!(!follows(r#"name = game"\^exe"#));
+
+        // Strings of several lines: three marks open and close them, and one
+        // or two more may come right before the end.
+        assert!(follows("x = \"\"\"\nC:\\^Games\n\"\"\""));
+        assert!(follows("x = \"\"\"a\\b \"quoted\" ^c\"\"\""));
+        assert!(!follows("x = \"\"\"a\\b\"\"\"\"\" ^c"));
+        assert!(!follows("x = \"\"\"a\\b\"\"\"\"\" y = \"^c\""));
+        assert!(follows("x = \"\"\"a\\\"\"\"^b"));
+
+        // Offsets the text does not have are nowhere.
+        assert!(!follows_backslash_in_quotes("", 0));
+        assert!(!follows_backslash_in_quotes(r#"x = "a\b""#, 99));
     }
 
     #[test]
@@ -969,7 +1191,7 @@ when = "always"
     #[test]
     fn deeply_nested_values_are_refused_not_followed() {
         let text = format!("x = {}{}\n", "[".repeat(5000), "]".repeat(5000));
-        assert!(matches!(problem(&text).2, Kind::Syntax(_)));
+        assert!(matches!(problem(&text).2, Kind::Syntax { .. }));
     }
 
     #[test]

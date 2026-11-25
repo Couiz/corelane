@@ -60,8 +60,15 @@ impl fmt::Display for Section {
 pub enum ConfigErrorKind {
     /// The file is larger than [`MAX_CONFIG_BYTES`].
     TooLarge,
-    /// The file is not valid TOML; the text is the parser's explanation.
-    Syntax(String),
+    /// The file is not valid TOML.
+    Syntax {
+        /// The parser's explanation.
+        message: String,
+        /// Whether the problem comes after a backslash inside double
+        /// quotes. TOML reads a backslash there as the start of an escape,
+        /// which is what a Windows path written that way runs into.
+        after_backslash: bool,
+    },
     /// `schema` names a version this build does not read.
     UnsupportedSchema(String),
     /// A key the section does not understand.
@@ -152,9 +159,12 @@ impl fmt::Display for ConfigErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TooLarge => write!(f, "the file is larger than {} KiB", MAX_CONFIG_BYTES / 1024),
-            Self::Syntax(message) => {
+            Self::Syntax {
+                message,
+                after_backslash,
+            } => {
                 f.write_str(message)?;
-                if message.contains("escape") {
+                if *after_backslash {
                     f.write_str(
                         "; write Windows paths in single quotes, like 'C:\\Games\\**', \
                          or with forward slashes",
