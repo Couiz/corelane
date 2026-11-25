@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use corelane_core::config::Config;
+use corelane_core::text;
 
 use crate::validate;
 
@@ -202,10 +203,13 @@ pub(crate) fn running(seen: &Seen) -> String {
         out.push_str("No corelane was seen running.\n");
     }
     for from in &seen.trays {
+        // Where it was started from is a path anyone may have made: it
+        // stays within its line.
         let _ = writeln!(
             out,
             "corelane-tray.exe, which puts corelane in the notification area, is running \
-             ({from})."
+             ({}).",
+            text::plain(from)
         );
     }
     for process in &seen.terminals {
@@ -230,18 +234,6 @@ pub(crate) fn rivals(seen: &Seen) -> Option<String> {
          program undo each other's work: use one at a time.",
         listed(&seen.rivals)
     ))
-}
-
-/// Text that is safe to write to a terminal. Names of programs and lines
-/// of the log are not corelane's own words.
-pub(crate) fn plain(text: &str) -> String {
-    text.chars()
-        .map(|character| match character {
-            '\n' => '\n',
-            other if other.is_control() => '\u{fffd}',
-            other => other,
-        })
-        .collect()
 }
 
 /// Says what was found, for a person.
@@ -288,7 +280,8 @@ pub(crate) fn report(seen: &Seen) -> String {
     if let Some(rivals) = rivals(seen) {
         let _ = writeln!(out, "\n{rivals}");
     }
-    plain(&out)
+    // Names of programs and lines of the log are not corelane's own words.
+    text::plain_lines(&out)
 }
 
 /// The program people know a running executable by, if it is one that
@@ -813,5 +806,36 @@ mod tests {
         assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
         assert!(text.contains("C:\\x\u{fffd}[2J\\corelane-tray.exe"));
         assert!(text.contains("a line\u{fffd}with a bell\u{fffd}\n"));
+
+        // Nor by what is no control character to Unicode and acts all the
+        // same: a separator of lines, a direction for the text that
+        // follows, the one-character form of an escape sequence.
+        let found = Seen {
+            trays: vec!["C:\\x\u{2028}y\u{202e}z\\corelane-tray.exe".to_owned()],
+            lately: Ok(vec!["a line\u{9b}2Jwith\u{2029}more\u{200f}".to_owned()]),
+            on_record: Some(Ok(vec!["a\u{2066}b.exe (1234): CPUs 2-15".to_owned()])),
+            ..seen()
+        };
+        let text = report(&found);
+        assert!(text.contains("(C:\\x\u{fffd}y\u{fffd}z\\corelane-tray.exe).\n"));
+        assert!(text.contains("  a line\u{fffd}2Jwith\u{fffd}more\u{fffd}\n"));
+        assert!(text.contains("  a\u{fffd}b.exe (1234): CPUs 2-15\n"));
+    }
+
+    #[test]
+    fn where_a_program_runs_from_cannot_begin_a_line_of_its_own() {
+        let honest = Seen {
+            trays: vec![r"C:\x\corelane-tray.exe".to_owned()],
+            ..seen()
+        };
+        let forged = Seen {
+            trays: vec!["C:\\x\nNo corelane was seen running.\n\\corelane-tray.exe".to_owned()],
+            ..seen()
+        };
+        let text = report(&forged);
+        assert_eq!(text.lines().count(), report(&honest).lines().count());
+        assert!(text.contains(
+            "(C:\\x\u{fffd}No corelane was seen running.\u{fffd}\\corelane-tray.exe).\n"
+        ));
     }
 }

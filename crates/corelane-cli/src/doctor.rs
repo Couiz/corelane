@@ -323,7 +323,7 @@ pub(crate) fn report(found: &Found) -> Report {
         }
     }
     Report {
-        text: status::plain(&out),
+        text: corelane_core::text::plain_lines(&out),
         problems: problems.len(),
     }
 }
@@ -881,5 +881,19 @@ mod tests {
         let text = report(&found).text;
         assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
         assert!(text.contains("A\u{fffd}[2JProcessor"));
+    }
+
+    #[test]
+    fn nor_can_what_acts_without_being_a_control_character() {
+        // A separator of lines and a direction for the text that follows.
+        let separated = Found {
+            seen: Seen {
+                trays: vec!["C:\\x\u{2028}y\u{202e}z\\corelane-tray.exe".to_owned()],
+                ..found().seen
+            },
+            ..found()
+        };
+        let text = report(&separated).text;
+        assert!(text.contains("(C:\\x\u{fffd}y\u{fffd}z\\corelane-tray.exe).\n"));
     }
 }
