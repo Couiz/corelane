@@ -20,7 +20,10 @@ use super::MAX_CONFIG_BYTES;
 /// Why a configuration could not be read from a file.
 #[derive(Debug)]
 pub enum ReadError {
-    /// There is no such file.
+    /// There is no such file: it is not in its folder, or a folder on the
+    /// way to it is not there. A drive or a server that cannot be found is
+    /// not this but [`ReadError::Io`], because it says nothing about the
+    /// file.
     NotFound,
     /// What is there is not an ordinary file: a pipe or a device, which
     /// could keep a reader waiting for ever or feed it without end.
@@ -91,9 +94,12 @@ pub fn read_own(path: &Path) -> Result<String, ReadError> {
 }
 
 fn read_from(path: &Path, own: bool) -> Result<String, ReadError> {
-    let file = open(path).map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound => ReadError::NotFound,
-        _ => ReadError::Io(error),
+    let file = open(path).map_err(|error| {
+        if says_absent(&error, path) {
+            ReadError::NotFound
+        } else {
+            ReadError::Io(error)
+        }
     })?;
     if !is_ordinary(&file) {
         return Err(ReadError::NotAFile);
@@ -110,6 +116,64 @@ fn read_from(path: &Path, own: bool) -> Result<String, ReadError> {
         return Err(ReadError::TooLarge);
     }
     String::from_utf8(bytes).map_err(|_| ReadError::NotText)
+}
+
+/// Whether an error from opening `path` says that no file is there.
+///
+/// Callers take that to mean that there is no configuration yet, and say
+/// how to make one, so it must not be said of a file that is merely out of
+/// reach. Windows has two errors for a file that is not there: it is not in
+/// its folder, or a folder on the way to it does not exist. The standard
+/// library files more under [`io::ErrorKind::NotFound`], such as a server
+/// that does not answer and a share the server does not have, which say
+/// nothing about the file. So this goes by the error Windows gave, not by
+/// the kind the standard library makes of it.
+///
+/// Windows also calls it a missing folder when the drive is one this process
+/// does not have. That happens to a program with administrator rights: a
+/// network drive connected without them is not there for it. The file may
+/// well be, so that is not taken for absence either.
+#[cfg(windows)]
+fn says_absent(error: &io::Error, path: &Path) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+
+    let not_there = error.raw_os_error().is_some_and(|code| {
+        matches!(
+            code.cast_unsigned(),
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND
+        )
+    });
+    not_there && !names_missing_drive(path)
+}
+
+#[cfg(not(windows))]
+fn says_absent(error: &io::Error, _path: &Path) -> bool {
+    error.kind() == io::ErrorKind::NotFound
+}
+
+/// Whether `path` begins with the letter of a drive that this process does
+/// not have.
+#[cfg(windows)]
+fn names_missing_drive(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
+
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+        return false;
+    };
+    let letter = letter.to_ascii_uppercase();
+    if !letter.is_ascii_uppercase() {
+        return false;
+    }
+    // SAFETY: the function takes no arguments and returns a number.
+    let drives = unsafe { GetLogicalDrives() };
+    // One bit for each letter that is a drive, from A. No bit at all is the
+    // function failing, which says nothing about this drive.
+    drives != 0 && drives & (1 << (letter - b'A')) == 0
 }
 
 /// Opens a file that may turn out to be something else.
@@ -361,6 +425,11 @@ mod tests {
                 read(&dir.path().join("missing.toml")),
                 Err(ReadError::NotFound)
             ));
+            // A folder on the way that is not there is no file either.
+            assert!(matches!(
+                read(&dir.path().join("missing").join("config.toml")),
+                Err(ReadError::NotFound)
+            ));
 
             let binary = dir.path().join("binary.toml");
             fs::write(&binary, [0xFF, 0xFE, 0x00]).unwrap();
@@ -376,6 +445,83 @@ mod tests {
 
             // A folder is no file either.
             assert!(read(dir.path()).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_file_that_is_not_there_is_called_absent() {
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_BAD_NET_NAME, ERROR_BAD_NETPATH, ERROR_FILE_NOT_FOUND,
+            ERROR_INVALID_DRIVE, ERROR_PATH_NOT_FOUND,
+        };
+
+        let dir = TempDir::new("config-absent");
+        let file = dir.path().join("config.toml");
+        let absent = |code: u32| {
+            let error = io::Error::from_raw_os_error(code.cast_signed());
+            says_absent(&error, &file)
+        };
+        assert!(absent(ERROR_FILE_NOT_FOUND));
+        assert!(absent(ERROR_PATH_NOT_FOUND));
+        // A drive that does not exist, a server that does not answer and a
+        // share it does not have: the standard library calls each of them
+        // "not found", and none says that the file is not there.
+        assert!(!absent(ERROR_INVALID_DRIVE));
+        assert!(!absent(ERROR_BAD_NETPATH));
+        assert!(!absent(ERROR_BAD_NET_NAME));
+        assert!(!absent(ERROR_ACCESS_DENIED));
+        // Nor does an error that is not one of Windows.
+        let kind_only = io::Error::from(io::ErrorKind::NotFound);
+        assert!(!says_absent(&kind_only, &file));
+    }
+
+    /// The letter of a drive this process does not have, if there is one.
+    #[cfg(windows)]
+    fn letter_without_a_drive() -> Option<char> {
+        use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
+
+        // SAFETY: the function takes no arguments and returns a number.
+        let drives = unsafe { GetLogicalDrives() };
+        assert_ne!(drives, 0);
+        ('A'..='Z')
+            .zip(0..)
+            .find(|(_, bit)| drives & (1 << bit) == 0)
+            .map(|(letter, _)| letter)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_on_a_drive_this_process_does_not_have_is_not_called_absent() {
+        // The drive of this folder is one the process has.
+        let dir = TempDir::new("config-drive");
+        assert!(!names_missing_drive(dir.path()));
+        // A path that names no drive is on the one the process is in.
+        assert!(!names_missing_drive(Path::new("config.toml")));
+        assert!(!names_missing_drive(Path::new(
+            r"\\server\share\config.toml"
+        )));
+
+        let Some(letter) = letter_without_a_drive() else {
+            // Every letter is taken on this machine.
+            return;
+        };
+        for path in [
+            format!(r"{letter}:\corelane\config.toml"),
+            format!(r"{}:\config.toml", letter.to_ascii_lowercase()),
+            format!(r"\\?\{letter}:\corelane\config.toml"),
+        ] {
+            let path = Path::new(&path);
+            assert!(names_missing_drive(path), "{}", path.display());
+            // Windows says that a folder is missing. It is the drive.
+            for read in [read, read_own] {
+                let read = read(path);
+                assert!(
+                    matches!(read, Err(ReadError::Io(_))),
+                    "{}: {read:?}",
+                    path.display()
+                );
+            }
         }
     }
 
