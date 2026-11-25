@@ -205,6 +205,13 @@ pub enum HotkeyError {
     /// that is how many keyboards type characters, with the key called
     /// `AltGr`.
     TypesCharacter,
+    /// Ctrl is held with Pause or `ScrollLock`, the key named here. Windows
+    /// is told of Break then and not of the key, so it would never report
+    /// the hotkey, although it lets a program register it.
+    Break(Named),
+    /// Ctrl+Alt+Delete, which Windows keeps for itself: no program is told
+    /// that it was pressed.
+    Reserved,
 }
 
 impl fmt::Display for HotkeyError {
@@ -231,6 +238,16 @@ impl fmt::Display for HotkeyError {
                 "Ctrl and Alt with a letter or a digit is how many keyboards type characters, \
                  with the AltGr key; add Win, leave out Ctrl or Alt, or use another key, like \
                  Ctrl+Alt+F9",
+            ),
+            Self::Break(key) => write!(
+                f,
+                "with Ctrl held, Windows takes {key} for Break and the hotkey would never fire; \
+                 use {key} without Ctrl, like Alt+{key}, or another key, like Ctrl+Alt+F9",
+                key = key.as_str()
+            ),
+            Self::Reserved => f.write_str(
+                "Windows keeps Ctrl+Alt+Delete for itself and tells no program of it; use \
+                 another key, like Ctrl+Alt+F9",
             ),
         }
     }
@@ -283,6 +300,23 @@ impl FromStr for Hotkey {
             && !modifiers.contains(Modifiers::WIN);
         if alt_gr && key.types() {
             return Err(HotkeyError::TypesCharacter);
+        }
+        // What follows can be registered and is never reported: Windows
+        // would call the hotkey corelane's, and pressing it would do nothing.
+        //
+        // A keyboard sends Break in place of Pause while Ctrl is held, and
+        // Windows reads ScrollLock as Break then: either way the key arrives
+        // as VK_CANCEL, which is not the key that was registered. Shift or
+        // Alt held as well may spare ScrollLock that; it was not tried on a
+        // keyboard, so Ctrl is refused with either key whatever else is held.
+        if modifiers.contains(Modifiers::CTRL)
+            && let Key::Named(named @ (Named::Pause | Named::ScrollLock)) = key
+        {
+            return Err(HotkeyError::Break(named));
+        }
+        // The secure attention sequence goes to Windows and to nothing else.
+        if modifiers == Modifiers::CTRL.with(Modifiers::ALT) && key == Key::Named(Named::Delete) {
+            return Err(HotkeyError::Reserved);
         }
         Ok(Self { modifiers, key })
     }
@@ -450,8 +484,60 @@ mod tests {
             "Ctrl+Shift+A",
             "Alt+Shift+A",
             "Ctrl+Alt+F9",
-            "Ctrl+Alt+Pause",
+            "Ctrl+Alt+Home",
             "Ctrl+Alt+Shift+Delete",
+        ] {
+            assert!(text.parse::<Hotkey>().is_ok(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_key_that_ctrl_turns_into_break_is_not_a_hotkey_with_ctrl() {
+        // Whatever else is held: it is Ctrl that changes what the key is.
+        for modifiers in [
+            "Ctrl",
+            "Ctrl+Alt",
+            "Ctrl+Shift",
+            "Ctrl+Win",
+            "Control+Alt+Shift+Win",
+        ] {
+            for (key, named) in [("Pause", Named::Pause), ("scrolllock", Named::ScrollLock)] {
+                let text = format!("{modifiers}+{key}");
+                assert_eq!(error(&text), HotkeyError::Break(named), "{text}");
+            }
+        }
+        // Without Ctrl the two are keys like any other.
+        for text in [
+            "Alt+Pause",
+            "Alt+Shift+Pause",
+            "Alt+Win+Pause",
+            "Alt+ScrollLock",
+            "Win+Shift+ScrollLock",
+        ] {
+            assert!(text.parse::<Hotkey>().is_ok(), "{text}");
+        }
+        // And Ctrl does nothing of the kind to the other named keys.
+        for named in Named::ALL {
+            let text = format!("Ctrl+Shift+{}", named.as_str());
+            assert_eq!(
+                text.parse::<Hotkey>().is_ok(),
+                !matches!(named, Named::Pause | Named::ScrollLock),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_windows_keeps_for_itself_is_not_a_hotkey() {
+        for text in ["Ctrl+Alt+Delete", "alt+control+delete"] {
+            assert_eq!(error(text), HotkeyError::Reserved, "{text}");
+        }
+        // It is that one combination, not its key or its modifiers.
+        for text in [
+            "Ctrl+Delete",
+            "Alt+Delete",
+            "Ctrl+Shift+Delete",
+            "Ctrl+Alt+Insert",
         ] {
             assert!(text.parse::<Hotkey>().is_ok(), "{text}");
         }
@@ -467,6 +553,8 @@ mod tests {
         assert_eq!(error("Ctrl+Control+P"), HotkeyError::Repeated("Ctrl"));
         assert_eq!(error("Ctrl+P+Q"), HotkeyError::AfterKey("Q".to_owned()));
         assert_eq!(error("Ctrl+P+Alt"), HotkeyError::AfterKey("Alt".to_owned()));
+        // Of two things wrong, the first one read is the one reported.
+        assert_eq!(error("Ctrl+Ctrl+Escape"), HotkeyError::Repeated("Ctrl"));
         for unknown in ["Escape", "F0", "F25", "F01", "PP", "10", "Ä", "Ctrl-P"] {
             assert_eq!(
                 error(&format!("Ctrl+{unknown}")),
@@ -500,6 +588,43 @@ mod tests {
                 .to_string()
                 .ends_with("like Ctrl+Alt+F9")
         );
+        assert_eq!(
+            HotkeyError::Break(Named::Pause).to_string(),
+            "with Ctrl held, Windows takes Pause for Break and the hotkey would never fire; use \
+             Pause without Ctrl, like Alt+Pause, or another key, like Ctrl+Alt+F9"
+        );
+        assert_eq!(
+            HotkeyError::Reserved.to_string(),
+            "Windows keeps Ctrl+Alt+Delete for itself and tells no program of it; use another \
+             key, like Ctrl+Alt+F9"
+        );
+    }
+
+    #[test]
+    fn what_an_error_says_to_write_instead_is_a_hotkey() {
+        let messages = [
+            HotkeyError::Empty.to_string(),
+            HotkeyError::TypesCharacter.to_string(),
+            HotkeyError::Break(Named::Pause).to_string(),
+            HotkeyError::Break(Named::ScrollLock).to_string(),
+            HotkeyError::Reserved.to_string(),
+        ];
+        for message in messages {
+            // Every "like X" names a combination, up to the next comma or
+            // the end of the message.
+            let suggestions: Vec<&str> = message
+                .split("like ")
+                .skip(1)
+                .map(|rest| rest.split(',').next().unwrap_or(rest))
+                .collect();
+            assert!(!suggestions.is_empty(), "{message}");
+            for suggestion in suggestions {
+                assert!(
+                    suggestion.parse::<Hotkey>().is_ok(),
+                    "{suggestion}: {message}"
+                );
+            }
+        }
     }
 
     #[test]
