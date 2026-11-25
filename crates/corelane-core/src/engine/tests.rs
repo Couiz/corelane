@@ -346,6 +346,137 @@ fn a_game_brings_along_what_it_starts() {
 }
 
 #[test]
+fn a_game_reported_after_what_it_started_still_brings_it_along() {
+    let machine = Machine::new("engine-child-first");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    run(&machine, &mut engine, browser.clone());
+    // Windows reports the game last: after what it started, and after
+    // what that started in turn.
+    let game = program(200, "game.exe");
+    let real = child_of(200, program(210, "game-win64.exe"));
+    let helper = child_of(210, program(220, "crash-handler.exe"));
+    machine.start(&game);
+    assert_eq!(run(&machine, &mut engine, helper.clone()), []);
+    assert_eq!(run(&machine, &mut engine, real.clone()), []);
+
+    let notices = engine.started(game.clone()).unwrap();
+
+    // All three are placed as the game, and none of them is moved out of
+    // the way of its own game first.
+    let rule = Source::Rule { line: GAME_LINE };
+    let started = Source::Game { line: GAME_LINE };
+    assert_eq!(
+        notices,
+        [
+            placed(&game, rule, sets("cache"), Ok(Applied::Changed)),
+            placed(&game, rule, ABOVE, Ok(Applied::Changed)),
+            placed(&real, started, sets("cache"), Ok(Applied::Changed)),
+            placed(&real, started, ABOVE, Ok(Applied::Changed)),
+            placed(&helper, started, sets("cache"), Ok(Applied::Changed)),
+            placed(&helper, started, ABOVE, Ok(Applied::Changed)),
+            Notice::BackgroundOn,
+            placed(
+                &browser,
+                Source::Background,
+                sets("freq"),
+                Ok(Applied::Changed)
+            ),
+        ]
+    );
+    // And they count as the game when the launcher is gone.
+    end(&machine, &mut engine, 200);
+    end(&machine, &mut engine, 210);
+    assert!(engine.background_applies());
+    end(&machine, &mut engine, 220);
+    assert!(!engine.background_applies());
+}
+
+#[test]
+fn a_game_reported_late_takes_what_it_started_back_from_the_background() {
+    let machine = Machine::new("engine-child-first-moved");
+    let mut engine = machine.engine();
+    // Another game is running, so what is reported ahead of its own game
+    // makes room like any other program.
+    run(&machine, &mut engine, program(150, "game.exe"));
+    let game = program(200, "game.exe");
+    let real = child_of(200, program(210, "game-win64.exe"));
+    machine.start(&game);
+    run(&machine, &mut engine, real.clone());
+    assert_eq!(machine.cores(210), sets("freq"));
+
+    let notices = engine.started(game).unwrap();
+
+    let started = Source::Game { line: GAME_LINE };
+    assert_eq!(
+        notices[2..],
+        [
+            placed(&real, started, sets("cache"), Ok(Applied::Changed)),
+            placed(&real, started, ABOVE, Ok(Applied::Changed)),
+        ]
+    );
+    // What it goes back to in the end is what it had before corelane.
+    engine.stop().unwrap();
+    assert_eq!(machine.cores(210), anywhere());
+    assert_eq!(machine.priority(210), NORMAL);
+}
+
+#[test]
+fn a_game_reported_late_leaves_a_program_its_own_rule() {
+    let machine = Machine::new("engine-child-first-own-rule");
+    let mut engine = machine.engine();
+    let game = program(200, "game.exe");
+    let encoder = child_of(200, program(210, "encoder.exe"));
+    let tool = child_of(210, program(220, "tool.exe"));
+    machine.start(&game);
+    run(&machine, &mut engine, tool);
+    run(&machine, &mut engine, encoder);
+
+    engine.started(game).unwrap();
+
+    assert_eq!(machine.cores(210), sets("freq:no-smt"));
+    assert_eq!(machine.priority(210), NORMAL);
+    // Its rule does not make the encoder a game, so what it started is
+    // nobody's but the background's.
+    assert_eq!(machine.cores(220), sets("freq"));
+    assert_eq!(machine.priority(220), NORMAL);
+}
+
+#[test]
+fn a_game_reported_late_is_held_to_the_same_proof() {
+    let machine = Machine::new("engine-child-first-proof");
+    let mut engine = machine.engine();
+    // A program that names the id of the game as its parent, but was
+    // created before the game: the id was another process's then.
+    let older = child_of(200, program(150, "tool.exe"));
+    // One whose place among the others Windows would not give.
+    let unordered = Facts {
+        sequence: None,
+        ..child_of(200, program(210, "helper.exe"))
+    };
+    run(&machine, &mut engine, older);
+    run(&machine, &mut engine, unordered);
+
+    run(&machine, &mut engine, program(200, "game.exe"));
+
+    for pid in [150, 210] {
+        assert_eq!(machine.cores(pid), sets("freq"), "process {pid}");
+        assert_eq!(machine.priority(pid), NORMAL, "process {pid}");
+    }
+
+    // Nor does a game that is gone by the time it is reported bring
+    // anything along.
+    let machine = Machine::new("engine-child-first-gone");
+    let mut engine = machine.engine();
+    let real = child_of(200, program(210, "game-win64.exe"));
+    run(&machine, &mut engine, real);
+    engine.started(program(200, "game.exe")).unwrap();
+    assert_eq!(machine.cores(210), anywhere());
+    assert_eq!(machine.priority(210), NORMAL);
+    assert!(!engine.background_applies());
+}
+
+#[test]
 fn a_rule_of_its_own_beats_the_game_that_started_a_program() {
     let machine = Machine::new("engine-own-rule");
     let mut engine = machine.engine();

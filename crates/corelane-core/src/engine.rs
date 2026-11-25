@@ -25,7 +25,7 @@
 //! game's because of who started it, so a game counts as running until the
 //! last process it started is gone, even one that stays behind after the
 //! game itself has closed. And a process is only a game's if the game is
-//! still there when the engine hears of the process: one whose parent has
+//! still there once the engine has heard of both: one whose parent has
 //! exited by then, when the engine starts or because a launcher was gone
 //! within a moment of starting it, has nobody to be the child of, and
 //! needs a rule of its own. What was shown once holds: the engine
@@ -341,6 +341,19 @@ struct Tracked {
     asked: [Asked; 2],
 }
 
+impl Tracked {
+    /// What the engine was told about the process that has this record.
+    fn facts(&self, process: ProcessKey) -> Facts {
+        Facts {
+            process,
+            sequence: self.sequence,
+            parent: self.parent,
+            image: self.image.as_deref().map(str::to_owned),
+            session: self.session,
+        }
+    }
+}
+
 /// A value a process is to get.
 struct Request {
     process: ProcessKey,
@@ -431,7 +444,8 @@ impl Setup {
 ///   the time the process is looked at proves nothing, since the engine may
 ///   know by an id a process that exited unreported; so a launcher that
 ///   exits the moment it has started the game does not bring the game
-///   along.
+///   along. Which of the two the engine hears of first makes no
+///   difference: the proof is the same, and it is looked for both times.
 /// - **What was shown once holds.** The engine remembers the game a
 ///   process belongs to by the executable of that game, not by the rule
 ///   that placed it, and for as long as the process runs. So the process
@@ -523,6 +537,11 @@ impl<P: Processes> Engine<P> {
     /// is gone. Otherwise it is a report that was overtaken by the start
     /// of the process that has the id now.
     ///
+    /// Starts are not always reported in the order they happened. A game
+    /// that is reported after what it started still brings that along:
+    /// those processes are the game's before anything is placed, so none
+    /// of them is first moved out of the way of its own game.
+    ///
     /// # Errors
     ///
     /// Returns a [`JournalError`] when the journal cannot be written. No
@@ -530,7 +549,9 @@ impl<P: Processes> Engine<P> {
     /// on after that.
     pub fn started(&mut self, facts: Facts) -> Result<Vec<Notice>, JournalError> {
         let mut notices = Vec::new();
+        let process = facts.process;
         self.admit(facts);
+        self.adopt(process);
         self.settle(false, &mut notices)?;
         Ok(notices)
     }
@@ -708,13 +729,7 @@ impl<P: Processes> Engine<P> {
             let Some(tracked) = self.known.get(&process) else {
                 continue;
             };
-            let facts = Facts {
-                process,
-                sequence: tracked.sequence,
-                parent: tracked.parent,
-                image: tracked.image.as_deref().map(str::to_owned),
-                session: tracked.session,
-            };
+            let facts = tracked.facts(process);
             let role = self.derive_role(&facts);
             if let Some(tracked) = self.known.get_mut(&process) {
                 tracked.role = role;
@@ -803,6 +818,51 @@ impl<P: Processes> Engine<P> {
             },
         );
         self.by_pid.insert(process.pid, process);
+    }
+
+    /// Makes the processes on record that a game started the game's, and
+    /// what those started in turn, if `process` is on record as a game.
+    ///
+    /// A process is judged when the engine hears of it, and one that is
+    /// reported before the game that started it has no game to belong to
+    /// then. This judges such processes again now that the game is on
+    /// record, each on the proof [`Engine::game_above`] asks of any other.
+    /// A process with a rule of its own keeps it, and what such a process
+    /// started is not passed on to the game unless that rule makes a game
+    /// of it.
+    ///
+    /// A list of running processes needs none of this: [`Engine::sync`]
+    /// goes through it with every process ahead of what it started.
+    fn adopt(&mut self, process: ProcessKey) {
+        let mut games = vec![process];
+        while let Some(game) = games.pop() {
+            let is_game = self
+                .known
+                .get(&game)
+                .is_some_and(|tracked| self.setup.game_rule(tracked.role).is_some());
+            if !is_game {
+                continue;
+            }
+            let named: Vec<(ProcessKey, Facts)> = self
+                .known
+                .iter()
+                .filter(|(_, tracked)| tracked.parent == Some(game.pid))
+                .map(|(child, tracked)| (*child, tracked.facts(*child)))
+                .collect();
+            for (child, facts) in named {
+                let role = self.derive_role(&facts);
+                let Some(tracked) = self.known.get_mut(&child) else {
+                    continue;
+                };
+                // Only what changes hands can have something to pass on.
+                // A process is created after the one that started it, so
+                // this comes to an end.
+                if tracked.role != role {
+                    tracked.role = role;
+                    games.push(child);
+                }
+            }
+        }
     }
 
     /// Looks again at a process the engine knows, with what a list of
