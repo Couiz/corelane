@@ -28,6 +28,13 @@
 //! write to the directory now; they cannot tell that an administrator who
 //! found it open made it look right instead of deleting it.
 //!
+//! One fault is told from the rest: others being let in to read and for
+//! nothing else, which is what Explorer leaves when someone opens the
+//! directory in it and chooses "Continue". Nobody was able to put anything
+//! in, so there is nothing to delete; but the log names the programs its
+//! owner runs, so the directory is refused all the same, until the entry
+//! is taken away. See [`Unprotected::ReadByOthers`].
+//!
 //! What makes a directory acceptable is decided here, where no operating
 //! system is needed; reading that from a real directory is in `windows`.
 
@@ -118,9 +125,13 @@ pub enum Unprotected {
     Owner,
     /// It has no access list, so everyone may do everything with it.
     NoAccessList,
-    /// Its access list names someone other than Administrators and SYSTEM,
-    /// or holds something other than plain grants.
+    /// Its access list lets someone other than Administrators and SYSTEM
+    /// do more than read it, or holds something other than plain grants.
     AccessList,
+    /// Its access list lets someone other than Administrators and SYSTEM
+    /// read it and do nothing else, and there is nothing else wrong with
+    /// it. They may see what is in it, and cannot have changed it.
+    ReadByOthers,
     /// It is a directory whose access list stays with it: a file created in
     /// it would be protected by whatever its creator happens to default to.
     NotPassedOn,
@@ -136,6 +147,10 @@ impl fmt::Display for Unprotected {
             Self::AccessList => {
                 "its access list is not limited to plain grants for Administrators and SYSTEM"
             }
+            Self::ReadByOthers => {
+                "its access list lets someone other than Administrators and SYSTEM read it, \
+                 though not change it"
+            }
             Self::NotPassedOn => "its access list is not passed on to the files created in it",
         })
     }
@@ -144,6 +159,10 @@ impl fmt::Display for Unprotected {
 /// Decides whether something protected like this is out of the reach of
 /// everyone but administrators: owned by Administrators or SYSTEM, and
 /// granting access to no one else.
+///
+/// What only lets others read is refused like the rest, and told from it:
+/// [`Unprotected::ReadByOthers`] is the answer when that is all that is
+/// wrong, so that whoever is told can be told what it takes to put right.
 pub(crate) fn judge(protection: &Protection) -> Result<(), Unprotected> {
     if !protection.owner.is_trusted() {
         return Err(Unprotected::Owner);
@@ -151,13 +170,24 @@ pub(crate) fn judge(protection: &Protection) -> Result<(), Unprotected> {
     let Some(entries) = &protection.entries else {
         return Err(Unprotected::NoAccessList);
     };
-    if entries
-        .iter()
-        .all(|entry| entry.grants && entry.trustee.is_trusted())
-    {
-        Ok(())
+    // The whole list is gone through before the lesser fault is named: an
+    // entry further down may be the graver one.
+    let mut read_by_others = false;
+    for entry in entries {
+        if !entry.grants {
+            return Err(Unprotected::AccessList);
+        }
+        if !entry.trustee.is_trusted() {
+            if !entry.reads_only {
+                return Err(Unprotected::AccessList);
+            }
+            read_by_others = true;
+        }
+    }
+    if read_by_others {
+        Err(Unprotected::ReadByOthers)
     } else {
-        Err(Unprotected::AccessList)
+        Ok(())
     }
 }
 
@@ -205,19 +235,26 @@ pub(crate) fn judge_readable_directory(protection: &Protection) -> Result<(), Un
 /// files: out of the reach of everyone but administrators, as [`judge`]
 /// has it, and handing that on to the files created in it.
 ///
-/// A file gets the entries that are passed on and nothing else, and every
-/// entry here is a grant to Administrators or SYSTEM, so one that is passed
-/// on is enough. With none, Windows falls back on the defaults of whoever
-/// creates the file, which are not corelane's to vouch for.
+/// A file gets the entries that are passed on and nothing else, so one
+/// grant to Administrators or SYSTEM that is passed on is enough. With
+/// none, Windows falls back on the defaults of whoever creates the file,
+/// which are not corelane's to vouch for.
+///
+/// That is looked at before a directory is refused for being read by
+/// others. Files made in a directory that passes nothing on may be anyone's
+/// to change, which is the graver fault and not put right the same way.
 pub(crate) fn judge_directory(protection: &Protection) -> Result<(), Unprotected> {
-    judge(protection)?;
+    let judged = judge(protection);
+    if !matches!(judged, Ok(()) | Err(Unprotected::ReadByOthers)) {
+        return judged;
+    }
     let passed_on = protection
         .entries
         .iter()
         .flatten()
-        .any(|entry| entry.passed_on);
+        .any(|entry| entry.passed_on && entry.trustee.is_trusted());
     if passed_on {
-        Ok(())
+        judged
     } else {
         Err(Unprotected::NotPassedOn)
     }
@@ -241,11 +278,80 @@ pub(crate) fn admit(administrator: bool, creates_as: Trustee) -> Result<(), Data
     }
 }
 
+/// How the record Windows keeps of where its folders are names the drive
+/// Windows is installed on.
+const SYSTEM_DRIVE: &str = "%SystemDrive%";
+
+/// The drive of a folder that is named in full, as `C:` is the drive of
+/// `C:\Windows`; `None` when the folder is named any other way.
+pub(crate) fn drive_of(folder: &str) -> Option<&str> {
+    let (drive, rest) = folder.split_at_checked(2)?;
+    let named_in_full = matches!(drive.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic())
+        && rest.starts_with('\\');
+    named_in_full.then_some(drive)
+}
+
+/// Works out where the machine keeps program data: from `recorded`, which
+/// is what Windows has on record about that, as it is kept, and from
+/// `drive`, the drive Windows is installed on.
+///
+/// The record is `%SystemDrive%\ProgramData` as a rule. Windows fills in
+/// the variable from the environment of whichever process asks, and that
+/// is handed down by whoever started the process. Here the drive is filled
+/// in with one that was not learnt from the environment, and nothing else
+/// is filled in at all.
+///
+/// # Errors
+///
+/// Returns [`DataDirError::Unlocated`] when the record leaves anything
+/// else to be filled in, and when what it comes to is not a folder named
+/// in full: a drive, and then names with one `\` before each. Anything
+/// else leads somewhere that depends on where this process was started, or
+/// off this machine.
+pub(crate) fn program_data(recorded: &str, drive: &str) -> Result<String, DataDirError> {
+    let unlocated = || DataDirError::Unlocated {
+        recorded: recorded.to_owned(),
+    };
+    // The names of variables are the same in capitals and in small letters.
+    let mut filled = String::with_capacity(recorded.len());
+    let mut rest = recorded;
+    while let Some(at) = rest
+        .as_bytes()
+        .windows(SYSTEM_DRIVE.len())
+        .position(|window| window.eq_ignore_ascii_case(SYSTEM_DRIVE.as_bytes()))
+    {
+        // What was found is plain letters, so text is not cut in the middle
+        // of a character on either side of it.
+        filled.push_str(&rest[..at]);
+        filled.push_str(drive);
+        rest = &rest[at + SYSTEM_DRIVE.len()..];
+    }
+    filled.push_str(rest);
+    // What is left between two of these would be the environment's to fill
+    // in.
+    if filled.contains('%') {
+        return Err(unlocated());
+    }
+    // A `\` at the end names the same folder.
+    let folder = filled.strip_suffix('\\').unwrap_or(&filled);
+    let Some(names) = drive_of(folder).and_then(|drive| folder[drive.len()..].strip_prefix('\\'))
+    else {
+        return Err(unlocated());
+    };
+    // Not empty, not `.` or `..`, and not a way to a stream.
+    let is_a_name =
+        |name: &str| !name.bytes().all(|byte| byte == b'.') && !name.contains(['/', ':']);
+    if !names.split('\\').all(is_a_name) {
+        return Err(unlocated());
+    }
+    Ok(folder.to_owned())
+}
+
 /// Why the data directory cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DataDirError {
     /// The directory, or something in it, is not protected the way corelane
-    /// leaves it, so nothing in the directory can be trusted.
+    /// leaves it, so the directory is not used.
     Unprotected {
         /// The directory, or the file or folder in it that is at fault.
         path: PathBuf,
@@ -259,6 +365,13 @@ pub enum DataDirError {
     /// belong to someone other than Administrators or SYSTEM, so what it
     /// wrote to the directory could not be trusted afterwards.
     CreatesAsOther,
+    /// Where the machine keeps program data cannot be told from what
+    /// Windows has on record about it without leaving something to the
+    /// environment this process was started with.
+    Unlocated {
+        /// The record, as it is kept.
+        recorded: String,
+    },
     /// Windows refused a step, with its error code.
     Os {
         /// What was being done.
@@ -271,6 +384,20 @@ pub enum DataDirError {
 impl fmt::Display for DataDirError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            // Nobody was able to put anything in it, so it is not for
+            // deleting: that would cost the log, and a record of changes
+            // not yet put back, for nothing.
+            Self::Unprotected {
+                path,
+                why: why @ Unprotected::ReadByOthers,
+            } => write!(
+                f,
+                "{path} cannot be used as it is: {why}. Explorer leaves such an entry for \
+                 whoever opens the folder in it and chooses \"Continue\". Nothing needs \
+                 deleting: from an elevated prompt, `icacls \"{path}\"` shows who the entry is \
+                 for, and `icacls \"{path}\" /remove:g <who> /T` takes it away. Then try again",
+                path = path.display()
+            ),
             Self::Unprotected { path, why } => write!(
                 f,
                 "{} cannot be trusted: {why}. corelane does not leave things like this, and \
@@ -283,6 +410,13 @@ impl fmt::Display for DataDirError {
             Self::CreatesAsOther => f.write_str(
                 "this process creates files that belong to someone other than Administrators \
                  or SYSTEM, so corelane could not trust what it writes to its data directory",
+            ),
+            Self::Unlocated { recorded } => write!(
+                f,
+                "Windows has \"{recorded}\" on record as its folder for program data. corelane \
+                 only goes by a folder that is named in full on a drive of this machine, with \
+                 {SYSTEM_DRIVE} for the drive at most: anything else would be for the \
+                 environment it was started with to fill in"
             ),
             Self::Os { doing, code } => write!(f, "{doing} failed with Windows error {code}"),
         }
@@ -341,7 +475,7 @@ mod tests {
         assert_eq!(judge_readable(&installed), Ok(()));
         assert_eq!(judge_readable_directory(&installed), Ok(()));
         // The data directory is stricter: nobody else gets in at all.
-        assert_eq!(judge(&installed), Err(Unprotected::AccessList));
+        assert_eq!(judge(&installed), Err(Unprotected::ReadByOthers));
 
         // Anyone else who may do more than read and run could replace the
         // program.
@@ -441,6 +575,72 @@ mod tests {
     }
 
     #[test]
+    fn what_others_may_only_read_is_refused_for_that_and_nothing_graver() {
+        // What Explorer leaves when someone opens the directory in it and
+        // chooses "Continue": an entry of their own to read by, which the
+        // files get too.
+        let opened_in_explorer = protection(
+            Trustee::Administrators,
+            &[
+                grant(Trustee::System),
+                grant(Trustee::Administrators),
+                reading(Trustee::Other),
+            ],
+        );
+        refused(&opened_in_explorer, Unprotected::ReadByOthers);
+        // Wherever the entry is in the list, however many there are, and
+        // whether or not the files get it.
+        let several = protection(
+            Trustee::System,
+            &[
+                reading(Trustee::Other),
+                grant(Trustee::Administrators),
+                Entry {
+                    passed_on: false,
+                    ..reading(Trustee::Other)
+                },
+            ],
+        );
+        refused(&several, Unprotected::ReadByOthers);
+
+        // One entry that lets anyone else do more, or is not a plain grant,
+        // and it is the list that is refused, wherever that entry is.
+        let denial = Entry {
+            grants: false,
+            ..reading(Trustee::Other)
+        };
+        for graver in [grant(Trustee::Other), denial] {
+            for entries in [
+                [reading(Trustee::Other), graver, grant(Trustee::System)],
+                [graver, grant(Trustee::System), reading(Trustee::Other)],
+                [grant(Trustee::System), reading(Trustee::Other), graver],
+            ] {
+                refused(
+                    &protection(Trustee::Administrators, &entries),
+                    Unprotected::AccessList,
+                );
+            }
+        }
+        // Whose it is comes first here too.
+        refused(
+            &protection(Trustee::Other, &[reading(Trustee::Other)]),
+            Unprotected::Owner,
+        );
+
+        // A directory that hands no grant for administrators on is refused
+        // for that: the reader's entry being handed on protects no file.
+        let nothing_passed_on = protection(
+            Trustee::Administrators,
+            &[kept(Trustee::Administrators), reading(Trustee::Other)],
+        );
+        assert_eq!(judge(&nothing_passed_on), Err(Unprotected::ReadByOthers));
+        assert_eq!(
+            judge_directory(&nothing_passed_on),
+            Err(Unprotected::NotPassedOn)
+        );
+    }
+
+    #[test]
     fn anything_but_a_plain_grant_is_refused() {
         let denial = Entry {
             grants: false,
@@ -516,6 +716,94 @@ mod tests {
     }
 
     #[test]
+    fn the_folder_for_program_data_is_on_the_drive_windows_is_on() {
+        let on = |recorded, drive| program_data(recorded, drive);
+        assert_eq!(
+            on(r"%SystemDrive%\ProgramData", "C:").as_deref(),
+            Ok(r"C:\ProgramData")
+        );
+        // The drive is taken as it is given, and the name of the variable
+        // however it is written.
+        assert_eq!(
+            on(r"%SYSTEMDRIVE%\ProgramData", "d:").as_deref(),
+            Ok(r"d:\ProgramData")
+        );
+        assert_eq!(
+            on(r"%systemdrive%\Program Data\Machine\", "C:").as_deref(),
+            Ok(r"C:\Program Data\Machine")
+        );
+        // A record that names the folder outright needs nothing filled in.
+        assert_eq!(
+            on(r"E:\Café\ProgramData", "C:").as_deref(),
+            Ok(r"E:\Café\ProgramData")
+        );
+    }
+
+    #[test]
+    fn a_record_that_leaves_more_to_the_environment_is_not_gone_by() {
+        for recorded in [
+            // Other variables, whatever Windows itself would make of them.
+            r"%ProgramData%",
+            r"%ALLUSERSPROFILE%",
+            r"%SystemRoot%\..\ProgramData",
+            r"%SystemDrive%\%USERNAME%",
+            r"%HOMEDRIVE%\ProgramData",
+            r"%SystemDrive\ProgramData",
+            r"C:\100%\ProgramData",
+            // Relative to wherever the process was started.
+            "",
+            "ProgramData",
+            r"\ProgramData",
+            r"C:ProgramData",
+            r"%SystemDrive%ProgramData",
+            r"C:",
+            r"%SystemDrive%",
+            r"%SystemDrive%\",
+            r"C:\ProgramData\..\Users\Public",
+            r"C:\.\ProgramData",
+            r"C:\ProgramData\.",
+            r"C:\\ProgramData",
+            r"C:\ProgramData\\",
+            // Not a folder on a drive of this machine.
+            r"\\server\share\ProgramData",
+            r"\\?\C:\ProgramData",
+            r"\??\C:\ProgramData",
+            r"C:/ProgramData",
+            r"C:\ProgramData:stream",
+            r"1:\ProgramData",
+            r"é:\ProgramData",
+        ] {
+            assert_eq!(
+                program_data(recorded, "C:"),
+                Err(DataDirError::Unlocated {
+                    recorded: recorded.to_owned()
+                }),
+                "{recorded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_folder_named_in_full_has_a_drive() {
+        assert_eq!(drive_of(r"C:\Windows"), Some("C:"));
+        assert_eq!(drive_of(r"d:\"), Some("d:"));
+        for other in [
+            "",
+            "C",
+            "C:",
+            "C:Windows",
+            r"\Windows",
+            r"\\server\share\Windows",
+            r"\\?\C:\Windows",
+            r"1:\Windows",
+            r"é:\Windows",
+            "C:/Windows",
+        ] {
+            assert_eq!(drive_of(other), None, "{other:?}");
+        }
+    }
+
+    #[test]
     fn errors_say_what_to_do() {
         let error = DataDirError::Unprotected {
             path: PathBuf::from(r"C:\ProgramData\corelane"),
@@ -527,6 +815,21 @@ mod tests {
              Administrators or SYSTEM. corelane does not leave things like this, and does not \
              repair them. Delete it from an elevated prompt and try again"
         );
+        // What others can only read is not for deleting, and is not said
+        // to be.
+        let read = DataDirError::Unprotected {
+            path: PathBuf::from(r"C:\ProgramData\corelane"),
+            why: Unprotected::ReadByOthers,
+        };
+        assert_eq!(
+            read.to_string(),
+            "C:\\ProgramData\\corelane cannot be used as it is: its access list lets someone \
+             other than Administrators and SYSTEM read it, though not change it. Explorer \
+             leaves such an entry for whoever opens the folder in it and chooses \"Continue\". \
+             Nothing needs deleting: from an elevated prompt, `icacls \
+             \"C:\\ProgramData\\corelane\"` shows who the entry is for, and `icacls \
+             \"C:\\ProgramData\\corelane\" /remove:g <who> /T` takes it away. Then try again"
+        );
         assert_eq!(
             DataDirError::Os {
                 doing: "opening the data directory",
@@ -534,6 +837,16 @@ mod tests {
             }
             .to_string(),
             "opening the data directory failed with Windows error 32"
+        );
+        assert_eq!(
+            DataDirError::Unlocated {
+                recorded: r"%ProgramData%".to_owned()
+            }
+            .to_string(),
+            "Windows has \"%ProgramData%\" on record as its folder for program data. corelane \
+             only goes by a folder that is named in full on a drive of this machine, with \
+             %SystemDrive% for the drive at most: anything else would be for the environment \
+             it was started with to fill in"
         );
     }
 }

@@ -172,7 +172,10 @@ pub enum ProcessError {
     /// The process has exited, or its id now belongs to another process.
     Gone,
     /// Windows refused: the process is protected, or guarded by something
-    /// such as an anti-cheat driver, or corelane lacks the rights.
+    /// such as an anti-cheat driver, or corelane lacks the rights. A
+    /// process that refuses even to be looked at cannot be told from one
+    /// that had its id before it, so this does not say that the process
+    /// that was meant is still there.
     Denied,
     /// The process has a value corelane has no name for, such as a priority
     /// class that is not one of the six, or was asked to take one Windows
