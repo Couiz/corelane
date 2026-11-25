@@ -22,12 +22,14 @@ use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
     ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, GetLastError, LocalFree,
 };
+use windows_sys::Win32::Globalization::{GetOEMCP, MultiByteToWideChar};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_DELAY_UNTIL_REBOOT,
     MoveFileExW,
 };
+use windows_sys::Win32::System::Console::GetConsoleOutputCP;
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles;
@@ -823,8 +825,11 @@ fn schtasks(doing: &'static str, arguments: &[&OsStr]) -> Result<String, Install
         .stdin(Stdio::null())
         .output()
         .map_err(io("starting", &program))?;
-    let mut said = String::from_utf8_lossy(&output.stdout).into_owned();
-    said.push_str(&String::from_utf8_lossy(&output.stderr));
+    // It writes to the console it shares with this process, or would if
+    // it were not read here instead, in the code page of that console.
+    let code_page = output_code_page();
+    let mut said = decoded(&output.stdout, code_page);
+    said.push_str(&decoded(&output.stderr, code_page));
     // It goes into a message, on one line.
     let said: String = said
         .split_whitespace()
@@ -838,6 +843,57 @@ fn schtasks(doing: &'static str, arguments: &[&OsStr]) -> Result<String, Install
         Ok(said)
     } else {
         Err(InstallError::Scheduler { doing, said })
+    }
+}
+
+/// The code page that a program started by this one writes its text in:
+/// that of the console they share. A process without a console has none,
+/// and a program it starts gets a console of its own, which begins with
+/// the code page Windows has for consoles on this machine.
+fn output_code_page() -> u32 {
+    // SAFETY: the call takes nothing, and gives zero without a console.
+    match unsafe { GetConsoleOutputCP() } {
+        // SAFETY: the call takes nothing.
+        0 => unsafe { GetOEMCP() },
+        code_page => code_page,
+    }
+}
+
+/// Reads text that was written in `code_page`. A console on a Windows
+/// that is not in English writes letters that are not UTF-8, and read as
+/// UTF-8 they are lost.
+///
+/// What the code page has no character for comes out as the replacement
+/// character. If Windows does not know the code page at all, the text is
+/// read as UTF-8 as far as it is that.
+fn decoded(bytes: &[u8], code_page: u32) -> String {
+    let utf8 = || String::from_utf8_lossy(bytes).into_owned();
+    let Ok(length @ 1..) = i32::try_from(bytes.len()) else {
+        return utf8();
+    };
+    // SAFETY: `bytes` is valid for reads of `length` bytes. With no room
+    // given, nothing is written and the room that is needed is returned.
+    let needed =
+        unsafe { MultiByteToWideChar(code_page, 0, bytes.as_ptr(), length, null_mut(), 0) };
+    let Ok(room @ 1..) = usize::try_from(needed) else {
+        return utf8();
+    };
+    let mut units = vec![0u16; room];
+    // SAFETY: as above, and `units` is valid for writes of `needed`
+    // units, which is how long it is.
+    let written = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            0,
+            bytes.as_ptr(),
+            length,
+            units.as_mut_ptr(),
+            needed,
+        )
+    };
+    match usize::try_from(written) {
+        Ok(written @ 1..) => String::from_utf16_lossy(units.get(..written).unwrap_or(&units)),
+        _ => utf8(),
     }
 }
 
@@ -1249,9 +1305,42 @@ mod tests {
                 assert_eq!(doing, "looking for the task");
                 assert_ne!(said, "");
                 assert!(!said.contains('\n'));
+                // Every letter of it was read, in whatever language
+                // Windows speaks here.
+                assert!(!said.contains(char::REPLACEMENT_CHARACTER), "{said}");
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn text_is_read_in_the_code_page_it_was_written_in() {
+        // What a console writes for the last letter of this word where
+        // Windows is in English, and in central Europe.
+        let written = b"caf\x82";
+        assert_eq!(decoded(written, 437), "caf\u{e9}");
+        assert_eq!(decoded(written, 852), "caf\u{e9}");
+        // Read as UTF-8, which it is not, the letter was lost.
+        assert_eq!(String::from_utf8_lossy(written), "caf\u{fffd}");
+        // And it is another character where the code page is another.
+        assert_eq!(decoded(written, 1252), "caf\u{201a}");
+        assert_eq!(decoded(b"\x88\xa2d\xab", 852), "\u{142}\u{f3}d\u{17a}");
+
+        // A console can be set to UTF-8 as well.
+        assert_eq!(decoded("caf\u{e9}".as_bytes(), 65001), "caf\u{e9}");
+        assert_eq!(decoded(written, 65001), "caf\u{fffd}");
+
+        assert_eq!(decoded(b"", 437), "");
+        // A code page Windows does not have leaves what is plain plain.
+        assert_eq!(decoded(b"plain", 54321), "plain");
+    }
+
+    #[test]
+    fn there_is_always_a_code_page_to_read_by() {
+        let code_page = output_code_page();
+        assert_ne!(code_page, 0);
+        // Whatever it is, the letters every code page shares are read.
+        assert_eq!(decoded(b"ERROR: 5", code_page), "ERROR: 5");
     }
 
     #[test]
