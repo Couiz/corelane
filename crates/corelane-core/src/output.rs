@@ -17,6 +17,11 @@ const WAITING_LINES: usize = 1024;
 /// must hear a request to stop, whatever becomes of its output. When lines
 /// pile up faster than they are read, the newest are left out and counted,
 /// and the count is said once there is room again, or at the end.
+///
+/// What a line that cannot be written means depends on where the lines go.
+/// A terminal that refuses one is gone, and nothing more is written to it:
+/// see [`Lines::to`]. A log that refuses one is still the log, and may take
+/// the next: see [`Lines::to_log`].
 pub struct Lines {
     waiting: SyncSender<String>,
     /// How many lines were left out and not owned up to yet. The writing
@@ -26,19 +31,120 @@ pub struct Lines {
     written: Receiver<()>,
 }
 
-/// What is said in place of lines that were left out.
+/// What is said in place of `count` lines that were left out, with the
+/// reason.
+fn note(count: usize, why: &str) -> String {
+    if count == 1 {
+        format!("(1 line was left out: {why})")
+    } else {
+        format!("({count} lines were left out: {why})")
+    }
+}
+
+/// What is said in place of lines that were left out because they piled
+/// up.
 fn left_out_note(count: usize) -> String {
-    format!("({count} lines were left out: the output was not being read)")
+    note(count, "the output was not being read")
+}
+
+/// What is said in place of lines that a log did not take.
+fn unwritten_note(count: usize) -> String {
+    note(count, "the log could not be written")
+}
+
+/// What a line that could not be written says about the lines after it.
+#[derive(Clone, Copy)]
+enum Refusal {
+    /// Nobody reads any more, so nothing more is written.
+    Gone,
+    /// That line is lost and the next may fare better.
+    Passing,
+}
+
+/// Writes `line` and what ends it in one piece, so that a line is written
+/// whole or, as far as that can be helped, not at all.
+fn write_line(out: &mut impl Write, mut line: String) -> io::Result<()> {
+    line.push('\n');
+    out.write_all(line.as_bytes())
+}
+
+/// Writes the lines that wait, until no more can come, and then owns up
+/// to those that were left out.
+fn write_all_lines(
+    mut out: impl Write,
+    lines: Receiver<String>,
+    left_out: &AtomicUsize,
+    refusal: Refusal,
+) {
+    // Lines that could not be written and are not owned up to yet. Only a
+    // log has any: for anything else the first one is the end.
+    let mut unwritten = 0;
+    let mut reading = true;
+    for line in lines {
+        if unwritten > 0 {
+            if write_line(&mut out, unwritten_note(unwritten)).is_err() {
+                // Still not: this line shares the lot of those before it.
+                unwritten += 1;
+                continue;
+            }
+            unwritten = 0;
+        }
+        if write_line(&mut out, line).is_err() {
+            match refusal {
+                // A reader that went away is no reason to go on.
+                Refusal::Gone => {
+                    reading = false;
+                    break;
+                }
+                Refusal::Passing => unwritten += 1,
+            }
+        }
+    }
+    // No more lines can come, so what is still left out would otherwise
+    // never be owned up to.
+    if reading {
+        if unwritten > 0 {
+            let _ = write_line(&mut out, unwritten_note(unwritten));
+        }
+        let count = left_out.load(Ordering::Relaxed);
+        if count > 0 {
+            let _ = write_line(&mut out, left_out_note(count));
+        }
+    }
+    let _ = out.flush();
 }
 
 impl Lines {
-    /// Lines that are written to `out`.
+    /// Lines that are written to `out`, for as long as `out` takes them:
+    /// after the first line it refuses, nothing more is written to it and
+    /// it is let go of. This is for a terminal or a pipe, where a line
+    /// that cannot be written means that the reader went away.
     ///
     /// # Errors
     ///
     /// Returns an error when the thread that writes them cannot be
     /// started.
-    pub fn to(mut out: impl Write + Send + 'static) -> io::Result<Self> {
+    pub fn to(out: impl Write + Send + 'static) -> io::Result<Self> {
+        Self::start(out, Refusal::Gone)
+    }
+
+    /// Lines that are written to a log, which is kept in hand until
+    /// [`Lines::finish`], whatever becomes of the lines.
+    ///
+    /// A line the log does not take, because the disk is full for example,
+    /// is left out and counted, and the count is said once the log takes
+    /// lines again, or at the end. Whoever holds the log to keep others
+    /// from it holds it for as long as there are lines to come.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the thread that writes them cannot be
+    /// started.
+    pub fn to_log(log: impl Write + Send + 'static) -> io::Result<Self> {
+        Self::start(log, Refusal::Passing)
+    }
+
+    fn start(out: impl Write + Send + 'static, refusal: Refusal) -> io::Result<Self> {
         let (waiting, lines) = sync_channel::<String>(WAITING_LINES);
         let (busy, written) = channel();
         let left_out = Arc::new(AtomicUsize::new(0));
@@ -47,21 +153,7 @@ impl Lines {
             .spawn({
                 let left_out = Arc::clone(&left_out);
                 move || {
-                    let mut reading = true;
-                    for line in lines {
-                        // A reader that went away is no reason to go on.
-                        if writeln!(out, "{line}").is_err() {
-                            reading = false;
-                            break;
-                        }
-                    }
-                    // No more lines can come, so what is still left out
-                    // would otherwise never be owned up to.
-                    let count = left_out.load(Ordering::Relaxed);
-                    if reading && count > 0 {
-                        let _ = writeln!(out, "{}", left_out_note(count));
-                    }
-                    let _ = out.flush();
+                    write_all_lines(out, lines, &left_out, refusal);
                     drop(busy);
                 }
             })?;
@@ -104,6 +196,7 @@ impl Lines {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::Sender;
 
     use super::*;
@@ -259,5 +352,113 @@ mod tests {
             lines.say(format!("line {number}"));
         }
         assert!(lines.finish(Duration::from_secs(10)));
+    }
+
+    /// Somewhere to write to that refuses some of what it is given, by
+    /// the number of the attempt, and says when it is let go of.
+    struct Refusing {
+        page: Page,
+        refused: std::ops::Range<usize>,
+        attempts: usize,
+        let_go: Arc<AtomicBool>,
+    }
+
+    impl Refusing {
+        fn new(refused: std::ops::Range<usize>) -> (Self, Page, Arc<AtomicBool>) {
+            let page = Page::default();
+            let let_go = Arc::new(AtomicBool::new(false));
+            let refusing = Self {
+                page: page.clone(),
+                refused,
+                attempts: 0,
+                let_go: Arc::clone(&let_go),
+            };
+            (refusing, page, let_go)
+        }
+    }
+
+    impl Write for Refusing {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let attempt = self.attempts;
+            self.attempts += 1;
+            if self.refused.contains(&attempt) {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            self.page.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for Refusing {
+        fn drop(&mut self) {
+            self.let_go.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Waits until `page` ends with `end`, which shows that everything
+    /// said so far was dealt with.
+    fn wait_for(page: &Page, end: &str) {
+        for _ in 0..10_000 {
+            if page.text().ends_with(end) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        panic!("never written: {end:?} after {:?}", page.text());
+    }
+
+    #[test]
+    fn a_log_that_refuses_lines_is_kept_and_takes_the_next() {
+        // The second, third and fourth attempts fail: the line "two", and
+        // then the owning up to it in front of each of the next two.
+        let (log, page, let_go) = Refusing::new(1..4);
+        let mut lines = Lines::to_log(log).unwrap();
+        for line in ["one", "two", "three", "four", "five", "six"] {
+            lines.say(line.to_owned());
+        }
+        wait_for(&page, "six\n");
+
+        // Three lines are gone and owned up to, and the log is still held:
+        // whoever keeps others from it by holding it still does.
+        assert_eq!(
+            page.text(),
+            "one\n(3 lines were left out: the log could not be written)\nfive\nsix\n"
+        );
+        assert!(!let_go.load(Ordering::Relaxed));
+
+        // It is let go of when there is nothing more to come, and by the
+        // time that is known.
+        assert!(lines.finish(Duration::from_secs(10)));
+        assert!(let_go.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn what_a_log_refused_is_owned_up_to_at_the_end_if_not_before() {
+        let (log, page, _) = Refusing::new(1..2);
+        let mut lines = Lines::to_log(log).unwrap();
+        lines.say("one".to_owned());
+        lines.say("two".to_owned());
+        assert!(lines.finish(Duration::from_secs(10)));
+        assert_eq!(
+            page.text(),
+            "one\n(1 line was left out: the log could not be written)\n"
+        );
+    }
+
+    #[test]
+    fn a_reader_that_refuses_a_line_is_written_to_no_more() {
+        // Not a log: the first refusal is taken for the reader going away,
+        // though this one would take the lines after it.
+        let (reader, page, let_go) = Refusing::new(1..2);
+        let mut lines = Lines::to(reader).unwrap();
+        for line in ["one", "two", "three"] {
+            lines.say(line.to_owned());
+        }
+        assert!(lines.finish(Duration::from_secs(10)));
+        assert_eq!(page.text(), "one\n");
+        assert!(let_go.load(Ordering::Relaxed));
     }
 }

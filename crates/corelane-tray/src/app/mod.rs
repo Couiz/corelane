@@ -20,8 +20,14 @@
 //! news that a taskbar was made. Neither is trusted with anything. The
 //! first can at most open the menu, whose answer is a return value and
 //! comes from the person's own keyboard and mouse; the second has the icon
-//! put in place again. And nothing a person opens from here runs with
-//! corelane's rights.
+//! put in place again, once in a while however often it comes. And nothing
+//! a person opens from here runs with corelane's rights.
+//!
+//! Nor does corelane's own work depend on a message getting through. Any
+//! of those programs can fill the window's queue, and then nothing more
+//! can be posted to it. What the other threads have for the window is
+//! therefore kept where the window's thread finds it by itself, and a
+//! message only wakes it: see [`Shared::wake`].
 
 mod unelevated;
 
@@ -29,11 +35,11 @@ use std::cell::{Cell, RefCell};
 use std::io::{self, Write};
 use std::process::ExitCode;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use corelane_core::config::{self, Config, Hotkey, Hotkeys, Modifiers, ReadError};
 use corelane_core::datadir::DataDir;
@@ -66,7 +72,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::icon;
-use crate::model::{self, Action, Board, Entry, Glyph, Notice, Press, Registrar, Status, Step};
+use crate::model::{
+    self, Action, Board, Entry, Glyph, Notice, Parting, Press, Registrar, Status, Step, Throttle,
+};
 use crate::wide::{field, wide};
 
 /// Name of the window's class. Another program with administrator rights
@@ -79,12 +87,11 @@ const CLASS: &str = corelane_core::install::TRAY_WINDOW_CLASS;
 /// because the taskbar is one; so it may come from any of them. The most
 /// a made-up one does is to open the menu.
 const CALLBACK: u32 = WM_APP + 1;
-/// What the serving thread sends when the status has changed. It carries
-/// nothing: the status is read from where it is kept.
-const CHANGED: u32 = WM_APP + 2;
-/// What a thread that was sent on an errand sends when it is back. It
-/// carries nothing either: what was found is handed over another way.
-const BACK: u32 = WM_APP + 3;
+/// What another thread sends when it has left something for the window's
+/// thread: a status that changed, or what an errand found. It carries
+/// nothing, and only wakes the window's thread, which finds what was left
+/// where it is kept.
+const NEWS: u32 = WM_APP + 2;
 
 /// The icon's number among the icons of the window.
 const ICON: u32 = 1;
@@ -92,6 +99,10 @@ const ICON: u32 = 1;
 const RETRY: usize = 1;
 /// How long it waits between two tries, in milliseconds.
 const RETRY_EVERY: u32 = 2000;
+/// How far apart, at least, the times are at which the news that a taskbar
+/// was made has the icon put in place again at once. Any program can send
+/// that news, and each time costs several exchanges with the taskbar.
+const REMAKE_APART: Duration = Duration::from_secs(2);
 
 /// How long leaving waits for everything to be put back.
 const LEAVING: Duration = Duration::from_secs(5);
@@ -176,6 +187,9 @@ struct Shared {
     /// The window to wake when something changes; null before there is
     /// one, and after it stopped listening.
     window: AtomicPtr<core::ffi::c_void>,
+    /// Whether another thread has left something that the window's thread
+    /// has not looked at yet: see [`Shared::wake`].
+    news: AtomicBool,
     data: Arc<DataDir>,
 }
 
@@ -191,17 +205,30 @@ impl Shared {
     /// Changes the status and tells the window, without waiting for it.
     fn set(&self, status: Status) {
         self.board().set(status);
-        self.wake(CHANGED);
+        self.wake();
     }
 
-    /// Sends the window a message that carries nothing, without waiting
-    /// for it.
-    fn wake(&self, message: u32) {
+    /// Has the window's thread look at what was left for it, a status or
+    /// what an errand found, without waiting for it. Called after the
+    /// thing is left, never before.
+    ///
+    /// That there is something to look at is noted here, where the
+    /// window's thread finds it with [`App::look`], and the message does
+    /// no more than wake that thread. So it does no harm when the message
+    /// cannot be posted. That happens when the window's queue is full,
+    /// which any program on the desktop can bring about with the messages
+    /// the window lets through. A full queue has the window's thread at
+    /// work, and it looks after every message it takes from the queue.
+    /// Only while a menu or a message is open does Windows take them, and
+    /// the look waits for the next of these messages that gets through,
+    /// for the timer, or for the menu or message to be closed.
+    fn wake(&self) {
+        self.news.store(true, Ordering::Release);
         let window = self.window.load(Ordering::Relaxed);
         if !window.is_null() {
             // SAFETY: posting takes no pointers. If the window is gone,
             // the call fails and nothing is lost.
-            unsafe { PostMessageW(window, message, 0, 0) };
+            unsafe { PostMessageW(window, NEWS, 0, 0) };
         }
     }
 
@@ -580,10 +607,14 @@ struct App {
     /// read the same file, and one that does not come back is not followed
     /// by more.
     away: Cell<bool>,
-    /// The hotkeys Windows has given this window.
+    /// The hotkeys Windows has given this window. They are had while
+    /// corelane serves and given back when it has stopped.
     bound: Cell<Hotkeys>,
     /// Whether the icon is in the notification area.
     placed: Cell<bool>,
+    /// Keeps the news that a taskbar was made, which any program can
+    /// send, from having the icon put in place again each time.
+    remakes: Cell<Throttle>,
     /// The status the icon shows.
     shown: RefCell<Option<Status>>,
     /// Whether a menu or a message is open. Another menu is not opened
@@ -591,6 +622,8 @@ struct App {
     busy: Cell<bool>,
     /// Whether serving was stopped for good and the log is closed.
     over: Cell<bool>,
+    /// How serving ended when it was stopped for good.
+    parting: Cell<Parting>,
 }
 
 impl App {
@@ -783,7 +816,7 @@ impl App {
             }
             Action::Edit => self.send(Errand::Edit),
             Action::Activity => self.activity(),
-            Action::Exit => self.exit(),
+            Action::Exit => self.leave(LEAVING),
         }
     }
 
@@ -801,9 +834,61 @@ impl App {
         taken
     }
 
+    /// Looks at what the other threads have left since this was last
+    /// done, if anything: what errands found is taken, and a status that
+    /// changed is taken in. See [`Shared::wake`].
+    fn look(&self) {
+        if self.over.get() || !self.shared.news.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        self.back();
+        self.changed();
+    }
+
+    /// Deals with the news that a taskbar was made.
+    ///
+    /// The first time, and again once [`REMAKE_APART`] has passed, the icon
+    /// is put in place anew at once. In between it is taken for lost
+    /// instead. That asks nothing of the taskbar: the timer puts the icon
+    /// in place when it comes round, once for however many times the news
+    /// came. Windows does not say it that often; a program that does gets
+    /// little for it.
+    fn taskbar_made(&self) {
+        let mut remakes = self.remakes.get();
+        let at_once = remakes.admit(Instant::now());
+        self.remakes.set(remakes);
+        if at_once {
+            // Usually the icon went with the old taskbar. Windows also
+            // says this when the taskbar only changed, and another
+            // program may say it for no reason; then the icon is still
+            // there and could not be put in place a second time.
+            self.placed.set(true);
+            self.remove_icon();
+            // What the old taskbar was handed and did not show went
+            // with it.
+            self.shared.board().unsent();
+            self.show();
+        } else {
+            self.lost();
+        }
+    }
+
+    /// Takes in that the status changed: the hotkeys go back to Windows
+    /// if nothing is served any more, and the icon shows what is so now.
+    fn changed(&self) {
+        let status = self.shared.status();
+        let bound = model::held_in(&status, self.bound.get(), &mut Windows(self.window));
+        self.bound.set(bound);
+        self.show();
+    }
+
     /// Asks Windows for the hotkeys a configuration names, in place of
     /// those it has given so far. One that another program has is left
     /// out, and said in the log.
+    ///
+    /// This is for a configuration that is about to be served or is being
+    /// served: the hotkeys are had from the start of serving until
+    /// [`App::changed`] finds that it stopped.
     fn bind(&self, asked: Hotkeys) {
         let (bound, refused) = model::rebind(&asked, &mut Windows(self.window));
         self.bound.set(bound);
@@ -814,8 +899,8 @@ impl App {
         }
     }
 
-    /// Sends a thread on an errand. What it finds comes back in a message,
-    /// to [`App::back`].
+    /// Sends a thread on an errand. What it finds is left for
+    /// [`App::back`], and the window's thread is woken to take it.
     fn send(&self, errand: Errand) {
         let by = match errand {
             Errand::Reload(by) => by,
@@ -840,7 +925,7 @@ impl App {
             .spawn(move || {
                 // If nobody waits for it any more, there is nobody to tell.
                 let _ = found.send(errand.run(&shared));
-                shared.wake(BACK);
+                shared.wake();
             });
         if let Err(error) = sent {
             self.away.set(false);
@@ -930,10 +1015,9 @@ impl App {
             Ok(lines) => self.tell(
                 Kind::Information,
                 &format!(
-                    "{}\n\nThe whole log is log.txt in {}. Reading it takes administrator \
-                     rights.",
+                    "{}\n\n{}",
                     lines.join("\n"),
-                    folder.display()
+                    model::reading_the_log(&logfile::path_in(folder))
                 ),
             ),
             Err(error) => self.tell(
@@ -945,23 +1029,25 @@ impl App {
 
     /// Stops serving, which puts everything back, takes the icon away and
     /// closes the log. Waits for the serving thread, but no longer than
-    /// `patience`.
+    /// `patience`; how that went is kept in `parting`.
     fn shut_down(&self, patience: Duration) {
         if self.over.replace(true) {
             return;
         }
-        if let Some(remote) = self.remote.borrow_mut().take() {
-            if remote.stop_and_wait(patience) {
-                // It has a last line to say, and says it at once.
-                if let Some(thread) = self.serving.borrow_mut().take() {
-                    let _ = thread.join();
-                }
-            } else {
-                self.shared.say(
-                    "corelane did not stop in time. What it changed is on record: start it \
-                     again, or run `corelane reset`, to put it back.",
-                );
+        let remote = self.remote.borrow_mut().take();
+        let parting = match remote {
+            Some(remote) if !remote.stop_and_wait(patience) => Parting::Unfinished,
+            Some(_) | None => Parting::Ended,
+        };
+        self.parting.set(parting);
+        if parting == Parting::Ended {
+            // It has a last line to say, and says it at once.
+            if let Some(thread) = self.serving.borrow_mut().take() {
+                let _ = thread.join();
             }
+        }
+        if let Some(words) = parting.last_words() {
+            self.shared.say(words);
         }
         self.remove_icon();
         // The hotkeys are given back: there is nothing left for them to do.
@@ -973,9 +1059,10 @@ impl App {
         self.shared.finish();
     }
 
-    /// Leaves: the window goes, and with it the program.
-    fn exit(&self) {
-        self.shut_down(LEAVING);
+    /// Leaves: serving is stopped and given `patience` to put everything
+    /// back, and then the window goes, and with it the program.
+    fn leave(&self, patience: Duration) {
+        self.shut_down(patience);
         // SAFETY: the window is this thread's own.
         unsafe { DestroyWindow(self.window) };
     }
@@ -1002,12 +1089,8 @@ impl App {
                 }
                 Some(0)
             }
-            CHANGED => {
-                self.show();
-                Some(0)
-            }
-            BACK => {
-                self.back();
+            NEWS => {
+                self.look();
                 Some(0)
             }
             WM_HOTKEY => {
@@ -1016,18 +1099,35 @@ impl App {
                 Some(0)
             }
             WM_TIMER if wparam == RETRY => {
+                // While a menu or a message is open, Windows takes the
+                // messages from the queue itself, and the look `run`
+                // takes after each of them is not taken. The timer comes
+                // round then too.
+                self.look();
                 self.show();
                 Some(0)
             }
             WM_CLOSE => {
-                self.exit();
+                self.leave(LEAVING);
                 Some(0)
             }
             // Signing out and shutting down are never held up.
             WM_QUERYENDSESSION => Some(1),
             WM_ENDSESSION => {
+                // With nothing here the session is not ending after all,
+                // and corelane stays.
                 if wparam != 0 {
-                    self.shut_down(ENDING);
+                    // As a rule Windows ends the program soon after this
+                    // returns, but not always: the same is sent to have a
+                    // program close while its files are replaced, and a
+                    // shutdown can be called off after it. So the program
+                    // goes by itself once serving is stopped and the log
+                    // closed, which takes no time worth the name on top
+                    // of those. Staying would leave it behind with no
+                    // icon, deaf to everything, its files in use, and
+                    // nothing to keep a second corelane from starting
+                    // beside it.
+                    self.leave(ENDING);
                 }
                 Some(0)
             }
@@ -1037,16 +1137,7 @@ impl App {
                 Some(0)
             }
             message if message == self.taskbar_created => {
-                // Usually the icon went with the old taskbar. Windows also
-                // says this when the taskbar only changed, and another
-                // program may say it for no reason; then the icon is still
-                // there and could not be put in place a second time.
-                self.placed.set(true);
-                self.remove_icon();
-                // What the old taskbar was handed and did not show went
-                // with it.
-                self.shared.board().unsent();
-                self.show();
+                self.taskbar_made();
                 Some(0)
             }
             _ => None,
@@ -1142,7 +1233,7 @@ fn open_log() -> Result<(Arc<DataDir>, Lines), NoStart> {
         log,
         _data: Arc::clone(&data),
     };
-    let lines = Lines::to(held)
+    let lines = Lines::to_log(held)
         .map_err(|error| failed(format!("a thread could not be started: {error}")))?;
     Ok((data, lines))
 }
@@ -1158,7 +1249,8 @@ fn another_is_there() -> bool {
 }
 
 /// Runs corelane in the notification area until the person leaves it or
-/// signs out.
+/// signs out. Returns failure when it could not start, and when it left
+/// without having seen everything put back.
 #[must_use]
 pub fn run() -> ExitCode {
     let (data, log) = match open_log() {
@@ -1187,6 +1279,7 @@ pub fn run() -> ExitCode {
         board: Mutex::new(Board::new()),
         log: Mutex::new(Some(log)),
         window: AtomicPtr::new(null_mut()),
+        news: AtomicBool::new(false),
         data,
     });
     shared.say(&format!("{} is in the notification area.", model::name()));
@@ -1222,9 +1315,11 @@ pub fn run() -> ExitCode {
         away: Cell::new(false),
         bound: Cell::new(Hotkeys::default()),
         placed: Cell::new(false),
+        remakes: Cell::new(Throttle::new(REMAKE_APART)),
         shown: RefCell::new(None),
         busy: Cell::new(false),
         over: Cell::new(false),
+        parting: Cell::new(Parting::Ended),
     }));
     // SAFETY: the call takes no pointers; what is kept is read back in
     // `procedure`.
@@ -1244,13 +1339,21 @@ pub fn run() -> ExitCode {
     while unsafe { GetMessageW(&raw mut message, null_mut(), 0, 0) } > 0 {
         // SAFETY: the message is the one that was just read.
         unsafe { DispatchMessageW(&raw const message) };
+        // Whatever the message was, what another thread left is taken
+        // now, also when the message that was to say so could not be
+        // posted.
+        // SAFETY: the pointer came from a box that is not let go of before
+        // the end of this function, and nothing refers to what it points
+        // to mutably.
+        unsafe { &*app }.look();
     }
 
-    {
+    let parting = {
         // SAFETY: as above.
         let app = unsafe { &*app };
         app.shut_down(LEAVING);
-    }
+        app.parting.get()
+    };
     // SAFETY: the call takes no pointers.
     if unsafe { IsWindow(window) } != 0 {
         // SAFETY: the call takes no pointers; from here on the window's
@@ -1262,5 +1365,12 @@ pub fn run() -> ExitCode {
     // SAFETY: the pointer came from a box, the window that knew it is gone
     // or has forgotten it, and it is not used after this.
     drop(unsafe { Box::from_raw(app) });
-    ExitCode::SUCCESS
+    // When this returns the program ends, and a serving thread that has
+    // not stopped ends with it, wherever it is. That is not a program that
+    // did what it was for.
+    if parting.is_failure() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }

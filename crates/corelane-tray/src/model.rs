@@ -1,5 +1,9 @@
-//! What the notification area shows, worked out from what corelane is
-//! doing. Nothing here touches Windows, so all of it can be tested.
+//! What the notification area shows and what corelane decides there,
+//! worked out from what corelane is doing. Nothing here touches Windows,
+//! so all of it can be tested.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use corelane_core::config::{Hotkey, Hotkeys};
 
@@ -178,6 +182,84 @@ impl Default for Board {
     }
 }
 
+/// Keeps something that anyone can ask for, as often as they like, from
+/// being done more often than once in a while.
+///
+/// The first time it is asked for it is done at once: the one who asks is
+/// most likely Windows, and has a reason. After that it is not done again
+/// until `apart` has passed, however often it is asked for; whoever uses
+/// this sees to it that what was asked for in between is not lost. So a
+/// flood of requests costs one piece of work in every `apart`, not one for
+/// each.
+#[derive(Debug, Clone, Copy)]
+pub struct Throttle {
+    apart: Duration,
+    /// When it was last done.
+    last: Option<Instant>,
+}
+
+impl Throttle {
+    /// One that lets a thing be done once in every `apart`.
+    #[must_use]
+    pub const fn new(apart: Duration) -> Self {
+        Self { apart, last: None }
+    }
+
+    /// Whether what is asked for at `now` is to be done at once. If it
+    /// is, it counts as done at `now`.
+    pub fn admit(&mut self, now: Instant) -> bool {
+        let due = self
+            .last
+            .is_none_or(|last| now.saturating_duration_since(last) >= self.apart);
+        if due {
+            self.last = Some(now);
+        }
+        due
+    }
+}
+
+/// How serving ended when corelane left the notification area.
+///
+/// Leaving tells whoever serves to stop, which puts everything back, and
+/// waits for that, but not for ever: the person wants corelane gone, or
+/// Windows is shutting down. When the wait is given up the program ends
+/// all the same, and whoever serves ends with it, wherever it had got to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Parting {
+    /// Serving had ended, or nothing was being served.
+    Ended,
+    /// Serving had not ended when the wait for it was given up.
+    Unfinished,
+}
+
+impl Parting {
+    /// What the log says about it; `None` when there is nothing to add to
+    /// what whoever served said itself.
+    ///
+    /// Only what is known. Whether everything was put back, and whether
+    /// what was not is on record, is known to whoever serves and to
+    /// nobody else, and it was not heard from. What is known is what puts
+    /// things back whichever it is.
+    #[must_use]
+    pub fn last_words(self) -> Option<&'static str> {
+        match self {
+            Self::Ended => None,
+            Self::Unfinished => Some(
+                "corelane did not stop in time. What it had changed may still be in place: \
+                 start corelane again, or run `corelane reset`, to put it back.",
+            ),
+        }
+    }
+
+    /// Whether the program ends as one that failed. It does when it left
+    /// without knowing that everything was put back: whoever started it,
+    /// or looks at how it ended, is not told that all is well.
+    #[must_use]
+    pub fn is_failure(self) -> bool {
+        self == Self::Unfinished
+    }
+}
+
 /// Windows as far as hotkeys go: something that gives a key combination
 /// to one asker at a time.
 pub trait Registrar {
@@ -215,6 +297,24 @@ pub fn rebind(asked: &Hotkeys, registrar: &mut impl Registrar) -> (Hotkeys, Vec<
         }
     }
     (bound, refused)
+}
+
+/// The hotkeys that are still had once the status is `status`, of those
+/// that were `bound`: all of them while corelane serves, and none when it
+/// has stopped, for then they are given back.
+///
+/// A combination that is had reaches no other program, the game in front
+/// included. That is worth it while pressing one does something. When
+/// nothing is served there is nobody to pause and nobody to hand a
+/// configuration to, so the keys would be taken from every program for
+/// nothing. They are asked for again, with [`rebind`], when corelane is
+/// started.
+pub fn held_in(status: &Status, bound: Hotkeys, registrar: &mut impl Registrar) -> Hotkeys {
+    if !matches!(status, Status::Stopped(_)) || bound.is_empty() {
+        return bound;
+    }
+    let (kept, _) = rebind(&Hotkeys::default(), registrar);
+    kept
 }
 
 /// What can be chosen from the menu.
@@ -333,7 +433,9 @@ impl Press {
     pub fn action(self, status: &Status) -> Option<Action> {
         match (self, status) {
             // Nothing is being placed, so there is nothing to pause and
-            // nobody to hand a configuration to.
+            // nobody to hand a configuration to. The hotkeys are given
+            // back then, see [`held_in`]; this is for a press that was
+            // already on its way.
             (_, Status::Stopped(_)) => None,
             (Self::Pause, Status::Paused) => Some(Action::Resume),
             (Self::Pause, Status::Starting | Status::Running) => Some(Action::Pause),
@@ -455,6 +557,27 @@ pub fn brief(text: &str, most: usize) -> String {
         } else {
             "lines are"
         }
+    )
+}
+
+/// How to read all of the log, for someone who was shown the end of it.
+/// `log` is the log file.
+///
+/// The way that comes to mind first is a trap. The log is in corelane's
+/// data directory, which only administrators can open. File Explorer, in
+/// front of a folder like that, offers an administrator to continue, and
+/// then writes an entry for their account into the folder's access list
+/// for good. corelane refuses a data directory that grants anyone but
+/// Administrators and SYSTEM anything, so it would not start again until
+/// the folder was deleted. A program that has administrator rights itself
+/// reads the file without changing anything.
+#[must_use]
+pub fn reading_the_log(log: &Path) -> String {
+    format!(
+        "To read the whole log, run this in an elevated terminal:\n\nnotepad \"{}\"\n\nDo not \
+         open its folder in File Explorer instead. Explorer offers to give your account access \
+         for good, and corelane refuses to use a folder that lets in anyone but administrators.",
+        log.display()
     )
 }
 
@@ -875,6 +998,60 @@ mod tests {
         assert_eq!(sequences, 100_000);
     }
 
+    #[test]
+    fn what_is_asked_for_in_a_flood_is_done_once_in_a_while() {
+        let apart = Duration::from_secs(2);
+        let start = Instant::now();
+        let at = |millis: u64| start + Duration::from_millis(millis);
+
+        // The first time at once, and then not for a while, however often
+        // it is asked for.
+        let mut throttle = Throttle::new(apart);
+        assert!(throttle.admit(at(0)));
+        let admitted = (1..2000).filter(|millis| throttle.admit(at(*millis)));
+        assert_eq!(admitted.count(), 0);
+        // Once the while is over, once more, counted from then.
+        assert!(throttle.admit(at(2000)));
+        assert!(!throttle.admit(at(3999)));
+        assert!(throttle.admit(at(4000)));
+
+        // A flood that goes on, ten to the millisecond for ten seconds:
+        // five times, not a hundred thousand.
+        let mut throttle = Throttle::new(apart);
+        let admitted = (0..100_000u64)
+            .filter(|tenths| throttle.admit(start + Duration::from_micros(tenths * 100)));
+        assert_eq!(admitted.count(), 5);
+
+        // What is asked for now and then is done each time.
+        let mut throttle = Throttle::new(apart);
+        assert!(
+            [0, 2500, 9000, 11_000]
+                .into_iter()
+                .all(|millis| throttle.admit(at(millis)))
+        );
+
+        // A time before the last one is not far enough from it.
+        let mut throttle = Throttle::new(apart);
+        assert!(throttle.admit(at(5000)));
+        assert!(!throttle.admit(at(1000)));
+    }
+
+    #[test]
+    fn leaving_that_gave_up_waiting_is_a_failure_and_says_only_what_is_known() {
+        assert!(!Parting::Ended.is_failure());
+        assert_eq!(Parting::Ended.last_words(), None);
+
+        assert!(Parting::Unfinished.is_failure());
+        let words = Parting::Unfinished.last_words().unwrap();
+        assert_eq!(
+            words,
+            "corelane did not stop in time. What it had changed may still be in place: start \
+             corelane again, or run `corelane reset`, to put it back."
+        );
+        // Nobody heard whether what was changed is on record.
+        assert!(!words.contains("on record"));
+    }
+
     /// Hands out each key combination to one purpose at a time, as
     /// Windows does, and refuses the ones something else has.
     #[derive(Default)]
@@ -942,6 +1119,49 @@ mod tests {
         // Once they are free, asking again gets them.
         windows.taken_by_others.clear();
         assert_eq!(rebind(&asked, &mut windows), (asked, vec![]));
+    }
+
+    #[test]
+    fn hotkeys_are_given_back_when_corelane_stops_and_had_again_when_it_starts() {
+        let mut windows = Fake::default();
+        let asked = keys(Some("Ctrl+Alt+F9"), Some("Ctrl+Alt+F10"));
+        let (bound, _) = rebind(&asked, &mut windows);
+
+        // They stay for as long as something is served.
+        for status in [Status::Starting, Status::Running, Status::Paused] {
+            assert_eq!(held_in(&status, bound, &mut windows), asked, "{status:?}");
+            assert_eq!(windows.held.len(), 2, "{status:?}");
+        }
+
+        // Once nothing is, Windows has them back, for any program to have.
+        let bound = held_in(&stopped(), bound, &mut windows);
+        assert_eq!(bound, Hotkeys::default());
+        assert_eq!(windows.held.len(), 0);
+        let other = keys(Some("Ctrl+Alt+F9"), None).pause.unwrap();
+        assert!(windows.claim(Press::Pause, other));
+        windows.release(Press::Pause);
+
+        // Still stopped: there is nothing more to give back.
+        assert_eq!(held_in(&stopped(), bound, &mut windows), Hotkeys::default());
+
+        // corelane is started again, and has them again.
+        assert_eq!(rebind(&asked, &mut windows), (asked, vec![]));
+        assert_eq!(windows.held.len(), 2);
+    }
+
+    #[test]
+    fn only_the_hotkeys_that_were_given_are_given_back() {
+        let mut windows = Fake::default();
+        let f9: Hotkey = "Ctrl+Alt+F9".parse().unwrap();
+        windows.taken_by_others.push(f9);
+        let asked = keys(Some("Ctrl+Alt+F9"), Some("Ctrl+Alt+F10"));
+        let (bound, refused) = rebind(&asked, &mut windows);
+        assert_eq!(refused, [f9]);
+
+        assert_eq!(held_in(&stopped(), bound, &mut windows), Hotkeys::default());
+        assert_eq!(windows.held.len(), 0);
+        // What another program has, it still has.
+        assert_eq!(windows.taken_by_others, [f9]);
     }
 
     fn keys(pause: Option<&str>, reload: Option<&str>) -> Hotkeys {
@@ -1105,6 +1325,26 @@ mod tests {
             "one\n(3 more lines are in the log)"
         );
         assert_eq!(brief("", 3), "");
+    }
+
+    #[test]
+    fn the_whole_log_is_read_with_rights_not_by_opening_its_folder() {
+        let log = Path::new("data").join("log.txt");
+        let hint = reading_the_log(&log);
+        // A way that is safe, with the file named in full so that nobody
+        // has to go looking for it.
+        assert!(hint.starts_with("To read the whole log, run this in an elevated terminal:\n\n"));
+        assert!(hint.contains(&format!("\nnotepad \"{}\"\n", log.display())));
+        // And the way that is not, with what comes of it.
+        assert!(hint.contains("Do not open its folder in File Explorer"));
+        assert!(
+            hint.ends_with(
+                "corelane refuses to use a folder that lets in anyone but administrators."
+            )
+        );
+        // It does not send anyone to the folder to read the file there,
+        // as it used to.
+        assert!(!hint.contains("Reading it takes administrator rights"));
     }
 
     #[cfg(windows)]
