@@ -13,7 +13,7 @@ mod windows {
     use corelane_core::config::Config;
     use corelane_core::datadir::DataDirError;
     use corelane_core::output::Lines;
-    use corelane_core::run::{self, Inbox, Report, RunError};
+    use corelane_core::run::{self, Inbox, Report, RunError, Served};
     use corelane_core::text;
     use corelane_core::topology::Topology;
 
@@ -31,29 +31,67 @@ mod windows {
         })
     }
 
-    /// Places programs as `config` says until Ctrl+C, saying what happens
-    /// on standard output and what went wrong on standard error. Returns
-    /// whether all went well.
-    pub(crate) fn serve(config: Config, topology: &Topology) -> bool {
-        match serve_until_stopped(config, topology) {
-            Ok(()) => true,
-            Err(message) => {
-                // By now everything is put back, and a reader that is
-                // stuck must not keep the program from ending: this is not
-                // waited for either.
-                if let Ok(mut errors) = Lines::to(std::io::stderr()) {
-                    errors.say(format!("error: {message}"));
-                    let _ = errors.finish(LAST_WORDS);
+    /// What went wrong while serving and when it ended, each as a line
+    /// for standard error. Nothing, when serving went on until it was
+    /// asked to stop and everything was put back.
+    fn complaints(served: &Served) -> Vec<String> {
+        let mut complaints: Vec<String> = served
+            .errors
+            .iter()
+            .map(|error| match error {
+                RunError::DataDir(DataDirError::NeedsAdministrator) => {
+                    "run needs administrator rights; start it from an elevated terminal".to_owned()
                 }
-                false
-            }
+                error => error.to_string(),
+            })
+            .collect();
+        match served.left {
+            0 => {}
+            1 => complaints.push(
+                "1 setting could not be put back and stays on record; run `corelane reset` to \
+                 try it again"
+                    .to_owned(),
+            ),
+            left => complaints.push(format!(
+                "{left} settings could not be put back and stay on record; run `corelane \
+                 reset` to try them again"
+            )),
         }
+        complaints
     }
 
-    fn serve_until_stopped(config: Config, topology: &Topology) -> Result<(), String> {
+    /// Places programs as `config` says until Ctrl+C, saying what happens
+    /// on standard output and what went wrong on standard error. Returns
+    /// whether all went well: serving went on until it was asked to stop,
+    /// and everything was put back.
+    pub(crate) fn serve(config: Config, topology: &Topology) -> bool {
+        let complaints = serve_until_stopped(config, topology).unwrap_or_else(|why| vec![why]);
+        if complaints.is_empty() {
+            return true;
+        }
+        // By now everything is put back as far as it could be, and a
+        // reader that is stuck must not keep the program from ending: this
+        // is not waited for either.
+        if let Ok(mut errors) = Lines::to(std::io::stderr()) {
+            for complaint in complaints {
+                errors.say(format!("error: {complaint}"));
+            }
+            let _ = errors.finish(LAST_WORDS);
+        }
+        false
+    }
+
+    /// Serves until it is asked to stop or cannot go on, and returns what
+    /// went wrong on the way, if anything did.
+    ///
+    /// # Errors
+    ///
+    /// Says why serving could not even be tried.
+    fn serve_until_stopped(config: Config, topology: &Topology) -> Result<Vec<String>, String> {
         let inbox = Inbox::new();
-        run::stop_on_break(inbox.remote())
-            .map_err(|error| format!("could not listen for Ctrl+C: {error}"))?;
+        run::stop_on_break(inbox.remote()).map_err(|error| {
+            format!("could not listen for Ctrl+C and for the end of the session: {error}")
+        })?;
         let mut lines = Lines::to(std::io::stdout())
             .map_err(|error| format!("could not start writing output: {error}"))?;
         let served = run::serve(config, &inbox, |report| {
@@ -61,19 +99,15 @@ mod windows {
                 lines.say(line);
             }
         });
-        if served.is_ok() {
+        // Said when it stopped because it was asked to. What it could not
+        // put back then is not left at that: see `complaints`.
+        if served.errors.is_empty() {
             lines.say("corelane has stopped.".to_owned());
         }
-        // Everything is put back by now. A reader that is stuck does not
-        // keep the program from ending.
+        // Everything is put back by now, as far as it could be. A reader
+        // that is stuck does not keep the program from ending.
         let _ = lines.finish(LAST_WORDS);
-        match served {
-            Ok(()) => Ok(()),
-            Err(RunError::DataDir(DataDirError::NeedsAdministrator)) => {
-                Err("run needs administrator rights; start it from an elevated terminal".to_owned())
-            }
-            Err(error) => Err(error.to_string()),
-        }
+        Ok(complaints(&served))
     }
 
     #[cfg(test)]
@@ -93,6 +127,59 @@ mod windows {
                 line(&Report::Ready { processes: 312 }, &topology).unwrap(),
                 "corelane is running and has looked at 312 processes. Press Ctrl+C to stop."
             );
+        }
+
+        #[test]
+        fn serving_that_ended_well_leaves_nothing_to_complain_of() {
+            let served = Served {
+                errors: Vec::new(),
+                left: 0,
+            };
+            assert_eq!(complaints(&served), Vec::<String>::new());
+        }
+
+        #[test]
+        fn what_stays_on_record_is_counted_and_reset_is_named() {
+            let left = |left| {
+                complaints(&Served {
+                    errors: Vec::new(),
+                    left,
+                })
+            };
+            assert_eq!(
+                left(1),
+                [
+                    "1 setting could not be put back and stays on record; run `corelane reset` to \
+                  try it again"
+                ]
+            );
+            assert_eq!(
+                left(3),
+                [
+                    "3 settings could not be put back and stay on record; run `corelane reset` \
+                  to try them again"
+                ]
+            );
+        }
+
+        #[test]
+        fn everything_that_went_wrong_is_said() {
+            let served = Served {
+                errors: vec![
+                    RunError::WatchEnded,
+                    RunError::DataDir(DataDirError::NeedsAdministrator),
+                ],
+                left: 2,
+            };
+            let complaints = complaints(&served);
+            assert_eq!(complaints.len(), 3, "{complaints:?}");
+            assert_eq!(complaints[0], RunError::WatchEnded.to_string());
+            // Said in terms of the command, not of the directory.
+            assert_eq!(
+                complaints[1],
+                "run needs administrator rights; start it from an elevated terminal"
+            );
+            assert!(complaints[2].starts_with("2 settings could not be put back"));
         }
 
         #[test]

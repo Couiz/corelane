@@ -213,8 +213,10 @@ Both only look. `status` says that it could not tell where it could not, and
 corelane changes two things about a program: its CPU Sets and, where a rule
 asks for it, its priority. Before it changes one, it writes down what the
 program had, and it puts that back when it is paused or stops. If it was
-stopped without getting the chance, `corelane reset` does it, from an
-elevated terminal and with no corelane running:
+stopped without getting the chance, the next corelane that starts does it
+before anything else, even one with no configuration it can use. `corelane
+reset` does it without starting one, from an elevated terminal and with no
+corelane running:
 
 ```console
 > corelane reset

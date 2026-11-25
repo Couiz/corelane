@@ -5,12 +5,25 @@
 //! journal in it, starts listening for process starts and exits, and hands
 //! what it hears to an [`Engine`], with what Windows says about each
 //! process. When it returns, everything the engine changed has been put
-//! back.
+//! back, as far as Windows let it be: what it returns says how many
+//! changes were not, and stay on record in the journal.
+//!
+//! What a run that did not get to stop left changed is put back before any
+//! of that, as soon as the journal is open: nothing that serving needs
+//! besides, and may not get, stands in the way of it. [`recover`] does
+//! that and no more, for whoever has nothing to serve with.
 //!
 //! Reports of starts and exits are a hint, not a record: Windows may drop
 //! them. So the engine is not left to them alone. Every process is gone
-//! over when serving starts, whenever reports are known to have been lost,
-//! and at a fixed interval regardless of how busy the machine is.
+//! over when serving starts, when reports are known to have been lost, and
+//! at a fixed interval regardless of how busy the machine is.
+//!
+//! Going over every process takes longer than a report takes to arrive. So
+//! when reports are lost because they come too fast, it is done at a
+//! measured pace, with the reports dealt with in between: otherwise each
+//! look would lose the reports that the next look is for.
+
+mod session_end;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +33,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use std::{fmt, io, thread};
 
+use session_end::SessionEnd;
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::core::BOOL;
@@ -38,6 +52,16 @@ use crate::watch::{ProcessEvent, Subject, WatchError, Watcher};
 /// what bounds how long one stays missed.
 const LOOK_AGAIN: Duration = Duration::from_secs(30);
 
+/// How long the engine goes by reports alone after it went over every
+/// process because reports were lost, before it does so again for the same
+/// reason.
+///
+/// Reports are lost when they come faster than they are dealt with, and a
+/// look at every process is the slowest thing the engine does. Looking
+/// again whenever more were lost would keep it from the reports for as
+/// long as they keep coming, and say so in the log each time.
+const LOST_AGAIN: Duration = Duration::from_secs(1);
+
 /// Most reports and requests that wait to be dealt with.
 const QUEUE: usize = 4096;
 
@@ -45,8 +69,10 @@ const QUEUE: usize = 4096;
 /// again.
 const FULL_INBOX: Duration = Duration::from_millis(5);
 
-/// How long the closing of the console waits for everything to be put
-/// back. Windows ends the process a few seconds after it asks.
+/// How long the closing of the console, a logoff and a shutdown wait for
+/// everything to be put back. Windows waits five seconds for a program's
+/// answer to each of them before it takes the program to be stuck, and may
+/// end it as soon as it has answered.
 const CLOSING: Duration = Duration::from_secs(4);
 
 /// What reaches the engine while it serves.
@@ -253,6 +279,11 @@ pub enum RunError {
     Processes(ProcessError),
     /// A thread could not be started.
     Thread(io::Error),
+    /// Everything was put back when serving ended, as far as Windows let
+    /// it be, but the journal could not be brought up to date with that.
+    /// It lists changes that are no longer in place, which the next run
+    /// or `corelane reset` finds out.
+    PutBack(JournalError),
 }
 
 impl fmt::Display for RunError {
@@ -270,6 +301,11 @@ impl fmt::Display for RunError {
             ),
             Self::Processes(error) => write!(f, "could not list the running processes: {error}"),
             Self::Thread(error) => write!(f, "could not start a thread: {error}"),
+            Self::PutBack(error) => write!(
+                f,
+                "the programs were dealt with, but the record of changes could not be updated: \
+                 {error}"
+            ),
         }
     }
 }
@@ -294,24 +330,57 @@ from! {
     WatchError => Watch,
 }
 
+/// How serving ended.
+#[derive(Debug)]
+pub struct Served {
+    /// What went wrong, in the order it did: why serving could not start
+    /// or could not go on, and then why the journal could not be brought
+    /// up to date when everything was put back. Nothing, when serving went
+    /// on until it was asked to stop.
+    pub errors: Vec<RunError>,
+    /// How many changes Windows would not let be put back when serving
+    /// ended: its own, or those of an earlier run if it did not get as
+    /// far as placing anything. They stay on record in the journal, for
+    /// the next run or for `corelane reset` to try again. Each was also
+    /// told to `report`.
+    ///
+    /// What a journal that could not be brought up to date still lists is
+    /// not counted: [`RunError::PutBack`] in `errors` stands for that.
+    pub left: usize,
+}
+
+impl Served {
+    /// Serving that ended with `error` before it placed anything, with
+    /// `left` changes of an earlier run still on record.
+    fn failed(error: RunError, left: usize) -> Self {
+        Self {
+            errors: vec![error],
+            left,
+        }
+    }
+}
+
 /// Places processes as `config` says until a [`Remote`] of `inbox` asks
 /// for a stop, and then puts everything back.
+///
+/// What a run that did not get to stop left changed is put back first of
+/// all, whether or not serving can start after that.
 ///
 /// `report` is told what happens on the way. It is called on the thread
 /// that serves, between one process and the next, so it must not wait for
 /// anything: while it does, nothing is placed, and a stop is not heard.
 ///
-/// # Errors
-///
-/// Returns a [`RunError`] when serving cannot start or cannot go on.
-/// Everything that was changed is put back first, as far as that is still
-/// possible; what is not is on record in the journal for the next run or
-/// for `corelane reset`.
-pub fn serve(config: Config, inbox: &Inbox, report: impl FnMut(Report)) -> Result<(), RunError> {
+/// However serving ends, also when it cannot go on, everything that was
+/// changed is put back first, as far as that is still possible. What is
+/// not is on record in the journal for the next run or for `corelane
+/// reset`, and [`Served`] says how much that is and what went wrong.
+pub fn serve(config: Config, inbox: &Inbox, report: impl FnMut(Report)) -> Served {
     // Told to those who wait even if the directory cannot be opened.
     let _ending = Ending(Arc::clone(&inbox.ended));
-    let data = DataDir::open()?;
-    serve_in(data.path(), None, config, inbox, report)
+    match DataDir::open() {
+        Ok(data) => serve_in(data.path(), None, config, inbox, report),
+        Err(error) => Served::failed(error.into(), 0),
+    }
 }
 
 /// [`serve`] with the journal and the watcher's lock in `dir`, and with a
@@ -322,47 +391,220 @@ fn serve_in(
     config: Config,
     inbox: &Inbox,
     mut report: impl FnMut(Report),
-) -> Result<(), RunError> {
+) -> Served {
     let _ending = Ending(Arc::clone(&inbox.ended));
-    let topology = topology::detect()?;
-    let host = host()?;
-    let prepare = |config: Config| Setup::new(config, &topology, host.clone());
-    let setup = prepare(config)?;
+    // Before anything that serving needs and may not get: programs are
+    // not left as a run that died left them because the processor cannot
+    // be read, or because nothing can be listened for.
+    let (applier, recovered) = match take_over(dir, System, &mut report) {
+        Ok(taken) => taken,
+        Err(error) => return Served::failed(error, 0),
+    };
+    let served = start_and_serve(
+        dir,
+        session,
+        config,
+        inbox,
+        applier,
+        &recovered,
+        &mut report,
+    );
+    match served {
+        Ok(served) => served,
+        // Nothing was placed, so what is on record is what could not be
+        // put back just now.
+        Err(error) => Served::failed(error, not_put_back(&recovered)),
+    }
+}
+
+/// What came of [`recover`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recovered {
+    /// Everything the journal listed was dealt with.
+    Done {
+        /// How many changes Windows would not let be put back. They stay
+        /// on record, to be tried again.
+        left: usize,
+    },
+    /// Another corelane has the journal, and looks after what is in it.
+    InUse,
+}
+
+/// Puts back what a corelane that did not get to stop left changed, and
+/// does nothing else: no program is placed.
+///
+/// [`serve`] does this itself, first of all. This is for whoever has
+/// nothing to serve with: a configuration that is missing or cannot be
+/// used is no reason to leave programs as they were left.
+///
+/// `report` is told what the journal was found to be and what came of
+/// each change in it. The data directory is not created for this: where
+/// there is none, there is no journal, and nothing to put back.
+///
+/// This reads and writes files and changes processes. It takes a moment,
+/// and may take longer; it is not for a thread that must not wait.
+///
+/// # Errors
+///
+/// Returns a [`RunError`] when the data directory or the journal cannot
+/// be used. That another corelane has the journal is not one: see
+/// [`Recovered::InUse`].
+pub fn recover(mut report: impl FnMut(Report)) -> Result<Recovered, RunError> {
+    match DataDir::find()? {
+        Some(data) => recover_in(data.path(), &mut report),
+        None => Ok(Recovered::Done { left: 0 }),
+    }
+}
+
+/// [`recover`] with the journal in `dir`.
+fn recover_in(dir: &Path, report: &mut impl FnMut(Report)) -> Result<Recovered, RunError> {
+    match take_over(dir, System, report) {
+        // The journal is let go of here, for the next corelane.
+        Ok((_, recovered)) => Ok(Recovered::Done {
+            left: not_put_back(&recovered),
+        }),
+        Err(RunError::Journal(JournalError::InUse)) => Ok(Recovered::InUse),
+        Err(error) => Err(error),
+    }
+}
+
+/// Opens the journal in `dir`, which keeps every other corelane from it,
+/// and puts back everything it lists: what a run that did not get to stop
+/// left changed. `report` is told what the journal was found to be and
+/// what came of each change.
+///
+/// Returns the journal, in the hands of what changes processes, and what
+/// was told about the changes. What could not be put back is still in the
+/// journal.
+///
+/// This needs the journal and nothing else.
+fn take_over<P: Processes>(
+    dir: &Path,
+    processes: P,
+    report: &mut impl FnMut(Report),
+) -> Result<(Applier<P>, Vec<Notice>), RunError> {
     let (journal, damaged) = Journal::open(dir)?;
     if let Some(problem) = damaged {
         report(Report::DamagedJournal(problem));
     }
+    let mut applier = Applier::new(processes, journal);
+    let recovered: Vec<Notice> = applier
+        .release_all()?
+        .into_iter()
+        .map(Notice::Recovered)
+        .collect();
+    tell(report, recovered.clone());
+    Ok((applier, recovered))
+}
+
+/// What is worth telling of the notices `again`, when `told` was told a
+/// moment ago: everything but what only repeats it.
+fn news(again: Vec<Notice>, told: &[Notice]) -> Vec<Notice> {
+    again
+        .into_iter()
+        .filter(|notice| !told.contains(notice))
+        .collect()
+}
+
+/// Gets everything ready and serves, with the journal that `applier` has
+/// and that `recovered` was told about already.
+///
+/// # Errors
+///
+/// Returns a [`RunError`] when serving cannot start. No process was
+/// placed then.
+fn start_and_serve(
+    dir: &Path,
+    session: Option<&str>,
+    config: Config,
+    inbox: &Inbox,
+    applier: Applier<System>,
+    recovered: &[Notice],
+    report: &mut impl FnMut(Report),
+) -> Result<Served, RunError> {
+    let topology = topology::detect()?;
+    let host = host()?;
+    let prepare = |config: Config| Setup::new(config, &topology, host.clone());
+    let setup = prepare(config)?;
     // Before the first look at the processes, so that none starts unseen
     // between that look and the first report.
     let (watcher, events) = match session {
         Some(name) => Watcher::start_named(dir, name)?,
         None => Watcher::start(dir)?,
     };
-    let (mut engine, recovered) = Engine::new(setup, Applier::new(System, journal))?;
-    tell(&mut report, recovered);
+    // The engine starts by putting back what its journal lists, which by
+    // now is only what could not be put back a moment ago. That it still
+    // cannot be is not said twice.
+    let (engine, again) = Engine::new(setup, applier)?;
+    tell(report, news(again, recovered));
     let forwarding = Forwarding::start(events, inbox.sender.clone())?;
 
-    let served = pump(
-        &mut engine,
+    let served = pump_and_stop(
+        engine,
         &Windows(&watcher),
         inbox,
-        LOOK_AGAIN,
+        Pace {
+            look_again: LOOK_AGAIN,
+            lost_again: LOST_AGAIN,
+        },
         &prepare,
-        &mut report,
+        report,
     );
-    // However serving ended, everything is put back, as far as it goes.
-    let stopped = engine.stop().map(|notices| tell(&mut report, notices));
     // The session first, which ends the reports at their source; then the
     // thread that hands them on has nothing left to wait for.
     drop(watcher);
     forwarding.end();
-    served.and(stopped.map_err(RunError::from))
+    Ok(served)
+}
+
+/// Feeds the engine until serving ends, and then has it put everything
+/// back, however serving ended. Neither what ended serving nor what went
+/// wrong after that is left out of what this comes to.
+fn pump_and_stop<P: Processes>(
+    mut engine: Engine<P>,
+    surroundings: &impl Surroundings,
+    inbox: &Inbox,
+    pace: Pace,
+    prepare: &impl Fn(Config) -> Result<Setup, PatternError>,
+    report: &mut impl FnMut(Report),
+) -> Served {
+    let mut errors = Vec::new();
+    errors.extend(pump(&mut engine, surroundings, inbox, pace, prepare, report).err());
+    // However serving ended, everything is put back, as far as it goes.
+    let left = match engine.stop() {
+        Ok(notices) => {
+            let left = not_put_back(&notices);
+            tell(report, notices);
+            left
+        }
+        Err(error) => {
+            errors.push(RunError::PutBack(error));
+            0
+        }
+    };
+    Served { errors, left }
 }
 
 fn tell(report: &mut impl FnMut(Report), notices: Vec<Notice>) {
     for notice in notices {
         report(Report::Notice(notice));
     }
+}
+
+/// How many of the changes these notices are about could not be put back.
+/// That is how many of them the journal still lists: a change leaves it
+/// when it is put back, when someone else has changed the value since, and
+/// when its process is gone.
+fn not_put_back(notices: &[Notice]) -> usize {
+    notices
+        .iter()
+        .filter(|notice| match notice {
+            Notice::Recovered(release) | Notice::Released { release, .. } => {
+                release.outcome.is_err()
+            }
+            Notice::Placed { .. } | Notice::BackgroundOn | Notice::BackgroundOff => false,
+        })
+        .count()
 }
 
 /// The thread that hands the watcher's reports to the inbox.
@@ -514,12 +756,28 @@ fn facts(details: Details, reported: Option<u32>) -> Facts {
     }
 }
 
+/// How often the engine goes over every process while it serves.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    /// How long after the last time it does so whatever happens.
+    look_again: Duration,
+    /// How long it goes by reports alone after it did so because reports
+    /// were lost, before it does so again for that reason.
+    lost_again: Duration,
+}
+
 /// Feeds the engine until it is asked to stop.
 ///
 /// Every process is gone over at the start, when reports were lost, and
-/// every `look_again`, counted from the last time and not from the last
-/// report: on a machine where something starts every few seconds, waiting
-/// for a quiet moment would mean never looking.
+/// every `pace.look_again`, counted from the last time and not from the
+/// last report: on a machine where something starts every few seconds,
+/// waiting for a quiet moment would mean never looking.
+///
+/// Reports that were lost are looked into at once, before the next report
+/// is believed, unless that was done less than `pace.lost_again` ago. Then
+/// it waits until that time is up, and the reports that come meanwhile are
+/// dealt with as they come. While reports are lost over and over, that
+/// makes one look, and one [`Report::LostReports`], every `lost_again`.
 ///
 /// While placing is paused the engine knows no process and is told of
 /// none: nothing is placed, so nothing needs to be known. Going on starts
@@ -529,7 +787,7 @@ fn pump<P: Processes>(
     engine: &mut Engine<P>,
     surroundings: &impl Surroundings,
     inbox: &Inbox,
-    look_again: Duration,
+    pace: Pace,
     prepare: &impl Fn(Config) -> Result<Setup, PatternError>,
     report: &mut impl FnMut(Report),
 ) -> Result<(), RunError> {
@@ -540,9 +798,20 @@ fn pump<P: Processes>(
     let mut paused = false;
     // A configuration that came in while paused.
     let mut waiting: Option<Setup> = None;
-    let mut look_at = Instant::now() + look_again;
+    let mut look_at = Instant::now() + pace.look_again;
+    // Whether reports were lost since every process was last gone over,
+    // and the earliest that it is done again for that.
+    let mut lost = false;
+    let mut lost_look_at = Instant::now();
     loop {
-        let wait = look_at.saturating_duration_since(Instant::now());
+        // Reports that were lost are not left waiting for the next report
+        // to come in.
+        let next = if lost {
+            look_at.min(lost_look_at)
+        } else {
+            look_at
+        };
+        let wait = next.saturating_duration_since(Instant::now());
         let input = inbox.receiver.recv_timeout(wait);
         if inbox.stop.load(Ordering::Relaxed) {
             return Ok(());
@@ -550,21 +819,33 @@ fn pump<P: Processes>(
         if surroundings.reports_ended() {
             return Err(RunError::WatchEnded);
         }
-        // Before anything else is believed: what was lost may be what the
-        // next report builds on.
-        let lost = surroundings.lost_reports();
-        let due = Instant::now() >= look_at;
+        lost |= surroundings.lost_reports();
+        let now = Instant::now();
+        let due = now >= look_at;
         if due {
             // Moved on even while paused, when there is nothing to look
             // at: a time that stays in the past would mean no waiting.
-            look_at = Instant::now() + look_again;
+            look_at = now + pace.look_again;
         }
-        if !paused && (lost || due) {
-            if lost {
+        if paused {
+            // No process is known, so none was missed: going on starts
+            // with a look at every one of them.
+            lost = false;
+        } else if due || (lost && now >= lost_look_at) {
+            // Before anything else is believed: what was lost may be what
+            // the next report builds on.
+            let was_lost = std::mem::take(&mut lost);
+            if was_lost {
                 report(Report::LostReports);
             }
             go_over(engine, surroundings, report)?;
-            look_at = Instant::now() + look_again;
+            // Counted from the end of the look. However long it took, the
+            // reports get their turn before the next one.
+            let now = Instant::now();
+            look_at = now + pace.look_again;
+            if was_lost {
+                lost_look_at = now + pace.lost_again;
+            }
         }
         // A report taken out before that look is older than the look. It
         // is still told: the engine ignores what it knows already.
@@ -591,7 +872,7 @@ fn pump<P: Processes>(
                     tell(report, engine.reconfigure(setup)?);
                 }
                 go_over(engine, surroundings, report)?;
-                look_at = Instant::now() + look_again;
+                look_at = Instant::now() + pace.look_again;
                 continue;
             }
             Ok(Input::Reload(config)) => {
@@ -652,16 +933,36 @@ fn host() -> Result<Host, RunError> {
 /// What Ctrl+C and its like ask to stop.
 static ON_BREAK: OnceLock<Remote> = OnceLock::new();
 
-/// Makes Ctrl+C, Ctrl+Break, the closing of the console window, a logoff
-/// and a shutdown ask `stopper` for a stop. They then wait a few seconds
-/// for serving to end, because Windows ends the process once the last
-/// three are answered.
+/// What hears that the session is ending, kept for as long as the program
+/// runs.
+static ON_SESSION_END: OnceLock<SessionEnd> = OnceLock::new();
+
+/// Makes what ends a program in a terminal ask `stopper` for a stop
+/// instead, so that everything is put back first:
+///
+/// - **Ctrl+C, Ctrl+Break and the closing of the console window** come to
+///   the console's control handler. It waits a few seconds for serving to
+///   end before it answers, because Windows ends the process once the
+///   closing of the window is answered.
+/// - **A logoff and a shutdown** come to a window that is never shown,
+///   which waits the same way. Windows tells the control handler of them
+///   only in a program that has loaded neither user32.dll nor gdi32.dll,
+///   and corelane loads the first; any other program hears of them through
+///   its windows, or not at all. The handler acts on them all the same,
+///   should they come.
+/// - **A request to close that window**, which is how one program asks
+///   another to leave, is a request to stop like Ctrl+C.
+///
+/// What ends the process without asking, such as Task Manager's "End
+/// task", is not heard by anything. The changes are then on record for
+/// the next run or for `corelane reset`.
 ///
 /// It can be set up once in a process; later calls change nothing.
 ///
 /// # Errors
 ///
-/// Returns an error when Windows refuses to register the handler.
+/// Returns an error when Windows refuses to register the handler or to
+/// make the window, or when the window's thread cannot be started.
 pub fn stop_on_break(stopper: Remote) -> io::Result<()> {
     /// Called by Windows on a thread of its own.
     unsafe extern "system" fn on_break(_kind: u32) -> BOOL {
@@ -676,12 +977,16 @@ pub fn stop_on_break(stopper: Remote) -> io::Result<()> {
         }
     }
 
-    let _ = ON_BREAK.set(stopper);
+    if ON_BREAK.set(stopper.clone()).is_err() {
+        return Ok(());
+    }
     // SAFETY: the handler is a function that lives as long as the program
     // and touches only what is safe to touch from any thread.
     if unsafe { SetConsoleCtrlHandler(Some(on_break), 1) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    // Only one call gets this far, so there is no other to keep.
+    let _ = ON_SESSION_END.set(SessionEnd::start(stopper, CLOSING)?);
     Ok(())
 }
 
