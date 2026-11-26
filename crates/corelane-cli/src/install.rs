@@ -10,8 +10,14 @@ use corelane_core::journal;
 use corelane_core::text::SETTLING_A_RECORD_SET_ASIDE;
 
 /// What is said after installing. `configured` is whether the account has
-/// a configuration, if that could be told.
-pub(crate) fn installed(installed: &Installed, configured: Option<bool>) -> String {
+/// a configuration, if that could be told. `init_refused_here` is
+/// whether `corelane init`, which creates one, refuses to run from the
+/// terminal this is said in.
+pub(crate) fn installed(
+    installed: &Installed,
+    configured: Option<bool>,
+    init_refused_here: bool,
+) -> String {
     let Installed {
         folder,
         started,
@@ -31,10 +37,13 @@ pub(crate) fn installed(installed: &Installed, configured: Option<bool>) -> Stri
          corelane-tray.exe in that folder.\n"
     });
     if configured == Some(false) {
-        out.push_str(
-            "There is no configuration yet, so it places nothing. Create one from a terminal \
-             that is not elevated",
-        );
+        out.push_str("There is no configuration yet, so it places nothing. Create one");
+        // Only where this terminal is no place for it. Where every
+        // terminal has administrator rights, there is no other kind to
+        // send anyone to, and `init` runs in this one.
+        if init_refused_here {
+            out.push_str(" from a terminal that is not elevated");
+        }
         out.push_str(&how_to_run(&folder.join("corelane.exe"), "init"));
     }
     out
@@ -135,7 +144,8 @@ pub(crate) fn removed(removed: &Removed) -> String {
     for path in after_restart {
         let _ = writeln!(
             out,
-            "This program was in use. It is now {} and goes when Windows is next started.",
+            "A program could not be removed yet, as one that is still running cannot. It is \
+             now {} and goes when Windows is next started.",
             path.display()
         );
     }
@@ -209,8 +219,9 @@ fn left_behind(Left { path, why }: &Left) -> String {
              it.\n"
         ),
         WhyLeft::SetAside => format!(
-            "This program was in use. It is now {path}, and Windows did not take the order to \
-             remove it when it is next started: delete it once it is no longer in use.\n"
+            "A program could not be removed yet, as one that is still running cannot. It is \
+             now {path}, and Windows did not take the order to remove it when it is next \
+             started: delete it yourself later.\n"
         ),
         WhyLeft::Refused(said) => format!("{path} could not be removed and stays: {said}\n"),
     }
@@ -242,7 +253,7 @@ mod tests {
     #[test]
     fn installing_says_where_it_is_and_that_it_runs() {
         assert_eq!(
-            installed(&in_place(true), Some(true)),
+            installed(&in_place(true), Some(true), true),
             "corelane is installed in C:\\Program Files\\corelane and starts whenever you \
              sign in.\n\
              It is running now: look for its icon in the notification area.\n"
@@ -250,8 +261,13 @@ mod tests {
         // Whether there is a configuration could not be told: nothing is
         // said about it.
         assert_eq!(
-            installed(&in_place(true), None),
-            installed(&in_place(true), Some(true))
+            installed(&in_place(true), None, true),
+            installed(&in_place(true), Some(true), true)
+        );
+        // Nor about where to create one, when there is one.
+        assert_eq!(
+            installed(&in_place(true), Some(true), false),
+            installed(&in_place(true), Some(true), true)
         );
     }
 
@@ -260,32 +276,49 @@ mod tests {
         let text = installed(
             &Installed {
                 displaced: vec![Displaced {
-                    path: PathBuf::from(r"C:\Windows\Temp\corelane-removed-1-0-corelane.exe"),
+                    path: PathBuf::from(r"C:\Program Files\corelane.old\1-0-corelane.exe"),
                     goes_at_restart: true,
                 }],
                 ..in_place(true)
             },
             Some(true),
+            true,
         );
         assert_eq!(
             text,
             "corelane is installed in C:\\Program Files\\corelane and starts whenever you \
              sign in.\n\
-             A program that was installed before was still in use. It is now \
-             C:\\Windows\\Temp\\corelane-removed-1-0-corelane.exe and goes when Windows is \
-             next started.\n\
+             A program that was installed before could not be removed yet, as one that is \
+             still running cannot. It is now C:\\Program \
+             Files\\corelane.old\\1-0-corelane.exe and goes when Windows is next started.\n\
              It is running now: look for its icon in the notification area.\n"
         );
     }
 
     #[test]
     fn installing_says_what_is_still_to_do() {
-        let text = installed(&in_place(false), Some(false));
+        let text = installed(&in_place(false), Some(false), true);
         assert!(text.contains("It was not seen to start just now."));
         // A line for each terminal: PowerShell, which Windows opens
         // unless told otherwise, does not run a quoted path without `&`.
         assert!(text.ends_with(
             "Create one from a terminal that is not elevated. In PowerShell:\n\n    \
+             & 'C:\\Program Files\\corelane\\corelane.exe' init\n\n\
+             In Command Prompt:\n\n    \
+             \"C:\\Program Files\\corelane\\corelane.exe\" init\n"
+        ));
+    }
+
+    #[test]
+    fn nobody_is_sent_to_a_terminal_that_is_not_elevated_where_there_is_none() {
+        // With User Account Control switched off, or under the built-in
+        // Administrator account, every terminal has administrator rights
+        // and `corelane init` runs in any of them: in this one too.
+        let text = installed(&in_place(true), Some(false), false);
+        assert!(!text.contains("not elevated"), "{text}");
+        assert!(text.ends_with(
+            "There is no configuration yet, so it places nothing. Create one. In \
+             PowerShell:\n\n    \
              & 'C:\\Program Files\\corelane\\corelane.exe' init\n\n\
              In Command Prompt:\n\n    \
              \"C:\\Program Files\\corelane\\corelane.exe\" init\n"
@@ -329,7 +362,7 @@ mod tests {
         );
         assert!(removed(&Removed::default()).starts_with("corelane was not set to start"));
 
-        let own = PathBuf::from(r"C:\Windows\Temp\corelane-removed-1-corelane.exe");
+        let own = PathBuf::from(r"C:\Program Files\corelane.old\1-0-corelane.exe");
         let data = PathBuf::from(r"C:\ProgramData\corelane");
         let text = removed(&Removed {
             task: true,
@@ -339,8 +372,9 @@ mod tests {
             ..Removed::default()
         });
         assert!(text.contains(
-            "This program was in use. It is now C:\\Windows\\Temp\\corelane-removed-1-corelane.exe \
-             and goes when Windows is next started.\n"
+            "A program could not be removed yet, as one that is still running cannot. It is now \
+             C:\\Program Files\\corelane.old\\1-0-corelane.exe and goes when Windows is next \
+             started.\n"
         ));
         assert!(text.contains("C:\\ProgramData\\corelane could not be removed and stays"));
         assert!(text.contains("Run `corelane reset`, then uninstall again."));
@@ -511,7 +545,7 @@ mod tests {
                 left(programs, WhyLeft::NotEmpty),
                 left(Path::new(r"C:\ProgramData\corelane"), WhyLeft::InUse),
                 left(
-                    Path::new(r"C:\Windows\Temp\corelane-removed-1-0-corelane-tray.exe"),
+                    Path::new(r"C:\Program Files\corelane.old\1-0-corelane-tray.exe"),
                     WhyLeft::SetAside,
                 ),
             ],
@@ -527,10 +561,10 @@ mod tests {
              C:\\ProgramData\\corelane could not be removed and stays: it is empty, but in \
              use. A terminal that has it as its current folder keeps it so; leave the folder \
              there, then delete it.\n\
-             This program was in use. It is now \
-             C:\\Windows\\Temp\\corelane-removed-1-0-corelane-tray.exe, and Windows did not \
-             take the order to remove it when it is next started: delete it once it is no \
-             longer in use.\n\
+             A program could not be removed yet, as one that is still running cannot. It is \
+             now C:\\Program Files\\corelane.old\\1-0-corelane-tray.exe, and Windows did not \
+             take the order to remove it when it is next started: delete it yourself \
+             later.\n\
              Your configuration is yours and stays where it is.\n"
         );
     }

@@ -646,7 +646,13 @@ fn install() -> ExitCode {
                     Err(ReadError::NotFound)
                 )
             });
-            print(&install::installed(&installed, configured))
+            // `init` creates one, and is not for every terminal.
+            let init_refused_here = init::refusal(elevated_from_limited()).is_some();
+            print(&install::installed(
+                &installed,
+                configured,
+                init_refused_here,
+            ))
         }
         Err(error) => {
             complain!("error: {error}");

@@ -85,14 +85,18 @@ pub struct Installed {
     /// Whether corelane was started and is seen to be running. It starts
     /// by itself at the next sign-in either way.
     pub started: bool,
-    /// The programs of an older corelane that were still in use, and
-    /// so could not be replaced where they were.
+    /// The programs of an older corelane that could not be removed yet.
     pub displaced: Vec<Displaced>,
 }
 
-/// A program that was in use when a newer one was to take its place. A
-/// program that is running cannot be replaced or removed, but it can be
-/// moved, so it was moved out of the folder for the programs.
+/// A program that was installed before, is out of the folder for the
+/// programs, and could not be removed from where it was moved to.
+///
+/// That is what comes of a program that is still running: it can be
+/// moved, but not removed. It is not the only way to get here, and
+/// nothing here has found out which it was: Windows refuses to remove a
+/// file for other reasons too, and what is said goes no further than
+/// what is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Displaced {
     /// Where it is now.
@@ -106,14 +110,15 @@ impl fmt::Display for Displaced {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "A program that was installed before was still in use. It is now {}",
+            "A program that was installed before could not be removed yet, as one that is \
+             still running cannot. It is now {}",
             self.path.display()
         )?;
         f.write_str(if self.goes_at_restart {
             " and goes when Windows is next started."
         } else {
             ", and Windows did not take the order to remove it when it is next started: \
-             delete it once it is no longer in use."
+             delete it yourself later."
         })
     }
 }
@@ -173,8 +178,12 @@ pub struct HalfInstalled {
     /// Each program by name, with what is in its place in the folder.
     pub programs: Vec<(&'static str, InPlace)>,
     /// The programs of an older corelane that are out of the folder and
-    /// still there.
+    /// could not be removed yet.
     pub displaced: Vec<Displaced>,
+    /// Where the programs of an older corelane are that were moved out
+    /// of their places for the new ones and could not be moved back when
+    /// those did not take the places after all.
+    pub stranded: Vec<PathBuf>,
     /// What became of a corelane that was running.
     pub stopped: Stopped,
     /// What became of the task, where what it starts cannot be trusted.
@@ -195,7 +204,7 @@ impl HalfInstalled {
     /// Whether what is in the folder for the programs, or next to it, is
     /// not what was there.
     fn changed(&self) -> bool {
-        self.any_new() || !self.displaced.is_empty()
+        self.any_new() || !self.displaced.is_empty() || !self.stranded.is_empty()
     }
 
     fn any_new(&self) -> bool {
@@ -222,6 +231,14 @@ impl fmt::Display for HalfInstalled {
                 write!(f, "{joined}{name} {what}")?;
             }
             f.write_str(".")?;
+            for stranded in &self.stranded {
+                write!(
+                    f,
+                    " A program that was there before could not be moved back to its place, \
+                     and is now {}.",
+                    stranded.display()
+                )?;
+            }
             for displaced in &self.displaced {
                 write!(f, " {displaced}")?;
             }
@@ -290,9 +307,9 @@ pub struct Removed {
     pub put_back: Vec<Release>,
     /// Why the programs were left where they are, if they were.
     pub programs_kept: Option<ProgramsKept>,
-    /// What could not be removed while it is in use, and goes when
-    /// Windows is next started: where it is now, which is not where it
-    /// was.
+    /// The programs that could not be removed, as one that is still
+    /// running cannot, and go when Windows is next started: where each
+    /// is now, which is not where it was.
     pub after_restart: Vec<PathBuf>,
     /// What could not be removed and stays, and why.
     pub left: Vec<Left>,
@@ -346,9 +363,10 @@ pub enum WhyLeft {
     /// It is a folder that is empty and in use. A program that has it as
     /// its current folder, such as a terminal opened in it, does that.
     InUse,
-    /// It is a program that was in use. It was moved out of its folder,
-    /// to here, but Windows did not take the order to remove it when it
-    /// is next started.
+    /// It is a program that could not be removed, as one that is still
+    /// running cannot. It was moved out of its folder, to here, but
+    /// Windows did not take the order to remove it when it is next
+    /// started.
     SetAside,
     /// Windows would not remove it; the text is what it said.
     Refused(String),
@@ -804,7 +822,7 @@ pub enum InstallError {
         /// Why it failed.
         error: Box<InstallError>,
         /// What is in place now.
-        now: HalfInstalled,
+        now: Box<HalfInstalled>,
     },
 }
 
@@ -817,7 +835,7 @@ impl InstallError {
         if now.is_a_change() {
             Self::Partly {
                 error: Box::new(error),
-                now,
+                now: Box::new(now),
             }
         } else {
             error
@@ -1486,6 +1504,7 @@ mod tests {
             folder: PathBuf::from(r"C:\Program Files\corelane"),
             programs: PROGRAMS.into_iter().zip(programs).collect(),
             displaced: Vec::new(),
+            stranded: Vec::new(),
             stopped: Stopped::No,
             task: Disarmed::No,
         }
@@ -1864,36 +1883,60 @@ mod tests {
 
     #[test]
     fn a_program_that_was_moved_out_of_the_way_is_said_to_be_where_it_is() {
-        let aside = PathBuf::from(r"C:\Windows\Temp\corelane-removed-1-0-corelane-tray.exe");
+        let aside = PathBuf::from(r"C:\Program Files\corelane.old\1-0-corelane-tray.exe");
         let goes = Displaced {
             path: aside.clone(),
             goes_at_restart: true,
         };
+        // Why it could not be removed is not known, and not claimed: only
+        // that this is what a program that still runs comes to.
         assert_eq!(
             goes.to_string(),
-            "A program that was installed before was still in use. It is now \
-             C:\\Windows\\Temp\\corelane-removed-1-0-corelane-tray.exe and goes when Windows \
-             is next started."
+            "A program that was installed before could not be removed yet, as one that is \
+             still running cannot. It is now C:\\Program \
+             Files\\corelane.old\\1-0-corelane-tray.exe and goes when Windows is next started."
         );
         let stays = Displaced {
-            path: aside,
+            path: aside.clone(),
             goes_at_restart: false,
         };
         assert!(stays.to_string().ends_with(
             "corelane-tray.exe, and Windows did not take the order to remove it when it is \
-             next started: delete it once it is no longer in use."
+             next started: delete it yourself later."
         ));
+        for said in [goes.to_string(), stays.to_string()] {
+            assert!(!said.contains("in use"), "{said}");
+        }
 
-        // The program that was moved out and could not be put back, when
-        // the new one could not take its place either.
+        // The new programs are in place, the task could not be
+        // registered, and one of the old ones is still there.
         let now = HalfInstalled {
-            displaced: vec![stays.clone()],
-            ..half_installed([InPlace::New, InPlace::Nothing])
+            displaced: vec![goes.clone()],
+            ..half_installed([InPlace::New; 2])
         };
         assert!(now.is_a_change());
         let said = now.to_string();
-        assert!(said.contains("corelane-tray.exe is not there. A program that was installed"));
-        assert!(said.contains(&stays.to_string()));
+        assert!(said.contains(&format!(
+            "corelane-tray.exe is the new program. {goes} No task was registered"
+        )));
+
+        // The program that was moved out and could not be put back, when
+        // the new one did not take its place either. That is another
+        // thing than one that could not be removed, and is said so.
+        let now = HalfInstalled {
+            stranded: vec![aside],
+            ..half_installed([InPlace::Old, InPlace::Nothing])
+        };
+        assert!(now.is_a_change());
+        assert_eq!(
+            now.to_string(),
+            "Installing stopped part of the way: in C:\\Program Files\\corelane, corelane.exe \
+             is the one that was there before and corelane-tray.exe is not there. A program \
+             that was there before could not be moved back to its place, and is now \
+             C:\\Program Files\\corelane.old\\1-0-corelane-tray.exe. No task was registered: \
+             if one was there before, it still is, and starts what is in that folder. Run \
+             `corelane install` again to finish"
+        );
     }
 
     #[test]

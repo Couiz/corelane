@@ -266,8 +266,11 @@ struct Done {
     /// The programs that are the new ones already.
     new: Vec<&'static str>,
     /// The programs that were installed before, are out of the folder,
-    /// and are still there: see [`swap`].
+    /// and could not be removed from where they are: see [`Aside::clear`].
     displaced: Vec<Displaced>,
+    /// Where the programs are that were moved out of their places and
+    /// could not be moved back: see [`swap`].
+    stranded: Vec<PathBuf>,
 }
 
 impl Done {
@@ -290,6 +293,7 @@ impl Done {
             folder: folder.to_owned(),
             programs,
             displaced: self.displaced,
+            stranded: self.stranded,
             stopped: Stopped::No,
             task: Disarmed::No,
         }
@@ -880,10 +884,7 @@ fn move_back(old: &mut [Old], done: &mut Done) {
             continue;
         };
         if move_file(&aside, &old.to).is_err() {
-            done.displaced.push(Displaced {
-                path: aside,
-                goes_at_restart: false,
-            });
+            done.stranded.push(aside);
         }
     }
 }
@@ -1342,13 +1343,16 @@ fn step_out_of(folder: &Path) {
     }
 }
 
-/// A folder of corelane's own for programs that are in use.
+/// A folder of corelane's own that programs are moved to, out of the
+/// way.
 ///
 /// A program that runs can be neither removed nor replaced, but it can be
-/// moved to another name on its drive. So it is moved here, out of the
-/// way, and removed once nothing uses it any more: at the latest when
-/// Windows is next started. With it out of the way, its folder can go at
-/// once, or a newer program can take its place.
+/// moved to another name on its drive. So a program that is in the way,
+/// of a newer one or of its folder being removed, is moved here, and is
+/// removed from here: at once if Windows lets it be, and if not, as it
+/// does not while the program still runs, when Windows is next started.
+/// Why Windows did not is not found out, and nothing is said about it
+/// that would need it.
 ///
 /// The folder is next to the one for the programs. That puts it on the
 /// same drive, which is as far as a program can be moved, and among the
@@ -1370,7 +1374,7 @@ impl Aside {
     /// there as the folder for the programs is judged.
     fn ready(path: &Path) -> Result<Self, InstallError> {
         make(path, FOLDER_PROTECTION).map_err(|code| InstallError::Os {
-            doing: "creating the folder for programs that are in use",
+            doing: "creating the folder that programs are moved out of the way to",
             code,
         })?;
         check(path, true)?;
@@ -1885,6 +1889,7 @@ mod tests {
         assert_eq!(programs_of(&folder), held_by("old"));
         assert_eq!(done.new, [""; 0]);
         assert_eq!(done.displaced, []);
+        assert_eq!(done.stranded, Vec::<PathBuf>::new());
         assert!(no_copies_in(&folder));
         assert!(!aside.exists());
 
@@ -1936,6 +1941,7 @@ mod tests {
         assert_eq!(programs_of(&folder), held_by("old"));
         assert_eq!(done.new, [""; 0]);
         assert_eq!(done.displaced, []);
+        assert_eq!(done.stranded, Vec::<PathBuf>::new());
         assert!(no_copies_in(&folder));
         // The folder the old ones went through is gone again, and
         // nothing was ordered to be removed later.
@@ -2078,9 +2084,11 @@ mod tests {
             path: dir.path().join("aside.exe"),
             goes_at_restart: true,
         };
+        let stranded = dir.path().join("stranded.exe");
         let now = Done {
             new: vec![PROGRAMS[0]],
             displaced: vec![aside.clone()],
+            stranded: vec![stranded.clone()],
         }
         .in_place(dir.path());
         assert_eq!(
@@ -2088,6 +2096,7 @@ mod tests {
             [(PROGRAMS[0], InPlace::New), (PROGRAMS[1], InPlace::Old)]
         );
         assert_eq!(now.displaced, [aside]);
+        assert_eq!(now.stranded, [stranded]);
         assert!(now.is_a_change());
     }
 
