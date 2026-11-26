@@ -86,7 +86,9 @@ const REPLACE_AGAIN: [Duration; 5] = [
 /// All values of a change are of the same property.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
-    /// The value the process had before corelane touched it.
+    /// The value the process had before corelane touched it, or would
+    /// have had, where it is on record for what corelane did to the
+    /// process that started it.
     pub before: Value,
     /// The value corelane gave it.
     pub applied: Value,

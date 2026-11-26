@@ -779,10 +779,11 @@ struct Pace {
 /// dealt with as they come. While reports are lost over and over, that
 /// makes one look, and one [`Report::LostReports`], every `lost_again`.
 ///
-/// While placing is paused the engine knows no process and is told of
-/// none: nothing is placed, so nothing needs to be known. Going on starts
-/// with a look at every process, as serving does. `prepare` makes a
-/// configuration that comes in ready for this machine.
+/// While placing is paused the engine has no process on record and is told
+/// of none: nothing is placed, so nothing needs to be known but which game
+/// a process belongs to, and that the engine keeps. Going on starts with a
+/// look at every process, as serving does. `prepare` makes a configuration
+/// that comes in ready for this machine.
 fn pump<P: Processes>(
     engine: &mut Engine<P>,
     surroundings: &impl Surroundings,
