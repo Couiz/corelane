@@ -32,6 +32,18 @@
 //! remembers which game a process belongs to for as long as the process
 //! runs, through a pause and a change of configuration.
 //!
+//! A rule that lowers the priority of a program lowers more than it says.
+//! Windows starts a process in the priority class of the process that
+//! starts it when that class is below normal, so everything the program
+//! starts from then on begins there too. The engine has such a process put
+//! on record as changed by corelane, with the class it would have started
+//! in to go back to. From there the promises above decide: a process
+//! nothing asks to have that priority gets the other back at once, and one
+//! whose own rule asks for it keeps it until everything is put back. This
+//! is only done for a process that is shown to have the priority from
+//! corelane's change and from nothing else; [`Engine`] says what that
+//! takes, and which processes it leaves at the low priority.
+//!
 //! Reports of starts and exits can be late, incomplete or missing, and ids
 //! are handed on from one process to the next. The engine is built not to
 //! take one process for another over that: see [`Engine`] for what it
@@ -452,6 +464,27 @@ impl Setup {
 ///   is still the game's when the game is gone, after a pause, and under
 ///   another configuration, as long as that one has the same program as a
 ///   game.
+/// - **A process has its priority from corelane's change to its creator**
+///   only if all of this holds. The creator is shown to be the creator the
+///   way a game is. The journal holds a change of corelane's to the
+///   creator's priority, to a class below normal, and the creator has that
+///   class. The process has exactly that class too. And the process was
+///   created after corelane changed the creator, which is read off the
+///   order of creation again: the engine keeps the highest number it had
+///   seen when it made the change, and only a process with a higher one
+///   qualifies. A program may well start another at a low priority of its
+///   own accord, and raising that would be a change nobody asked for; so
+///   where any of this cannot be shown the process is left as it is, and
+///   it is looked at once, when the engine first hears of it. (Where all
+///   of it is shown, a class given on purpose still looks like one taken
+///   over: see [`Applier::record_inherited`].) These keep the low priority
+///   until they exit:
+///   - a process whose creator was gone, or not on record, by then;
+///   - one whose place in the order of creation Windows would not give;
+///   - one whose creator corelane lowered when this engine was not there
+///     to see it, in an earlier run or before placing was paused;
+///   - one started by a process that had the low priority only until
+///     corelane put it back, in the moment before it did.
 /// - **What is in place is what the journal says.** The engine keeps no
 ///   account of its own of the values it gave. A process is changed when
 ///   what it should have differs from what the journal holds for it, and a
@@ -477,6 +510,28 @@ pub struct Engine<P> {
     /// about it. What it comes to is asked of the configuration in force
     /// each time. It is dropped when the process is gone.
     lineage: BTreeMap<ProcessKey, Arc<str>>,
+    /// The highest place in the order of creation of any process the
+    /// engine was told about. Windows had created at least that many
+    /// processes by now.
+    latest: Option<u64>,
+    /// For each process whose priority corelane changed and still has on
+    /// record, a place in the order of creation after which everything the
+    /// process started was started with that priority: the highest the
+    /// engine had seen when it made the change, or the process's own place
+    /// where it has the priority from its creator (see
+    /// [`Engine::record_inherited`]).
+    ///
+    /// A process that was created before the change, but that the engine
+    /// had not heard of yet, has a higher place than that as well. It is
+    /// taken to have inherited if its creator gave it that very class on
+    /// purpose, in the moment between starting it and being lowered. That
+    /// is the error this leaves; no number corelane can get hold of tells
+    /// the two apart.
+    ///
+    /// Only what the engine saw happen is in here. It is emptied when
+    /// placing is paused, and a change left by an earlier run never gets
+    /// in.
+    priority_since: BTreeMap<ProcessKey, u64>,
     /// Whether `[background]` applies at the moment.
     background_on: bool,
     /// Values that could not be taken back. They are tried again when the
@@ -514,6 +569,8 @@ impl<P: Processes> Engine<P> {
             known: BTreeMap::new(),
             by_pid: BTreeMap::new(),
             lineage: BTreeMap::new(),
+            latest: None,
+            priority_since: BTreeMap::new(),
             background_on: false,
             stuck: BTreeSet::new(),
             unreturned: BTreeMap::new(),
@@ -547,6 +604,11 @@ impl<P: Processes> Engine<P> {
     /// those processes are the game's before anything is placed, so none
     /// of them is first moved out of the way of its own game.
     ///
+    /// A process that has a low priority only because corelane lowered
+    /// the one that started it is put on record as changed before it is
+    /// placed, and so gets back what it would have had: here and now if
+    /// nothing asks for that priority.
+    ///
     /// # Errors
     ///
     /// Returns a [`JournalError`] when the journal cannot be written. No
@@ -555,8 +617,12 @@ impl<P: Processes> Engine<P> {
     pub fn started(&mut self, facts: Facts) -> Result<Vec<Notice>, JournalError> {
         let mut notices = Vec::new();
         let process = facts.process;
-        self.admit(facts);
+        self.latest = self.latest.max(facts.sequence);
+        let new = self.admit(facts);
         self.adopt(process);
+        if new {
+            self.record_inherited(&[process])?;
+        }
         self.settle(false, &mut notices)?;
         Ok(notices)
     }
@@ -594,7 +660,9 @@ impl<P: Processes> Engine<P> {
     ///   than it should be therefore costs no live process its record.
     ///   Until then it is kept on record but not taken to be running: a
     ///   game among them no longer keeps the background out of the way.
-    /// - A listed process the engine does not know is placed.
+    /// - A listed process the engine does not know is placed. If it has a
+    ///   low priority only because corelane lowered the one that started
+    ///   it, that goes on record first, as in [`Engine::started`].
     /// - A process it knows is looked at again with what the list says. One
     ///   whose executable can be read now, or whose parent turns out to be
     ///   a game that is still running, changes hands; what a process was
@@ -627,6 +695,9 @@ impl<P: Processes> Engine<P> {
             )
         });
         let listed: BTreeSet<ProcessKey> = running.iter().map(|facts| facts.process).collect();
+        self.latest = self
+            .latest
+            .max(running.iter().filter_map(|facts| facts.sequence).max());
         let missing: Vec<ProcessKey> = self
             .known
             .keys()
@@ -644,13 +715,18 @@ impl<P: Processes> Engine<P> {
                 tracked.unaccounted = true;
             }
         }
+        let mut new = Vec::new();
         for facts in running {
-            if self.known.contains_key(&facts.process) {
+            let process = facts.process;
+            if self.known.contains_key(&process) {
                 self.review(facts);
-            } else {
-                self.admit(facts);
+            } else if self.admit(facts) {
+                new.push(process);
             }
         }
+        // In the order they were created in, so that what a process hands
+        // on is on record by the time what it started is looked at.
+        self.record_inherited(&new)?;
         // What is left of the processes a pause made the engine forget.
         // The ones that are back on record are dropped with their record;
         // the others are dropped here, on the same proof.
@@ -797,6 +873,8 @@ impl<P: Processes> Engine<P> {
         self.known.clear();
         self.by_pid.clear();
         self.stuck.clear();
+        // What happens to a process from here on goes unseen.
+        self.priority_since.clear();
         self.background_on = false;
     }
 
@@ -814,11 +892,13 @@ impl<P: Processes> Engine<P> {
             .collect())
     }
 
-    /// Records a process the engine did not know.
-    fn admit(&mut self, facts: Facts) {
+    /// Records a process the engine did not know, and returns whether it
+    /// did: not one it knows already, and not one whose id it knows a
+    /// process by that is still there.
+    fn admit(&mut self, facts: Facts) -> bool {
         let process = facts.process;
         if self.known.contains_key(&process) {
-            return;
+            return false;
         }
         if let Some(&holder) = self.by_pid.get(&process.pid) {
             // Windows gives an id to one process at a time. Which of the
@@ -827,7 +907,7 @@ impl<P: Processes> Engine<P> {
             if !self.applier.has_exited(holder) {
                 // The one the engine knows is there, so this is a report
                 // about a process that had the id before it.
-                return;
+                return false;
             }
             self.forget(holder);
         }
@@ -845,6 +925,52 @@ impl<P: Processes> Engine<P> {
             },
         );
         self.by_pid.insert(process.pid, process);
+        true
+    }
+
+    /// Puts on record the priority of each of these processes that has it
+    /// from the process that started it and from corelane's change to
+    /// that one, so that it is put back like a change of corelane's own.
+    ///
+    /// `new` are processes the engine has just heard of for the first
+    /// time, each after the process that started it. They are looked at
+    /// this once: a process that gets the class of its creator later got
+    /// it from someone, and that is theirs to decide.
+    ///
+    /// What it takes is said at [`Engine`]. The engine sees to who started
+    /// whom and when; the applier looks at the journal and at the two
+    /// processes, which also shows that the creator is running.
+    ///
+    /// Whether anything asks for the priority is not looked at here, nor
+    /// what kind of process it is. One that `[background]` leaves alone is
+    /// put on record like any other: what follows from the record undoes a
+    /// change of corelane's, and that is owed to every process.
+    fn record_inherited(&mut self, new: &[ProcessKey]) -> Result<(), JournalError> {
+        for &process in new {
+            if self.priority_since.is_empty() {
+                // Nothing was lowered: the usual case.
+                return Ok(());
+            }
+            let Some(tracked) = self.known.get(&process) else {
+                continue;
+            };
+            let Some(sequence) = tracked.sequence else {
+                continue;
+            };
+            let Some((creator, _)) = self.creator_on_record(tracked.parent, Some(sequence)) else {
+                continue;
+            };
+            let after_the_change = self
+                .priority_since
+                .get(&creator)
+                .is_some_and(|since| sequence > *since);
+            if after_the_change && self.applier.record_inherited(process, creator)? {
+                // It has had the class since it was created, so everything
+                // it started was started with it.
+                self.priority_since.insert(process, sequence);
+            }
+        }
+        Ok(())
     }
 
     /// Makes the processes on record that a game started the game's, and
@@ -981,9 +1107,9 @@ impl<P: Processes> Engine<P> {
         }
     }
 
-    /// The game a process was started by, if it is shown to have been
-    /// started by one: the path of the executable of that game, or of the
-    /// game that one belongs to in turn.
+    /// The process on record that has the id a process names as its
+    /// parent and was created before it. That is the process that started
+    /// it, provided it is running now, which is left to the caller to ask.
     ///
     /// The process the engine knows by the parent's id is the parent if it
     /// was created before the other and is running now. It then has had
@@ -996,17 +1122,29 @@ impl<P: Processes> Engine<P> {
     /// was there long before it. Where Windows does not give that order,
     /// nobody is taken for anybody's child.
     ///
-    /// Being created first is not enough either: the engine may know by
-    /// that id a process that exited unreported. Nor is being in the same
-    /// list of running processes, which is put together one process at a
-    /// time while ids go on changing hands. So the operating system is
+    /// Being created first is not enough: the engine may know by that id a
+    /// process that exited unreported. Nor is being in the same list of
+    /// running processes, which is put together one process at a time
+    /// while ids go on changing hands. So the operating system has to be
     /// asked about that very process, each time.
+    fn creator_on_record(
+        &self,
+        parent: Option<u32>,
+        sequence: Option<u64>,
+    ) -> Option<(ProcessKey, &Tracked)> {
+        let holder = *self.by_pid.get(&parent?)?;
+        let tracked = self.known.get(&holder)?;
+        (tracked.sequence? < sequence?).then_some((holder, tracked))
+    }
+
+    /// The game a process was started by, if it is shown to have been
+    /// started by one: the path of the executable of that game, or of the
+    /// game that one belongs to in turn.
+    ///
+    /// What shows it is said at [`Engine::creator_on_record`]; whether the
+    /// process found there is running is asked here.
     fn game_above(&self, facts: &Facts) -> Option<Arc<str>> {
-        let holder = *self.by_pid.get(&facts.parent?)?;
-        let parent = self.known.get(&holder)?;
-        if parent.sequence? >= facts.sequence? {
-            return None;
-        }
+        let (holder, parent) = self.creator_on_record(facts.parent, facts.sequence)?;
         let game = match parent.role {
             // A game by a rule of its own: what it starts is placed like
             // it, whatever game it belongs to itself.
@@ -1061,6 +1199,10 @@ impl<P: Processes> Engine<P> {
         let journal = self.applier.journal();
         self.unreturned
             .retain(|(process, property), _| journal.get(*process, *property).is_some());
+        // Nor does a process hand on a priority that is no longer on
+        // record as corelane's.
+        self.priority_since
+            .retain(|process, _| journal.get(*process, Property::Priority).is_some());
         Ok(())
     }
 
@@ -1134,6 +1276,14 @@ impl<P: Processes> Engine<P> {
                 let asked = &mut tracked.asked[slot(value.property())];
                 asked.value = Some(value.clone());
                 asked.refused = outcome.is_err();
+            }
+            if value.property() == Property::Priority
+                && outcome == Ok(Applied::Changed)
+                && let Some(latest) = self.latest
+            {
+                // What the process starts from here on may start with
+                // this priority, and nothing it started before did.
+                self.priority_since.insert(process, latest);
             }
             notices.push(Notice::Placed {
                 process,

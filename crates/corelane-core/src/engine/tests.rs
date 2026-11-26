@@ -6,7 +6,7 @@ use super::*;
 use crate::apply::Released;
 use crate::journal::Journal;
 use crate::process::PriorityClass;
-use crate::testing::TempDir;
+use crate::testing::{TempDir, priority_at_start};
 use crate::topology::testing::{ryzen_9800x3d, ryzen_9950x3d};
 
 /// The session the engine runs in, in these tests.
@@ -38,6 +38,7 @@ const GAME_LINE: usize = 2;
 
 const NORMAL: Value = Value::Priority(PriorityClass::Normal);
 const ABOVE: Value = Value::Priority(PriorityClass::AboveNormal);
+const BELOW: Value = Value::Priority(PriorityClass::BelowNormal);
 
 /// Processes that exist only in memory.
 #[derive(Default)]
@@ -177,10 +178,22 @@ impl Machine {
         engine
     }
 
-    /// A process as Windows starts it: no CPU Sets, normal priority.
+    /// A process as Windows starts it: no CPU Sets, and the priority of
+    /// the process that starts it if that is below normal, normal
+    /// otherwise.
     fn start(&self, facts: &Facts) {
+        let creator = facts
+            .parent
+            .and_then(|parent| self.fake.read(key(parent), Property::Priority).ok())
+            .and_then(|priority| match priority {
+                Value::Priority(class) => Some(class),
+                Value::CpuSets(_) => None,
+            });
         self.fake.set(facts.process.pid, anywhere());
-        self.fake.set(facts.process.pid, NORMAL);
+        self.fake.set(
+            facts.process.pid,
+            Value::Priority(priority_at_start(creator)),
+        );
     }
 
     fn cores(&self, pid: u32) -> Value {
@@ -2856,4 +2869,487 @@ fn what_a_dead_run_left_on_a_program_that_is_gone_is_dropped() {
 
     drop(engine);
     assert!(machine.applier().journal().is_empty());
+}
+
+/// A browser that is to run at a low priority, a helper that is to run at a
+/// raised one, and nothing about anything else.
+const LOWERED: &str = r#"
+[[rule]]
+name = "browser.exe"
+cores = "freq"
+priority = "below-normal"
+
+[[rule]]
+name = "helper.exe"
+cores = "all"
+priority = "above-normal"
+"#;
+
+/// Line of the rule for `browser.exe` in [`LOWERED`].
+const BROWSER_LINE: usize = 2;
+/// Line of the rule for `helper.exe` in [`LOWERED`].
+const HELPER_LINE: usize = 7;
+
+/// An engine with [`LOWERED`], and the browser running at the priority its
+/// rule gave it. Whatever it starts from here on, Windows starts at that
+/// priority.
+fn with_a_lowered_browser(machine: &Machine) -> (Engine<&Fake>, Facts) {
+    let mut engine = machine.engine_with(LOWERED, &ryzen_9950x3d());
+    let browser = program(100, "browser.exe");
+    run(machine, &mut engine, browser.clone());
+    assert_eq!(machine.priority(100), BELOW);
+    (engine, browser)
+}
+
+/// What the journal holds about the priority of a process.
+fn priority_on_record(engine: &Engine<&Fake>, pid: u32) -> Option<Change> {
+    engine
+        .applier
+        .journal()
+        .get(key(pid), Property::Priority)
+        .cloned()
+}
+
+#[test]
+fn what_a_lowered_program_starts_is_on_record_and_put_back_with_it() {
+    let machine = Machine::new("engine-inherited");
+    let (mut engine, browser) = with_a_lowered_browser(&machine);
+    let tab = child_of(100, program(110, "browser.exe"));
+
+    let notices = run(&machine, &mut engine, tab.clone());
+
+    // Its rule asks for the priority it started with, so it keeps it, and
+    // only its cores are news. But the priority is corelane's doing, and
+    // on record as that.
+    assert_eq!(
+        notices,
+        [placed(
+            &tab,
+            Source::Rule { line: BROWSER_LINE },
+            sets("freq"),
+            Ok(Applied::Changed)
+        )]
+    );
+    assert_eq!(machine.priority(110), BELOW);
+    assert_eq!(
+        priority_on_record(&engine, 110),
+        Some(Change::new(NORMAL, BELOW))
+    );
+
+    // A pause puts it back with everything else.
+    let notices = engine.release().unwrap();
+    assert!(notices.contains(&released(&tab, Property::Priority, Released::Restored)));
+    assert_eq!(machine.priority(100), NORMAL);
+    assert_eq!(machine.priority(110), NORMAL);
+
+    // When placing goes on, both are lowered by their rule, and what the
+    // browser starts from then on is seen to again.
+    engine.sync(vec![browser, tab]).unwrap();
+    assert_eq!(machine.priority(110), BELOW);
+    let window = child_of(100, program(120, "browser.exe"));
+    run(&machine, &mut engine, window);
+    assert_eq!(
+        priority_on_record(&engine, 120),
+        Some(Change::new(NORMAL, BELOW))
+    );
+
+    // And so does a stop.
+    engine.stop().unwrap();
+    for pid in [100, 110, 120] {
+        assert_eq!(machine.priority(pid), NORMAL, "process {pid}");
+    }
+    assert!(machine.applier().journal().is_empty());
+}
+
+#[test]
+fn what_a_lowered_program_starts_that_is_not_to_be_low_is_put_back_at_once() {
+    let machine = Machine::new("engine-inherited-unwanted");
+    let (mut engine, browser) = with_a_lowered_browser(&machine);
+    let updater = child_of(100, program(110, "updater.exe"));
+
+    let notices = run(&machine, &mut engine, updater.clone());
+
+    // No rule is for it, so nothing asks for the priority it got.
+    assert_eq!(
+        notices,
+        [released(&updater, Property::Priority, Released::Restored)]
+    );
+    assert_eq!(machine.priority(110), NORMAL);
+    assert_eq!(priority_on_record(&engine, 110), None);
+
+    // One whose start went unreported is put back by the look that finds
+    // it, and so is one that `[background]` would leave alone: this
+    // undoes what corelane did, it places nothing.
+    let late = child_of(100, program(120, "updater.exe"));
+    let system = Facts {
+        image: Some(r"C:\Windows\System32\tool.exe".to_owned()),
+        ..child_of(100, program(130, "tool.exe"))
+    };
+    machine.start(&late);
+    machine.start(&system);
+    assert_eq!(machine.priority(120), BELOW);
+    let running = vec![browser, updater, system.clone(), late.clone()];
+    assert_eq!(
+        engine.sync(running.clone()).unwrap(),
+        [
+            released(&system, Property::Priority, Released::Restored),
+            released(&late, Property::Priority, Released::Restored),
+        ]
+    );
+    assert_eq!(machine.priority(120), NORMAL);
+    assert_eq!(machine.priority(130), NORMAL);
+    assert_eq!(engine.sync(running).unwrap(), []);
+}
+
+#[test]
+fn a_rule_for_another_priority_goes_back_to_what_the_program_would_have_had() {
+    let machine = Machine::new("engine-inherited-own-rule");
+    let (mut engine, _) = with_a_lowered_browser(&machine);
+    let helper = child_of(100, program(110, "helper.exe"));
+
+    let notices = run(&machine, &mut engine, helper.clone());
+
+    assert_eq!(
+        notices,
+        [placed(
+            &helper,
+            Source::Rule { line: HELPER_LINE },
+            ABOVE,
+            Ok(Applied::Changed)
+        )]
+    );
+    assert_eq!(machine.priority(110), ABOVE);
+    // What it goes back to is not the priority it started with, which was
+    // corelane's doing as well.
+    assert_eq!(
+        priority_on_record(&engine, 110),
+        Some(Change::new(NORMAL, ABOVE))
+    );
+    engine.stop().unwrap();
+    assert_eq!(machine.priority(110), NORMAL);
+}
+
+#[test]
+fn what_inherited_a_priority_hands_it_on_in_turn() {
+    let machine = Machine::new("engine-inherited-chain");
+    let (mut engine, browser) = with_a_lowered_browser(&machine);
+    let tab = child_of(100, program(110, "browser.exe"));
+    run(&machine, &mut engine, tab.clone());
+
+    // What the tab starts has the priority from the tab, which has it
+    // from the browser.
+    let updater = child_of(110, program(120, "updater.exe"));
+    assert_eq!(
+        run(&machine, &mut engine, updater.clone()),
+        [released(&updater, Property::Priority, Released::Restored)]
+    );
+    assert_eq!(machine.priority(120), NORMAL);
+    let frame = child_of(110, program(130, "browser.exe"));
+    run(&machine, &mut engine, frame.clone());
+    assert_eq!(
+        priority_on_record(&engine, 130),
+        Some(Change::new(NORMAL, BELOW))
+    );
+
+    // A process and what it started, found in one look, in whatever order
+    // the list has them.
+    let window = child_of(100, program(140, "browser.exe"));
+    let tool = child_of(140, program(150, "tool.exe"));
+    machine.start(&window);
+    machine.start(&tool);
+    assert_eq!(machine.priority(150), BELOW);
+    engine
+        .sync(vec![tool, updater, window, frame, tab, browser])
+        .unwrap();
+    assert_eq!(
+        priority_on_record(&engine, 140),
+        Some(Change::new(NORMAL, BELOW))
+    );
+    assert_eq!(machine.priority(150), NORMAL);
+
+    engine.stop().unwrap();
+    for pid in [100, 110, 120, 130, 140, 150] {
+        assert_eq!(machine.priority(pid), NORMAL, "process {pid}");
+    }
+}
+
+#[test]
+fn what_a_lowered_game_starts_is_put_back_with_the_game() {
+    let config = r#"
+[[rule]]
+name = "game.exe"
+cores = "cache"
+priority = "below-normal"
+game = true
+"#;
+    let machine = Machine::new("engine-inherited-game");
+    let mut engine = machine.engine_with(config, &ryzen_9950x3d());
+    run(&machine, &mut engine, program(200, "game.exe"));
+    let helper = child_of(200, program(210, "crash-handler.exe"));
+
+    let notices = run(&machine, &mut engine, helper.clone());
+
+    // Placed like the game, whose priority it has already.
+    assert_eq!(
+        notices,
+        [placed(
+            &helper,
+            Source::Game { line: 2 },
+            sets("cache"),
+            Ok(Applied::Changed)
+        )]
+    );
+    assert_eq!(machine.priority(210), BELOW);
+    engine.release().unwrap();
+    assert_eq!(machine.priority(210), NORMAL);
+}
+
+#[test]
+fn a_new_engine_puts_back_what_a_lowered_program_started_under_a_dead_one() {
+    let machine = Machine::new("engine-inherited-recover");
+    let tab = child_of(100, program(110, "browser.exe"));
+    {
+        let (mut engine, _) = with_a_lowered_browser(&machine);
+        run(&machine, &mut engine, tab.clone());
+        // Dropped without stopping, as a run that was killed.
+    }
+    assert_eq!(machine.priority(110), BELOW);
+
+    let (_engine, recovered) =
+        Engine::new(setup(LOWERED, &ryzen_9950x3d()), machine.applier()).unwrap();
+
+    assert!(recovered.contains(&Notice::Recovered(Release {
+        process: tab.process,
+        property: Property::Priority,
+        outcome: Ok(Released::Restored),
+    })));
+    assert_eq!(machine.priority(100), NORMAL);
+    assert_eq!(machine.priority(110), NORMAL);
+}
+
+#[test]
+fn a_low_priority_from_before_its_creator_was_lowered_is_left_alone() {
+    let browser = program(100, "browser.exe");
+    // Two that the browser runs at a low priority of its own accord: one
+    // its rule matches as well, and one no rule is for.
+    let own = child_of(100, program(110, "browser.exe"));
+    let worker = child_of(100, program(120, "worker.exe"));
+    let start = |machine: &Machine| {
+        for facts in [&browser, &own, &worker] {
+            machine.start(facts);
+        }
+        machine.fake.set(110, BELOW);
+        machine.fake.set(120, BELOW);
+    };
+    let untouched = |machine: &Machine, engine: Engine<&Fake>| {
+        assert_eq!(machine.priority(100), BELOW);
+        for pid in [110, 120] {
+            assert_eq!(machine.priority(pid), BELOW, "process {pid}");
+            assert_eq!(priority_on_record(&engine, pid), None, "process {pid}");
+        }
+        // Not put "back" either, when everything else is.
+        engine.stop().unwrap();
+        assert_eq!(machine.priority(100), NORMAL);
+        for pid in [110, 120] {
+            assert_eq!(machine.priority(pid), BELOW, "process {pid}");
+        }
+    };
+
+    // All three are there when the engine starts.
+    let machine = Machine::new("engine-inherited-earlier");
+    let mut engine = machine.engine_with(LOWERED, &ryzen_9950x3d());
+    start(&machine);
+    let running = vec![browser.clone(), own.clone(), worker.clone()];
+    engine.sync(running.clone()).unwrap();
+    assert_eq!(engine.sync(running).unwrap(), []);
+    untouched(&machine, engine);
+
+    // They are reported before the browser is.
+    let machine = Machine::new("engine-inherited-earlier-reported");
+    let mut engine = machine.engine_with(LOWERED, &ryzen_9950x3d());
+    start(&machine);
+    for facts in [&worker, &own, &browser] {
+        engine.started(facts.clone()).unwrap();
+    }
+    untouched(&machine, engine);
+
+    // The browser is lowered by a configuration that comes in later.
+    let machine = Machine::new("engine-inherited-earlier-reload");
+    let mut engine = machine.engine();
+    start(&machine);
+    for facts in [&browser, &own, &worker] {
+        engine.started(facts.clone()).unwrap();
+    }
+    engine
+        .reconfigure(setup(LOWERED, &ryzen_9950x3d()))
+        .unwrap();
+    // What it starts from then on is another matter.
+    let updater = child_of(100, program(130, "updater.exe"));
+    assert_eq!(
+        run(&machine, &mut engine, updater.clone()),
+        [released(&updater, Property::Priority, Released::Restored)]
+    );
+    untouched(&machine, engine);
+}
+
+#[test]
+fn a_low_priority_is_not_taken_for_inherited_without_proof() {
+    // The process that started it is gone by the time the engine hears of
+    // it.
+    let machine = Machine::new("engine-inherited-orphan");
+    let (mut engine, _) = with_a_lowered_browser(&machine);
+    let orphan = child_of(100, program(110, "updater.exe"));
+    machine.start(&orphan);
+    machine.fake.exit(100);
+    assert_eq!(engine.started(orphan).unwrap(), []);
+    assert_eq!(machine.priority(110), BELOW);
+
+    let machine = Machine::new("engine-inherited-unproven");
+    let (mut engine, _) = with_a_lowered_browser(&machine);
+    // Windows would not say where it comes in the order of creation.
+    let unordered = Facts {
+        sequence: None,
+        ..child_of(100, program(110, "updater.exe"))
+    };
+    // It names the id of the browser as its parent, but was created
+    // before the browser: the id was another process's then.
+    let older = child_of(100, program(90, "updater.exe"));
+    // It has a lower priority still, which someone gave it.
+    let idle = child_of(100, program(120, "updater.exe"));
+    for facts in [&unordered, &older, &idle] {
+        machine.start(facts);
+    }
+    machine.fake.set(120, Value::Priority(PriorityClass::Idle));
+    for facts in [unordered, older, idle] {
+        assert_eq!(engine.started(facts).unwrap(), []);
+    }
+    assert_eq!(machine.priority(110), BELOW);
+    assert_eq!(machine.priority(90), BELOW);
+    assert_eq!(machine.priority(120), Value::Priority(PriorityClass::Idle));
+    assert_eq!(engine.applier.journal().len(), 2);
+}
+
+#[test]
+fn a_low_priority_given_later_is_not_taken_for_inherited() {
+    let machine = Machine::new("engine-inherited-later");
+    let (mut engine, browser) = with_a_lowered_browser(&machine);
+    let updater = child_of(100, program(110, "updater.exe"));
+    run(&machine, &mut engine, updater.clone());
+    assert_eq!(machine.priority(110), NORMAL);
+
+    // The user lowers it by hand. It has what the browser would have
+    // handed on, and did not get it from there.
+    machine.fake.set(110, BELOW);
+
+    let running = vec![browser, updater];
+    assert_eq!(engine.sync(running.clone()).unwrap(), []);
+    assert_eq!(engine.sync(running).unwrap(), []);
+    assert_eq!(machine.priority(110), BELOW);
+    engine.stop().unwrap();
+    assert_eq!(machine.priority(110), BELOW);
+}
+
+#[test]
+fn what_the_engine_did_not_see_lowered_hands_nothing_on_as_far_as_it_knows() {
+    let browser = program(100, "browser.exe");
+    let updater = child_of(100, program(110, "updater.exe"));
+
+    // A run that died left the browser lowered, and the browser would not
+    // go back when the next run started.
+    let machine = Machine::new("engine-inherited-unseen");
+    {
+        let mut engine = machine.engine_with(LOWERED, &ryzen_9950x3d());
+        run(&machine, &mut engine, browser.clone());
+    }
+    machine.fake.refusing.borrow_mut().insert(100);
+    let (mut engine, _) = Engine::new(setup(LOWERED, &ryzen_9950x3d()), machine.applier()).unwrap();
+    machine.fake.refusing.borrow_mut().clear();
+    // It has what its rule asks for, so it is left as it is.
+    assert_eq!(engine.sync(vec![browser.clone()]).unwrap(), []);
+    assert_eq!(machine.priority(100), BELOW);
+    // Since when, the engine cannot say.
+    assert_eq!(run(&machine, &mut engine, updater.clone()), []);
+    assert_eq!(machine.priority(110), BELOW);
+
+    // The same after a pause the browser would not go back for.
+    let machine = Machine::new("engine-inherited-unseen-pause");
+    let (mut engine, _) = with_a_lowered_browser(&machine);
+    machine.fake.refusing.borrow_mut().insert(100);
+    engine.release().unwrap();
+    machine.fake.refusing.borrow_mut().clear();
+    assert_eq!(engine.sync(vec![browser]).unwrap(), []);
+    assert_eq!(machine.priority(100), BELOW);
+    assert_eq!(run(&machine, &mut engine, updater), []);
+    assert_eq!(machine.priority(110), BELOW);
+}
+
+#[test]
+fn what_a_process_started_before_it_was_put_back_is_out_of_reach() {
+    let machine = Machine::new("engine-inherited-window");
+    let (mut engine, _) = with_a_lowered_browser(&machine);
+    // An updater that starts an installer before corelane has heard of
+    // either: the installer starts at the priority the updater still has.
+    let updater = child_of(100, program(110, "updater.exe"));
+    let installer = child_of(110, program(120, "installer.exe"));
+    machine.start(&updater);
+    machine.start(&installer);
+
+    // The updater is put back when its start is reported...
+    assert_eq!(
+        engine.started(updater.clone()).unwrap(),
+        [released(&updater, Property::Priority, Released::Restored)]
+    );
+    // ...and with that nothing is on record that would tell whether the
+    // installer was started before or after it.
+    assert_eq!(engine.started(installer).unwrap(), []);
+    assert_eq!(machine.priority(120), BELOW);
+}
+
+#[test]
+fn an_inherited_priority_that_will_not_go_back_is_tried_again() {
+    let machine = Machine::new("engine-inherited-stuck");
+    let (mut engine, browser) = with_a_lowered_browser(&machine);
+    let updater = child_of(100, program(110, "updater.exe"));
+    machine.start(&updater);
+    machine.fake.refusing.borrow_mut().insert(110);
+
+    assert_eq!(
+        engine.started(updater.clone()).unwrap(),
+        [not_released(
+            &updater,
+            Property::Priority,
+            ProcessError::Denied
+        )]
+    );
+    // It stays on record for as long as it is not back.
+    assert_eq!(
+        priority_on_record(&engine, 110),
+        Some(Change::new(NORMAL, BELOW))
+    );
+    let running = vec![browser, updater.clone()];
+    assert_eq!(engine.sync(running.clone()).unwrap(), []);
+
+    machine.fake.refusing.borrow_mut().clear();
+    assert_eq!(
+        engine.sync(running).unwrap(),
+        [released(&updater, Property::Priority, Released::Restored)]
+    );
+    assert_eq!(machine.priority(110), NORMAL);
+}
+
+#[test]
+fn an_inherited_priority_that_cannot_be_written_down_stops_everything() {
+    let machine = Machine::new("engine-inherited-journal");
+    let (mut engine, _) = with_a_lowered_browser(&machine);
+    let updater = child_of(100, program(110, "updater.exe"));
+    machine.start(&updater);
+    // A folder where the journal's scratch file belongs.
+    std::fs::create_dir(machine.dir.path().join("journal.new")).unwrap();
+
+    assert!(matches!(
+        engine.started(updater),
+        Err(JournalError::Io { .. })
+    ));
+    // Nothing was changed that is not on record.
+    assert_eq!(machine.priority(110), BELOW);
 }

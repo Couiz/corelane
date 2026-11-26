@@ -99,6 +99,36 @@ Rules with `game = true` are what [`[background]`](#background) waits for.
 Priorities above `above-normal` are not offered: a program that never yields
 could starve the rest of the system from there.
 
+`below-normal` reaches further than the rule says. Windows starts a program
+at the priority of the program that starts it when that is below normal, so
+whatever a program with `priority = "below-normal"` starts from then on
+begins at below normal too. corelane takes that for a change of its own, and
+keeps in mind what the program would have started with instead, which is
+normal as a rule:
+
+- A program whose own rule asks for `below-normal` keeps it, and gets the
+  other back when everything is put back: when corelane is paused or stops.
+- A program whose own rule asks for another priority gets that one, and goes
+  back to what it would have started with, not to below normal.
+- Every other program gets it back as soon as corelane sees the program, a
+  fraction of a second after it starts. To keep what a program starts at the
+  low priority as well, give those programs a rule that asks for it.
+
+It does so only where it can tell that a program has the low priority from
+corelane's change and from nothing else. One thing it cannot tell: a program
+that a lowered program starts at below normal on purpose, or that lowers
+itself the moment it starts, looks no different from one that only took the
+priority over, and is treated like it. These keep the low priority until they
+exit:
+
+- a program whose starter had exited before corelane saw the program;
+- what was started by a program that corelane could not put back when it was
+  paused, or that an earlier corelane left lowered when it was stopped without
+  the chance to clean up;
+- what a program started in the moment before corelane put that program back
+  itself;
+- a program Windows will not let corelane look at or change.
+
 ## Background
 
 The optional `[background]` table places every program that no rule matched.

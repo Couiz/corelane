@@ -220,6 +220,13 @@ A setting that something else has changed in the meantime is left as it is.
 One that Windows would not let corelane put back stays on record: corelane
 says so, and `corelane reset` tries it again.
 
+A lowered priority spreads: Windows starts a program at the priority of the
+program that starts it when that is below normal. corelane writes that down
+as a change of its own and puts it back like one, as far as it can tell that
+the priority came from there;
+[docs/configuration.md](docs/configuration.md#priority) says which programs
+that leaves out.
+
 That record is kept in `%ProgramData%\corelane`. What it says is acted on with
 administrator rights, so corelane creates the folder for Administrators and
 SYSTEM only, and refuses to use one that belongs to anyone else, lets anyone
