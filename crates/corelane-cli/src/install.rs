@@ -5,11 +5,19 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use corelane_core::install::{Installed, Kept, Left, ProgramsKept, Removed, WhyLeft};
+use corelane_core::install::{Installed, Kept, Left, Listening, ProgramsKept, Removed, WhyLeft};
+use corelane_core::journal;
+use corelane_core::text::SETTLING_A_RECORD_SET_ASIDE;
 
 /// What is said after installing. `configured` is whether the account has
-/// a configuration, if that could be told.
-pub(crate) fn installed(installed: &Installed, configured: Option<bool>) -> String {
+/// a configuration, if that could be told. `init_refused_here` is
+/// whether `corelane init`, which creates one, refuses to run from the
+/// terminal this is said in.
+pub(crate) fn installed(
+    installed: &Installed,
+    configured: Option<bool>,
+    init_refused_here: bool,
+) -> String {
     let Installed {
         folder,
         started,
@@ -29,10 +37,13 @@ pub(crate) fn installed(installed: &Installed, configured: Option<bool>) -> Stri
          corelane-tray.exe in that folder.\n"
     });
     if configured == Some(false) {
-        out.push_str(
-            "There is no configuration yet, so it places nothing. Create one from a terminal \
-             that is not elevated",
-        );
+        out.push_str("There is no configuration yet, so it places nothing. Create one");
+        // Only where this terminal is no place for it. Where every
+        // terminal has administrator rights, there is no other kind to
+        // send anyone to, and `init` runs in this one.
+        if init_refused_here {
+            out.push_str(" from a terminal that is not elevated");
+        }
         out.push_str(&how_to_run(&folder.join("corelane.exe"), "init"));
     }
     out
@@ -70,6 +81,7 @@ fn how_to_run(program: &Path, argument: &str) -> String {
 pub(crate) fn removed(removed: &Removed) -> String {
     let Removed {
         task,
+        listening,
         put_back,
         programs_kept,
         after_restart,
@@ -101,6 +113,18 @@ pub(crate) fn removed(removed: &Removed) -> String {
         );
         out.push_str(&crate::reset::report(put_back).text);
     }
+    match listening {
+        Listening::NotLeft => {}
+        // The words `corelane reset` has for it.
+        Listening::Stopped => out.push_str(crate::reset::LEFTOVER_SESSION),
+        Listening::NotStopped(why) => {
+            let _ = writeln!(
+                out,
+                "Could not stop listening for process starts, in case an earlier run left \
+                 that going: {why}. If it did, Windows goes on with it until it is restarted."
+            );
+        }
+    }
     match programs_kept {
         Some(ProgramsKept::Untrusted { path, why }) => {
             let _ = writeln!(
@@ -120,40 +144,63 @@ pub(crate) fn removed(removed: &Removed) -> String {
     for path in after_restart {
         let _ = writeln!(
             out,
-            "This program was in use. It is now {} and goes when Windows is next started.",
+            "A program could not be removed yet, as one that is still running cannot. It is \
+             now {} and goes when Windows is next started.",
             path.display()
         );
     }
     for stays in left {
         out.push_str(&left_behind(stays));
     }
-    match data_kept {
-        Some((path, Kept::Pending)) => {
-            let _ = write!(
-                out,
-                "{} is kept: it says what is still to be put back on running programs.",
-                path.display()
-            );
-            // Said already where the programs were kept for it.
-            out.push_str(if *programs_kept == Some(ProgramsKept::ForReset) {
-                "\n"
-            } else {
-                " Run `corelane reset`, then uninstall again.\n"
-            });
-        }
-        Some((path, Kept::Damaged)) => {
-            let _ = writeln!(
-                out,
-                "{} is kept: the record of what corelane changed on running programs cannot \
-                 be read, so whether anything is left to put back is not known. Those \
-                 programs get their cores back when they are restarted. The record is there \
-                 to look at; delete the folder when you no longer want it.",
-                path.display()
-            );
-        }
-        None => {}
+    if let Some((folder, kept)) = data_kept {
+        out.push_str(&data_left(folder, *kept, programs_kept.as_ref()));
     }
     out.push_str("Your configuration is yours and stays where it is.\n");
+    out
+}
+
+/// What is said about a data directory that was kept: a sentence for each
+/// thing about its record that keeps it.
+fn data_left(folder: &Path, kept: Kept, programs_kept: Option<&ProgramsKept>) -> String {
+    let mut out = String::new();
+    let shown = folder.display();
+    if kept.pending {
+        let _ = write!(
+            out,
+            "{shown} is kept: it says what is still to be put back on running programs."
+        );
+        // Said already where the programs were kept for it.
+        out.push_str(if programs_kept == Some(&ProgramsKept::ForReset) {
+            "\n"
+        } else {
+            " Run `corelane reset`, then uninstall again.\n"
+        });
+    }
+    // A record nobody can read. Which file that is, is said first: what
+    // there is to do about it is the same for both, and speaks of "that
+    // record" and "that file".
+    if kept.unreadable {
+        let _ = writeln!(
+            out,
+            "{shown} is kept: the record of corelane's changes in it, {}, cannot be read, so \
+             there is no telling what is left to put back. {SETTLING_A_RECORD_SET_ASIDE}",
+            folder.join(journal::JOURNAL).display()
+        );
+    }
+    if kept.set_aside {
+        let _ = writeln!(
+            out,
+            "{shown} is kept: an earlier record of corelane's changes could not be read, and \
+             was set aside as {}, so there is no telling what {} left to put back. \
+             {SETTLING_A_RECORD_SET_ASIDE}",
+            folder.join(journal::DAMAGED).display(),
+            if kept.pending { "else is" } else { "is" }
+        );
+    }
+    if (kept.unreadable || kept.set_aside) && programs_kept != Some(&ProgramsKept::ForReset) {
+        // Nothing of corelane is left that would use the rest of it.
+        out.push_str("The folder can go with that file.\n");
+    }
     out
 }
 
@@ -172,8 +219,9 @@ fn left_behind(Left { path, why }: &Left) -> String {
              it.\n"
         ),
         WhyLeft::SetAside => format!(
-            "This program was in use. It is now {path}, and Windows did not take the order to \
-             remove it when it is next started: delete it once it is no longer in use.\n"
+            "A program could not be removed yet, as one that is still running cannot. It is \
+             now {path}, and Windows did not take the order to remove it when it is next \
+             started: delete it yourself later.\n"
         ),
         WhyLeft::Refused(said) => format!("{path} could not be removed and stays: {said}\n"),
     }
@@ -205,7 +253,7 @@ mod tests {
     #[test]
     fn installing_says_where_it_is_and_that_it_runs() {
         assert_eq!(
-            installed(&in_place(true), Some(true)),
+            installed(&in_place(true), Some(true), true),
             "corelane is installed in C:\\Program Files\\corelane and starts whenever you \
              sign in.\n\
              It is running now: look for its icon in the notification area.\n"
@@ -213,8 +261,13 @@ mod tests {
         // Whether there is a configuration could not be told: nothing is
         // said about it.
         assert_eq!(
-            installed(&in_place(true), None),
-            installed(&in_place(true), Some(true))
+            installed(&in_place(true), None, true),
+            installed(&in_place(true), Some(true), true)
+        );
+        // Nor about where to create one, when there is one.
+        assert_eq!(
+            installed(&in_place(true), Some(true), false),
+            installed(&in_place(true), Some(true), true)
         );
     }
 
@@ -223,32 +276,49 @@ mod tests {
         let text = installed(
             &Installed {
                 displaced: vec![Displaced {
-                    path: PathBuf::from(r"C:\Windows\Temp\corelane-removed-1-0-corelane.exe"),
+                    path: PathBuf::from(r"C:\Program Files\corelane.old\1-0-corelane.exe"),
                     goes_at_restart: true,
                 }],
                 ..in_place(true)
             },
             Some(true),
+            true,
         );
         assert_eq!(
             text,
             "corelane is installed in C:\\Program Files\\corelane and starts whenever you \
              sign in.\n\
-             A program that was installed before was still in use. It is now \
-             C:\\Windows\\Temp\\corelane-removed-1-0-corelane.exe and goes when Windows is \
-             next started.\n\
+             A program that was installed before could not be removed yet, as one that is \
+             still running cannot. It is now C:\\Program \
+             Files\\corelane.old\\1-0-corelane.exe and goes when Windows is next started.\n\
              It is running now: look for its icon in the notification area.\n"
         );
     }
 
     #[test]
     fn installing_says_what_is_still_to_do() {
-        let text = installed(&in_place(false), Some(false));
+        let text = installed(&in_place(false), Some(false), true);
         assert!(text.contains("It was not seen to start just now."));
         // A line for each terminal: PowerShell, which Windows opens
         // unless told otherwise, does not run a quoted path without `&`.
         assert!(text.ends_with(
             "Create one from a terminal that is not elevated. In PowerShell:\n\n    \
+             & 'C:\\Program Files\\corelane\\corelane.exe' init\n\n\
+             In Command Prompt:\n\n    \
+             \"C:\\Program Files\\corelane\\corelane.exe\" init\n"
+        ));
+    }
+
+    #[test]
+    fn nobody_is_sent_to_a_terminal_that_is_not_elevated_where_there_is_none() {
+        // With User Account Control switched off, or under the built-in
+        // Administrator account, every terminal has administrator rights
+        // and `corelane init` runs in any of them: in this one too.
+        let text = installed(&in_place(true), Some(false), false);
+        assert!(!text.contains("not elevated"), "{text}");
+        assert!(text.ends_with(
+            "There is no configuration yet, so it places nothing. Create one. In \
+             PowerShell:\n\n    \
              & 'C:\\Program Files\\corelane\\corelane.exe' init\n\n\
              In Command Prompt:\n\n    \
              \"C:\\Program Files\\corelane\\corelane.exe\" init\n"
@@ -263,19 +333,60 @@ mod tests {
         );
     }
 
+    /// The lines of `said` that are to be typed.
+    fn typed(said: &str) -> Vec<&str> {
+        said.lines()
+            .filter_map(|line| line.strip_prefix("    "))
+            .collect()
+    }
+
     #[test]
     fn what_a_terminal_would_read_as_something_else_is_quoted() {
-        // Each of these means something to one of the terminals.
+        // Written out, as each terminal takes them, and not worked out
+        // the way the lines themselves are.
+        for (program, in_powershell, in_command_prompt) in [
+            (
+                r"C:\Program Files\corelane\corelane.exe",
+                r"& 'C:\Program Files\corelane\corelane.exe' init",
+                r#""C:\Program Files\corelane\corelane.exe" init"#,
+            ),
+            // PowerShell ends a text at a single quote, unless there are
+            // two of them.
+            (
+                r"C:\Tom's programs\corelane.exe",
+                r"& 'C:\Tom''s programs\corelane.exe' init",
+                r#""C:\Tom's programs\corelane.exe" init"#,
+            ),
+            (
+                r"C:\it''s\corelane.exe",
+                r"& 'C:\it''''s\corelane.exe' init",
+                r#""C:\it''s\corelane.exe" init"#,
+            ),
+            // What would begin a variable, a command or another line is
+            // a character like any other between the quotes.
+            (
+                r"C:\R&D ($new; `x`)\corelane.exe",
+                r"& 'C:\R&D ($new; `x`)\corelane.exe' init",
+                r#""C:\R&D ($new; `x`)\corelane.exe" init"#,
+            ),
+        ] {
+            let said = how_to_run(Path::new(program), "init");
+            assert_eq!(typed(&said), [in_powershell, in_command_prompt]);
+        }
+
+        // Each of these means something to one of the terminals, so none
+        // of them is left for a terminal to read: there is a line for
+        // each terminal, and the path is between quotes in both.
         for odd in [' ', '&', '(', '\'', '$', ';', '%', '^', ',', '`'] {
             let program = format!(r"C:\Programs{odd}\corelane\corelane.exe");
             let said = how_to_run(Path::new(&program), "init");
-            let lines: Vec<&str> = said
-                .lines()
-                .filter_map(|line| line.strip_prefix("    "))
-                .collect();
-            let in_powershell = format!("& '{}' init", program.replace('\'', "''"));
-            let in_command_prompt = format!("\"{program}\" init");
-            assert_eq!(lines, [in_powershell, in_command_prompt], "{odd:?}");
+            let [in_powershell, in_command_prompt] = typed(&said)[..] else {
+                panic!("{odd:?}: {said}");
+            };
+            assert!(in_powershell.starts_with("& 'C:") && in_powershell.ends_with("' init"));
+            assert!(
+                in_command_prompt.starts_with("\"C:") && in_command_prompt.ends_with("\" init")
+            );
         }
     }
 
@@ -292,18 +403,19 @@ mod tests {
         );
         assert!(removed(&Removed::default()).starts_with("corelane was not set to start"));
 
-        let own = PathBuf::from(r"C:\Windows\Temp\corelane-removed-1-corelane.exe");
+        let own = PathBuf::from(r"C:\Program Files\corelane.old\1-0-corelane.exe");
         let data = PathBuf::from(r"C:\ProgramData\corelane");
         let text = removed(&Removed {
             task: true,
             after_restart: vec![own],
             left: vec![left(&data, WhyLeft::NotEmpty)],
-            data_kept: Some((data.clone(), Kept::Pending)),
+            data_kept: Some((data.clone(), PENDING)),
             ..Removed::default()
         });
         assert!(text.contains(
-            "This program was in use. It is now C:\\Windows\\Temp\\corelane-removed-1-corelane.exe \
-             and goes when Windows is next started.\n"
+            "A program could not be removed yet, as one that is still running cannot. It is now \
+             C:\\Program Files\\corelane.old\\1-0-corelane.exe and goes when Windows is next \
+             started.\n"
         ));
         assert!(text.contains("C:\\ProgramData\\corelane could not be removed and stays"));
         assert!(text.contains("Run `corelane reset`, then uninstall again."));
@@ -318,15 +430,140 @@ mod tests {
         assert!(some_left.starts_with(
             "corelane was not set to start when you sign in. Not all of what was left"
         ));
+    }
 
-        let damaged = removed(&Removed {
+    const PENDING: Kept = Kept {
+        pending: true,
+        unreadable: false,
+        set_aside: false,
+    };
+
+    fn data() -> PathBuf {
+        PathBuf::from(r"C:\ProgramData\corelane")
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_is_said_to_be_kept_with_what_to_do_about_it() {
+        let unreadable = removed(&Removed {
             task: true,
-            data_kept: Some((data, Kept::Damaged)),
+            data_kept: Some((
+                data(),
+                Kept {
+                    unreadable: true,
+                    ..Kept::default()
+                },
+            )),
             ..Removed::default()
         });
-        assert!(damaged.contains(r"C:\ProgramData\corelane is kept: the record of what"));
-        assert!(damaged.contains("delete the folder when you no longer want it."));
-        assert!(!damaged.contains("corelane reset"));
+        assert_eq!(
+            unreadable,
+            format!(
+                "corelane no longer starts when you sign in, and its programs are removed.\n\
+                 C:\\ProgramData\\corelane is kept: the record of corelane's changes in it, \
+                 C:\\ProgramData\\corelane\\journal, cannot be read, so there is no telling \
+                 what is left to put back. {SETTLING_A_RECORD_SET_ASIDE}\n\
+                 The folder can go with that file.\n\
+                 Your configuration is yours and stays where it is.\n"
+            )
+        );
+        // Nothing is left to run `corelane reset` with, and it would have
+        // nothing to go by.
+        assert!(!unreadable.contains("corelane reset"));
+
+        let set_aside = removed(&Removed {
+            task: true,
+            data_kept: Some((
+                data(),
+                Kept {
+                    set_aside: true,
+                    ..Kept::default()
+                },
+            )),
+            ..Removed::default()
+        });
+        assert_eq!(
+            set_aside,
+            format!(
+                "corelane no longer starts when you sign in, and its programs are removed.\n\
+                 C:\\ProgramData\\corelane is kept: an earlier record of corelane's changes \
+                 could not be read, and was set aside as \
+                 C:\\ProgramData\\corelane\\journal.damaged, so there is no telling what is \
+                 left to put back. {SETTLING_A_RECORD_SET_ASIDE}\n\
+                 The folder can go with that file.\n\
+                 Your configuration is yours and stays where it is.\n"
+            )
+        );
+    }
+
+    #[test]
+    fn listening_that_a_corelane_left_going_is_said_to_be_stopped_or_not() {
+        let stopped = removed(&Removed {
+            task: true,
+            listening: Listening::Stopped,
+            ..Removed::default()
+        });
+        assert_eq!(
+            stopped,
+            "corelane no longer starts when you sign in, and its programs are removed.\n\
+             Stopped listening for process starts, which an earlier run had left going.\n\
+             Your configuration is yours and stays where it is.\n"
+        );
+
+        let not_stopped = removed(&Removed {
+            task: true,
+            listening: Listening::NotStopped("Windows error 5".to_owned()),
+            ..Removed::default()
+        });
+        assert!(not_stopped.contains(
+            "Could not stop listening for process starts, in case an earlier run left that \
+             going: Windows error 5. If it did, Windows goes on with it until it is \
+             restarted.\n"
+        ));
+    }
+
+    #[test]
+    fn what_was_put_back_and_what_was_set_aside_are_said_apart() {
+        // Everything the journal listed was put back, and an earlier one
+        // is still set aside.
+        let text = removed(&Removed {
+            task: true,
+            put_back: vec![release(10, Ok(Released::Restored))],
+            data_kept: Some((
+                data(),
+                Kept {
+                    set_aside: true,
+                    ..Kept::default()
+                },
+            )),
+            ..Removed::default()
+        });
+        assert!(text.contains("Put back 1 setting of 1 program.\n"));
+        assert!(text.contains("was set aside as C:\\ProgramData\\corelane\\journal.damaged"));
+        assert!(text.contains("there is no telling what is left to put back."));
+        assert!(!text.contains("it says what is still to be put back"));
+
+        // One could not be put back as well: the programs stay for that,
+        // and the folder is not said to be free to go.
+        let text = removed(&Removed {
+            task: true,
+            put_back: vec![release(13, Err(ProcessError::Denied))],
+            programs_kept: Some(ProgramsKept::ForReset),
+            data_kept: Some((
+                data(),
+                Kept {
+                    pending: true,
+                    set_aside: true,
+                    ..Kept::default()
+                },
+            )),
+            ..Removed::default()
+        });
+        assert!(text.contains(
+            "C:\\ProgramData\\corelane is kept: it says what is still to be put back on \
+             running programs.\n"
+        ));
+        assert!(text.contains("there is no telling what else is left to put back."));
+        assert!(!text.contains("The folder can go with that file."));
     }
 
     fn left(path: &Path, why: WhyLeft) -> Left {
@@ -349,7 +586,7 @@ mod tests {
                 left(programs, WhyLeft::NotEmpty),
                 left(Path::new(r"C:\ProgramData\corelane"), WhyLeft::InUse),
                 left(
-                    Path::new(r"C:\Windows\Temp\corelane-removed-1-0-corelane-tray.exe"),
+                    Path::new(r"C:\Program Files\corelane.old\1-0-corelane-tray.exe"),
                     WhyLeft::SetAside,
                 ),
             ],
@@ -365,10 +602,10 @@ mod tests {
              C:\\ProgramData\\corelane could not be removed and stays: it is empty, but in \
              use. A terminal that has it as its current folder keeps it so; leave the folder \
              there, then delete it.\n\
-             This program was in use. It is now \
-             C:\\Windows\\Temp\\corelane-removed-1-0-corelane-tray.exe, and Windows did not \
-             take the order to remove it when it is next started: delete it once it is no \
-             longer in use.\n\
+             A program could not be removed yet, as one that is still running cannot. It is \
+             now C:\\Program Files\\corelane.old\\1-0-corelane-tray.exe, and Windows did not \
+             take the order to remove it when it is next started: delete it yourself \
+             later.\n\
              Your configuration is yours and stays where it is.\n"
         );
     }
@@ -412,7 +649,7 @@ mod tests {
                 release(13, Err(ProcessError::Denied)),
             ],
             programs_kept: Some(ProgramsKept::ForReset),
-            data_kept: Some((data, Kept::Pending)),
+            data_kept: Some((data, PENDING)),
             ..Removed::default()
         });
         assert_eq!(

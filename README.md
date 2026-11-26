@@ -165,13 +165,25 @@ lets in anyone but administrators.
 - That is why only administrators can change the folder: whoever could
   replace a program in it would have those rights at your next sign-in.
   corelane makes the folder that way, and refuses to install into one that is
-  not.
+  not. If a task is there already that starts corelane from such a folder,
+  `install` removes it, as `uninstall` would, and says so: corelane then no
+  longer starts when you sign in, until the folder is put right and
+  `install` has run again.
 - The task is for the account that runs `corelane install`, so run it as
   yourself.
-- Running it again installs a newer corelane over an older one. A program
-  of the older one that is still running is moved out of the way, and goes
-  when Windows is next started. If installing fails part of the way, it says
-  what is in place by then.
+- Running it again installs a newer corelane over an older one. The two
+  programs are replaced together or not at all: if one of the older ones
+  cannot be moved out of the way, because another program has it open and
+  will not let go, both stay as they were. A program of the older one that
+  is still running is moved out of the way all the same, and goes when
+  Windows is next started. If installing fails after that, it says what is
+  in place by then.
+- A program that is moved out of the way goes to a folder next to the one
+  for the programs, as a rule `C:\Program Files\corelane.old`. corelane
+  makes it for administrators only as well, and uses it only if it finds it
+  that way: a program that still runs with administrator rights must not
+  lie where anyone else could replace it. `install` and `uninstall` remove
+  what is in it once nothing uses it, and the folder with the last of it.
 
 `corelane uninstall`, also from an elevated terminal, removes the task
 first, so that nothing starts corelane with administrator rights from then
@@ -181,12 +193,19 @@ back, and removes the programs and corelane's own files in
 
 Changes that are still on record then, because corelane was ended without
 the chance to put them back, it puts back itself before it removes the
-programs. What stays, it says:
+programs, and it stops the listening for process starts that such a corelane
+left Windows with. What stays, it says:
 
 - If a change cannot be put back, the record stays and so do the programs:
   `corelane reset` tries again, and then `corelane uninstall` removes the
   rest.
-- A record that cannot be read stays, to be looked at. The programs go.
+- A record that cannot be read stays, and so does one that was
+  [set aside](#undoing-what-corelane-changed) as unreadable earlier. The
+  programs go, and what the record of today lists is put back all the same.
+- A program that is still in use, such as the `corelane.exe` that is doing
+  the removing when it is the installed one, is moved out of its folder and
+  goes when Windows is next started. The folder for the programs goes at
+  once.
 - A folder of programs that others than administrators have been let into
   is left exactly as it is: what is in such a folder is not corelane's to
   remove.
@@ -194,6 +213,11 @@ programs. What stays, it says:
 Both commands ask a corelane in the notification area to leave. They cannot
 ask a `corelane run` in a terminal, and refuse while one runs: stop it with
 Ctrl+C first. `uninstall` has removed the task by then, and says so.
+
+`install` asks only when the new programs are copied and everything else is
+found in order, so that corelane is away for a moment and not for as long as
+installing takes. If installing fails after that, it asks the task to start
+corelane again, and says whether it saw it start.
 
 ## Checking a download
 
