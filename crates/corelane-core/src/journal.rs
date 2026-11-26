@@ -47,7 +47,7 @@ const VERSION: &str = "1";
 const NO_SETS: &str = "-";
 
 /// Name of the journal inside its directory.
-const JOURNAL: &str = "journal";
+pub const JOURNAL: &str = "journal";
 /// Where the next journal is written before it replaces the current one.
 const SCRATCH: &str = "journal.new";
 /// Where a journal that cannot be read is moved to: its name in the
@@ -525,20 +525,29 @@ pub struct Reserved {
 }
 
 impl Reserved {
-    /// What the journal says: what [`OnRecord`] comes to for its
-    /// directory. Nothing is moved, removed or written.
+    /// What the directory has on record, each fact by itself: what its
+    /// journal lists, and whether an earlier one was set aside. Nothing is
+    /// moved, removed or written.
     ///
     /// # Errors
     ///
     /// Returns [`JournalError::Io`] when the journal cannot be read at
     /// all.
+    pub fn on_record(&self) -> Result<OnRecord, JournalError> {
+        look(|name| open_in(&self.dir, name)).map_err(|error| JournalError::Io {
+            doing: "reading the journal",
+            error,
+        })
+    }
+
+    /// What the journal says: what [`OnRecord`] comes to for its
+    /// directory. Nothing is moved, removed or written.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Reserved::on_record`].
     pub fn record(&self) -> Result<Record, JournalError> {
-        look(|name| open_in(&self.dir, name))
-            .map(|found| found.record())
-            .map_err(|error| JournalError::Io {
-                doing: "reading the journal",
-                error,
-            })
+        self.on_record().map(|found| found.record())
     }
 }
 

@@ -6,6 +6,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use corelane_core::install::{Installed, Kept, Left, ProgramsKept, Removed, WhyLeft};
+use corelane_core::journal;
+use corelane_core::text::SETTLING_A_RECORD_SET_ASIDE;
 
 /// What is said after installing. `configured` is whether the account has
 /// a configuration, if that could be told.
@@ -127,33 +129,55 @@ pub(crate) fn removed(removed: &Removed) -> String {
     for stays in left {
         out.push_str(&left_behind(stays));
     }
-    match data_kept {
-        Some((path, Kept::Pending)) => {
-            let _ = write!(
-                out,
-                "{} is kept: it says what is still to be put back on running programs.",
-                path.display()
-            );
-            // Said already where the programs were kept for it.
-            out.push_str(if *programs_kept == Some(ProgramsKept::ForReset) {
-                "\n"
-            } else {
-                " Run `corelane reset`, then uninstall again.\n"
-            });
-        }
-        Some((path, Kept::Damaged)) => {
-            let _ = writeln!(
-                out,
-                "{} is kept: the record of what corelane changed on running programs cannot \
-                 be read, so whether anything is left to put back is not known. Those \
-                 programs get their cores back when they are restarted. The record is there \
-                 to look at; delete the folder when you no longer want it.",
-                path.display()
-            );
-        }
-        None => {}
+    if let Some((folder, kept)) = data_kept {
+        out.push_str(&data_left(folder, *kept, programs_kept.as_ref()));
     }
     out.push_str("Your configuration is yours and stays where it is.\n");
+    out
+}
+
+/// What is said about a data directory that was kept: a sentence for each
+/// thing about its record that keeps it.
+fn data_left(folder: &Path, kept: Kept, programs_kept: Option<&ProgramsKept>) -> String {
+    let mut out = String::new();
+    let shown = folder.display();
+    if kept.pending {
+        let _ = write!(
+            out,
+            "{shown} is kept: it says what is still to be put back on running programs."
+        );
+        // Said already where the programs were kept for it.
+        out.push_str(if programs_kept == Some(&ProgramsKept::ForReset) {
+            "\n"
+        } else {
+            " Run `corelane reset`, then uninstall again.\n"
+        });
+    }
+    // A record nobody can read. Which file that is, is said first: what
+    // there is to do about it is the same for both, and speaks of "that
+    // record" and "that file".
+    if kept.unreadable {
+        let _ = writeln!(
+            out,
+            "{shown} is kept: the record of corelane's changes in it, {}, cannot be read, so \
+             there is no telling what is left to put back. {SETTLING_A_RECORD_SET_ASIDE}",
+            folder.join(journal::JOURNAL).display()
+        );
+    }
+    if kept.set_aside {
+        let _ = writeln!(
+            out,
+            "{shown} is kept: an earlier record of corelane's changes could not be read, and \
+             was set aside as {}, so there is no telling what {} left to put back. \
+             {SETTLING_A_RECORD_SET_ASIDE}",
+            folder.join(journal::DAMAGED).display(),
+            if kept.pending { "else is" } else { "is" }
+        );
+    }
+    if (kept.unreadable || kept.set_aside) && programs_kept != Some(&ProgramsKept::ForReset) {
+        // Nothing of corelane is left that would use the rest of it.
+        out.push_str("The folder can go with that file.\n");
+    }
     out
 }
 
@@ -298,7 +322,7 @@ mod tests {
             task: true,
             after_restart: vec![own],
             left: vec![left(&data, WhyLeft::NotEmpty)],
-            data_kept: Some((data.clone(), Kept::Pending)),
+            data_kept: Some((data.clone(), PENDING)),
             ..Removed::default()
         });
         assert!(text.contains(
@@ -318,15 +342,114 @@ mod tests {
         assert!(some_left.starts_with(
             "corelane was not set to start when you sign in. Not all of what was left"
         ));
+    }
 
-        let damaged = removed(&Removed {
+    const PENDING: Kept = Kept {
+        pending: true,
+        unreadable: false,
+        set_aside: false,
+    };
+
+    fn data() -> PathBuf {
+        PathBuf::from(r"C:\ProgramData\corelane")
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_is_said_to_be_kept_with_what_to_do_about_it() {
+        let unreadable = removed(&Removed {
             task: true,
-            data_kept: Some((data, Kept::Damaged)),
+            data_kept: Some((
+                data(),
+                Kept {
+                    unreadable: true,
+                    ..Kept::default()
+                },
+            )),
             ..Removed::default()
         });
-        assert!(damaged.contains(r"C:\ProgramData\corelane is kept: the record of what"));
-        assert!(damaged.contains("delete the folder when you no longer want it."));
-        assert!(!damaged.contains("corelane reset"));
+        assert_eq!(
+            unreadable,
+            format!(
+                "corelane no longer starts when you sign in, and its programs are removed.\n\
+                 C:\\ProgramData\\corelane is kept: the record of corelane's changes in it, \
+                 C:\\ProgramData\\corelane\\journal, cannot be read, so there is no telling \
+                 what is left to put back. {SETTLING_A_RECORD_SET_ASIDE}\n\
+                 The folder can go with that file.\n\
+                 Your configuration is yours and stays where it is.\n"
+            )
+        );
+        // Nothing is left to run `corelane reset` with, and it would have
+        // nothing to go by.
+        assert!(!unreadable.contains("corelane reset"));
+
+        let set_aside = removed(&Removed {
+            task: true,
+            data_kept: Some((
+                data(),
+                Kept {
+                    set_aside: true,
+                    ..Kept::default()
+                },
+            )),
+            ..Removed::default()
+        });
+        assert_eq!(
+            set_aside,
+            format!(
+                "corelane no longer starts when you sign in, and its programs are removed.\n\
+                 C:\\ProgramData\\corelane is kept: an earlier record of corelane's changes \
+                 could not be read, and was set aside as \
+                 C:\\ProgramData\\corelane\\journal.damaged, so there is no telling what is \
+                 left to put back. {SETTLING_A_RECORD_SET_ASIDE}\n\
+                 The folder can go with that file.\n\
+                 Your configuration is yours and stays where it is.\n"
+            )
+        );
+    }
+
+    #[test]
+    fn what_was_put_back_and_what_was_set_aside_are_said_apart() {
+        // Everything the journal listed was put back, and an earlier one
+        // is still set aside.
+        let text = removed(&Removed {
+            task: true,
+            put_back: vec![release(10, Ok(Released::Restored))],
+            data_kept: Some((
+                data(),
+                Kept {
+                    set_aside: true,
+                    ..Kept::default()
+                },
+            )),
+            ..Removed::default()
+        });
+        assert!(text.contains("Put back 1 setting of 1 program.\n"));
+        assert!(text.contains("was set aside as C:\\ProgramData\\corelane\\journal.damaged"));
+        assert!(text.contains("there is no telling what is left to put back."));
+        assert!(!text.contains("it says what is still to be put back"));
+
+        // One could not be put back as well: the programs stay for that,
+        // and the folder is not said to be free to go.
+        let text = removed(&Removed {
+            task: true,
+            put_back: vec![release(13, Err(ProcessError::Denied))],
+            programs_kept: Some(ProgramsKept::ForReset),
+            data_kept: Some((
+                data(),
+                Kept {
+                    pending: true,
+                    set_aside: true,
+                    ..Kept::default()
+                },
+            )),
+            ..Removed::default()
+        });
+        assert!(text.contains(
+            "C:\\ProgramData\\corelane is kept: it says what is still to be put back on \
+             running programs.\n"
+        ));
+        assert!(text.contains("there is no telling what else is left to put back."));
+        assert!(!text.contains("The folder can go with that file."));
     }
 
     fn left(path: &Path, why: WhyLeft) -> Left {
@@ -412,7 +535,7 @@ mod tests {
                 release(13, Err(ProcessError::Denied)),
             ],
             programs_kept: Some(ProgramsKept::ForReset),
-            data_kept: Some((data, Kept::Pending)),
+            data_kept: Some((data, PENDING)),
             ..Removed::default()
         });
         assert_eq!(

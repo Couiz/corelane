@@ -186,7 +186,9 @@ programs. What stays, it says:
 - If a change cannot be put back, the record stays and so do the programs:
   `corelane reset` tries again, and then `corelane uninstall` removes the
   rest.
-- A record that cannot be read stays, to be looked at. The programs go.
+- A record that cannot be read stays, and so does one that was
+  [set aside](#undoing-what-corelane-changed) as unreadable earlier. The
+  programs go, and what the record of today lists is put back all the same.
 - A folder of programs that others than administrators have been let into
   is left exactly as it is: what is in such a folder is not corelane's to
   remove.

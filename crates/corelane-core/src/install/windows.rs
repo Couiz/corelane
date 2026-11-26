@@ -44,7 +44,7 @@ use crate::apply::{Applier, Release};
 use crate::datadir::{
     DataDir, Unprotected, inspect, is_administrator, judge_readable, judge_readable_directory, make,
 };
-use crate::journal::{Journal, JournalError, Record, Reserved};
+use crate::journal::{Journal, JournalError, OnRecord, Reserved};
 use crate::logfile::LogFile;
 use crate::paths::known_folder;
 use crate::process::System;
@@ -379,15 +379,18 @@ impl Removal for Uninstall<'_> {
         folder_found(&self.place.folder)
     }
 
-    fn record(&mut self) -> Result<Record, InstallError> {
+    fn record(&mut self) -> Result<OnRecord, InstallError> {
         match (&self.data, &self.quiet) {
             (Some(data), Some(quiet)) => quiet
                 .journal
-                .record()
+                .on_record()
                 .map_err(|error| journal_error(error, data.path())),
             // No data directory, or one that is not this installation's
             // to look into, in a test.
-            _ => Ok(Record::Empty),
+            _ => Ok(OnRecord {
+                listed: Ok(Vec::new()),
+                set_aside: false,
+            }),
         }
     }
 
@@ -1620,6 +1623,11 @@ mod tests {
         use crate::testing::{Target, another_priority};
 
         let dir = TempDir::new("install-put-back");
+        // A journal that could not be read was set aside here once, and
+        // is still there, as it is until a person deletes it. It says
+        // nothing about the journal of today.
+        let set_aside = dir.path().join(crate::journal::DAMAGED);
+        fs::write(&set_aside, "not a journal\n").unwrap();
         let target = Target::start();
         let before = System.read(target.key, Property::Priority).unwrap();
         let changed = another_priority(&before);
@@ -1636,15 +1644,21 @@ mod tests {
         assert_eq!(System.read(target.key, Property::Priority), Ok(changed));
 
         let journal = Journal::reserve(dir.path()).unwrap();
-        assert_eq!(journal.record().unwrap(), Record::Pending);
+        let found = journal.on_record().unwrap();
+        assert_eq!(found.listed.unwrap().len(), 1);
+        assert!(found.set_aside);
         let (journal, releases) = put_back(journal, dir.path()).unwrap();
         let releases = releases.unwrap();
         assert_eq!(releases.len(), 1);
         assert_eq!(releases[0].process, target.key);
         assert_eq!(releases[0].outcome, Ok(Released::Restored));
         assert_eq!(System.read(target.key, Property::Priority), Ok(before));
-        // Nothing is left on record, and the journal is held as before.
-        assert_eq!(journal.record().unwrap(), Record::Empty);
+        // Nothing is listed any more, what was set aside is as it was,
+        // and the journal is held as before.
+        let found = journal.on_record().unwrap();
+        assert_eq!(found.listed, Ok(Vec::new()));
+        assert!(found.set_aside);
+        assert_eq!(fs::read_to_string(&set_aside).unwrap(), "not a journal\n");
         assert!(matches!(
             Journal::reserve(dir.path()),
             Err(JournalError::InUse)
@@ -1658,7 +1672,9 @@ mod tests {
         let journal = Journal::reserve(dir.path()).unwrap();
         let (journal, releases) = put_back(journal, dir.path()).unwrap();
         assert_eq!(releases, None);
-        assert_eq!(journal.record().unwrap(), Record::Damaged);
+        let found = journal.on_record().unwrap();
+        assert_eq!(found.listed, Ok(Vec::new()));
+        assert!(found.set_aside);
         assert_eq!(
             fs::read_to_string(dir.path().join("journal.damaged")).unwrap(),
             "not a journal\n"

@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use crate::apply::Release;
 use crate::datadir::{DataDirError, Unprotected};
 #[cfg(any(windows, test))]
-use crate::journal::Record;
+use crate::journal::OnRecord;
 
 #[cfg(windows)]
 mod windows;
@@ -53,16 +53,28 @@ pub const TRAY_WINDOW_TITLE: &str = "corelane";
 pub(crate) const FOLDER_PROTECTION: &str =
     "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
 
-/// Why the data directory was kept when corelane was removed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kept {
-    /// Its journal lists changes that are still to be put back on running
+/// Why the data directory was kept when corelane was removed: what is
+/// true of the record in it. Each of these is a fact by itself, and more
+/// than one may hold; the directory is kept when any does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Kept {
+    /// Its journal lists changes that could not be put back on running
     /// programs.
-    Pending,
-    /// Its journal cannot be read, or one that could not be read was set
-    /// aside there: what corelane changed is not known, and the record is
-    /// all there is to go by.
-    Damaged,
+    pub pending: bool,
+    /// Its journal cannot be read: what it lists is not known.
+    pub unreadable: bool,
+    /// An earlier journal that could not be read was set aside in it, and
+    /// is still there: what corelane had changed then is not known,
+    /// whatever the journal lists now.
+    pub set_aside: bool,
+}
+
+impl Kept {
+    /// Whether there is a reason to keep the directory.
+    #[must_use]
+    pub fn holds(self) -> bool {
+        self.pending || self.unreadable || self.set_aside
+    }
 }
 
 /// What came of installing.
@@ -294,9 +306,10 @@ pub(crate) trait Removal {
     /// Looks at the folder for the programs, and changes nothing.
     fn folder(&mut self) -> Result<Folder, InstallError>;
 
-    /// What corelane has on record as changed and not put back. Nothing
-    /// is moved, removed or written.
-    fn record(&mut self) -> Result<Record, InstallError>;
+    /// What corelane has on record: what its journal lists as changed
+    /// and not put back, and whether an earlier journal was set aside as
+    /// unreadable. Nothing is moved, removed or written.
+    fn record(&mut self) -> Result<OnRecord, InstallError>;
 
     /// Puts back what is on record, the way `corelane reset` does, and
     /// returns what came of each change; `None` if the record could not
@@ -334,6 +347,12 @@ pub(crate) trait Removal {
 /// installed as well as the record: `corelane reset` is one of them, and
 /// is what tries again. A record that cannot be read keeps nothing but
 /// itself: there is nothing in it that a program could act on.
+///
+/// What the journal lists now and whether an earlier one was set aside
+/// are two facts, and each is gone by for what it says. A journal that
+/// was set aside long ago is no reason to leave what the journal lists
+/// today on running programs; and what was put back today does not make
+/// the one that was set aside readable.
 #[cfg(any(windows, test))]
 pub(crate) fn remove(steps: &mut impl Removal) -> Result<Removed, InstallError> {
     let mut removed = Removed {
@@ -353,31 +372,36 @@ pub(crate) fn remove(steps: &mut impl Removal) -> Result<Removed, InstallError> 
 fn remove_the_rest(steps: &mut impl Removal, removed: &mut Removed) -> Result<(), InstallError> {
     steps.quieten()?;
     let folder = steps.folder()?;
-    let kept = match steps.record()? {
-        Record::Empty => None,
-        Record::Damaged => Some(Kept::Damaged),
-        Record::Pending => match steps.put_back()? {
-            None => Some(Kept::Damaged),
+    let on_record = steps.record()?;
+    let mut kept = Kept {
+        set_aside: on_record.set_aside,
+        ..Kept::default()
+    };
+    match on_record.listed {
+        Err(_) => kept.unreadable = true,
+        Ok(listed) if listed.is_empty() => {}
+        Ok(_) => match steps.put_back()? {
+            // It was readable a moment ago and is not now: opening it has
+            // set it aside.
+            None => kept.set_aside = true,
             Some(releases) => {
-                let some_left = releases.iter().any(|release| release.outcome.is_err());
+                kept.pending = releases.iter().any(|release| release.outcome.is_err());
                 removed.put_back = releases;
-                some_left.then_some(Kept::Pending)
             }
         },
-    };
+    }
     match folder {
         Folder::Missing => {}
         Folder::Unfit { path, why } => {
             removed.programs_kept = Some(ProgramsKept::Untrusted { path, why });
         }
-        Folder::Fit if kept == Some(Kept::Pending) => {
-            removed.programs_kept = Some(ProgramsKept::ForReset);
-        }
+        Folder::Fit if kept.pending => removed.programs_kept = Some(ProgramsKept::ForReset),
         Folder::Fit => steps.remove_programs(removed),
     }
-    match kept {
-        Some(why) => steps.keep_data(why, removed),
-        None => steps.remove_data(removed),
+    if kept.holds() {
+        steps.keep_data(kept, removed);
+    } else {
+        steps.remove_data(removed);
     }
     Ok(())
 }
@@ -618,7 +642,8 @@ impl From<DataDirError> for InstallError {
 mod tests {
     use super::*;
     use crate::apply::Released;
-    use crate::process::{ProcessError, ProcessKey, Property};
+    use crate::journal::{Change, FormatError, FormatErrorKind};
+    use crate::process::{PriorityClass, ProcessError, ProcessKey, Property, Value};
 
     const ACCOUNT: &str = "S-1-5-21-1111111111-2222222222-3333333333-1001";
 
@@ -721,9 +746,44 @@ mod tests {
         /// Whether corelane stops.
         stops: bool,
         folder: Folder,
-        record: Record,
+        record: OnRecord,
         /// What comes of putting back what is on record.
         put_back: Option<Vec<Release>>,
+    }
+
+    /// A record that lists nothing, with none set aside.
+    fn clean() -> OnRecord {
+        OnRecord {
+            listed: Ok(Vec::new()),
+            set_aside: false,
+        }
+    }
+
+    /// A record that lists a change, with none set aside.
+    fn listing() -> OnRecord {
+        let change = Change::new(
+            Value::Priority(PriorityClass::Normal),
+            Value::Priority(PriorityClass::BelowNormal),
+        );
+        let process = ProcessKey {
+            pid: 10,
+            created: 1,
+        };
+        OnRecord {
+            listed: Ok(vec![(process, Property::Priority, change)]),
+            set_aside: false,
+        }
+    }
+
+    /// A record that cannot be read, with none set aside.
+    fn unreadable() -> OnRecord {
+        OnRecord {
+            listed: Err(FormatError {
+                line: 0,
+                kind: FormatErrorKind::MissingHeader,
+            }),
+            set_aside: false,
+        }
     }
 
     impl Steps {
@@ -734,7 +794,7 @@ mod tests {
                 task: Ok(true),
                 stops: true,
                 folder: Folder::Fit,
-                record: Record::Empty,
+                record: clean(),
                 put_back: Some(Vec::new()),
             }
         }
@@ -760,9 +820,9 @@ mod tests {
             Ok(self.folder.clone())
         }
 
-        fn record(&mut self) -> Result<Record, InstallError> {
+        fn record(&mut self) -> Result<OnRecord, InstallError> {
             self.taken.push("record");
-            Ok(self.record)
+            Ok(self.record.clone())
         }
 
         fn put_back(&mut self) -> Result<Option<Vec<Release>>, InstallError> {
@@ -827,7 +887,7 @@ mod tests {
             release(12, Ok(Released::Gone)),
         ];
         let mut steps = Steps {
-            record: Record::Pending,
+            record: listing(),
             put_back: Some(put_back.clone()),
             ..Steps::installed()
         };
@@ -856,7 +916,7 @@ mod tests {
             release(13, Err(ProcessError::Denied)),
         ];
         let mut steps = Steps {
-            record: Record::Pending,
+            record: listing(),
             put_back: Some(put_back.clone()),
             ..Steps::installed()
         };
@@ -876,14 +936,14 @@ mod tests {
         assert!(removed.task);
         assert_eq!(removed.put_back, put_back);
         assert_eq!(removed.programs_kept, Some(ProgramsKept::ForReset));
-        assert!(matches!(removed.data_kept, Some((_, Kept::Pending))));
+        assert_eq!(kept(&removed), Some(PENDING));
         assert!(!removed.is_complete());
 
         // A folder that cannot be trusted is not left for that reason:
         // nothing in it is said to be there to run.
         let mut steps = Steps {
             folder: unfit(),
-            record: Record::Pending,
+            record: listing(),
             put_back: Some(put_back),
             ..Steps::installed()
         };
@@ -892,16 +952,117 @@ mod tests {
             removed.programs_kept,
             Some(ProgramsKept::Untrusted { .. })
         ));
-        assert!(matches!(removed.data_kept, Some((_, Kept::Pending))));
+        assert_eq!(kept(&removed), Some(PENDING));
+    }
+
+    const PENDING: Kept = Kept {
+        pending: true,
+        unreadable: false,
+        set_aside: false,
+    };
+
+    const SET_ASIDE: Kept = Kept {
+        pending: false,
+        unreadable: false,
+        set_aside: true,
+    };
+
+    /// Why the data directory was kept, if it was.
+    fn kept(removed: &Removed) -> Option<Kept> {
+        removed.data_kept.as_ref().map(|(_, why)| *why)
+    }
+
+    #[test]
+    fn a_record_set_aside_earlier_does_not_keep_what_is_listed_now_from_being_put_back() {
+        // Some journal was set aside as unreadable once, and nothing ever
+        // removes that file. The journal of today can be read, and lists
+        // what a corelane that was ended left changed.
+        let put_back = vec![release(10, Ok(Released::Restored))];
+        let mut steps = Steps {
+            record: OnRecord {
+                set_aside: true,
+                ..listing()
+            },
+            put_back: Some(put_back.clone()),
+            ..Steps::installed()
+        };
+        let removed = remove(&mut steps).unwrap();
+        // What is listed is put back, and then the programs go. The
+        // directory stays, for what was set aside and for nothing else.
+        assert_eq!(
+            steps.taken,
+            [
+                "disarm",
+                "quieten",
+                "folder",
+                "record",
+                "put back",
+                "remove programs",
+                "keep data"
+            ]
+        );
+        assert_eq!(removed.put_back, put_back);
+        assert_eq!(removed.programs_kept, None);
+        assert_eq!(kept(&removed), Some(SET_ASIDE));
+
+        // And when one of them cannot be put back, both facts hold: the
+        // programs stay for the one, the directory for either.
+        let mut steps = Steps {
+            record: OnRecord {
+                set_aside: true,
+                ..listing()
+            },
+            put_back: Some(vec![release(13, Err(ProcessError::Denied))]),
+            ..Steps::installed()
+        };
+        let removed = remove(&mut steps).unwrap();
+        assert_eq!(removed.programs_kept, Some(ProgramsKept::ForReset));
+        assert_eq!(
+            kept(&removed),
+            Some(Kept {
+                pending: true,
+                ..SET_ASIDE
+            })
+        );
+    }
+
+    #[test]
+    fn a_record_that_was_set_aside_keeps_the_directory_when_nothing_is_listed() {
+        let mut steps = Steps {
+            record: OnRecord {
+                set_aside: true,
+                ..clean()
+            },
+            ..Steps::installed()
+        };
+        let removed = remove(&mut steps).unwrap();
+        assert_eq!(
+            steps.taken,
+            [
+                "disarm",
+                "quieten",
+                "folder",
+                "record",
+                "remove programs",
+                "keep data"
+            ]
+        );
+        assert_eq!(removed.programs_kept, None);
+        assert_eq!(kept(&removed), Some(SET_ASIDE));
+        assert!(!removed.is_complete());
     }
 
     #[test]
     fn a_record_that_cannot_be_read_is_kept_and_keeps_nothing_else() {
-        // Found unreadable at once, or only when it was opened to be
-        // worked from.
-        for (record, put_back, looked_at) in [
-            (Record::Damaged, Some(Vec::new()), vec!["record"]),
-            (Record::Pending, None, vec!["record", "put back"]),
+        // Found unreadable at once; or only when it was opened to be
+        // worked from, which sets it aside.
+        let not_read = Kept {
+            unreadable: true,
+            ..Kept::default()
+        };
+        for (record, put_back, looked_at, why) in [
+            (unreadable(), Some(Vec::new()), vec!["record"], not_read),
+            (listing(), None, vec!["record", "put back"], SET_ASIDE),
         ] {
             let mut steps = Steps {
                 record,
@@ -914,7 +1075,7 @@ mod tests {
             taken.extend(["remove programs", "keep data"]);
             assert_eq!(steps.taken, taken);
             assert_eq!(removed.programs_kept, None);
-            assert!(matches!(removed.data_kept, Some((_, Kept::Damaged))));
+            assert_eq!(kept(&removed), Some(why));
             assert!(!removed.is_complete());
         }
     }
