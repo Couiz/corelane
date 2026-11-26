@@ -5,7 +5,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use corelane_core::install::{Installed, Kept, Left, ProgramsKept, Removed, WhyLeft};
+use corelane_core::install::{Installed, Kept, Left, Listening, ProgramsKept, Removed, WhyLeft};
 use corelane_core::journal;
 use corelane_core::text::SETTLING_A_RECORD_SET_ASIDE;
 
@@ -72,6 +72,7 @@ fn how_to_run(program: &Path, argument: &str) -> String {
 pub(crate) fn removed(removed: &Removed) -> String {
     let Removed {
         task,
+        listening,
         put_back,
         programs_kept,
         after_restart,
@@ -102,6 +103,18 @@ pub(crate) fn removed(removed: &Removed) -> String {
              them back:\n",
         );
         out.push_str(&crate::reset::report(put_back).text);
+    }
+    match listening {
+        Listening::NotLeft => {}
+        // The words `corelane reset` has for it.
+        Listening::Stopped => out.push_str(crate::reset::LEFTOVER_SESSION),
+        Listening::NotStopped(why) => {
+            let _ = writeln!(
+                out,
+                "Could not stop listening for process starts, in case an earlier run left \
+                 that going: {why}. If it did, Windows goes on with it until it is restarted."
+            );
+        }
     }
     match programs_kept {
         Some(ProgramsKept::Untrusted { path, why }) => {
@@ -405,6 +418,32 @@ mod tests {
                  Your configuration is yours and stays where it is.\n"
             )
         );
+    }
+
+    #[test]
+    fn listening_that_a_corelane_left_going_is_said_to_be_stopped_or_not() {
+        let stopped = removed(&Removed {
+            task: true,
+            listening: Listening::Stopped,
+            ..Removed::default()
+        });
+        assert_eq!(
+            stopped,
+            "corelane no longer starts when you sign in, and its programs are removed.\n\
+             Stopped listening for process starts, which an earlier run had left going.\n\
+             Your configuration is yours and stays where it is.\n"
+        );
+
+        let not_stopped = removed(&Removed {
+            task: true,
+            listening: Listening::NotStopped("Windows error 5".to_owned()),
+            ..Removed::default()
+        });
+        assert!(not_stopped.contains(
+            "Could not stop listening for process starts, in case an earlier run left that \
+             going: Windows error 5. If it did, Windows goes on with it until it is \
+             restarted.\n"
+        ));
     }
 
     #[test]

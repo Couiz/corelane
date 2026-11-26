@@ -18,7 +18,7 @@ use corelane_core::text::SETTLING_A_RECORD_SET_ASIDE;
 
 const NOTHING: &str = "Nothing to put back: corelane has no changes in place.\n";
 
-const LEFTOVER_SESSION: &str =
+pub(crate) const LEFTOVER_SESSION: &str =
     "Stopped listening for process starts, which an earlier run had left going.\n";
 
 /// What a reset came to.

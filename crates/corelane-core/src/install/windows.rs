@@ -37,8 +37,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, PostMessageW, W
 
 use super::{
     Displaced, FOLDER_PROTECTION, Folder, HalfInstalled, InPlace, InstallError, Installed, Kept,
-    Left, PROGRAMS, Removal, Removed, TASK, TRAY, TRAY_WINDOW_CLASS, TRAY_WINDOW_TITLE, WhyLeft,
-    remove, task,
+    Left, Listening, PROGRAMS, Removal, Removed, TASK, TRAY, TRAY_WINDOW_CLASS, TRAY_WINDOW_TITLE,
+    WhyLeft, remove, task,
 };
 use crate::apply::{Applier, Release};
 use crate::datadir::{
@@ -48,6 +48,7 @@ use crate::journal::{Journal, JournalError, OnRecord, Reserved};
 use crate::logfile::LogFile;
 use crate::paths::known_folder;
 use crate::process::System;
+use crate::watch::Watcher;
 
 // What is installed is two programs and nothing else. One that needed the
 // C runtime beside it would look for it along the search path when Windows
@@ -373,6 +374,19 @@ impl Removal for Uninstall<'_> {
             self.quiet = quieten(self.place, data)?;
         }
         Ok(())
+    }
+
+    fn stop_listening(&mut self) -> Listening {
+        // Only with the journal held: then no corelane runs, and none
+        // starts and begins to listen while this one is being stopped.
+        let (Some(data), Some(_)) = (&self.data, &self.quiet) else {
+            return Listening::NotLeft;
+        };
+        match Watcher::stop_leftover(data.path()) {
+            Ok(true) => Listening::Stopped,
+            Ok(false) => Listening::NotLeft,
+            Err(error) => Listening::NotStopped(error.to_string()),
+        }
     }
 
     fn folder(&mut self) -> Result<Folder, InstallError> {

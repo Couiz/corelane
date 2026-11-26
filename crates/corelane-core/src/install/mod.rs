@@ -205,6 +205,9 @@ impl fmt::Display for HalfInstalled {
 pub struct Removed {
     /// Whether there was a task to remove. It is gone.
     pub task: bool,
+    /// What became of the listening for process starts that a corelane
+    /// which was ended had left going.
+    pub listening: Listening,
     /// What came of the changes that were still on record, with no
     /// corelane left to put them back: removing did that itself. Empty
     /// when nothing was on record, which is the rule.
@@ -226,8 +229,27 @@ impl Removed {
     /// away. What goes when Windows is next started counts as gone.
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.programs_kept.is_none() && self.left.is_empty() && self.data_kept.is_none()
+        self.programs_kept.is_none()
+            && self.left.is_empty()
+            && self.data_kept.is_none()
+            && !matches!(self.listening, Listening::NotStopped(_))
     }
+}
+
+/// What became of the listening for process starts that a corelane left
+/// going when it was ended without the chance to stop it. Windows keeps
+/// such a session until it is stopped or restarted, and once corelane is
+/// removed nothing is left that would stop it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Listening {
+    /// None was left going.
+    #[default]
+    NotLeft,
+    /// One was left going, and was stopped.
+    Stopped,
+    /// Whether one was left could not be told, or it could not be
+    /// stopped; the text is why.
+    NotStopped(String),
 }
 
 /// Something that could not be removed.
@@ -303,6 +325,11 @@ pub(crate) trait Removal {
     /// rest is done.
     fn quieten(&mut self) -> Result<(), InstallError>;
 
+    /// Stops the listening for process starts that a corelane which was
+    /// ended left going, if it did. No corelane runs by now, so one that
+    /// is going is nobody's.
+    fn stop_listening(&mut self) -> Listening;
+
     /// Looks at the folder for the programs, and changes nothing.
     fn folder(&mut self) -> Result<Folder, InstallError>;
 
@@ -353,6 +380,11 @@ pub(crate) trait Removal {
 /// was set aside long ago is no reason to leave what the journal lists
 /// today on running programs; and what was put back today does not make
 /// the one that was set aside readable.
+///
+/// A corelane that was ended has also left Windows listening for process
+/// starts on its behalf. That is stopped as soon as no corelane runs,
+/// whatever the record says and whatever goes wrong afterwards: with the
+/// programs gone, nothing would be left to stop it.
 #[cfg(any(windows, test))]
 pub(crate) fn remove(steps: &mut impl Removal) -> Result<Removed, InstallError> {
     let mut removed = Removed {
@@ -371,6 +403,7 @@ pub(crate) fn remove(steps: &mut impl Removal) -> Result<Removed, InstallError> 
 #[cfg(any(windows, test))]
 fn remove_the_rest(steps: &mut impl Removal, removed: &mut Removed) -> Result<(), InstallError> {
     steps.quieten()?;
+    removed.listening = steps.stop_listening();
     let folder = steps.folder()?;
     let on_record = steps.record()?;
     let mut kept = Kept {
@@ -745,6 +778,7 @@ mod tests {
         task: Result<bool, InstallError>,
         /// Whether corelane stops.
         stops: bool,
+        listening: Listening,
         folder: Folder,
         record: OnRecord,
         /// What comes of putting back what is on record.
@@ -793,6 +827,7 @@ mod tests {
                 taken: Vec::new(),
                 task: Ok(true),
                 stops: true,
+                listening: Listening::NotLeft,
                 folder: Folder::Fit,
                 record: clean(),
                 put_back: Some(Vec::new()),
@@ -813,6 +848,11 @@ mod tests {
             } else {
                 Err(InstallError::StillRunning)
             }
+        }
+
+        fn stop_listening(&mut self) -> Listening {
+            self.taken.push("stop listening");
+            self.listening.clone()
         }
 
         fn folder(&mut self) -> Result<Folder, InstallError> {
@@ -868,6 +908,7 @@ mod tests {
             [
                 "disarm",
                 "quieten",
+                "stop listening",
                 "folder",
                 "record",
                 "remove programs",
@@ -897,6 +938,7 @@ mod tests {
             [
                 "disarm",
                 "quieten",
+                "stop listening",
                 "folder",
                 "record",
                 "put back",
@@ -927,6 +969,7 @@ mod tests {
             [
                 "disarm",
                 "quieten",
+                "stop listening",
                 "folder",
                 "record",
                 "put back",
@@ -994,6 +1037,7 @@ mod tests {
             [
                 "disarm",
                 "quieten",
+                "stop listening",
                 "folder",
                 "record",
                 "put back",
@@ -1027,6 +1071,52 @@ mod tests {
     }
 
     #[test]
+    fn listening_that_was_left_going_is_stopped_whatever_the_record_says() {
+        let failed = vec![release(13, Err(ProcessError::Denied))];
+        for (record, put_back) in [
+            (clean(), Some(Vec::new())),
+            (unreadable(), Some(Vec::new())),
+            (listing(), Some(failed)),
+            (listing(), None),
+        ] {
+            let mut steps = Steps {
+                listening: Listening::Stopped,
+                record,
+                put_back,
+                ..Steps::installed()
+            };
+            let removed = remove(&mut steps).unwrap();
+            // Once no corelane runs, and before anything is looked at
+            // that could keep the rest from being done.
+            assert_eq!(steps.taken[..3], ["disarm", "quieten", "stop listening"]);
+            assert_eq!(removed.listening, Listening::Stopped);
+        }
+
+        // That it was stopped keeps nothing; that it could not be is
+        // something of corelane's that stays.
+        let mut steps = Steps {
+            listening: Listening::Stopped,
+            ..Steps::installed()
+        };
+        assert!(remove(&mut steps).unwrap().is_complete());
+        let mut steps = Steps {
+            listening: Listening::NotStopped("Windows error 5".to_owned()),
+            ..Steps::installed()
+        };
+        let removed = remove(&mut steps).unwrap();
+        assert!(steps.taken.contains(&"remove programs"));
+        assert!(!removed.is_complete());
+
+        // While a corelane runs, what is listening is its own.
+        let mut steps = Steps {
+            stops: false,
+            ..Steps::installed()
+        };
+        remove(&mut steps).unwrap_err();
+        assert_eq!(steps.taken, ["disarm", "quieten"]);
+    }
+
+    #[test]
     fn a_record_that_was_set_aside_keeps_the_directory_when_nothing_is_listed() {
         let mut steps = Steps {
             record: OnRecord {
@@ -1041,6 +1131,7 @@ mod tests {
             [
                 "disarm",
                 "quieten",
+                "stop listening",
                 "folder",
                 "record",
                 "remove programs",
@@ -1070,7 +1161,7 @@ mod tests {
                 ..Steps::installed()
             };
             let removed = remove(&mut steps).unwrap();
-            let mut taken = vec!["disarm", "quieten", "folder"];
+            let mut taken = vec!["disarm", "quieten", "stop listening", "folder"];
             taken.extend(looked_at);
             taken.extend(["remove programs", "keep data"]);
             assert_eq!(steps.taken, taken);
@@ -1090,7 +1181,14 @@ mod tests {
         // The task went first, and the programs were not touched.
         assert_eq!(
             steps.taken,
-            ["disarm", "quieten", "folder", "record", "remove data"]
+            [
+                "disarm",
+                "quieten",
+                "stop listening",
+                "folder",
+                "record",
+                "remove data"
+            ]
         );
         assert!(removed.task);
         assert_eq!(
@@ -1163,7 +1261,14 @@ mod tests {
         let removed = remove(&mut steps).unwrap();
         assert_eq!(
             steps.taken,
-            ["disarm", "quieten", "folder", "record", "remove data"]
+            [
+                "disarm",
+                "quieten",
+                "stop listening",
+                "folder",
+                "record",
+                "remove data"
+            ]
         );
         assert!(!removed.task);
         assert!(removed.is_complete());

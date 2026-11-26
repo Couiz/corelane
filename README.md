@@ -181,7 +181,8 @@ back, and removes the programs and corelane's own files in
 
 Changes that are still on record then, because corelane was ended without
 the chance to put them back, it puts back itself before it removes the
-programs. What stays, it says:
+programs, and it stops the listening for process starts that such a corelane
+left Windows with. What stays, it says:
 
 - If a change cannot be put back, the record stays and so do the programs:
   `corelane reset` tries again, and then `corelane uninstall` removes the
