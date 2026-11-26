@@ -11,6 +11,7 @@ use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{self, File};
 use std::io;
 use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -19,14 +20,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, GetLastError, LocalFree,
+    ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME,
+    ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, GENERIC_WRITE, GetLastError, LocalFree,
 };
 use windows_sys::Win32::Globalization::{GetOEMCP, MultiByteToWideChar};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_DELAY_UNTIL_REBOOT,
+    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_DELAY_UNTIL_REBOOT,
     MoveFileExW,
 };
 use windows_sys::Win32::System::Console::GetConsoleOutputCP;
@@ -277,7 +278,8 @@ struct Done {
     stopped: bool,
     /// The programs that are the new ones already.
     new: Vec<&'static str>,
-    /// The programs that were in use and were moved out of the folder.
+    /// The programs that were installed before, are out of the folder,
+    /// and are still there: see [`swap`].
     displaced: Vec<Displaced>,
 }
 
@@ -325,58 +327,21 @@ fn put_in_place(
     check(&place.folder, true)?;
     check_contents(&place.folder)?;
     if !same_place(source, &place.folder) {
-        // Every copy is made and judged before the first takes the place
-        // of a program: what goes wrong with copying goes wrong while
-        // what is installed is still whole.
+        // Every copy is made and judged before anything that is installed
+        // is touched: what goes wrong with copying goes wrong while what
+        // is installed is still whole.
         let mut staged = Vec::new();
         for name in PROGRAMS {
-            let to = place.folder.join(name);
-            staged.push((name, stage(&source.join(name), &to)?, to));
+            staged.push(stage(name, &source.join(name), &place.folder.join(name))?);
         }
         // That corelane has let go of the log does not say that its
         // process has ended, and other programs may run from these files
-        // too. Most are gone in a moment; whatever is not is moved out
-        // of the way below.
-        let programs: Vec<&Path> = staged.iter().map(|(_, _, to)| to.as_path()).collect();
+        // too. Most are gone in a moment. What still runs then is moved
+        // out of its place like the rest, and stays where it was moved to
+        // for as long as it runs.
+        let programs: Vec<&Path> = staged.iter().map(|new| new.to.as_path()).collect();
         wait_for_end(&programs, ENDING);
-        // Made when the first program turns out to be in the way.
-        let mut aside = None;
-        let mut swapped = Ok(());
-        for (name, new, to) in staged {
-            let swap = swap_in(&new.0, &to, |old| {
-                let aside = aside.get_or_insert_with(|| Aside::ready(&place.aside));
-                aside.as_ref().ok()?.take(old).ok()
-            });
-            if let Some(path) = swap.stranded {
-                done.displaced.push(Displaced {
-                    path,
-                    goes_at_restart: false,
-                });
-            }
-            swapped = swap.done;
-            if swapped.is_err() {
-                break;
-            }
-            done.new.push(name);
-        }
-        // What was moved out just now, and what was moved out earlier and
-        // nobody uses any more.
-        let aside = match aside {
-            Some(aside) => aside.ok(),
-            None if fs::symlink_metadata(&place.aside).is_ok() => Aside::ready(&place.aside).ok(),
-            None => None,
-        };
-        if let Some(aside) = aside
-            && swapped.is_ok()
-        {
-            done.displaced = aside.clear();
-            if done.displaced.is_empty() {
-                // Nothing is in it that anything still uses. If something
-                // else is, it stays for the next time.
-                let _ = fs::remove_dir(&aside.folder);
-            }
-        }
-        swapped?;
+        swap(staged, &place.aside, Aside::ready, done)?;
     }
     // And again, with what was just put there.
     check_contents(&place.folder)?;
@@ -668,22 +633,42 @@ fn folder_found(folder: &Path) -> Result<Folder, InstallError> {
 /// A copy of a program beside the place it is to take, under the name
 /// `<program>.new`. It is removed when this is dropped, unless it has
 /// been moved into that place by then.
-struct Staged(PathBuf);
+struct Staged {
+    /// Which of the programs it is.
+    name: &'static str,
+    /// Where the copy is.
+    path: PathBuf,
+    /// The place it is to take.
+    to: PathBuf,
+    /// The copy, open since it was made, with the right to move it. For
+    /// as long as it is, Windows lets nobody open it who would not have
+    /// it moved meanwhile, so nobody can keep it from taking its place.
+    held: File,
+}
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(&self.path);
     }
 }
 
-/// Puts a copy of `from` beside `to`, whose place it is to take. Moved
-/// over it afterwards, it leaves either the old program there or the new
-/// one, whole.
+/// Puts a copy of `from` beside `to`, whose place it is to take, and
+/// judges it. Moved into that place afterwards, it is there whole or not
+/// at all.
+fn stage(name: &'static str, from: &Path, to: &Path) -> Result<Staged, InstallError> {
+    let staged = copy_beside(name, from, to)?;
+    // Before it becomes the program: it must be as much out of reach as
+    // the rest.
+    check(&staged.path, false)?;
+    Ok(staged)
+}
+
+/// Makes the copy for [`stage`], which judges it.
 ///
 /// The copy is a new file, made here: nothing that is already there is
 /// written into, and what Windows keeps beside the contents of a file,
 /// such as the mark that it was downloaded, is not carried over.
-fn stage(from: &Path, to: &Path) -> Result<Staged, InstallError> {
+fn copy_beside(name: &'static str, from: &Path, to: &Path) -> Result<Staged, InstallError> {
     let mut beside = to.as_os_str().to_owned();
     beside.push(".new");
     let beside = PathBuf::from(beside);
@@ -696,75 +681,172 @@ fn stage(from: &Path, to: &Path) -> Result<Staged, InstallError> {
         _ => {}
     }
     let mut source = File::open(from).map_err(io("reading", from))?;
-    // Fails if something is there after all.
-    let mut copy = File::options()
+    // Fails if something is there after all. The right to move the file
+    // is asked for along with the right to write it: see `Staged`.
+    let copy = File::options()
         .write(true)
         .create_new(true)
+        .access_mode(GENERIC_WRITE | DELETE)
         .open(&beside)
         .map_err(io("creating", &beside))?;
     // From here on there is a copy to remove if this goes no further.
-    let staged = Staged(beside);
-    io::copy(&mut source, &mut copy).map_err(io("copying to", &staged.0))?;
-    copy.sync_all().map_err(io("writing", &staged.0))?;
-    drop(copy);
-    // Before it becomes the program: it must be as much out of reach as
-    // the rest.
-    check(&staged.0, false)?;
+    let staged = Staged {
+        name,
+        path: beside,
+        to: to.to_owned(),
+        held: copy,
+    };
+    let mut copy = &staged.held;
+    io::copy(&mut source, &mut copy).map_err(io("copying to", &staged.path))?;
+    copy.sync_all().map_err(io("writing", &staged.path))?;
     Ok(staged)
 }
 
-/// What came of moving a new program into its place.
-struct Swap {
-    /// Where the program that was there is now, if it was moved out of
-    /// the way, the new one did not take the place after all, and the old
-    /// one could not be moved back either. Nothing is in the place then.
-    stranded: Option<PathBuf>,
-    /// Whether the new program is in place.
-    done: Result<(), InstallError>,
+/// Opens the program at `file` with the right to move it, and nothing
+/// else; `None` if nothing is there. For as long as what is returned is
+/// kept, Windows lets nobody open the file who would not have it moved
+/// meanwhile. It fails where someone has it open that way already.
+///
+/// A program that is running can be opened so, and moved: whoever runs it
+/// goes on running it from where it is then.
+fn grip(file: &Path) -> io::Result<Option<File>> {
+    match File::options().access_mode(DELETE).open(file) {
+        Ok(held) => Ok(Some(held)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
-/// Moves the program `new` into the place of `to`, over what is there.
+/// A program that was installed before, for as long as a new one is
+/// taking its place.
+struct Old {
+    /// Its place.
+    to: PathBuf,
+    /// Where it is while it is out of its place.
+    aside: Option<PathBuf>,
+    /// See [`grip`].
+    _grip: File,
+}
+
+/// Puts every new program in its place, or none of them: never one
+/// program of the new corelane beside one of the old.
 ///
-/// A program that is running cannot be replaced that way, but it can be
-/// moved. So one that is in use is moved out of the folder, as it is when
-/// corelane is removed, and the new one takes the place that is free
-/// then. Whoever runs the old one goes on running it, from where it is
-/// now. `set_aside` moves it there, and returns where it is.
-fn swap_in(new: &Path, to: &Path, set_aside: impl FnOnce(&Path) -> Option<PathBuf>) -> Swap {
-    let replacing = |error| Err(io("replacing", to)(error));
-    let in_use = match fs::rename(new, to) {
-        Ok(()) => {
-            return Swap {
-                stranded: None,
-                done: Ok(()),
-            };
+/// The programs that are installed are first moved out of their places,
+/// all of them, into the folder at `aside`, which `ready` makes: see
+/// [`Aside`]. Only then do the new ones take the places, which are free
+/// by then. Every step gives a file another name and nothing else, so it
+/// can be taken back, and where one fails, those before it are, the last
+/// first.
+///
+/// What could keep a step from being taken, or taken back, is someone
+/// who has the file open and will not have it moved. So each file that
+/// is to be moved is held here from before the first step until after
+/// the last, which keeps such a one out: see [`grip`] and [`Staged`]. A
+/// program that someone holds that way already is found before anything
+/// is moved, and that is where this ends then.
+///
+/// `done` is told what is no longer as it was. After a failure that is
+/// nothing, unless a step could not be taken back either.
+fn swap(
+    staged: Vec<Staged>,
+    aside: &Path,
+    ready: fn(&Path) -> Result<Aside, InstallError>,
+    done: &mut Done,
+) -> Result<(), InstallError> {
+    let mut old = Vec::new();
+    for new in &staged {
+        if let Some(held) = grip(&new.to).map_err(io("replacing", &new.to))? {
+            old.push(Old {
+                to: new.to.clone(),
+                aside: None,
+                _grip: held,
+            });
         }
-        Err(error) => error,
+    }
+    let made = if old.is_empty() {
+        None
+    } else {
+        Some(ready(aside)?)
     };
-    // What Windows says when a program is running, or when someone has
-    // the file open without letting it go.
-    let codes = [ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION].map(u32::cast_signed);
-    let aside = match in_use.raw_os_error() {
-        Some(code) if codes.contains(&code) => set_aside(to),
-        _ => None,
+    let exchanged = exchange(&staged, &mut old, made.as_ref(), done);
+    // Nothing is held any longer: what is removed next must not be.
+    drop(old);
+    drop(staged);
+    if let Err(error) = exchanged {
+        if let Some(made) = made {
+            // Empty again, unless something could not be moved back.
+            let _ = fs::remove_dir(&made.folder);
+        }
+        return Err(error);
+    }
+    // What was moved out just now, and what was moved out earlier and
+    // nobody uses any more.
+    let made = match made {
+        Some(made) => Some(made),
+        None if fs::symlink_metadata(aside).is_ok() => ready(aside).ok(),
+        None => None,
     };
-    let Some(aside) = aside else {
-        return Swap {
-            stranded: None,
-            done: replacing(in_use),
+    if let Some(made) = made {
+        done.displaced = made.clear();
+        if done.displaced.is_empty() {
+            // If something else is in it, it stays.
+            let _ = fs::remove_dir(&made.folder);
+        }
+    }
+    Ok(())
+}
+
+/// The steps of [`swap`] that change something, and their taking back.
+fn exchange(
+    staged: &[Staged],
+    old: &mut [Old],
+    aside: Option<&Aside>,
+    done: &mut Done,
+) -> Result<(), InstallError> {
+    let failed = |doing, path: &Path, code: u32| {
+        io(doing, path)(io::Error::from_raw_os_error(code.cast_signed()))
+    };
+    if let Some(aside) = aside {
+        for at in 0..old.len() {
+            match aside.take(&old[at].to) {
+                Ok(path) => old[at].aside = Some(path),
+                Err(code) => {
+                    move_back(old, done);
+                    return Err(failed("replacing", &old[at].to, code));
+                }
+            }
+        }
+    }
+    for (at, new) in staged.iter().enumerate() {
+        if let Err(code) = move_file(&new.path, &new.to) {
+            // The new ones that are in place leave it again, for the old.
+            for placed in staged[..at].iter().rev() {
+                if move_file(&placed.to, &placed.path).is_err() {
+                    done.new.push(placed.name);
+                }
+            }
+            move_back(old, done);
+            return Err(failed("putting in place", &new.to, code));
+        }
+    }
+    done.new = staged.iter().map(|new| new.name).collect();
+    Ok(())
+}
+
+/// Moves the programs that were moved out of their places back into
+/// them, the last first. One that cannot be moved back is noted in `done`
+/// where it is.
+fn move_back(old: &mut [Old], done: &mut Done) {
+    for old in old.iter_mut().rev() {
+        let Some(aside) = old.aside.take() else {
+            continue;
         };
-    };
-    match fs::rename(new, to) {
-        Ok(()) => Swap {
-            stranded: None,
-            done: Ok(()),
-        },
-        // Back where it was, so that a program is there. If even that
-        // fails, where it is now is all that is left to say.
-        Err(error) => Swap {
-            stranded: move_file(&aside, to).is_err().then_some(aside),
-            done: replacing(error),
-        },
+        if move_file(&aside, &old.to).is_err() {
+            done.displaced.push(Displaced {
+                path: aside,
+                goes_at_restart: false,
+            });
+        }
     }
 }
 
@@ -1377,6 +1459,7 @@ mod tests {
     use super::*;
     use crate::install::ProgramsKept;
     use crate::testing::TempDir;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
     fn is_elevated() -> bool {
         is_administrator()
@@ -1557,7 +1640,7 @@ mod tests {
         fs::write(&from, "new").unwrap();
         fs::write(&to, "old").unwrap();
         assert!(matches!(
-            stage(&from, &to),
+            stage(TRAY, &from, &to),
             Err(InstallError::Unprotected { path, .. }) if path == beside
         ));
         assert_eq!(fs::read_to_string(&to).unwrap(), "old");
@@ -1566,7 +1649,7 @@ mod tests {
         // What cannot be read leaves no trace either.
         let missing = dir.path().join("missing.exe");
         assert!(matches!(
-            stage(&missing, &to),
+            stage(TRAY, &missing, &to),
             Err(InstallError::Io {
                 doing: "reading",
                 ..
@@ -1578,55 +1661,248 @@ mod tests {
         // A copy left by an installation that was cut short is removed,
         // not written into.
         fs::write(&beside, "left behind").unwrap();
-        assert!(stage(&from, &to).is_err());
+        assert!(stage(TRAY, &from, &to).is_err());
         assert!(!beside.exists());
+    }
+
+    /// What `file` holds, if it is there.
+    fn text_of(file: &Path) -> Option<String> {
+        fs::read_to_string(file).ok()
+    }
+
+    /// What each of the programs in `folder` holds.
+    fn programs_of(folder: &Path) -> [Option<String>; 2] {
+        PROGRAMS.map(|name| text_of(&folder.join(name)))
+    }
+
+    /// What the programs hold that a test calls the old ones, and the
+    /// new ones.
+    fn held_by(which: &str) -> [Option<String>; 2] {
+        PROGRAMS.map(|name| Some(format!("{which} {name}")))
+    }
+
+    /// A folder in `dir` with the old programs in it.
+    fn installed_in(dir: &TempDir) -> PathBuf {
+        let folder = dir.path().join("programs");
+        fs::create_dir(&folder).unwrap();
+        for name in PROGRAMS {
+            fs::write(folder.join(name), format!("old {name}")).unwrap();
+        }
+        folder
+    }
+
+    /// A copy of each new program beside its place in `folder`, as
+    /// installing has them when it begins to put them in place. They are
+    /// not judged: among temporary files they would be refused.
+    fn staged_in(dir: &TempDir, folder: &Path) -> Vec<Staged> {
+        PROGRAMS
+            .into_iter()
+            .map(|name| {
+                let from = dir.path().join(format!("new-{name}"));
+                fs::write(&from, format!("new {name}")).unwrap();
+                copy_beside(name, &from, &folder.join(name)).unwrap()
+            })
+            .collect()
+    }
+
+    /// Whether nothing is left of the copies [`staged_in`] made.
+    fn no_copies_in(folder: &Path) -> bool {
+        PROGRAMS
+            .iter()
+            .all(|name| !folder.join(format!("{name}.new")).exists())
+    }
+
+    /// Opens a file as a program does that reads it and will not have it
+    /// moved or removed meanwhile.
+    fn hold(file: &Path) -> io::Result<File> {
+        File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(file)
     }
 
     #[test]
     fn a_copy_that_does_not_take_its_place_is_removed() {
         let dir = TempDir::new("install-staged");
+        let from = dir.path().join("from.exe");
+        let to = dir.path().join("to.exe");
         let beside = dir.path().join("to.exe.new");
-        fs::write(&beside, "new").unwrap();
-        drop(Staged(beside.clone()));
+        fs::write(&from, "new").unwrap();
+        let staged = copy_beside(TRAY, &from, &to).unwrap();
+        assert_eq!(staged.path, beside);
+        assert_eq!(text_of(&beside).as_deref(), Some("new"));
+        drop(staged);
         assert!(!beside.exists());
         // One that has taken its place is not there to remove, and what
         // is in its place is not touched.
-        let to = dir.path().join("to.exe");
-        fs::write(&beside, "new").unwrap();
-        let staged = Staged(beside.clone());
-        swap_in(&staged.0, &to, |_| None).done.unwrap();
+        let staged = copy_beside(TRAY, &from, &to).unwrap();
+        move_file(&staged.path, &staged.to).unwrap();
         drop(staged);
-        assert_eq!(fs::read_to_string(&to).unwrap(), "new");
+        assert_eq!(text_of(&to).as_deref(), Some("new"));
     }
 
     #[test]
-    fn a_new_program_takes_the_place_of_one_that_is_not_in_use() {
-        let dir = TempDir::new("install-swap");
-        let new = dir.path().join("to.exe.new");
+    fn nobody_gets_to_keep_a_file_that_is_about_to_be_moved_where_it_is() {
+        let dir = TempDir::new("install-held");
+        let from = dir.path().join("from.exe");
         let to = dir.path().join("to.exe");
-        // Of nothing, and of an older one.
-        for _ in 0..2 {
-            fs::write(&new, "new").unwrap();
-            let swap = swap_in(&new, &to, |_| panic!("nothing is in the way"));
-            swap.done.unwrap();
-            assert_eq!(swap.stranded, None);
-            assert_eq!(fs::read_to_string(&to).unwrap(), "new");
-            assert!(!new.exists());
-            fs::write(&to, "old").unwrap();
-        }
+        fs::write(&from, "new").unwrap();
+        fs::write(&to, "old").unwrap();
+        let sharing = Some(ERROR_SHARING_VIOLATION.cast_signed());
 
-        // What fails for another reason than the program being in use
-        // leaves the program where it is.
-        let swap = swap_in(&new, &to, |_| panic!("nothing is in the way"));
-        assert!(matches!(
-            swap.done,
+        // The copy of the new program, from when it was made.
+        let staged = copy_beside(TRAY, &from, &to).unwrap();
+        assert_eq!(hold(&staged.path).unwrap_err().raw_os_error(), sharing);
+        // Whoever would have it moved is let in.
+        assert_eq!(text_of(&staged.path).as_deref(), Some("new"));
+
+        // The program that is installed, from when it was taken hold of.
+        let held = grip(&to).unwrap().unwrap();
+        assert_eq!(hold(&to).unwrap_err().raw_os_error(), sharing);
+        assert_eq!(text_of(&to).as_deref(), Some("old"));
+        drop(held);
+
+        // One that someone holds already cannot be taken hold of, and
+        // that is told before anything is moved.
+        let holder = hold(&to).unwrap();
+        assert_eq!(grip(&to).unwrap_err().raw_os_error(), sharing);
+        drop(holder);
+        // Nothing there is nothing to move; a folder is not moved.
+        assert!(grip(&dir.path().join("missing.exe")).unwrap().is_none());
+        grip(dir.path()).unwrap_err();
+    }
+
+    #[test]
+    fn new_programs_take_free_places_and_the_places_of_old_ones() {
+        let dir = TempDir::new("install-swap");
+        let folder = dir.path().join("programs");
+        let aside = dir.path().join("aside");
+        fs::create_dir(&folder).unwrap();
+
+        // Nothing is installed: nothing is moved out of the way, and no
+        // folder is made to move it to.
+        let mut done = Done::default();
+        let nothing_to_move = |_: &Path| panic!("nothing is in the way");
+        swap(staged_in(&dir, &folder), &aside, nothing_to_move, &mut done).unwrap();
+        assert_eq!(programs_of(&folder), held_by("new"));
+        assert_eq!(done.new, PROGRAMS);
+        assert_eq!(done.displaced, []);
+        assert!(no_copies_in(&folder));
+        assert!(!aside.exists());
+
+        // Over an older corelane that nothing uses: its programs are
+        // gone afterwards, and so is the folder they went through.
+        for name in PROGRAMS {
+            fs::write(folder.join(name), format!("old {name}")).unwrap();
+        }
+        let mut done = Done::default();
+        swap(
+            staged_in(&dir, &folder),
+            &aside,
+            |path| Ok(given(path)),
+            &mut done,
+        )
+        .unwrap();
+        assert_eq!(programs_of(&folder), held_by("new"));
+        assert_eq!(done.new, PROGRAMS);
+        assert_eq!(done.displaced, []);
+        assert!(no_copies_in(&folder));
+        assert!(!aside.exists());
+        assert_eq!(ordered(), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_moved_leaves_every_program_as_it_was() {
+        let dir = TempDir::new("install-swap-held");
+        let folder = installed_in(&dir);
+        let aside = dir.path().join("aside");
+        // Someone reads the second program and will not have it moved.
+        // Windows does not have such a file replaced either.
+        let tray = folder.join(TRAY);
+        let holder = hold(&tray).unwrap();
+
+        let mut done = Done::default();
+        let nothing_is_moved = |_: &Path| panic!("the first program was to be moved");
+        match swap(
+            staged_in(&dir, &folder),
+            &aside,
+            nothing_is_moved,
+            &mut done,
+        ) {
             Err(InstallError::Io {
                 doing: "replacing",
+                path,
+                error,
+            }) => {
+                assert_eq!(path, tray);
+                assert_eq!(
+                    error.raw_os_error(),
+                    Some(ERROR_SHARING_VIOLATION.cast_signed())
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // Not the first program new and the second old: both as they
+        // were, and nothing left of what was to replace them.
+        assert_eq!(programs_of(&folder), held_by("old"));
+        assert_eq!(done.new, [""; 0]);
+        assert_eq!(done.displaced, []);
+        assert!(no_copies_in(&folder));
+        assert!(!aside.exists());
+
+        // Nor are they moved where there is no folder that can be
+        // trusted to move them to: one by the name is the account's own.
+        drop(holder);
+        fs::create_dir(&aside).unwrap();
+        match swap(staged_in(&dir, &folder), &aside, Aside::ready, &mut done) {
+            Err(InstallError::Unprotected { path, .. }) => assert_eq!(path, aside),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(programs_of(&folder), held_by("old"));
+        assert_eq!(done.new, [""; 0]);
+        assert!(no_copies_in(&folder));
+        assert!(aside.is_dir());
+        fs::remove_dir(&aside).unwrap();
+
+        // With neither in the way, the same installation goes through.
+        swap(
+            staged_in(&dir, &folder),
+            &aside,
+            |path| Ok(given(path)),
+            &mut done,
+        )
+        .unwrap();
+        assert_eq!(programs_of(&folder), held_by("new"));
+    }
+
+    #[test]
+    fn what_was_moved_is_moved_back_when_a_new_program_does_not_take_its_place() {
+        let dir = TempDir::new("install-swap-back");
+        let folder = installed_in(&dir);
+        let aside = dir.path().join("aside");
+        let staged = staged_in(&dir, &folder);
+        // What keeps the second new program from taking its place, after
+        // both old ones were moved out and the first new one is in: here
+        // its copy is gone.
+        fs::remove_file(&staged[1].path).unwrap();
+
+        let mut done = Done::default();
+        match swap(staged, &aside, |path| Ok(given(path)), &mut done) {
+            Err(InstallError::Io {
+                doing: "putting in place",
+                path,
                 ..
-            })
-        ));
-        assert_eq!(swap.stranded, None);
-        assert_eq!(fs::read_to_string(&to).unwrap(), "old");
+            }) => assert_eq!(path, folder.join(TRAY)),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(programs_of(&folder), held_by("old"));
+        assert_eq!(done.new, [""; 0]);
+        assert_eq!(done.displaced, []);
+        assert!(no_copies_in(&folder));
+        // The folder the old ones went through is gone again, and
+        // nothing was ordered to be removed later.
+        assert!(!aside.exists());
+        assert_eq!(ordered(), Vec::<PathBuf>::new());
     }
 
     thread_local! {
@@ -1665,69 +1941,57 @@ mod tests {
     #[test]
     fn a_program_that_is_running_is_moved_out_of_the_way_of_the_new_one() {
         let dir = TempDir::new("install-swap-running");
-        let aside = given(&dir.path().join("aside"));
-        let folder = dir.path().join("programs");
-        fs::create_dir(&folder).unwrap();
-        let new = folder.join("corelane-tray.exe.new");
-        let to = folder.join("corelane-tray.exe");
+        let folder = installed_in(&dir);
+        let aside = dir.path().join("aside");
+        let tray = folder.join(TRAY);
         let any = system_directory().unwrap().join("cmd.exe");
         let old = fs::read(&any).unwrap();
-        fs::copy(&any, &to).unwrap();
-        let running = Waiting::start(&to, &system_directory().unwrap());
+        fs::copy(&any, &tray).unwrap();
+        let running = Waiting::start(&tray, &system_directory().unwrap());
 
         // Windows does not have a running program replaced, which is
         // where installing over a corelane that was still leaving ended.
-        fs::write(&new, "new").unwrap();
-        fs::rename(&new, &to).unwrap_err();
-        assert_eq!(fs::read(&to).unwrap(), old);
+        let probe = dir.path().join("probe");
+        fs::write(&probe, "new").unwrap();
+        fs::rename(&probe, &tray).unwrap_err();
+        assert_eq!(fs::read(&tray).unwrap(), old);
 
-        let mut moved = None;
-        let swap = swap_in(&new, &to, |old| {
-            moved = aside.take(old).ok();
-            moved.clone()
-        });
-        swap.done.unwrap();
-        assert_eq!(swap.stranded, None);
-        assert_eq!(fs::read_to_string(&to).unwrap(), "new");
-        assert!(!new.exists());
-        // The one that runs is whole, in the folder for such.
-        let moved = moved.unwrap();
-        assert_eq!(moved.parent(), Some(aside.folder.as_path()));
-        assert_eq!(fs::read(&moved).unwrap(), old);
+        let mut done = Done::default();
+        swap(
+            staged_in(&dir, &folder),
+            &aside,
+            |path| Ok(given(path)),
+            &mut done,
+        )
+        .unwrap();
+        assert_eq!(programs_of(&folder), held_by("new"));
+        assert_eq!(done.new, PROGRAMS);
+        assert!(no_copies_in(&folder));
+        // The one that runs is whole, in the folder for such, and is to
+        // go with that folder when Windows is next started. The one that
+        // nothing used is gone.
+        let [moved] = done.displaced.as_slice() else {
+            panic!("{:?}", done.displaced);
+        };
+        assert!(moved.goes_at_restart);
+        assert_eq!(moved.path.parent(), Some(aside.as_path()));
+        assert_eq!(fs::read(&moved.path).unwrap(), old);
+        assert_eq!(fs::read_dir(&aside).unwrap().count(), 1);
+        assert_eq!(ordered(), [moved.path.clone(), aside.clone()]);
 
-        // It stays for as long as it runs, and goes when it has ended.
-        assert_eq!(
-            aside.clear(),
-            [Displaced {
-                path: moved.clone(),
-                goes_at_restart: true
-            }]
-        );
+        // It stays for as long as it runs, and goes with the next
+        // installation after that, which finds nothing in its way.
         drop(running);
-        assert_eq!(aside.clear(), []);
-        assert!(!moved.exists());
-    }
-
-    #[test]
-    fn a_program_that_can_be_neither_replaced_nor_moved_stays_where_it_is() {
-        let dir = TempDir::new("install-swap-stays");
-        let new = dir.path().join("corelane-tray.exe.new");
-        let to = dir.path().join("corelane-tray.exe");
-        let any = system_directory().unwrap().join("cmd.exe");
-        fs::copy(&any, &to).unwrap();
-        let _running = Waiting::start(&to, &system_directory().unwrap());
-        fs::write(&new, "new").unwrap();
-        // No folder to move it to: the one there is cannot be trusted.
-        let swap = swap_in(&new, &to, |_| None);
-        assert!(matches!(
-            swap.done,
-            Err(InstallError::Io {
-                doing: "replacing",
-                ..
-            })
-        ));
-        assert_eq!(swap.stranded, None);
-        assert_eq!(fs::read(&to).unwrap(), fs::read(&any).unwrap());
+        let mut done = Done::default();
+        swap(
+            staged_in(&dir, &folder),
+            &aside,
+            |path| Ok(given(path)),
+            &mut done,
+        )
+        .unwrap();
+        assert_eq!(done.displaced, []);
+        assert!(!aside.exists());
     }
 
     #[test]
@@ -2289,33 +2553,36 @@ mod tests {
         assert!(!place.folder.exists());
     }
 
+    /// Removes what an elevated test installed, however it ends.
+    struct Cleanup(Place);
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = uninstall_at(&self.0);
+            let _ = fs::remove_dir_all(&self.0.folder);
+            let _ = fs::remove_dir_all(&self.0.aside);
+        }
+    }
+
+    /// What Task Scheduler has under the name of `place`, in full; `None`
+    /// if nothing.
+    fn registered(place: &Place) -> Option<String> {
+        let output = Command::new(system_directory().unwrap().join("schtasks.exe"))
+            .args(["/Query", "/TN", &place.task, "/XML"])
+            .output()
+            .unwrap();
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
     #[test]
     #[ignore = "needs administrator rights"]
     fn elevated_programs_are_installed_for_administrators_to_change_and_removed_again() {
-        /// Removes what the test installed, however it ends.
-        struct Cleanup(Place);
-
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = uninstall_at(&self.0);
-                let _ = fs::remove_dir_all(&self.0.folder);
-                let _ = fs::remove_dir_all(&self.0.aside);
-            }
-        }
-
         let source = stand_ins("install-elevated");
         let place = Cleanup(test_place("elevated"));
-        // What Task Scheduler has under the name, in full; `None` if nothing.
-        let query = || {
-            let output = Command::new(system_directory().unwrap().join("schtasks.exe"))
-                .args(["/Query", "/TN", &place.0.task, "/XML"])
-                .output()
-                .unwrap();
-            output
-                .status
-                .success()
-                .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
-        };
+        let query = || registered(&place.0);
 
         // A program is missing.
         let incomplete = TempDir::new("install-incomplete");
@@ -2340,16 +2607,27 @@ mod tests {
             assert!(file.is_file(), "{}", file.display());
             check(&file, false).unwrap();
         }
-        let registered = query().unwrap();
+        let task = query().unwrap();
         // What is registered names the account, so it is not printed
         // when something is wrong with it.
-        assert!(registered.contains("HighestAvailable"));
-        assert!(registered.contains(&place.0.folder.join(TRAY).display().to_string()));
-        assert!(registered.contains(&account().unwrap()));
+        assert!(task.contains("HighestAvailable"));
+        assert!(task.contains(&place.0.folder.join(TRAY).display().to_string()));
+        assert!(task.contains(&account().unwrap()));
 
-        // Installing again, also from where it is installed, changes
-        // nothing.
-        install_at(&place.0, source.path()).unwrap();
+        // Installing again puts the same programs in the places of the
+        // ones that are there, which go through the folder next to it and
+        // are gone afterwards, and that folder with them. From where it
+        // is installed, there is nothing to put anywhere.
+        let again = install_at(&place.0, source.path()).unwrap();
+        assert_eq!(again.displaced, []);
+        assert!(!place.0.aside.exists());
+        for program in PROGRAMS {
+            assert_eq!(
+                fs::read(place.0.folder.join(program)).unwrap(),
+                fs::read(source.path().join(program)).unwrap()
+            );
+            assert!(!place.0.folder.join(format!("{program}.new")).exists());
+        }
         install_at(&place.0, &place.0.folder).unwrap();
 
         // A file in the folder that others may change is not installed

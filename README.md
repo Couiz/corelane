@@ -168,10 +168,13 @@ lets in anyone but administrators.
   not.
 - The task is for the account that runs `corelane install`, so run it as
   yourself.
-- Running it again installs a newer corelane over an older one. A program
-  of the older one that is still running is moved out of the way, and goes
-  when Windows is next started. If installing fails part of the way, it says
-  what is in place by then.
+- Running it again installs a newer corelane over an older one. The two
+  programs are replaced together or not at all: if one of the older ones
+  cannot be moved out of the way, because another program has it open and
+  will not let go, both stay as they were. A program of the older one that
+  is still running is moved out of the way all the same, and goes when
+  Windows is next started. If installing fails after that, it says what is
+  in place by then.
 - A program that is moved out of the way goes to a folder next to the one
   for the programs, as a rule `C:\Program Files\corelane.old`. corelane
   makes it for administrators only as well, and uses it only if it finds it
