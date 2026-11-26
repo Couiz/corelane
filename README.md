@@ -172,6 +172,12 @@ lets in anyone but administrators.
   of the older one that is still running is moved out of the way, and goes
   when Windows is next started. If installing fails part of the way, it says
   what is in place by then.
+- A program that is moved out of the way goes to a folder next to the one
+  for the programs, as a rule `C:\Program Files\corelane.old`. corelane
+  makes it for administrators only as well, and uses it only if it finds it
+  that way: a program that still runs with administrator rights must not
+  lie where anyone else could replace it. `install` and `uninstall` remove
+  what is in it once nothing uses it, and the folder with the last of it.
 
 `corelane uninstall`, also from an elevated terminal, removes the task
 first, so that nothing starts corelane with administrator rights from then
@@ -190,6 +196,10 @@ left Windows with. What stays, it says:
 - A record that cannot be read stays, and so does one that was
   [set aside](#undoing-what-corelane-changed) as unreadable earlier. The
   programs go, and what the record of today lists is put back all the same.
+- A program that is still in use, such as the `corelane.exe` that is doing
+  the removing when it is the installed one, is moved out of its folder and
+  goes when Windows is next started. The folder for the programs goes at
+  once.
 - A folder of programs that others than administrators have been let into
   is left exactly as it is: what is in such a folder is not corelane's to
   remove.

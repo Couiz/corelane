@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, GetLastError, LocalFree,
+    ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, GetLastError, LocalFree,
 };
 use windows_sys::Win32::Globalization::{GetOEMCP, MultiByteToWideChar};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
@@ -63,6 +63,11 @@ const _: () = assert!(
 
 /// Name of the folder for the programs, among the machine's programs.
 const FOLDER: &str = "corelane";
+
+/// What the folder next to it is called that programs are moved to when
+/// they are in the way and cannot be removed: the name of the folder for
+/// the programs, and this. See [`Aside`].
+const ASIDE: &str = ".old";
 
 /// How long corelane is given to stop when it is asked to.
 const LEAVING: Duration = Duration::from_secs(15);
@@ -152,6 +157,8 @@ fn programs_in(folder: &Path) -> Option<Programs> {
 /// Where corelane is installed, and under which name Windows starts it.
 struct Place {
     folder: PathBuf,
+    /// The folder next to it for programs that are in use: see [`Aside`].
+    aside: PathBuf,
     task: String,
     /// Whether this is the installation in use, whose corelane is to be
     /// stopped, kept from starting meanwhile, and started. Not so in
@@ -165,11 +172,18 @@ impl Place {
             doing: "finding the folder for programs",
             code,
         })?;
-        Ok(Self {
-            folder: programs.join(FOLDER),
-            task: TASK.to_owned(),
-            live: true,
-        })
+        Ok(Self::among(&programs, FOLDER, TASK, true))
+    }
+
+    /// The place for an installation called `name` in the folder
+    /// `programs`.
+    fn among(programs: &Path, name: &str, task: &str, live: bool) -> Self {
+        Self {
+            folder: programs.join(name),
+            aside: programs.join(format!("{name}{ASIDE}")),
+            task: task.to_owned(),
+            live,
+        }
     }
 }
 
@@ -325,17 +339,44 @@ fn put_in_place(
         // of the way below.
         let programs: Vec<&Path> = staged.iter().map(|(_, _, to)| to.as_path()).collect();
         wait_for_end(&programs, ENDING);
+        // Made when the first program turns out to be in the way.
+        let mut aside = None;
+        let mut swapped = Ok(());
         for (name, new, to) in staged {
-            let swap = swap_in(&new.0, &to);
-            if let Some(path) = swap.aside {
+            let swap = swap_in(&new.0, &to, |old| {
+                let aside = aside.get_or_insert_with(|| Aside::ready(&place.aside));
+                aside.as_ref().ok()?.take(old).ok()
+            });
+            if let Some(path) = swap.stranded {
                 done.displaced.push(Displaced {
-                    goes_at_restart: remove_at_restart(&path),
                     path,
+                    goes_at_restart: false,
                 });
             }
-            swap.done?;
+            swapped = swap.done;
+            if swapped.is_err() {
+                break;
+            }
             done.new.push(name);
         }
+        // What was moved out just now, and what was moved out earlier and
+        // nobody uses any more.
+        let aside = match aside {
+            Some(aside) => aside.ok(),
+            None if fs::symlink_metadata(&place.aside).is_ok() => Aside::ready(&place.aside).ok(),
+            None => None,
+        };
+        if let Some(aside) = aside
+            && swapped.is_ok()
+        {
+            done.displaced = aside.clear();
+            if done.displaced.is_empty() {
+                // Nothing is in it that anything still uses. If something
+                // else is, it stays for the next time.
+                let _ = fs::remove_dir(&aside.folder);
+            }
+        }
+        swapped?;
     }
     // And again, with what was just put there.
     check_contents(&place.folder)?;
@@ -419,7 +460,7 @@ impl Removal for Uninstall<'_> {
     }
 
     fn remove_programs(&mut self, removed: &mut Removed) {
-        remove_programs(&self.place.folder, removed);
+        remove_programs(self.place, Aside::ready, removed);
     }
 
     fn remove_data(&mut self, removed: &mut Removed) {
@@ -674,10 +715,10 @@ fn stage(from: &Path, to: &Path) -> Result<Staged, InstallError> {
 
 /// What came of moving a new program into its place.
 struct Swap {
-    /// Where the program that was there is now, if it was in use and had
-    /// to be moved out of the folder. It may be so even when the new one
-    /// is not in place: then nothing is.
-    aside: Option<PathBuf>,
+    /// Where the program that was there is now, if it was moved out of
+    /// the way, the new one did not take the place after all, and the old
+    /// one could not be moved back either. Nothing is in the place then.
+    stranded: Option<PathBuf>,
     /// Whether the new program is in place.
     done: Result<(), InstallError>,
 }
@@ -688,13 +729,13 @@ struct Swap {
 /// moved. So one that is in use is moved out of the folder, as it is when
 /// corelane is removed, and the new one takes the place that is free
 /// then. Whoever runs the old one goes on running it, from where it is
-/// now.
-fn swap_in(new: &Path, to: &Path) -> Swap {
+/// now. `set_aside` moves it there, and returns where it is.
+fn swap_in(new: &Path, to: &Path, set_aside: impl FnOnce(&Path) -> Option<PathBuf>) -> Swap {
     let replacing = |error| Err(io("replacing", to)(error));
     let in_use = match fs::rename(new, to) {
         Ok(()) => {
             return Swap {
-                aside: None,
+                stranded: None,
                 done: Ok(()),
             };
         }
@@ -709,19 +750,19 @@ fn swap_in(new: &Path, to: &Path) -> Swap {
     };
     let Some(aside) = aside else {
         return Swap {
-            aside: None,
+            stranded: None,
             done: replacing(in_use),
         };
     };
     match fs::rename(new, to) {
         Ok(()) => Swap {
-            aside: Some(aside),
+            stranded: None,
             done: Ok(()),
         },
         // Back where it was, so that a program is there. If even that
         // fails, where it is now is all that is left to say.
         Err(error) => Swap {
-            aside: move_file(&aside, to).is_err().then_some(aside),
+            stranded: move_file(&aside, to).is_err().then_some(aside),
             done: replacing(error),
         },
     }
@@ -1053,29 +1094,83 @@ fn take_log(data: &DataDir) -> Result<(LogFile, bool), InstallError> {
 
 /// Removes the programs and their folder, which was found fit. A program
 /// that is in use, this one if it is the installed one, is moved out of
-/// the folder and goes when Windows is next started.
-fn remove_programs(folder: &Path, removed: &mut Removed) {
+/// the folder and goes when Windows is next started. `ready` gives the
+/// folder it is moved to: see [`Aside::ready`].
+fn remove_programs(
+    place: &Place,
+    ready: fn(&Path) -> Result<Aside, InstallError>,
+    removed: &mut Removed,
+) {
+    // Made when the first program turns out to be in use.
+    let mut aside = None;
     for name in PROGRAMS {
-        for file in [folder.join(name), folder.join(format!("{name}.new"))] {
-            match fs::remove_file(&file) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => match set_aside(&file) {
-                    Some(aside) if remove_at_restart(&aside) => removed.after_restart.push(aside),
-                    // Out of the folder, but still there after a restart.
-                    Some(aside) => removed.left.push(Left {
-                        path: aside,
-                        why: WhyLeft::SetAside,
-                    }),
-                    None => removed.left.push(Left {
-                        path: file,
-                        why: WhyLeft::Refused(error.to_string()),
-                    }),
-                },
+        for file in [
+            place.folder.join(name),
+            place.folder.join(format!("{name}.new")),
+        ] {
+            let error = match fs::remove_file(&file) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => error,
+                _ => continue,
+            };
+            let moved = aside
+                .get_or_insert_with(|| ready(&place.aside))
+                .as_ref()
+                .is_ok_and(|aside| aside.take(&file).is_ok());
+            if !moved {
+                removed.left.push(Left {
+                    path: file,
+                    why: WhyLeft::Refused(error.to_string()),
+                });
             }
         }
     }
-    remove_folder(folder, removed);
+    remove_folder(&place.folder, removed);
+
+    // What was moved out just now, and what an installation moved out
+    // earlier and nobody uses any more.
+    let there = fs::symlink_metadata(&place.aside).is_ok();
+    let aside = match aside {
+        Some(aside) => aside,
+        None if there => ready(&place.aside),
+        None => return,
+    };
+    match aside {
+        Ok(aside) => {
+            let stay = aside.clear();
+            if stay.is_empty() {
+                remove_folder(&aside.folder, removed);
+            }
+            for Displaced {
+                path,
+                goes_at_restart,
+            } in stay
+            {
+                if goes_at_restart {
+                    removed.after_restart.push(path);
+                } else {
+                    // Out of its folder, but still there after a restart.
+                    removed.left.push(Left {
+                        path,
+                        why: WhyLeft::SetAside,
+                    });
+                }
+            }
+        }
+        // There, and not fit to remove anything from.
+        Err(error) if there => {
+            let why = match error {
+                InstallError::Unprotected { why, .. } => format!("it cannot be trusted: {why}"),
+                other => other.to_string(),
+            };
+            removed.left.push(Left {
+                path: place.aside.clone(),
+                why: WhyLeft::Refused(why),
+            });
+        }
+        // It could not be made, and so the programs stayed where they
+        // were, which is said above.
+        Err(_) => {}
+    }
 }
 
 /// Removes a folder that corelane has taken its own files out of, or
@@ -1127,31 +1222,103 @@ fn step_out_of(folder: &Path) {
     }
 }
 
-/// Moves a program that is running, and so cannot be removed, out of its
-/// folder: to the Windows folder for temporary files, under a name that
-/// nothing there has. Returns where it is now, or `None` if it could not
-/// be moved, on another drive for example.
+/// A folder of corelane's own for programs that are in use.
 ///
-/// A running program can be moved. With it out of the way its folder can
-/// go at once, and what is removed later is a file that only this removal
-/// ever called by that name: never a corelane installed again in the
-/// meantime. The file keeps the protection it had, so it is still only
-/// administrators who could change it while it waits.
-fn set_aside(file: &Path) -> Option<PathBuf> {
-    let name = file.file_name()?.to_str()?;
-    let temporary = system_directory().ok()?.parent()?.join("Temp");
-    for attempt in 0..100 {
-        let aside = temporary.join(format!(
-            "corelane-removed-{}-{attempt}-{name}",
-            std::process::id()
-        ));
-        match move_file(file, &aside) {
-            Ok(()) => return Some(aside),
-            Err(ERROR_ALREADY_EXISTS | ERROR_FILE_EXISTS) => {}
-            Err(_) => return None,
-        }
+/// A program that runs can be neither removed nor replaced, but it can be
+/// moved to another name on its drive. So it is moved here, out of the
+/// way, and removed once nothing uses it any more: at the latest when
+/// Windows is next started. With it out of the way, its folder can go at
+/// once, or a newer program can take its place.
+///
+/// The folder is next to the one for the programs. That puts it on the
+/// same drive, which is as far as a program can be moved, and among the
+/// machine's programs, where only administrators can make anything. It is
+/// made with the protection the folder for the programs has and used only
+/// if it is found that way, so nobody else can put anything into it, and
+/// what is removed from it later by its name is what was put there under
+/// that name. A program keeps the protection it had when it is moved, so
+/// it is still only administrators who could change it while it waits.
+struct Aside {
+    folder: PathBuf,
+    /// Has Windows remove a file, or a folder if it is empty then, when
+    /// it is next started, and says whether Windows took the order.
+    at_restart: fn(&Path) -> bool,
+}
+
+impl Aside {
+    /// Makes the folder at `path` if there is none, and judges what is
+    /// there as the folder for the programs is judged.
+    fn ready(path: &Path) -> Result<Self, InstallError> {
+        make(path, FOLDER_PROTECTION).map_err(|code| InstallError::Os {
+            doing: "creating the folder for programs that are in use",
+            code,
+        })?;
+        check(path, true)?;
+        Ok(Self {
+            folder: path.to_owned(),
+            at_restart: remove_at_restart,
+        })
     }
-    None
+
+    /// Moves `file` into the folder, under a name that nothing there has
+    /// and that ends in its own, and returns where it is now. The error
+    /// is the code Windows gave.
+    fn take(&self, file: &Path) -> Result<PathBuf, u32> {
+        let name = file
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or(ERROR_INVALID_NAME)?;
+        for attempt in 0..100 {
+            let aside = self
+                .folder
+                .join(format!("{}-{attempt}-{name}", std::process::id()));
+            match move_file(file, &aside) {
+                Ok(()) => return Ok(aside),
+                Err(ERROR_ALREADY_EXISTS | ERROR_FILE_EXISTS) => {}
+                Err(code) => return Err(code),
+            }
+        }
+        Err(ERROR_ALREADY_EXISTS)
+    }
+
+    /// Whether a name in the folder is one [`Aside::take`] gives: that of
+    /// a program of corelane's, or of a copy that was to become one,
+    /// after something else. Nothing else is corelane's to remove.
+    fn is_taken(name: &OsStr) -> bool {
+        name.to_str().is_some_and(|name| {
+            PROGRAMS.iter().any(|program| {
+                name.ends_with(&format!("-{program}")) || name.ends_with(&format!("-{program}.new"))
+            })
+        })
+    }
+
+    /// Removes the programs in the folder that nothing uses any more,
+    /// whenever they were moved there, and returns those that stay. They
+    /// are ordered to be removed when Windows is next started, and the
+    /// folder after them: Windows goes through its orders in the order it
+    /// was given them, and removes a folder only if it is empty by then.
+    ///
+    /// A folder nothing stays in is left to whoever called to remove.
+    fn clear(&self) -> Vec<Displaced> {
+        let mut stay = Vec::new();
+        for entry in fs::read_dir(&self.folder).into_iter().flatten().flatten() {
+            if !Self::is_taken(&entry.file_name()) {
+                continue;
+            }
+            let path = entry.path();
+            match fs::remove_file(&path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => stay.push(Displaced {
+                    goes_at_restart: (self.at_restart)(&path),
+                    path,
+                }),
+                _ => {}
+            }
+        }
+        if !stay.is_empty() {
+            (self.at_restart)(&self.folder);
+        }
+        stay
+    }
 }
 
 /// Moves a file to a name that nothing has, on the same drive. The error
@@ -1172,9 +1339,10 @@ fn move_file(from: &Path, to: &Path) -> Result<(), u32> {
     Err(unsafe { GetLastError() })
 }
 
-/// Has Windows remove a file when it is next started. This is only ever
-/// asked for a file that [`set_aside`] named: what is removed then is
-/// whatever has the name at that time.
+/// Has Windows remove a file, or a folder if it is empty then, when it is
+/// next started. This is only ever asked for an [`Aside`] and for what
+/// was moved into one: what is removed then is whatever has the name at
+/// that time.
 fn remove_at_restart(path: &Path) -> bool {
     let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: the path ends with a zero and outlives the call; no new
@@ -1227,11 +1395,8 @@ mod tests {
 
     fn test_place(name: &str) -> Place {
         let name = format!("corelane-test-{name}-{}", std::process::id());
-        Place {
-            folder: known_folder(&FOLDERID_ProgramFiles).unwrap().join(&name),
-            task: name,
-            live: false,
-        }
+        let programs = known_folder(&FOLDERID_ProgramFiles).unwrap();
+        Place::among(&programs, &name, &name, false)
     }
 
     #[test]
@@ -1302,6 +1467,10 @@ mod tests {
         assert!(place.folder.is_absolute());
         assert!(place.folder.ends_with("corelane"));
         assert!(place.folder.parent().unwrap().is_dir());
+        // The folder for programs in use is next to it, and so on its
+        // drive and among the programs of the machine as well.
+        assert!(place.aside.ends_with("corelane.old"));
+        assert_eq!(place.aside.parent(), place.folder.parent());
         assert_eq!(place.task, "corelane");
         assert!(place.live);
     }
@@ -1425,23 +1594,9 @@ mod tests {
         let to = dir.path().join("to.exe");
         fs::write(&beside, "new").unwrap();
         let staged = Staged(beside.clone());
-        swap_in(&staged.0, &to).done.unwrap();
+        swap_in(&staged.0, &to, |_| None).done.unwrap();
         drop(staged);
         assert_eq!(fs::read_to_string(&to).unwrap(), "new");
-    }
-
-    /// Removes files when the test ends, however it ends. Declared before
-    /// a program that runs from one of them, it removes the file after
-    /// the program has ended.
-    #[derive(Default)]
-    struct Cleared(Vec<PathBuf>);
-
-    impl Drop for Cleared {
-        fn drop(&mut self) {
-            for file in &self.0 {
-                let _ = fs::remove_file(file);
-            }
-        }
     }
 
     #[test]
@@ -1452,9 +1607,9 @@ mod tests {
         // Of nothing, and of an older one.
         for _ in 0..2 {
             fs::write(&new, "new").unwrap();
-            let swap = swap_in(&new, &to);
+            let swap = swap_in(&new, &to, |_| panic!("nothing is in the way"));
             swap.done.unwrap();
-            assert_eq!(swap.aside, None);
+            assert_eq!(swap.stranded, None);
             assert_eq!(fs::read_to_string(&to).unwrap(), "new");
             assert!(!new.exists());
             fs::write(&to, "old").unwrap();
@@ -1462,7 +1617,7 @@ mod tests {
 
         // What fails for another reason than the program being in use
         // leaves the program where it is.
-        let swap = swap_in(&new, &to);
+        let swap = swap_in(&new, &to, |_| panic!("nothing is in the way"));
         assert!(matches!(
             swap.done,
             Err(InstallError::Io {
@@ -1470,20 +1625,55 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(swap.aside, None);
+        assert_eq!(swap.stranded, None);
         assert_eq!(fs::read_to_string(&to).unwrap(), "old");
+    }
+
+    thread_local! {
+        /// What a test's [`Aside`] was asked to have removed when Windows
+        /// is next started, in the order it was asked.
+        static ORDERED: std::cell::RefCell<Vec<PathBuf>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn ordered() -> Vec<PathBuf> {
+        ORDERED.with_borrow(Clone::clone)
+    }
+
+    /// The folder at `path` as an [`Aside`] that only notes what it is
+    /// asked to have removed later. It is not judged: a folder for
+    /// temporary files is the account's own, and would be refused.
+    fn given(path: &Path) -> Aside {
+        fs::create_dir_all(path).unwrap();
+        Aside {
+            folder: path.to_owned(),
+            at_restart: |path| {
+                ORDERED.with_borrow_mut(|ordered| ordered.push(path.to_owned()));
+                true
+            },
+        }
+    }
+
+    /// As [`given`], where Windows does not take the order.
+    fn given_no_order(path: &Path) -> Aside {
+        Aside {
+            at_restart: |_| false,
+            ..given(path)
+        }
     }
 
     #[test]
     fn a_program_that_is_running_is_moved_out_of_the_way_of_the_new_one() {
         let dir = TempDir::new("install-swap-running");
-        let mut cleared = Cleared::default();
-        let new = dir.path().join("corelane-tray.exe.new");
-        let to = dir.path().join("corelane-tray.exe");
+        let aside = given(&dir.path().join("aside"));
+        let folder = dir.path().join("programs");
+        fs::create_dir(&folder).unwrap();
+        let new = folder.join("corelane-tray.exe.new");
+        let to = folder.join("corelane-tray.exe");
         let any = system_directory().unwrap().join("cmd.exe");
         let old = fs::read(&any).unwrap();
         fs::copy(&any, &to).unwrap();
-        let _running = Waiting::start(&to, &system_directory().unwrap());
+        let running = Waiting::start(&to, &system_directory().unwrap());
 
         // Windows does not have a running program replaced, which is
         // where installing over a corelane that was still leaving ended.
@@ -1491,28 +1681,53 @@ mod tests {
         fs::rename(&new, &to).unwrap_err();
         assert_eq!(fs::read(&to).unwrap(), old);
 
-        let swap = swap_in(&new, &to);
-        let Some(aside) = swap.aside else {
-            // Where Windows' folder for temporary files is on another
-            // drive, the program cannot be moved there, and stays: that
-            // is what is said.
-            assert!(matches!(
-                swap.done,
-                Err(InstallError::Io {
-                    doing: "replacing",
-                    ..
-                })
-            ));
-            assert_eq!(fs::read(&to).unwrap(), old);
-            return;
-        };
-        cleared.0.push(aside.clone());
+        let mut moved = None;
+        let swap = swap_in(&new, &to, |old| {
+            moved = aside.take(old).ok();
+            moved.clone()
+        });
         swap.done.unwrap();
+        assert_eq!(swap.stranded, None);
         assert_eq!(fs::read_to_string(&to).unwrap(), "new");
         assert!(!new.exists());
-        // The one that runs is whole, somewhere else.
-        assert_ne!(aside.parent(), to.parent());
-        assert_eq!(fs::read(&aside).unwrap(), old);
+        // The one that runs is whole, in the folder for such.
+        let moved = moved.unwrap();
+        assert_eq!(moved.parent(), Some(aside.folder.as_path()));
+        assert_eq!(fs::read(&moved).unwrap(), old);
+
+        // It stays for as long as it runs, and goes when it has ended.
+        assert_eq!(
+            aside.clear(),
+            [Displaced {
+                path: moved.clone(),
+                goes_at_restart: true
+            }]
+        );
+        drop(running);
+        assert_eq!(aside.clear(), []);
+        assert!(!moved.exists());
+    }
+
+    #[test]
+    fn a_program_that_can_be_neither_replaced_nor_moved_stays_where_it_is() {
+        let dir = TempDir::new("install-swap-stays");
+        let new = dir.path().join("corelane-tray.exe.new");
+        let to = dir.path().join("corelane-tray.exe");
+        let any = system_directory().unwrap().join("cmd.exe");
+        fs::copy(&any, &to).unwrap();
+        let _running = Waiting::start(&to, &system_directory().unwrap());
+        fs::write(&new, "new").unwrap();
+        // No folder to move it to: the one there is cannot be trusted.
+        let swap = swap_in(&new, &to, |_| None);
+        assert!(matches!(
+            swap.done,
+            Err(InstallError::Io {
+                doing: "replacing",
+                ..
+            })
+        ));
+        assert_eq!(swap.stranded, None);
+        assert_eq!(fs::read(&to).unwrap(), fs::read(&any).unwrap());
     }
 
     #[test]
@@ -1713,37 +1928,194 @@ mod tests {
 
     #[test]
     fn a_program_is_set_aside_under_a_name_nothing_has() {
-        /// Removes what was set aside, however the test ends.
-        struct Aside(PathBuf);
-
-        impl Drop for Aside {
-            fn drop(&mut self) {
-                let _ = fs::remove_file(&self.0);
-            }
-        }
-
-        // On the drive Windows is on, where temporary files of the
-        // account are too on an ordinary machine. Where they are not, the
-        // program stays, which is what is reported.
         let dir = TempDir::new("install-aside");
+        let aside = given(&dir.path().join("aside"));
         let file = dir.path().join("corelane.exe");
         fs::write(&file, "program").unwrap();
-        let Some(aside) = set_aside(&file).map(Aside) else {
-            assert!(file.exists());
-            return;
-        };
+        let first = aside.take(&file).unwrap();
         assert!(!file.exists());
-        assert_eq!(fs::read_to_string(&aside.0).unwrap(), "program");
-        let name = aside.0.file_name().unwrap().to_str().unwrap().to_owned();
-        assert!(name.starts_with("corelane-removed-"), "{name}");
-        assert!(name.ends_with("-corelane.exe"), "{name}");
+        assert_eq!(first.parent(), Some(aside.folder.as_path()));
+        assert_eq!(fs::read_to_string(&first).unwrap(), "program");
+        let name = first.file_name().unwrap();
+        assert!(
+            name.to_str().unwrap().ends_with("-corelane.exe"),
+            "{name:?}"
+        );
+        assert!(Aside::is_taken(name));
 
         // The next one gets another name, and the first is not replaced.
         fs::write(&file, "another").unwrap();
-        let second = Aside(set_aside(&file).unwrap());
-        assert_ne!(second.0, aside.0);
-        assert_eq!(fs::read_to_string(&aside.0).unwrap(), "program");
-        assert_eq!(fs::read_to_string(&second.0).unwrap(), "another");
+        let second = aside.take(&file).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(fs::read_to_string(&first).unwrap(), "program");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "another");
+
+        // What is not there is not moved.
+        assert_eq!(aside.take(&file), Err(ERROR_FILE_NOT_FOUND));
+    }
+
+    #[test]
+    fn programs_are_only_set_aside_where_nobody_else_can_put_anything() {
+        // A folder by the name that is the account's own, as any folder
+        // among temporary files is, is refused: someone else made it, and
+        // could put anything into it.
+        let dir = TempDir::new("install-aside-unfit");
+        let path = dir.path().join("corelane.old");
+        fs::create_dir(&path).unwrap();
+        match Aside::ready(&path) {
+            Err(InstallError::Unprotected { path: refused, .. }) => assert_eq!(refused, path),
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("a folder of the account's own was taken"),
+        }
+        // So is a file by the name.
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, "").unwrap();
+        assert!(matches!(
+            Aside::ready(&path),
+            Err(InstallError::Unprotected {
+                why: Unprotected::NotADirectory,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn what_was_set_aside_goes_now_or_when_windows_is_next_started() {
+        let dir = TempDir::new("install-aside-clear");
+        let aside = given(&dir.path().join("aside"));
+        let any = system_directory().unwrap().join("cmd.exe");
+        // One that nothing uses, set aside by an installation long ago;
+        // one that is running; and something that is not corelane's.
+        let unused = aside.folder.join("1-0-corelane.exe");
+        fs::write(&unused, "").unwrap();
+        let used = aside.folder.join("1-0-corelane-tray.exe");
+        fs::copy(&any, &used).unwrap();
+        let foreign = aside.folder.join("notes.txt");
+        fs::write(&foreign, "").unwrap();
+        assert!(Aside::is_taken(unused.file_name().unwrap()));
+        assert!(Aside::is_taken(OsStr::new("1-0-corelane.exe.new")));
+        assert!(!Aside::is_taken(foreign.file_name().unwrap()));
+        assert!(!Aside::is_taken(OsStr::new("corelane.exe")));
+
+        let running = Waiting::start(&used, &system_directory().unwrap());
+        let stay = aside.clear();
+        assert_eq!(
+            stay,
+            [Displaced {
+                path: used.clone(),
+                goes_at_restart: true
+            }]
+        );
+        assert!(!unused.exists());
+        assert!(foreign.exists());
+        // The program first and the folder after it, which is the order
+        // Windows removes them in, and it removes a folder only once it
+        // is empty.
+        assert_eq!(ordered(), [used.clone(), aside.folder.clone()]);
+
+        // Where Windows does not take the order, that is what is said.
+        let no_order = given_no_order(&aside.folder);
+        assert_eq!(
+            no_order.clear(),
+            [Displaced {
+                path: used.clone(),
+                goes_at_restart: false
+            }]
+        );
+
+        // Nothing stays once nothing is in use, and then there is
+        // nothing to order.
+        drop(running);
+        ORDERED.with_borrow_mut(Vec::clear);
+        assert_eq!(aside.clear(), []);
+        assert!(!used.exists());
+        assert!(foreign.exists());
+        assert_eq!(ordered(), Vec::<PathBuf>::new());
+    }
+
+    /// A place in a folder for temporary files, with nothing in it yet.
+    fn place_in(dir: &TempDir) -> Place {
+        Place::among(dir.path(), "corelane", "corelane-test", false)
+    }
+
+    #[test]
+    fn a_program_that_is_in_use_goes_out_of_its_folder_and_the_folder_goes() {
+        let dir = TempDir::new("install-remove-in-use");
+        let place = place_in(&dir);
+        fs::create_dir(&place.folder).unwrap();
+        let any = system_directory().unwrap().join("cmd.exe");
+        fs::write(place.folder.join(PROGRAMS[0]), "").unwrap();
+        let tray = place.folder.join(TRAY);
+        fs::copy(&any, &tray).unwrap();
+        let running = Waiting::start(&tray, &system_directory().unwrap());
+
+        let mut removed = Removed::default();
+        remove_programs(&place, |path| Ok(given(path)), &mut removed);
+        // The folder is gone at once. What runs is next to where it was,
+        // and goes with the folder it is in when Windows is next started.
+        assert!(!place.folder.exists());
+        assert_eq!(removed.left, []);
+        let [moved] = removed.after_restart.as_slice() else {
+            panic!("{removed:?}");
+        };
+        assert_eq!(moved.parent(), Some(place.aside.as_path()));
+        assert_eq!(fs::read(moved).unwrap(), fs::read(&any).unwrap());
+        assert_eq!(ordered(), [moved.clone(), place.aside.clone()]);
+
+        // Removing again, when it has ended, takes what is left.
+        drop(running);
+        let mut removed = Removed::default();
+        remove_programs(&place, |path| Ok(given(path)), &mut removed);
+        assert_eq!(removed.after_restart, Vec::<PathBuf>::new());
+        assert_eq!(removed.left, []);
+        assert!(!place.aside.exists());
+    }
+
+    #[test]
+    fn a_program_that_is_in_use_and_cannot_be_moved_is_said_to_stay() {
+        let dir = TempDir::new("install-remove-stays");
+        let place = place_in(&dir);
+        fs::create_dir(&place.folder).unwrap();
+        let tray = place.folder.join(TRAY);
+        fs::copy(system_directory().unwrap().join("cmd.exe"), &tray).unwrap();
+        let _running = Waiting::start(&tray, &system_directory().unwrap());
+
+        // The folder to move it to is there, and is the account's own, as
+        // any folder among temporary files is. It cannot be trusted, so
+        // nothing is moved into it and nothing is removed from it.
+        fs::create_dir(&place.aside).unwrap();
+        let earlier = place.aside.join("1-0-corelane.exe");
+        fs::write(&earlier, "").unwrap();
+        let mut removed = Removed::default();
+        remove_programs(&place, Aside::ready, &mut removed);
+        assert!(earlier.is_file());
+        assert!(tray.is_file());
+        let [program, folder, aside] = removed.left.as_slice() else {
+            panic!("{removed:?}");
+        };
+        assert_eq!(program.path, tray);
+        assert!(matches!(program.why, WhyLeft::Refused(_)));
+        assert_eq!(folder.path, place.folder);
+        assert_eq!(folder.why, WhyLeft::NotEmpty);
+        // That folder stays as well, and is said to.
+        assert_eq!(aside.path, place.aside);
+        assert!(
+            matches!(&aside.why, WhyLeft::Refused(why) if why.starts_with("it cannot be trusted")),
+            "{aside:?}"
+        );
+        assert_eq!(removed.after_restart, Vec::<PathBuf>::new());
+
+        // Where Windows does not take the order to remove it later, the
+        // program is out of its folder, and said to stay where it is.
+        fs::remove_file(&earlier).unwrap();
+        let mut removed = Removed::default();
+        remove_programs(&place, |path| Ok(given_no_order(path)), &mut removed);
+        assert!(!place.folder.exists());
+        let [moved] = removed.left.as_slice() else {
+            panic!("{removed:?}");
+        };
+        assert_eq!(moved.path.parent(), Some(place.aside.as_path()));
+        assert_eq!(moved.why, WhyLeft::SetAside);
     }
 
     /// A program that runs, and does nothing, until this is dropped.
@@ -1927,6 +2299,7 @@ mod tests {
             fn drop(&mut self) {
                 let _ = uninstall_at(&self.0);
                 let _ = fs::remove_dir_all(&self.0.folder);
+                let _ = fs::remove_dir_all(&self.0.aside);
             }
         }
 
@@ -2003,6 +2376,7 @@ mod tests {
         assert!(removed.after_restart.is_empty(), "{removed:?}");
         assert!(removed.left.is_empty(), "{removed:?}");
         assert!(!place.0.folder.exists());
+        assert!(!place.0.aside.exists());
         assert_eq!(query(), None);
 
         // Removing what is not there is no error.
