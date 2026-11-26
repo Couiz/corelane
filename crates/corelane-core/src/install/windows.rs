@@ -37,9 +37,9 @@ use windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles;
 use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, PostMessageW, WM_CLOSE};
 
 use super::{
-    Displaced, FOLDER_PROTECTION, Folder, HalfInstalled, InPlace, InstallError, Installed, Kept,
-    Left, Listening, PROGRAMS, Removal, Removed, TASK, TRAY, TRAY_WINDOW_CLASS, TRAY_WINDOW_TITLE,
-    WhyLeft, remove, task,
+    Displaced, FOLDER_PROTECTION, Folder, HalfInstalled, InPlace, InstallError, Installed,
+    Installing, Kept, Left, Listening, PROGRAMS, Removal, Removed, Stopped, TASK, TRAY,
+    TRAY_WINDOW_CLASS, TRAY_WINDOW_TITLE, WhyLeft, install_with, remove, task,
 };
 use crate::apply::{Applier, Release};
 use crate::datadir::{
@@ -194,13 +194,14 @@ impl Place {
 /// # Errors
 ///
 /// Returns an [`InstallError`] when this process has no administrator
-/// rights, when a program is missing, when corelane is running and does
-/// not stop, when the folder or something in it cannot be trusted, or when
-/// a step fails. corelane is stopped first; nothing of the installation
-/// is changed before the rest is known to be in order. What was done when
-/// a later step fails stays done; installing again finishes it, and
-/// [`uninstall`] undoes it. The error is then an
-/// [`InstallError::Partly`], which says what is in place.
+/// rights, when a program is missing, when the folder or something in it
+/// cannot be trusted, when corelane is running and does not stop, or when
+/// a step fails. Nothing of the installation is changed, and corelane is
+/// not stopped, before the rest is known to be in order; the programs are
+/// then replaced together or not at all. What was done when a later step
+/// fails stays done; installing again finishes it, and [`uninstall`]
+/// undoes it. The error is then an [`InstallError::Partly`], which says
+/// what is in place, and what became of a corelane that was running.
 pub fn install() -> Result<Installed, InstallError> {
     let this = std::env::current_exe().map_err(|error| InstallError::Io {
         doing: "finding",
@@ -246,36 +247,19 @@ fn install_at(place: &Place, source: &Path) -> Result<Installed, InstallError> {
             return Err(InstallError::Missing(program));
         }
     }
-    let data = DataDir::open()?;
-    let quiet = quieten(place, &data)?;
-
-    let mut done = Done {
-        // From here on a corelane that ran no longer does.
-        stopped: quiet.as_ref().is_some_and(|quiet| quiet.stopped),
-        ..Done::default()
-    };
-    if let Err(error) = put_in_place(place, source, &data, &mut done) {
-        return Err(InstallError::while_installing(
-            error,
-            done.in_place(&place.folder),
-        ));
-    }
-
-    // Only now may corelane start, and it is asked to.
-    drop(quiet);
-    let started = place.live && start(place);
-    Ok(Installed {
-        folder: place.folder.clone(),
-        started,
-        displaced: done.displaced,
+    install_with(&mut Install {
+        place,
+        source,
+        data: DataDir::open()?,
+        staged: Vec::new(),
+        quiet: None,
+        done: Done::default(),
     })
 }
 
-/// What installing has changed so far.
+/// What installing has changed so far in the folder for the programs.
 #[derive(Default)]
 struct Done {
-    /// Whether a corelane was running and was asked to leave.
-    stopped: bool,
     /// The programs that are the new ones already.
     new: Vec<&'static str>,
     /// The programs that were installed before, are out of the folder,
@@ -303,36 +287,66 @@ impl Done {
             folder: folder.to_owned(),
             programs,
             displaced: self.displaced,
-            stopped: self.stopped,
+            stopped: Stopped::No,
         }
     }
 }
 
-/// Puts the programs and the task in place, with corelane kept from
-/// running, and notes in `done` what it changes as it does.
-fn put_in_place(
-    place: &Place,
-    source: &Path,
-    data: &DataDir,
-    done: &mut Done,
-) -> Result<(), InstallError> {
-    make(&place.folder, FOLDER_PROTECTION).map_err(|code| InstallError::Os {
-        doing: "creating the folder for the programs",
-        code,
-    })?;
-    // Whether it was created just now or was there before, the folder and
-    // everything in it are judged before anything in it is touched:
-    // writing to a file that others can change, or to a link, is what
-    // they would be waiting for.
-    check(&place.folder, true)?;
-    check_contents(&place.folder)?;
-    if !same_place(source, &place.folder) {
+/// What installing takes on Windows. The order is not decided here: see
+/// [`install_with`].
+struct Install<'p> {
+    place: &'p Place,
+    /// The folder the new programs are in.
+    source: &'p Path,
+    data: DataDir,
+    /// The copies of the new programs, from when they are made until
+    /// they are put in place. What is left of them goes with this.
+    staged: Vec<Staged>,
+    /// What keeps corelane from starting, while it is kept from it.
+    quiet: Option<Quiet>,
+    done: Done,
+}
+
+impl Installing for Install<'_> {
+    fn judge(&mut self) -> Result<(), InstallError> {
+        let folder = &self.place.folder;
+        make(folder, FOLDER_PROTECTION).map_err(|code| InstallError::Os {
+            doing: "creating the folder for the programs",
+            code,
+        })?;
+        // Whether it was created just now or was there before, the folder
+        // and everything in it are judged before anything in it is
+        // touched: writing to a file that others can change, or to a
+        // link, is what they would be waiting for.
+        check(folder, true)?;
+        check_contents(folder)
+    }
+
+    fn stage(&mut self) -> Result<(), InstallError> {
+        let folder = &self.place.folder;
+        if same_place(self.source, folder) {
+            // They are where they belong.
+            return Ok(());
+        }
         // Every copy is made and judged before anything that is installed
-        // is touched: what goes wrong with copying goes wrong while what
-        // is installed is still whole.
-        let mut staged = Vec::new();
+        // is touched, and before corelane is asked to leave: what goes
+        // wrong with copying goes wrong while everything is as it was.
         for name in PROGRAMS {
-            staged.push(stage(name, &source.join(name), &place.folder.join(name))?);
+            let staged = stage(name, &self.source.join(name), &folder.join(name))?;
+            self.staged.push(staged);
+        }
+        Ok(())
+    }
+
+    fn quieten(&mut self) -> Result<bool, InstallError> {
+        self.quiet = quieten(self.place, &self.data)?;
+        Ok(self.quiet.as_ref().is_some_and(|quiet| quiet.stopped))
+    }
+
+    fn swap(&mut self) -> Result<Vec<Displaced>, InstallError> {
+        let staged = std::mem::take(&mut self.staged);
+        if staged.is_empty() {
+            return Ok(Vec::new());
         }
         // That corelane has let go of the log does not say that its
         // process has ended, and other programs may run from these files
@@ -341,11 +355,27 @@ fn put_in_place(
         // for as long as it runs.
         let programs: Vec<&Path> = staged.iter().map(|new| new.to.as_path()).collect();
         wait_for_end(&programs, ENDING);
-        swap(staged, &place.aside, Aside::ready, done)?;
+        swap(staged, &self.place.aside, Aside::ready, &mut self.done)?;
+        Ok(self.done.displaced.clone())
     }
-    // And again, with what was just put there.
-    check_contents(&place.folder)?;
-    register(place, data)
+
+    fn register(&mut self) -> Result<(), InstallError> {
+        register(self.place, &self.data)
+    }
+
+    fn start(&mut self) -> bool {
+        // Only now may corelane start, and it is asked to.
+        self.quiet = None;
+        self.place.live && start(self.place)
+    }
+
+    fn in_place(&mut self) -> HalfInstalled {
+        std::mem::take(&mut self.done).in_place(&self.place.folder)
+    }
+
+    fn folder(&self) -> PathBuf {
+        self.place.folder.clone()
+    }
 }
 
 fn uninstall_at(place: &Place) -> Result<Removed, InstallError> {
@@ -2024,18 +2054,15 @@ mod tests {
         fs::write(dir.path().join(PROGRAMS[1]), "").unwrap();
         // Nothing was put in place: one program was there before, the
         // other was not.
-        let now = Done {
-            stopped: true,
-            ..Done::default()
-        }
-        .in_place(dir.path());
+        let now = Done::default().in_place(dir.path());
         assert_eq!(now.folder, dir.path());
         assert_eq!(
             now.programs,
             [(PROGRAMS[0], InPlace::Nothing), (PROGRAMS[1], InPlace::Old)]
         );
-        assert!(now.stopped);
-        assert!(now.is_a_change());
+        // What became of a corelane that was running is not known here.
+        assert_eq!(now.stopped, Stopped::No);
+        assert!(!now.is_a_change());
 
         // The first was put in place, and the second failed.
         fs::write(dir.path().join(PROGRAMS[0]), "").unwrap();
@@ -2044,7 +2071,6 @@ mod tests {
             goes_at_restart: true,
         };
         let now = Done {
-            stopped: false,
             new: vec![PROGRAMS[0]],
             displaced: vec![aside.clone()],
         }
@@ -2054,7 +2080,7 @@ mod tests {
             [(PROGRAMS[0], InPlace::New), (PROGRAMS[1], InPlace::Old)]
         );
         assert_eq!(now.displaced, [aside]);
-        assert!(!now.stopped);
+        assert!(now.is_a_change());
     }
 
     #[test]

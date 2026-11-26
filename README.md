@@ -211,6 +211,11 @@ Both commands ask a corelane in the notification area to leave. They cannot
 ask a `corelane run` in a terminal, and refuse while one runs: stop it with
 Ctrl+C first. `uninstall` has removed the task by then, and says so.
 
+`install` asks only when the new programs are copied and everything else is
+found in order, so that corelane is away for a moment and not for as long as
+installing takes. If installing fails after that, it asks the task to start
+corelane again, and says whether it saw it start.
+
 ## Checking a download
 
 Every release comes with a manifest, which names the size and the SHA-256 of

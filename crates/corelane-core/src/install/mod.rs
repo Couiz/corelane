@@ -129,6 +129,23 @@ pub enum InPlace {
     Nothing,
 }
 
+/// What became of a corelane that was running when an installation began
+/// which then failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Stopped {
+    /// None was asked to leave: none was running, or installing did not
+    /// get as far as asking.
+    #[default]
+    No,
+    /// It left when it was asked to, and the task that starts corelane
+    /// was asked to start it again: it is seen to be running.
+    StartedAgain,
+    /// It left when it was asked to, and the task that starts corelane
+    /// was asked to start it again, but it is not seen to be running:
+    /// there may be no such task, or nothing for it to start.
+    NotSeenToStart,
+}
+
 /// What is in place after an installation that failed part of the way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HalfInstalled {
@@ -136,19 +153,19 @@ pub struct HalfInstalled {
     pub folder: PathBuf,
     /// Each program by name, with what is in its place in the folder.
     pub programs: Vec<(&'static str, InPlace)>,
-    /// The programs of an older corelane that were moved out of the
-    /// folder.
+    /// The programs of an older corelane that are out of the folder and
+    /// still there.
     pub displaced: Vec<Displaced>,
-    /// Whether a corelane was running and was asked to leave, which it
-    /// did. Nothing has started one since.
-    pub stopped: bool,
+    /// What became of a corelane that was running.
+    pub stopped: Stopped,
 }
 
 impl HalfInstalled {
-    /// Whether anything is different from when installing began.
+    /// Whether anything is, or for a while was, different from when
+    /// installing began.
     #[must_use]
     pub fn is_a_change(&self) -> bool {
-        self.stopped || !self.displaced.is_empty() || self.any_new()
+        self.stopped != Stopped::No || !self.displaced.is_empty() || self.any_new()
     }
 
     fn any_new(&self) -> bool {
@@ -190,12 +207,17 @@ impl fmt::Display for HalfInstalled {
                  starts it when you sign in."
             )?;
         }
-        if self.stopped {
-            f.write_str(
-                " corelane was running and was asked to leave for this; it has not been \
-                 started again.",
-            )?;
-        }
+        f.write_str(match self.stopped {
+            Stopped::No => "",
+            Stopped::StartedAgain => {
+                " corelane was running and was asked to leave for this; it has been started \
+                 again."
+            }
+            Stopped::NotSeenToStart => {
+                " corelane was running and was asked to leave for this; it was not seen to \
+                 start again when the task was asked to start it, so start it yourself."
+            }
+        })?;
         f.write_str(" Run `corelane install` again to finish")
     }
 }
@@ -311,6 +333,93 @@ pub(crate) enum Folder {
         /// What is wrong with it.
         why: Unprotected,
     },
+}
+
+/// What installing takes, one step at a time. The order is not decided
+/// by whoever takes the steps: see [`install_with`].
+#[cfg(any(windows, test))]
+pub(crate) trait Installing {
+    /// Makes the folder for the programs if there is none, and judges it
+    /// and everything in it.
+    fn judge(&mut self) -> Result<(), InstallError>;
+
+    /// Makes the copies of the new programs, beside the places they are
+    /// to take, and judges them. Nothing that is installed is touched.
+    fn stage(&mut self) -> Result<(), InstallError>;
+
+    /// Sees to it that no corelane runs, and that none starts before
+    /// [`Installing::start`]. Returns whether one was running, and left
+    /// when it was asked to.
+    fn quieten(&mut self) -> Result<bool, InstallError>;
+
+    /// Puts the new programs in the places of the ones that are
+    /// installed, all of them or none, and returns the old ones that
+    /// could not be removed yet.
+    fn swap(&mut self) -> Result<Vec<Displaced>, InstallError>;
+
+    /// Has Windows start corelane when the account signs in.
+    fn register(&mut self) -> Result<(), InstallError>;
+
+    /// Lets corelane start again and asks the task to start it. Returns
+    /// whether it is then seen to be running.
+    fn start(&mut self) -> bool;
+
+    /// What is in place now, for an installation that ends here without
+    /// having come to its end.
+    fn in_place(&mut self) -> HalfInstalled;
+
+    /// The folder for the programs.
+    fn folder(&self) -> PathBuf;
+}
+
+/// Installs, in the order that leaves the least undone when a step
+/// fails.
+///
+/// Whatever can be found wrong without touching what is installed is
+/// looked for first, with corelane still running: the folder and what is
+/// in it are judged, and the new programs are copied next to the places
+/// they are to take. Only then is corelane asked to leave, for the moment
+/// it takes to exchange the programs and to register the task, and it is
+/// started again after that.
+///
+/// A step that fails once corelane has left does not leave it stopped:
+/// the task that was there is asked to start it again, and the error says
+/// whether it did. What it starts is what is in the folder then, which is
+/// what would be started at the next sign-in as well.
+#[cfg(any(windows, test))]
+pub(crate) fn install_with(steps: &mut impl Installing) -> Result<Installed, InstallError> {
+    steps.judge()?;
+    steps.stage()?;
+    let stopped = steps.quieten()?;
+    match put_in_place(steps) {
+        Ok(displaced) => Ok(Installed {
+            folder: steps.folder(),
+            started: steps.start(),
+            displaced,
+        }),
+        Err(error) => {
+            let mut now = steps.in_place();
+            if stopped {
+                now.stopped = if steps.start() {
+                    Stopped::StartedAgain
+                } else {
+                    Stopped::NotSeenToStart
+                };
+            }
+            Err(InstallError::while_installing(error, now))
+        }
+    }
+}
+
+/// The steps of installing that are taken with corelane kept from
+/// running.
+#[cfg(any(windows, test))]
+fn put_in_place(steps: &mut impl Installing) -> Result<Vec<Displaced>, InstallError> {
+    let displaced = steps.swap()?;
+    // And again, with what was just put there.
+    steps.judge()?;
+    steps.register()?;
+    Ok(displaced)
 }
 
 /// The steps of removing corelane, each of which takes Windows. Which of
@@ -1279,7 +1388,7 @@ mod tests {
             folder: PathBuf::from(r"C:\Program Files\corelane"),
             programs: PROGRAMS.into_iter().zip(programs).collect(),
             displaced: Vec::new(),
-            stopped: false,
+            stopped: Stopped::No,
         }
     }
 
@@ -1328,9 +1437,22 @@ mod tests {
     }
 
     #[test]
-    fn a_corelane_that_was_stopped_for_nothing_is_said_not_to_run() {
+    fn what_became_of_a_corelane_that_was_asked_to_leave_is_said() {
         let now = HalfInstalled {
-            stopped: true,
+            stopped: Stopped::StartedAgain,
+            ..half_installed([InPlace::Old; 2])
+        };
+        // It was away for a while, which is worth saying.
+        assert!(now.is_a_change());
+        assert_eq!(
+            now.to_string(),
+            "What is installed in C:\\Program Files\\corelane was not changed, and neither \
+             was a task that starts it when you sign in. corelane was running and was asked \
+             to leave for this; it has been started again. Run `corelane install` again to \
+             finish"
+        );
+        let now = HalfInstalled {
+            stopped: Stopped::NotSeenToStart,
             ..half_installed([InPlace::Old; 2])
         };
         assert!(now.is_a_change());
@@ -1338,9 +1460,172 @@ mod tests {
             now.to_string(),
             "What is installed in C:\\Program Files\\corelane was not changed, and neither \
              was a task that starts it when you sign in. corelane was running and was asked \
-             to leave for this; it has not been started again. Run `corelane install` again \
-             to finish"
+             to leave for this; it was not seen to start again when the task was asked to \
+             start it, so start it yourself. Run `corelane install` again to finish"
         );
+    }
+
+    /// Steps of an installation that note the order they are taken in,
+    /// and fail where a test says.
+    #[derive(Default)]
+    struct Setup {
+        taken: Vec<&'static str>,
+        /// The step that fails, by the name it is noted under.
+        fails: Option<&'static str>,
+        /// Whether a corelane is running when installing begins.
+        running: bool,
+        /// Whether corelane is seen to start when it is asked to.
+        starts: bool,
+        /// Whether the new programs are in place.
+        swapped: bool,
+    }
+
+    impl Setup {
+        fn step(&mut self, name: &'static str) -> Result<(), InstallError> {
+            self.taken.push(name);
+            if self.fails == Some(name) {
+                return Err(InstallError::Os {
+                    doing: name,
+                    code: 5,
+                });
+            }
+            Ok(())
+        }
+    }
+
+    impl Installing for Setup {
+        fn judge(&mut self) -> Result<(), InstallError> {
+            self.step(if self.swapped { "judge again" } else { "judge" })
+        }
+
+        fn stage(&mut self) -> Result<(), InstallError> {
+            self.step("stage")
+        }
+
+        fn quieten(&mut self) -> Result<bool, InstallError> {
+            self.step("quieten")?;
+            Ok(self.running)
+        }
+
+        fn swap(&mut self) -> Result<Vec<Displaced>, InstallError> {
+            self.step("swap")?;
+            self.swapped = true;
+            Ok(Vec::new())
+        }
+
+        fn register(&mut self) -> Result<(), InstallError> {
+            self.step("register")
+        }
+
+        fn start(&mut self) -> bool {
+            self.taken.push("start");
+            self.starts
+        }
+
+        fn in_place(&mut self) -> HalfInstalled {
+            half_installed(if self.swapped {
+                [InPlace::New; 2]
+            } else {
+                [InPlace::Old; 2]
+            })
+        }
+
+        fn folder(&self) -> PathBuf {
+            PathBuf::from(r"C:\Program Files\corelane")
+        }
+    }
+
+    #[test]
+    fn corelane_runs_on_until_the_new_programs_are_ready_to_take_their_places() {
+        let mut steps = Setup {
+            running: true,
+            starts: true,
+            ..Setup::default()
+        };
+        let installed = install_with(&mut steps).unwrap();
+        // Judged and copied first; stopped only for the exchange and
+        // the task; started again last.
+        assert_eq!(
+            steps.taken,
+            [
+                "judge",
+                "stage",
+                "quieten",
+                "swap",
+                "judge again",
+                "register",
+                "start"
+            ]
+        );
+        assert!(installed.started);
+        assert_eq!(installed.folder, steps.folder());
+    }
+
+    #[test]
+    fn what_goes_wrong_before_the_exchange_leaves_corelane_running() {
+        for (fails, taken) in [
+            ("judge", &["judge"][..]),
+            ("stage", &["judge", "stage"][..]),
+        ] {
+            let mut steps = Setup {
+                fails: Some(fails),
+                running: true,
+                starts: true,
+                ..Setup::default()
+            };
+            let error = install_with(&mut steps).unwrap_err();
+            // It was never asked to leave, so there is nothing to say
+            // about it, and nothing to start.
+            assert_eq!(steps.taken, taken);
+            assert!(
+                matches!(error, InstallError::Os { doing, .. } if doing == fails),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_corelane_that_was_stopped_for_an_installation_that_failed_is_started_again() {
+        // The exchange failed, which leaves the programs as they were;
+        // what was put in place could not be trusted; the task could not
+        // be registered.
+        for (fails, new) in [("swap", false), ("judge again", true), ("register", true)] {
+            for (starts, stopped) in [
+                (true, Stopped::StartedAgain),
+                (false, Stopped::NotSeenToStart),
+            ] {
+                let mut steps = Setup {
+                    fails: Some(fails),
+                    running: true,
+                    starts,
+                    ..Setup::default()
+                };
+                let error = install_with(&mut steps).unwrap_err();
+                assert_eq!(steps.taken.last(), Some(&"start"), "{fails}");
+                assert_eq!(steps.taken[steps.taken.len() - 2], fails);
+                let InstallError::Partly { error, now } = error else {
+                    panic!("{error:?}");
+                };
+                assert!(matches!(*error, InstallError::Os { doing, .. } if doing == fails));
+                assert_eq!(now.stopped, stopped);
+                let in_place = if new { InPlace::New } else { InPlace::Old };
+                assert!(now.programs.iter().all(|(_, program)| *program == in_place));
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_started_that_was_not_running() {
+        let mut steps = Setup {
+            fails: Some("swap"),
+            starts: true,
+            ..Setup::default()
+        };
+        let error = install_with(&mut steps).unwrap_err();
+        assert_eq!(steps.taken, ["judge", "stage", "quieten", "swap"]);
+        // Nothing changed, and nothing was stopped: the error is all
+        // there is to say.
+        assert!(matches!(error, InstallError::Os { doing: "swap", .. }));
     }
 
     #[test]
