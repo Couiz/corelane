@@ -186,6 +186,21 @@ impl Place {
             live,
         }
     }
+
+    /// What makes the folder ready that programs of this installation
+    /// are moved out of the way to.
+    ///
+    /// For an installation that is not the one in use, which is one a
+    /// test made, nothing is ordered to be removed when Windows is next
+    /// started: such an order outlasts the test, and is carried out on
+    /// whatever has the name by then.
+    fn ready(&self) -> fn(&Path) -> Result<Aside, InstallError> {
+        if self.live {
+            Aside::ready
+        } else {
+            Aside::ready_without_orders
+        }
+    }
 }
 
 /// Installs the programs that are next to this one, and has Windows start
@@ -367,7 +382,12 @@ impl Installing for Install<'_> {
         // for as long as it runs.
         let programs: Vec<&Path> = staged.iter().map(|new| new.to.as_path()).collect();
         wait_for_end(&programs, ENDING);
-        swap(staged, &self.place.aside, Aside::ready, &mut self.done)?;
+        swap(
+            staged,
+            &self.place.aside,
+            self.place.ready(),
+            &mut self.done,
+        )?;
         Ok(self.done.displaced.clone())
     }
 
@@ -467,7 +487,7 @@ impl Removal for Uninstall<'_> {
     }
 
     fn remove_programs(&mut self, removed: &mut Removed) {
-        remove_programs(self.place, Aside::ready, removed);
+        remove_programs(self.place, self.place.ready(), removed);
     }
 
     fn remove_data(&mut self, removed: &mut Removed) {
@@ -1006,23 +1026,36 @@ fn schtasks(doing: &'static str, arguments: &[&OsStr]) -> Result<String, Install
         .map_err(io("starting", &program))?;
     // It writes to the console it shares with this process, or would if
     // it were not read here instead, in the code page of that console.
-    let code_page = output_code_page();
-    let mut said = decoded(&output.stdout, code_page);
-    said.push_str(&decoded(&output.stderr, code_page));
-    // It goes into a message, on one line.
-    let said: String = said
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .filter(|character| !character.is_control())
-        .take(400)
-        .collect();
+    let said = said(&output.stdout, &output.stderr, output_code_page());
     if output.status.success() {
         Ok(said)
     } else {
         Err(InstallError::Scheduler { doing, said })
     }
+}
+
+/// What a program said, for a message: what it wrote to its two outputs
+/// in `code_page`, on one line, and no longer than a message should be.
+/// What is neither a letter nor a sign counts as a space between words.
+fn said(output: &[u8], errors: &[u8], code_page: u32) -> String {
+    let mut said = decoded(output, code_page);
+    said.push_str(&decoded(errors, code_page));
+    let said: String = said
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    said.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(400)
+        .collect()
 }
 
 /// The code page that a program started by this one writes its text in:
@@ -1384,6 +1417,16 @@ impl Aside {
         })
     }
 
+    /// As [`Aside::ready`], for a folder from which nothing is ordered to
+    /// be removed when Windows is next started: what cannot be removed
+    /// from it is said to stay. See [`Place::ready`].
+    fn ready_without_orders(path: &Path) -> Result<Self, InstallError> {
+        Ok(Self {
+            at_restart: |_| false,
+            ..Self::ready(path)?
+        })
+    }
+
     /// Moves `file` into the folder, under a name that nothing there has
     /// and that ends in its own, and returns where it is now. The error
     /// is the code Windows gave.
@@ -1518,6 +1561,9 @@ mod tests {
         dir
     }
 
+    /// A place of a test's own among the machine's programs. It is not
+    /// the installation in use, so no corelane is stopped or started for
+    /// it, and nothing in it is ordered to be removed at a restart.
     fn test_place(name: &str) -> Place {
         let name = format!("corelane-test-{name}-{}", std::process::id());
         let programs = known_folder(&FOLDERID_ProgramFiles).unwrap();
@@ -1592,8 +1638,9 @@ mod tests {
         assert!(place.folder.is_absolute());
         assert!(place.folder.ends_with("corelane"));
         assert!(place.folder.parent().unwrap().is_dir());
-        // The folder for programs in use is next to it, and so on its
-        // drive and among the programs of the machine as well.
+        // The folder that programs are moved out of the way to is next
+        // to it, and so on its drive and among the programs of the
+        // machine as well.
         assert!(place.aside.ends_with("corelane.old"));
         assert_eq!(place.aside.parent(), place.folder.parent());
         assert_eq!(place.task, "corelane");
@@ -1617,11 +1664,33 @@ mod tests {
                 assert_ne!(said, "");
                 assert!(!said.contains('\n'));
                 // Every letter of it was read, in whatever language
-                // Windows speaks here.
+                // Windows speaks here. Where that is English this shows
+                // nothing, since every code page has those letters in
+                // the same places: the test below does not depend on it.
                 assert!(!said.contains(char::REPLACEMENT_CHARACTER), "{said}");
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn what_a_program_said_is_read_in_its_code_page_and_put_on_one_line() {
+        // As a Windows in Polish writes it, with letters that are not
+        // UTF-8, over several lines and to both outputs.
+        let output = b"b\x88\xa5d:\r\n  \x88\xa2d\xab\t\x07 ";
+        let errors = b"\r\nnie mo\xbena\r\n";
+        assert_eq!(
+            said(output, errors, 852),
+            "b\u{142}\u{105}d: \u{142}\u{f3}d\u{17a} nie mo\u{17c}na"
+        );
+        // Read as if the console were another, they are other letters,
+        // which is what reading every console as one did.
+        assert_ne!(said(output, errors, 437), said(output, errors, 852));
+        assert!(!said(output, errors, 852).contains(char::REPLACEMENT_CHARACTER));
+
+        // Nothing said is nothing; much said is cut.
+        assert_eq!(said(b"", b" \r\n", 852), "");
+        assert_eq!(said(&[b'a'; 1000], b"", 852).chars().count(), 400);
     }
 
     #[test]

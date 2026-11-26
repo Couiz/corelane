@@ -333,19 +333,60 @@ mod tests {
         );
     }
 
+    /// The lines of `said` that are to be typed.
+    fn typed(said: &str) -> Vec<&str> {
+        said.lines()
+            .filter_map(|line| line.strip_prefix("    "))
+            .collect()
+    }
+
     #[test]
     fn what_a_terminal_would_read_as_something_else_is_quoted() {
-        // Each of these means something to one of the terminals.
+        // Written out, as each terminal takes them, and not worked out
+        // the way the lines themselves are.
+        for (program, in_powershell, in_command_prompt) in [
+            (
+                r"C:\Program Files\corelane\corelane.exe",
+                r"& 'C:\Program Files\corelane\corelane.exe' init",
+                r#""C:\Program Files\corelane\corelane.exe" init"#,
+            ),
+            // PowerShell ends a text at a single quote, unless there are
+            // two of them.
+            (
+                r"C:\Tom's programs\corelane.exe",
+                r"& 'C:\Tom''s programs\corelane.exe' init",
+                r#""C:\Tom's programs\corelane.exe" init"#,
+            ),
+            (
+                r"C:\it''s\corelane.exe",
+                r"& 'C:\it''''s\corelane.exe' init",
+                r#""C:\it''s\corelane.exe" init"#,
+            ),
+            // What would begin a variable, a command or another line is
+            // a character like any other between the quotes.
+            (
+                r"C:\R&D ($new; `x`)\corelane.exe",
+                r"& 'C:\R&D ($new; `x`)\corelane.exe' init",
+                r#""C:\R&D ($new; `x`)\corelane.exe" init"#,
+            ),
+        ] {
+            let said = how_to_run(Path::new(program), "init");
+            assert_eq!(typed(&said), [in_powershell, in_command_prompt]);
+        }
+
+        // Each of these means something to one of the terminals, so none
+        // of them is left for a terminal to read: there is a line for
+        // each terminal, and the path is between quotes in both.
         for odd in [' ', '&', '(', '\'', '$', ';', '%', '^', ',', '`'] {
             let program = format!(r"C:\Programs{odd}\corelane\corelane.exe");
             let said = how_to_run(Path::new(&program), "init");
-            let lines: Vec<&str> = said
-                .lines()
-                .filter_map(|line| line.strip_prefix("    "))
-                .collect();
-            let in_powershell = format!("& '{}' init", program.replace('\'', "''"));
-            let in_command_prompt = format!("\"{program}\" init");
-            assert_eq!(lines, [in_powershell, in_command_prompt], "{odd:?}");
+            let [in_powershell, in_command_prompt] = typed(&said)[..] else {
+                panic!("{odd:?}: {said}");
+            };
+            assert!(in_powershell.starts_with("& 'C:") && in_powershell.ends_with("' init"));
+            assert!(
+                in_command_prompt.starts_with("\"C:") && in_command_prompt.ends_with("\" init")
+            );
         }
     }
 
