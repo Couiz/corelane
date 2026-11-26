@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use corelane_core::release::{LookError, Looked, MANIFEST_NAME, Standing};
+use corelane_core::release::{LookError, Looked, MANIFEST_NAME, Standing, Version};
 
 /// What is said of the files in a folder, and whether they can be used.
 #[derive(Debug, PartialEq, Eq)]
@@ -35,7 +35,15 @@ pub(crate) fn refusal(folder: &str, error: &LookError) -> String {
 ///
 /// What is said is said of the files the manifest names. Whatever else is
 /// in the folder was not looked at, and the summary does not speak for it.
+///
+/// A release that is older than the corelane that checks it is said to be.
+/// It passes all the same: which release someone wants is theirs to say.
 pub(crate) fn report(folder: &str, looked: &Looked) -> Report {
+    report_by(Version::THIS, folder, looked)
+}
+
+/// As [`report`], by a corelane of version `this`.
+fn report_by(this: Version, folder: &str, looked: &Looked) -> Report {
     /// What was not looked at, said where the rest is found in order.
     const OTHERS: &str = "Whatever else is in the folder was not looked at.\n";
 
@@ -108,6 +116,18 @@ pub(crate) fn report(folder: &str, looked: &Looked) -> Report {
         );
         text.push_str(OTHERS);
     }
+    // The signature says who made the release and nothing about how new it
+    // is. An old release with a fault that was put right since passes like
+    // any other, so whoever was handed one in place of the latest is told
+    // what can be told from here.
+    let version = looked.manifest.version;
+    if good && version < this {
+        let _ = writeln!(
+            text,
+            "corelane {version} is an older release than the corelane that checked it, which \
+             is {this}."
+        );
+    }
     Report { text, good }
 }
 
@@ -147,6 +167,41 @@ Whatever else is in the folder was not looked at.
 ";
         assert_eq!(said.text, expected);
         assert!(said.good);
+    }
+
+    #[test]
+    fn a_release_older_than_the_corelane_that_checks_it_is_said_to_be() {
+        let version = |text| Version::parse(text).unwrap();
+        let whole = looked([Standing::Same, Standing::Same, Standing::Same]);
+        let older = "\ncorelane 1.4.0 is an older release than the corelane that checked it, \
+                     which is 1.10.0.\n";
+
+        // It passes: which release someone wants is theirs to say.
+        let said = report_by(version("1.10.0"), ".", &whole);
+        assert!(said.text.ends_with(older), "{}", said.text);
+        assert!(said.good);
+        // Nothing is said of the same release, of a newer one, or by this
+        // corelane of one that is far ahead of it.
+        for this in [version("1.4.0"), version("1.3.9"), Version::THIS] {
+            let said = report_by(this, ".", &whole);
+            assert!(
+                !said.text.contains("an older release"),
+                "{this}: {}",
+                said.text
+            );
+            assert!(said.good);
+        }
+        assert_eq!(report(".", &whole), report_by(Version::THIS, ".", &whole));
+
+        // What is not to be used is not also said to be old.
+        let spoiled = looked([
+            Standing::Same,
+            Standing::Differs(Differs::Contents),
+            Standing::Same,
+        ]);
+        let said = report_by(version("1.10.0"), ".", &spoiled);
+        assert!(!said.text.contains("an older release"), "{}", said.text);
+        assert!(!said.good);
     }
 
     #[test]

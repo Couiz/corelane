@@ -43,6 +43,10 @@ Whatever else is in the folder was not looked at.
 - What is said holds for each file as it was when it was looked at. A file
   that was read cannot be changed while corelane looks at the rest; one that
   was not there may have been put there since.
+- The signature says who made a release, not how new it is. An older release
+  passes like any other; one that is older than the corelane that checks it
+  gets a line that says so. Whether there is a newer release than both,
+  corelane cannot tell: it does not go to the network.
 
 | Exit code | Meaning |
 | --------- | ------- |
