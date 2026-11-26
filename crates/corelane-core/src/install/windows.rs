@@ -37,8 +37,8 @@ use windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles;
 use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, PostMessageW, WM_CLOSE};
 
 use super::{
-    Displaced, FOLDER_PROTECTION, Folder, HalfInstalled, InPlace, InstallError, Installed,
-    Installing, Kept, Left, Listening, PROGRAMS, Removal, Removed, Stopped, TASK, TRAY,
+    Disarmed, Displaced, FOLDER_PROTECTION, Folder, HalfInstalled, InPlace, InstallError,
+    Installed, Installing, Kept, Left, Listening, PROGRAMS, Removal, Removed, Stopped, TASK, TRAY,
     TRAY_WINDOW_CLASS, TRAY_WINDOW_TITLE, WhyLeft, install_with, remove, task,
 };
 use crate::apply::{Applier, Release};
@@ -202,6 +202,9 @@ impl Place {
 /// fails stays done; installing again finishes it, and [`uninstall`]
 /// undoes it. The error is then an [`InstallError::Partly`], which says
 /// what is in place, and what became of a corelane that was running.
+///
+/// Where the folder or something in it cannot be trusted, a task that
+/// starts corelane from it is removed, and the error says that too.
 pub fn install() -> Result<Installed, InstallError> {
     let this = std::env::current_exe().map_err(|error| InstallError::Io {
         doing: "finding",
@@ -288,6 +291,7 @@ impl Done {
             programs,
             displaced: self.displaced,
             stopped: Stopped::No,
+            task: Disarmed::No,
         }
     }
 }
@@ -320,6 +324,10 @@ impl Installing for Install<'_> {
         // link, is what they would be waiting for.
         check(folder, true)?;
         check_contents(folder)
+    }
+
+    fn disarm(&mut self) -> Result<bool, InstallError> {
+        disarm(&self.place.task)
     }
 
     fn stage(&mut self) -> Result<(), InstallError> {
@@ -2603,6 +2611,93 @@ mod tests {
             .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
+    /// Part of the elevated test below, which has installed to `place`
+    /// and finds it installed again afterwards.
+    fn a_file_others_can_change_is_not_installed_next_to(place: &Place, source: &Path) {
+        // A file in the folder that others may change is not installed
+        // next to, and the task that starts a program from that folder
+        // is removed. The programs stay as they are.
+        let foreign = place.folder.join("foreign.txt");
+        fs::write(&foreign, "").unwrap();
+        let opened_up = Command::new(system_directory().unwrap().join("icacls.exe"))
+            .arg(&foreign)
+            .args(["/grant", "*S-1-5-32-545:(M)"])
+            .output()
+            .unwrap();
+        assert!(opened_up.status.success());
+        match install_at(place, source) {
+            Err(InstallError::Partly { error, now }) => {
+                match *error {
+                    InstallError::Unprotected { path, why } => {
+                        assert_eq!(path, foreign);
+                        assert_eq!(why, Unprotected::AccessList);
+                    }
+                    other => panic!("{other:?}"),
+                }
+                assert_eq!(now.task, Disarmed::Removed);
+                assert_eq!(now.stopped, Stopped::No);
+                assert!(
+                    now.programs
+                        .iter()
+                        .all(|(_, program)| *program == InPlace::Old),
+                    "{now:?}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(registered(place), None);
+        for program in PROGRAMS {
+            assert!(!place.folder.join(format!("{program}.new")).exists());
+        }
+        // With no task left to remove, the refusal is all there is.
+        assert!(matches!(
+            install_at(place, source),
+            Err(InstallError::Unprotected { .. })
+        ));
+        // Put right, the folder is installed into again, and the task is
+        // back.
+        fs::remove_file(&foreign).unwrap();
+        install_at(place, source).unwrap();
+        assert!(registered(place).is_some());
+    }
+
+    /// Part of the elevated test below, and the last: it leaves the
+    /// programs in a folder that is not corelane's to remove from.
+    fn a_folder_others_were_let_into_keeps_its_programs_and_loses_the_task(
+        place: &Place,
+        source: &Path,
+    ) {
+        // A folder that others were let into after installing: the task
+        // goes all the same, and nothing in the folder is touched.
+        install_at(place, source).unwrap();
+        let opened_up = Command::new(system_directory().unwrap().join("icacls.exe"))
+            .arg(&place.folder)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)(M)"])
+            .output()
+            .unwrap();
+        assert!(opened_up.status.success());
+        let removed = uninstall_at(place).unwrap();
+        assert!(removed.task);
+        assert_eq!(registered(place), None);
+        assert_eq!(
+            removed.programs_kept,
+            Some(ProgramsKept::Untrusted {
+                path: place.folder.clone(),
+                why: Unprotected::AccessList,
+            })
+        );
+        assert!(!removed.is_complete());
+        for program in PROGRAMS {
+            assert!(place.folder.join(program).is_file());
+        }
+        // Nor is such a folder installed into again.
+        assert!(matches!(
+            install_at(place, source),
+            Err(InstallError::Unprotected { path, .. }) if path == place.folder
+        ));
+        assert_eq!(registered(place), None);
+    }
+
     #[test]
     #[ignore = "needs administrator rights"]
     fn elevated_programs_are_installed_for_administrators_to_change_and_removed_again() {
@@ -2656,24 +2751,7 @@ mod tests {
         }
         install_at(&place.0, &place.0.folder).unwrap();
 
-        // A file in the folder that others may change is not installed
-        // next to.
-        let foreign = place.0.folder.join("foreign.txt");
-        fs::write(&foreign, "").unwrap();
-        let opened_up = Command::new(system_directory().unwrap().join("icacls.exe"))
-            .arg(&foreign)
-            .args(["/grant", "*S-1-5-32-545:(M)"])
-            .output()
-            .unwrap();
-        assert!(opened_up.status.success());
-        match install_at(&place.0, source.path()) {
-            Err(InstallError::Unprotected { path, why }) => {
-                assert_eq!(path, foreign);
-                assert_eq!(why, Unprotected::AccessList);
-            }
-            other => panic!("{other:?}"),
-        }
-        fs::remove_file(&foreign).unwrap();
+        a_file_others_can_change_is_not_installed_next_to(&place.0, source.path());
 
         let removed = uninstall_at(&place.0).unwrap();
         assert!(removed.task);
@@ -2688,28 +2766,9 @@ mod tests {
         assert!(!again.task);
         assert!(again.is_complete());
 
-        // A folder that others were let into after installing: the task
-        // goes all the same, and nothing in the folder is touched.
-        install_at(&place.0, source.path()).unwrap();
-        let opened_up = Command::new(system_directory().unwrap().join("icacls.exe"))
-            .arg(&place.0.folder)
-            .args(["/grant", "*S-1-5-32-545:(OI)(CI)(M)"])
-            .output()
-            .unwrap();
-        assert!(opened_up.status.success());
-        let removed = uninstall_at(&place.0).unwrap();
-        assert!(removed.task);
-        assert_eq!(query(), None);
-        assert_eq!(
-            removed.programs_kept,
-            Some(ProgramsKept::Untrusted {
-                path: place.0.folder.clone(),
-                why: Unprotected::AccessList,
-            })
+        a_folder_others_were_let_into_keeps_its_programs_and_loses_the_task(
+            &place.0,
+            source.path(),
         );
-        assert!(!removed.is_complete());
-        for program in PROGRAMS {
-            assert!(place.0.folder.join(program).is_file());
-        }
     }
 }

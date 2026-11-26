@@ -144,6 +144,25 @@ pub enum Stopped {
     /// was asked to start it again, but it is not seen to be running:
     /// there may be no such task, or nothing for it to start.
     NotSeenToStart,
+    /// It left when it was asked to, and nothing was asked to start it
+    /// again: what it would be started from cannot be trusted.
+    NotStarted,
+}
+
+/// What became of the task that starts corelane at sign-in when
+/// installing found that others could change what it starts.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Disarmed {
+    /// Nothing of the kind was found, and the task was not touched: if
+    /// there was one, there still is.
+    #[default]
+    No,
+    /// There was no task to remove.
+    NoTask,
+    /// It was removed.
+    Removed,
+    /// It could not be removed, and why.
+    NotRemoved(String),
 }
 
 /// What is in place after an installation that failed part of the way.
@@ -158,14 +177,25 @@ pub struct HalfInstalled {
     pub displaced: Vec<Displaced>,
     /// What became of a corelane that was running.
     pub stopped: Stopped,
+    /// What became of the task, where what it starts cannot be trusted.
+    pub task: Disarmed,
 }
 
 impl HalfInstalled {
     /// Whether anything is, or for a while was, different from when
-    /// installing began.
+    /// installing began, or something is left to say beyond why it
+    /// failed.
     #[must_use]
     pub fn is_a_change(&self) -> bool {
-        self.stopped != Stopped::No || !self.displaced.is_empty() || self.any_new()
+        self.stopped != Stopped::No
+            || matches!(self.task, Disarmed::Removed | Disarmed::NotRemoved(_))
+            || self.changed()
+    }
+
+    /// Whether what is in the folder for the programs, or next to it, is
+    /// not what was there.
+    fn changed(&self) -> bool {
+        self.any_new() || !self.displaced.is_empty()
     }
 
     fn any_new(&self) -> bool {
@@ -178,7 +208,8 @@ impl HalfInstalled {
 impl fmt::Display for HalfInstalled {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let folder = self.folder.display();
-        if self.any_new() || !self.displaced.is_empty() {
+        let changed = self.changed();
+        if changed {
             write!(f, "Installing stopped part of the way: in {folder}")?;
             for (at, (name, in_place)) in self.programs.iter().enumerate() {
                 let last = at > 0 && at + 1 == self.programs.len();
@@ -194,18 +225,33 @@ impl fmt::Display for HalfInstalled {
             for displaced in &self.displaced {
                 write!(f, " {displaced}")?;
             }
+        } else {
+            write!(f, "What is installed in {folder} was not changed")?;
+        }
+        match (&self.task, changed) {
             // Registering is the last step that can fail, so no failure
             // comes after it.
-            f.write_str(
+            (Disarmed::No | Disarmed::NoTask, true) => f.write_str(
                 " No task was registered: if one was there before, it still is, and starts \
                  what is in that folder.",
-            )?;
-        } else {
-            write!(
+            )?,
+            (Disarmed::No | Disarmed::NoTask, false) => {
+                f.write_str(", and neither was a task that starts it when you sign in.")?;
+            }
+            (Disarmed::Removed, _) => write!(
                 f,
-                "What is installed in {folder} was not changed, and neither was a task that \
-                 starts it when you sign in."
-            )?;
+                "{} corelane no longer starts when you sign in: the task that started it, \
+                 with administrator rights, was removed, because others could change what it \
+                 starts.",
+                if changed { "" } else { "." }
+            )?,
+            (Disarmed::NotRemoved(why), _) => write!(
+                f,
+                "{} The task that starts corelane with administrator rights when you sign in \
+                 was to be removed, because others could change what it starts, and could \
+                 not be: {why}. `corelane uninstall` removes it before anything else.",
+                if changed { "" } else { "." }
+            )?,
         }
         f.write_str(match self.stopped {
             Stopped::No => "",
@@ -217,8 +263,16 @@ impl fmt::Display for HalfInstalled {
                 " corelane was running and was asked to leave for this; it was not seen to \
                  start again when the task was asked to start it, so start it yourself."
             }
+            Stopped::NotStarted => {
+                " corelane was running and was asked to leave for this; it has not been \
+                 started again."
+            }
         })?;
-        f.write_str(" Run `corelane install` again to finish")
+        f.write_str(if self.task == Disarmed::No {
+            " Run `corelane install` again to finish"
+        } else {
+            " Run `corelane install` again once that is put right"
+        })
     }
 }
 
@@ -340,8 +394,13 @@ pub(crate) enum Folder {
 #[cfg(any(windows, test))]
 pub(crate) trait Installing {
     /// Makes the folder for the programs if there is none, and judges it
-    /// and everything in it.
+    /// and everything in it. The error is an
+    /// [`InstallError::Unprotected`] where others could change it.
     fn judge(&mut self) -> Result<(), InstallError>;
+
+    /// Removes the task that starts corelane at sign-in, and returns
+    /// whether there was one.
+    fn disarm(&mut self) -> Result<bool, InstallError>;
 
     /// Makes the copies of the new programs, beside the places they are
     /// to take, and judges them. Nothing that is installed is touched.
@@ -386,12 +445,25 @@ pub(crate) trait Installing {
 /// the task that was there is asked to start it again, and the error says
 /// whether it did. What it starts is what is in the folder then, which is
 /// what would be started at the next sign-in as well.
+///
+/// A folder that others can change is not installed into, and that is
+/// not all: a task that is there starts a program from that folder with
+/// administrator rights at the next sign-in, whether anything is
+/// installed now or not. So the task is removed, as removing corelane
+/// would, the error says that it was, and nothing is started from there.
 #[cfg(any(windows, test))]
 pub(crate) fn install_with(steps: &mut impl Installing) -> Result<Installed, InstallError> {
-    steps.judge()?;
+    let mut task = Disarmed::No;
+    if let Err(error) = judge(steps, &mut task) {
+        let now = HalfInstalled {
+            task,
+            ..steps.in_place()
+        };
+        return Err(InstallError::while_installing(error, now));
+    }
     steps.stage()?;
     let stopped = steps.quieten()?;
-    match put_in_place(steps) {
+    match put_in_place(steps, &mut task) {
         Ok(displaced) => Ok(Installed {
             folder: steps.folder(),
             started: steps.start(),
@@ -400,12 +472,15 @@ pub(crate) fn install_with(steps: &mut impl Installing) -> Result<Installed, Ins
         Err(error) => {
             let mut now = steps.in_place();
             if stopped {
-                now.stopped = if steps.start() {
+                now.stopped = if task != Disarmed::No {
+                    Stopped::NotStarted
+                } else if steps.start() {
                     Stopped::StartedAgain
                 } else {
                     Stopped::NotSeenToStart
                 };
             }
+            now.task = task;
             Err(InstallError::while_installing(error, now))
         }
     }
@@ -414,12 +489,35 @@ pub(crate) fn install_with(steps: &mut impl Installing) -> Result<Installed, Ins
 /// The steps of installing that are taken with corelane kept from
 /// running.
 #[cfg(any(windows, test))]
-fn put_in_place(steps: &mut impl Installing) -> Result<Vec<Displaced>, InstallError> {
+fn put_in_place(
+    steps: &mut impl Installing,
+    task: &mut Disarmed,
+) -> Result<Vec<Displaced>, InstallError> {
     let displaced = steps.swap()?;
     // And again, with what was just put there.
-    steps.judge()?;
+    judge(steps, task)?;
     steps.register()?;
     Ok(displaced)
+}
+
+/// Judges the folder for the programs, and removes the task if others
+/// could change what it starts. `task` is told what became of it.
+///
+/// Only what this finds calls for that. Another folder that cannot be
+/// trusted, such as the one programs in use are moved to, is not where
+/// the task starts anything from.
+#[cfg(any(windows, test))]
+fn judge(steps: &mut impl Installing, task: &mut Disarmed) -> Result<(), InstallError> {
+    let refused = match steps.judge() {
+        Err(refused @ InstallError::Unprotected { .. }) => refused,
+        other => return other,
+    };
+    *task = match steps.disarm() {
+        Ok(true) => Disarmed::Removed,
+        Ok(false) => Disarmed::NoTask,
+        Err(error) => Disarmed::NotRemoved(error.to_string()),
+    };
+    Err(refused)
 }
 
 /// The steps of removing corelane, each of which takes Windows. Which of
@@ -1389,6 +1487,7 @@ mod tests {
             programs: PROGRAMS.into_iter().zip(programs).collect(),
             displaced: Vec::new(),
             stopped: Stopped::No,
+            task: Disarmed::No,
         }
     }
 
@@ -1472,6 +1571,10 @@ mod tests {
         taken: Vec<&'static str>,
         /// The step that fails, by the name it is noted under.
         fails: Option<&'static str>,
+        /// The step that finds something others could change.
+        refuses: Option<&'static str>,
+        /// Whether there is a task, or the error asking gives.
+        task: Option<bool>,
         /// Whether a corelane is running when installing begins.
         running: bool,
         /// Whether corelane is seen to start when it is asked to.
@@ -1489,6 +1592,12 @@ mod tests {
                     code: 5,
                 });
             }
+            if self.refuses == Some(name) {
+                return Err(InstallError::Unprotected {
+                    path: self.folder(),
+                    why: Unprotected::Owner,
+                });
+            }
             Ok(())
         }
     }
@@ -1496,6 +1605,14 @@ mod tests {
     impl Installing for Setup {
         fn judge(&mut self) -> Result<(), InstallError> {
             self.step(if self.swapped { "judge again" } else { "judge" })
+        }
+
+        fn disarm(&mut self) -> Result<bool, InstallError> {
+            self.taken.push("disarm");
+            self.task.ok_or(InstallError::Scheduler {
+                doing: "removing the task",
+                said: "it is still there".to_owned(),
+            })
         }
 
         fn stage(&mut self) -> Result<(), InstallError> {
@@ -1626,6 +1743,123 @@ mod tests {
         // Nothing changed, and nothing was stopped: the error is all
         // there is to say.
         assert!(matches!(error, InstallError::Os { doing: "swap", .. }));
+    }
+
+    #[test]
+    fn a_folder_others_can_change_costs_the_task_that_starts_from_it() {
+        let mut steps = Setup {
+            refuses: Some("judge"),
+            task: Some(true),
+            running: true,
+            starts: true,
+            ..Setup::default()
+        };
+        let error = install_with(&mut steps).unwrap_err();
+        // Nothing is copied there, and corelane is not asked to leave.
+        assert_eq!(steps.taken, ["judge", "disarm"]);
+        let InstallError::Partly { error, now } = error else {
+            panic!("{error:?}");
+        };
+        assert!(matches!(*error, InstallError::Unprotected { .. }));
+        assert_eq!(now.task, Disarmed::Removed);
+        assert_eq!(now.stopped, Stopped::No);
+        assert_eq!(
+            now.to_string(),
+            "What is installed in C:\\Program Files\\corelane was not changed. corelane no \
+             longer starts when you sign in: the task that started it, with administrator \
+             rights, was removed, because others could change what it starts. Run `corelane \
+             install` again once that is put right"
+        );
+
+        // With no task there, the refusal is all there is to say.
+        let mut steps = Setup {
+            refuses: Some("judge"),
+            task: Some(false),
+            ..Setup::default()
+        };
+        let error = install_with(&mut steps).unwrap_err();
+        assert_eq!(steps.taken, ["judge", "disarm"]);
+        assert!(matches!(error, InstallError::Unprotected { .. }));
+    }
+
+    #[test]
+    fn a_task_that_cannot_be_removed_from_such_a_folder_is_said_to_be_there() {
+        let mut steps = Setup {
+            refuses: Some("judge"),
+            task: None,
+            ..Setup::default()
+        };
+        let error = install_with(&mut steps).unwrap_err();
+        assert_eq!(steps.taken, ["judge", "disarm"]);
+        let InstallError::Partly { now, .. } = &error else {
+            panic!("{error:?}");
+        };
+        assert!(matches!(now.task, Disarmed::NotRemoved(_)));
+        let said = error.to_string();
+        assert!(said.starts_with(r"C:\Program Files\corelane cannot be trusted"));
+        assert!(said.ends_with(
+            "was not changed. The task that starts corelane with administrator rights when \
+             you sign in was to be removed, because others could change what it starts, and \
+             could not be: removing the task failed; Task Scheduler said: it is still \
+             there. `corelane uninstall` removes it before anything else. Run `corelane \
+             install` again once that is put right"
+        ));
+    }
+
+    #[test]
+    fn what_was_put_where_others_can_change_it_is_not_started() {
+        // Found only with the new programs in place: something in the
+        // folder that was not there, or not so, when it was first judged.
+        for (task, disarmed) in [(true, Disarmed::Removed), (false, Disarmed::NoTask)] {
+            let mut steps = Setup {
+                refuses: Some("judge again"),
+                task: Some(task),
+                running: true,
+                starts: true,
+                ..Setup::default()
+            };
+            let error = install_with(&mut steps).unwrap_err();
+            // No task is registered, and corelane is not started again.
+            assert_eq!(
+                steps.taken,
+                ["judge", "stage", "quieten", "swap", "judge again", "disarm"]
+            );
+            let InstallError::Partly { error, now } = error else {
+                panic!("{error:?}");
+            };
+            assert!(matches!(*error, InstallError::Unprotected { .. }));
+            assert_eq!(now.task, disarmed);
+            assert_eq!(now.stopped, Stopped::NotStarted);
+            let said = now.to_string();
+            assert!(said.contains("corelane-tray.exe is the new program."));
+            assert!(said.contains("it has not been started again."));
+            assert!(said.ends_with("Run `corelane install` again once that is put right"));
+            assert_eq!(
+                said.contains("corelane no longer starts when you sign in"),
+                task
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_folder_the_task_starts_from_costs_the_task() {
+        // The folder that programs in use are moved to cannot be
+        // trusted: nothing is exchanged, and that is all.
+        let mut steps = Setup {
+            refuses: Some("swap"),
+            task: Some(true),
+            running: true,
+            starts: true,
+            ..Setup::default()
+        };
+        let error = install_with(&mut steps).unwrap_err();
+        assert_eq!(steps.taken, ["judge", "stage", "quieten", "swap", "start"]);
+        let InstallError::Partly { error, now } = error else {
+            panic!("{error:?}");
+        };
+        assert!(matches!(*error, InstallError::Unprotected { .. }));
+        assert_eq!(now.task, Disarmed::No);
+        assert_eq!(now.stopped, Stopped::StartedAgain);
     }
 
     #[test]

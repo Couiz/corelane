@@ -165,7 +165,10 @@ lets in anyone but administrators.
 - That is why only administrators can change the folder: whoever could
   replace a program in it would have those rights at your next sign-in.
   corelane makes the folder that way, and refuses to install into one that is
-  not.
+  not. If a task is there already that starts corelane from such a folder,
+  `install` removes it, as `uninstall` would, and says so: corelane then no
+  longer starts when you sign in, until the folder is put right and
+  `install` has run again.
 - The task is for the account that runs `corelane install`, so run it as
   yourself.
 - Running it again installs a newer corelane over an older one. The two
