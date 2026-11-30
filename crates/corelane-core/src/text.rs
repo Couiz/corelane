@@ -116,6 +116,10 @@ pub(crate) fn acts(character: char) -> bool {
 /// show: on a terminal, in a log, in a window. Every control and format
 /// character, line breaks among them, is replaced by U+FFFD, so that what
 /// was given is shown as one line and does nothing else.
+///
+/// Letters of every script stay, so a name reads as it is written. Where
+/// the reader must be able to tell exactly which characters a name has,
+/// [`crate::foreign`] writes it out instead.
 #[must_use]
 pub fn plain(text: &str) -> String {
     text.chars()

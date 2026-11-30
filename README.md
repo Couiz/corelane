@@ -46,7 +46,7 @@ Its goals, in priority order:
 1. Get `corelane.exe` and `corelane-tray.exe` from the
    [latest release](https://github.com/Couiz/corelane/releases/latest) and
    [check them](#checking-a-download), or [build them](#building). Keep the
-   two in one folder.
+   two in one folder, with nothing in it that does not come with the release.
 2. In an ordinary terminal, run `corelane init`. It creates
    `%APPDATA%\corelane\config.toml`, with every kind of rule explained and
    none switched on.
@@ -226,6 +226,13 @@ each of its files, and with the signature of corelane's makers on that
 manifest. `corelane verify <folder>` checks a download against them with the
 key built into the corelane that runs it, so run one you already trust: the
 installed one, not the one just downloaded.
+
+It opens only the files the release names, and it warns when the folder holds
+anything else: Windows can make a program load what lies beside it, so a
+program that is as signed can be made to run something that is not. Check a
+download in a folder that holds nothing else, and start the programs from
+that folder. The exit code answers for the files the release names; what
+else is in the folder is in the report.
 
 [docs/releases.md](docs/releases.md) shows what it prints, and how to check a
 first download, with no corelane to check it with.
