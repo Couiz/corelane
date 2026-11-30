@@ -1,6 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/corelane-core", "crates/corelane-cli", "crates/corelane-tray"]
+members = [
+  "crates/corelane-core",
+  "crates/corelane-cli",
+  "crates/corelane-tray",
+  "crates/corelane-test-support",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +17,7 @@ publish = false
 
 [workspace.dependencies]
 corelane-core = { path = "crates/corelane-core", version = "0.1.0" }
+corelane-test-support = { path = "crates/corelane-test-support", version = "0.1.0" }
 # Only the parser: corelane walks the parsed document itself, so it needs no
 # serialisation framework.
 toml = { version = "1.2.1", default-features = false, features = ["parse"] }

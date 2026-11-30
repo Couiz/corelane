@@ -17,12 +17,15 @@ path = "src/lib.rs"
 name = "corelane-tray"
 path = "src/main.rs"
 # The executable asks for administrator rights in its manifest, so a test
-# program built from it could not be started without them. Everything worth
-# testing is in the library, which carries no manifest.
+# program built from it could not be started without them. What the program
+# does is in the library, which carries no manifest, and is tested there.
 test = false
 
 [dependencies]
 corelane-core.workspace = true
+
+[dev-dependencies]
+corelane-test-support.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
