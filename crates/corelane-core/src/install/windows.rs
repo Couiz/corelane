@@ -1541,6 +1541,8 @@ fn remove_data(data: DataDir, quiet: Quiet, removed: &mut Removed) {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read as _;
+
     use super::*;
     use crate::install::ProgramsKept;
     use crate::testing::TempDir;
@@ -2499,15 +2501,27 @@ mod tests {
 
     impl Waiting {
         /// Starts `program`, which is `cmd.exe` of Windows or a copy of
-        /// it, with `folder` as its current folder.
+        /// it, with `folder` as its current folder, and returns once it
+        /// runs there. A program takes its current folder, and keeps it
+        /// from being removed, as it starts up, which is after Windows
+        /// has said that it was started.
         fn start(program: &Path, folder: &Path) -> Self {
-            // `pause` waits for a key that never comes through the pipe.
-            let child = Command::new(program)
+            // `pause` says that it waits, and then waits for a key that
+            // never comes through the pipe.
+            let mut child = Command::new(program)
                 .args(["/c", "pause"])
                 .current_dir(folder)
                 .stdin(Stdio::piped())
-                .stdout(Stdio::null())
+                .stdout(Stdio::piped())
                 .spawn()
+                .unwrap();
+            // The first of what it says is enough: it runs by then.
+            let mut said = [0];
+            child
+                .stdout
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut said)
                 .unwrap();
             Self(child)
         }
