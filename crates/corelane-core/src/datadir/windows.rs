@@ -17,6 +17,7 @@ use std::ffi::{OsStr, c_void};
 use std::fs::{self, File};
 use std::io;
 use std::mem::{offset_of, size_of, zeroed};
+use std::ops::ControlFlow;
 use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
@@ -25,15 +26,17 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_COMPLETE_IF_OPLOCKED, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    FILE_COMPLETE_IF_OPLOCKED, FILE_DIRECTORY_FILE, FILE_NAMES_INFORMATION,
+    FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+    FileNamesInformation, NtCreateFile, NtQueryDirectoryFile,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_BAD_PATHNAME, ERROR_BUSY, ERROR_FILE_NOT_FOUND,
     ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DATA, ERROR_INVALID_NAME, ERROR_INVALID_OWNER,
     ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GetLastError, LocalFree, NTSTATUS,
-    OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_NAME_TOO_LONG,
-    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OPLOCK_BREAK_IN_PROGRESS, UNICODE_STRING,
+    OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_NAME_TOO_LONG, STATUS_NO_MORE_FILES,
+    STATUS_NO_SUCH_FILE, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OPLOCK_BREAK_IN_PROGRESS,
+    STATUS_SUCCESS, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
@@ -50,9 +53,9 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx,
-    QueryDosDeviceW, READ_CONTROL, SYNCHRONIZE,
+    FILE_LIST_DIRECTORY, FILE_NAME_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileNormalizedNameInfo, FileStandardInfo,
+    GetFileInformationByHandleEx, QueryDosDeviceW, READ_CONTROL, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Registry::{
@@ -408,6 +411,238 @@ impl Reached {
         }
         Ok(Some(file))
     }
+
+    /// Tells `visit` the name of each thing the folder holds, a file, a
+    /// folder or a link alike, in the order Windows lists them, until
+    /// there are no more or `visit` breaks off. The folder's entries for
+    /// itself and for the one above it are not among them.
+    ///
+    /// The folder that is listed is the one that was reached, wherever its
+    /// path leads by now, and its names are all that is asked for: nothing
+    /// in it is opened, and nothing a name may link to is gone to. A name
+    /// is the one in full; that a file may answer to a short one as well
+    /// is not told, nor what streams it has.
+    ///
+    /// This goes on for as long as Windows has names and `visit` takes
+    /// them. A folder that is anybody's can hold any number: whoever lists
+    /// one says when it is enough.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Windows would not list the folder, and when
+    /// what it gave is not a list of names.
+    pub(crate) fn each_name(
+        &self,
+        mut visit: impl FnMut(&[u16]) -> ControlFlow<()>,
+    ) -> io::Result<()> {
+        const DOT: u16 = 0x2e;
+
+        // The folder again, by the handle and no name, with the right to
+        // list it: it was reached with no more than it takes to tell a
+        // link from a folder.
+        let listed = open_without_waiting(
+            Some(&self.0),
+            &mut [],
+            FILE_LIST_DIRECTORY,
+            FILE_DIRECTORY_FILE,
+            IN_NOBODYS_WAY,
+        )
+        .map_err(failure)?;
+        let mut room = vec![0_u64; ROOM_WORDS];
+        // Every folder but the first of a drive lists itself and the one
+        // above it. Each is passed over once: a name that comes again is
+        // an entry like any other, so that nothing is skipped without end.
+        let mut own = [false; 2];
+        let mut first = true;
+        loop {
+            let mut outcome = IO_STATUS_BLOCK::default();
+            // SAFETY: the handle is open on a folder, and was opened so
+            // that a call returns when it is done. `outcome` is valid for
+            // a write, and `room` for one of the length given, aligned as
+            // the records are. No event, no routine and no pattern for
+            // the names are given.
+            let status = unsafe {
+                NtQueryDirectoryFile(
+                    listed.as_raw_handle(),
+                    null_mut(),
+                    None,
+                    null(),
+                    &raw mut outcome,
+                    room.as_mut_ptr().cast(),
+                    ROOM_BYTES,
+                    FileNamesInformation,
+                    false,
+                    null(),
+                    first,
+                )
+            };
+            match status {
+                STATUS_SUCCESS => {}
+                STATUS_NO_MORE_FILES => return Ok(()),
+                // How a folder with nothing at all in it answers when it
+                // is first asked.
+                STATUS_NO_SUCH_FILE if first => return Ok(()),
+                // Anything else, a record that does not fit among them:
+                // nothing was written that can be gone by.
+                status => return Err(failure(status)),
+            }
+            first = false;
+            let visited = bytes_of(&room, outcome.Information).and_then(|records| {
+                names_in(&records, |name| {
+                    let which = match name {
+                        [DOT] => Some(0),
+                        [DOT, DOT] => Some(1),
+                        _ => None,
+                    };
+                    match which {
+                        Some(which) if !own[which] => {
+                            own[which] = true;
+                            ControlFlow::Continue(())
+                        }
+                        _ => visit(name),
+                    }
+                })
+            });
+            match visited {
+                Some(ControlFlow::Continue(())) => {}
+                Some(ControlFlow::Break(())) => return Ok(()),
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "what Windows gave for the folder is not a list of names",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// How many words of eight bytes make room for the longest path Windows
+/// has, 32767 units, with its length before it. Storage of such words is
+/// aligned for whatever Windows writes into it.
+const ROOM_WORDS: usize = (size_of::<u32>() + 2 * 32767).div_ceil(size_of::<u64>());
+
+/// That room in bytes.
+#[expect(clippy::cast_possible_truncation, reason = "a little over 64 KiB")]
+const ROOM_BYTES: u32 = (ROOM_WORDS * size_of::<u64>()) as u32;
+
+/// The name a file that is open has in its folder, as the file system has
+/// it: in the letter case it is kept in, however the name was written to
+/// open it, and in full where it was opened by a short name. This is the
+/// name its folder lists it by.
+///
+/// # Errors
+///
+/// Returns an error when the file system would not say, and when what it
+/// said is not a name.
+pub(crate) fn name_in_folder(file: &File) -> io::Result<Vec<u16>> {
+    let mut room = vec![0_u64; ROOM_WORDS];
+    // SAFETY: the handle is open, and `room` is valid for a write of the
+    // length given and aligned as what is written is.
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileNormalizedNameInfo,
+            room.as_mut_ptr().cast(),
+            ROOM_BYTES,
+        )
+    };
+    if read == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    bytes_of(&room, ROOM_WORDS * size_of::<u64>())
+        .and_then(|path| last_name(&path))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "what Windows gave for the file is not a name",
+            )
+        })
+}
+
+/// The first `count` bytes of `room`, copied out; `None` if it has fewer.
+/// What Windows wrote is read from the copy, whose every byte can be
+/// reached without saying how the words were laid out.
+fn bytes_of(room: &[u64], count: usize) -> Option<Vec<u8>> {
+    if count > size_of_val(room) {
+        return None;
+    }
+    Some(
+        room.iter()
+            .flat_map(|word| word.to_ne_bytes())
+            .take(count)
+            .collect(),
+    )
+}
+
+/// The number of four bytes at `at` in `bytes`; `None` if it is not all
+/// there.
+fn number_at(bytes: &[u8], at: usize) -> Option<usize> {
+    let end = at.checked_add(size_of::<u32>())?;
+    let number: [u8; 4] = bytes.get(at..end)?.try_into().ok()?;
+    usize::try_from(u32::from_ne_bytes(number)).ok()
+}
+
+/// The units of UTF-16 that take `length` bytes at `at` in `bytes`;
+/// `None` if they are not all there, or if `length` is not a number of
+/// whole units.
+fn units_at(bytes: &[u8], at: usize, length: usize) -> Option<Vec<u16>> {
+    let end = at.checked_add(length)?;
+    let (units, []) = bytes.get(at..end)?.as_chunks::<2>() else {
+        return None;
+    };
+    Some(units.iter().copied().map(u16::from_ne_bytes).collect())
+}
+
+/// Tells `visit` each name in `records`, which is what Windows wrote when
+/// asked for the names in a folder: one record after another, each saying
+/// how long its name is and where the next record begins. Says whether
+/// `visit` broke off; `None` if the records are not what they should be.
+///
+/// Nothing a record says is taken on trust. A name ends within what was
+/// written, and the next record begins after the name of this one and
+/// within what was written, so each step leads forward and to something
+/// that is there.
+fn names_in(
+    records: &[u8],
+    mut visit: impl FnMut(&[u16]) -> ControlFlow<()>,
+) -> Option<ControlFlow<()>> {
+    const NEXT_AT: usize = offset_of!(FILE_NAMES_INFORMATION, NextEntryOffset);
+    const LENGTH_AT: usize = offset_of!(FILE_NAMES_INFORMATION, FileNameLength);
+    const NAME_AT: usize = offset_of!(FILE_NAMES_INFORMATION, FileName);
+
+    let mut rest = records;
+    loop {
+        let next = number_at(rest, NEXT_AT)?;
+        let length = number_at(rest, LENGTH_AT)?;
+        let name = units_at(rest, NAME_AT, length)?;
+        // Nothing in a folder is without a name.
+        if name.is_empty() {
+            return None;
+        }
+        if visit(&name).is_break() {
+            return Some(ControlFlow::Break(()));
+        }
+        // The last record says so with a zero.
+        if next == 0 {
+            return Some(ControlFlow::Continue(()));
+        }
+        if next < NAME_AT.checked_add(length)? {
+            return None;
+        }
+        rest = rest.get(next..)?;
+    }
+}
+
+/// The last name of the path Windows wrote into `info` when asked what an
+/// open file is called: the length of the path in bytes, and then the
+/// path, with a `\` before each name. `None` if that is not what is
+/// there.
+fn last_name(info: &[u8]) -> Option<Vec<u16>> {
+    let length = number_at(info, offset_of!(FILE_NAME_INFO, FileNameLength))?;
+    let path = units_at(info, offset_of!(FILE_NAME_INFO, FileName), length)?;
+    let name = path.rsplit(|&unit| unit == u16::from(b'\\')).next()?;
+    (!name.is_empty()).then(|| name.to_vec())
 }
 
 /// The volume a drive letter stands for, by the name Windows itself has
@@ -2452,5 +2687,314 @@ mod tests {
         assert_eq!(refusal(&path), (from.clone(), Unprotected::Link));
         fs::remove_dir(&from).unwrap();
         assert!(DataDir::find_at(&path).unwrap().is_some());
+    }
+
+    /// The names a folder lists, in the order of their units.
+    fn names(reached: &Reached) -> Vec<String> {
+        let mut names = Vec::new();
+        reached
+            .each_name(|name| {
+                names.push(String::from_utf16(name).unwrap());
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_folder_is_listed_by_the_way_it_was_reached_and_nothing_in_it_is_gone_to() {
+        let dir = TempDir::new("reached-names");
+        let folder = dir.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        let reached = Reached::at(&folder).unwrap();
+        // Itself and the folder above are not what it holds.
+        assert_eq!(names(&reached), [] as [String; 0]);
+
+        // A file, a folder and a link: each by its name, and nothing of
+        // what is in a folder or behind a link.
+        fs::write(folder.join("a file"), "").unwrap();
+        fs::create_dir(folder.join("a folder")).unwrap();
+        fs::write(folder.join("a folder").join("inside"), "").unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("behind the link"), "").unwrap();
+        link(&folder.join("a link"), &elsewhere);
+        let held = ["a file", "a folder", "a link"];
+        assert_eq!(names(&reached), held);
+        // Each listing begins at the beginning.
+        assert_eq!(names(&reached), held);
+
+        // Whoever lists says when it is enough.
+        let mut taken = 0;
+        reached
+            .each_name(|_| {
+                taken += 1;
+                ControlFlow::Break(())
+            })
+            .unwrap();
+        assert_eq!(taken, 1);
+
+        // Another folder is at the path now. What is listed is the one
+        // that was reached.
+        fs::rename(&folder, dir.path().join("aside")).unwrap();
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("planted"), "").unwrap();
+        assert_eq!(names(&reached), held);
+        assert_eq!(names(&Reached::at(&folder).unwrap()), ["planted"]);
+
+        // The first folder of a drive has no entries for itself and for
+        // one above, and none is made up for it.
+        let drive = dir.path().ancestors().last().unwrap();
+        let first = names(&Reached::at(drive).unwrap());
+        assert_ne!(first, [] as [String; 0]);
+        assert!(!first.iter().any(|name| name == "." || name == ".."));
+    }
+
+    #[test]
+    fn an_open_file_is_known_by_the_name_its_folder_lists_it_by() {
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        let dir = TempDir::new("reached-name");
+        let reached = Reached::at(dir.path()).unwrap();
+        let name = |file: &File| String::from_utf16(&name_in_folder(file).unwrap()).unwrap();
+
+        // In the letter case it is kept in, not the one it was asked for
+        // in.
+        fs::write(dir.path().join("CoreLane.EXE"), "").unwrap();
+        // A file with two names: each opening knows the one it went by.
+        fs::hard_link(
+            dir.path().join("CoreLane.EXE"),
+            dir.path().join("other.dll"),
+        )
+        .unwrap();
+        let file = reached.file("corelane.exe").unwrap().unwrap();
+        let other = reached.file("OTHER.DLL").unwrap().unwrap();
+        assert_eq!(name(&file), "CoreLane.EXE");
+        assert_eq!(name(&other), "other.dll");
+        assert_eq!(names(&reached), ["CoreLane.EXE", "other.dll"]);
+        drop((file, other));
+
+        // By the name in full when it was opened by a short one, where
+        // the drive gives files such names.
+        let long = dir.path().join("a name that is long.txt");
+        fs::write(&long, "").unwrap();
+        let path: Vec<u16> = long.as_os_str().encode_wide().chain([0]).collect();
+        let mut short = [0_u16; 512];
+        // SAFETY: the path ends with a NUL, and the buffer is valid for a
+        // write of the length that is given.
+        let written = unsafe { GetShortPathNameW(path.as_ptr(), short.as_mut_ptr(), 512) };
+        assert!(written > 0 && written < 512, "{written}");
+        let short = String::from_utf16(&short[..written as usize]).unwrap();
+        let short = short.rsplit('\\').next().unwrap();
+        if short.eq_ignore_ascii_case("a name that is long.txt") {
+            eprintln!("skipped: this drive gives files no short names");
+            return;
+        }
+        let file = reached.file(short).unwrap().unwrap();
+        assert_eq!(name(&file), "a name that is long.txt");
+    }
+
+    /// A record as Windows writes one for a name in a folder, saying
+    /// that the next begins `next` bytes on and that its name takes
+    /// `length` bytes, whatever `name` is.
+    fn record(next: u32, length: u32, name: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend(next.to_ne_bytes());
+        // Where the entry is in the folder, which nobody goes by.
+        bytes.extend(0x5555_5555_u32.to_ne_bytes());
+        bytes.extend(length.to_ne_bytes());
+        bytes.extend(name.encode_utf16().flat_map(u16::to_ne_bytes));
+        bytes
+    }
+
+    /// The names in `records` up to the one called `stop`, or that they
+    /// are not what they should be.
+    fn read(records: &[u8], stop: &str) -> Option<(Vec<String>, ControlFlow<()>)> {
+        let mut names = Vec::new();
+        // More steps than records of the smallest size fit: reading that
+        // does not come to an end fails here instead of going on.
+        let mut steps = records.len() / 12 + 1;
+        let flow = names_in(records, |name| {
+            steps = steps.checked_sub(1).expect("the reading does not end");
+            names.push(String::from_utf16(name).unwrap());
+            if names.last().is_some_and(|name| name == stop) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })?;
+        Some((names, flow))
+    }
+
+    #[test]
+    fn names_are_read_from_records_as_they_are_laid_out() {
+        let on = ControlFlow::Continue(());
+        // One name, and three, the second padded as Windows pads them.
+        assert_eq!(
+            read(&record(0, 6, "abc"), ""),
+            Some((vec!["abc".to_owned()], on))
+        );
+        let mut three = record(16, 2, "a");
+        three.extend([0; 2]);
+        three.extend(record(24, 10, "bcdef"));
+        three.extend([0; 2]);
+        three.extend(record(0, 4, "gh"));
+        let all = vec!["a".to_owned(), "bcdef".to_owned(), "gh".to_owned()];
+        assert_eq!(read(&three, ""), Some((all.clone(), on)));
+        // The last record may be followed by more than its name.
+        three.extend([0; 5]);
+        assert_eq!(read(&three, ""), Some((all, on)));
+        // Whoever reads says when it is enough.
+        assert_eq!(
+            read(&three, "bcdef"),
+            Some((
+                vec!["a".to_owned(), "bcdef".to_owned()],
+                ControlFlow::Break(())
+            ))
+        );
+        // A name is the units it is given as, whatever they are.
+        let mut odd = record(0, 4, "");
+        odd.extend([0xd800_u16, 0x202e].into_iter().flat_map(u16::to_ne_bytes));
+        let mut seen = Vec::new();
+        let flow = names_in(&odd, |name| {
+            seen.push(name.to_vec());
+            ControlFlow::Continue(())
+        });
+        assert_eq!(flow, Some(on));
+        assert_eq!(seen, [[0xd800, 0x202e]]);
+    }
+
+    #[test]
+    fn records_that_say_more_than_is_there_are_not_gone_by() {
+        // Nothing, and less than the part every record has.
+        assert_eq!(read(&[], ""), None);
+        for length in 0..12 {
+            assert_eq!(read(&record(0, 2, "a")[..length], ""), None, "{length}");
+        }
+        // A name that ends after what was written, by one byte and by as
+        // much as a number can say.
+        assert_eq!(read(&record(0, 8, "abc"), ""), None);
+        assert_eq!(read(&record(0, 7, "abc"), ""), None);
+        assert_eq!(read(&record(0, u32::MAX, "abc"), ""), None);
+        assert_eq!(read(&record(0, u32::MAX - 11, "abc"), ""), None);
+        // Half a unit, and no name at all.
+        assert_eq!(read(&record(0, 5, "abc"), ""), None);
+        assert_eq!(read(&record(0, 0, "abc"), ""), None);
+
+        // A next record that begins where this one has not ended: at its
+        // own start, in the part every record has, or in its name. None
+        // of these is followed, so none is followed round and round.
+        let after = record(0, 2, "z");
+        for next in [1, 4, 11, 12, 13, 17] {
+            let mut records = record(next, 6, "abc");
+            records.extend(&after);
+            assert_eq!(read(&records, ""), None, "{next}");
+        }
+        // One that begins right after the name is.
+        let mut records = record(18, 6, "abc");
+        records.extend(&after);
+        assert_eq!(
+            read(&records, "").map(|(names, _)| names),
+            Some(vec!["abc".to_owned(), "z".to_owned()])
+        );
+        // A next record that is not there: past the end, at the end, with
+        // only a part of it written, and as far off as a number can say.
+        for next in [19, 31, 32, 4096, u32::MAX] {
+            let mut records = record(next, 6, "abc");
+            records.extend(&after);
+            assert_eq!(read(&records, ""), None, "{next}");
+        }
+        // The name before a record that is wrong was still read: what is
+        // wrong is told, not left out.
+        let mut seen = 0;
+        let mut records = record(18, 6, "abc");
+        records.extend(record(0, 400, "z"));
+        assert_eq!(
+            names_in(&records, |_| {
+                seen += 1;
+                ControlFlow::Continue(())
+            }),
+            None
+        );
+        assert_eq!(seen, 1);
+    }
+
+    #[test]
+    fn what_windows_wrote_is_read_only_as_far_as_there_is_room() {
+        let room = [0x0807_0605_0403_0201_u64.to_le(), u64::MAX];
+        assert_eq!(bytes_of(&room, 0), Some(vec![]));
+        assert_eq!(bytes_of(&room, 3), Some(vec![1, 2, 3]));
+        assert_eq!(bytes_of(&room, 16).map(|bytes| bytes.len()), Some(16));
+        assert_eq!(bytes_of(&room, 17), None);
+        assert_eq!(bytes_of(&room, usize::MAX), None);
+        assert_eq!(bytes_of(&[], 1), None);
+
+        let bytes = [1, 0, 0, 0, 2, 0, 0, 0, 3];
+        assert_eq!(
+            number_at(&bytes, 0),
+            Some(u32::from_ne_bytes([1, 0, 0, 0]) as usize)
+        );
+        assert_eq!(
+            number_at(&bytes, 4),
+            Some(u32::from_ne_bytes([2, 0, 0, 0]) as usize)
+        );
+        assert_eq!(
+            number_at(&bytes, 5),
+            Some(u32::from_ne_bytes([0, 0, 0, 3]) as usize)
+        );
+        assert_eq!(number_at(&bytes, 6), None);
+        assert_eq!(number_at(&bytes, 9), None);
+        assert_eq!(number_at(&bytes, usize::MAX), None);
+        assert_eq!(number_at(&bytes, usize::MAX - 3), None);
+
+        assert_eq!(units_at(&bytes, 0, 0), Some(vec![]));
+        assert_eq!(units_at(&bytes, 9, 0), Some(vec![]));
+        assert_eq!(units_at(&bytes, 10, 0), None);
+        assert_eq!(units_at(&bytes, 4, 4).map(|units| units.len()), Some(2));
+        assert_eq!(units_at(&bytes, 4, 3), None);
+        assert_eq!(units_at(&bytes, 4, 6), None);
+        assert_eq!(units_at(&bytes, 8, 2), None);
+        assert_eq!(units_at(&bytes, 1, usize::MAX), None);
+        assert_eq!(units_at(&bytes, usize::MAX, 2), None);
+    }
+
+    /// What Windows writes when asked what an open file is called: a
+    /// path, said to take `length` bytes.
+    fn called(length: u32, path: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend(length.to_ne_bytes());
+        bytes.extend(path.encode_utf16().flat_map(u16::to_ne_bytes));
+        // The room is larger than what was written into it.
+        bytes.extend([0xaa; 6]);
+        bytes
+    }
+
+    #[test]
+    fn the_name_of_an_open_file_is_the_last_of_its_path() {
+        let name = |length, path| {
+            last_name(&called(length, path)).map(|name| String::from_utf16(&name).unwrap())
+        };
+        assert_eq!(
+            name(46, r"\Downloads\corelane.exe"),
+            Some("corelane.exe".to_owned())
+        );
+        // In the first folder of a drive.
+        assert_eq!(name(26, r"\corelane.exe"), Some("corelane.exe".to_owned()));
+        // No more of what is there than the length says.
+        assert_eq!(name(24, r"\corelane.exe"), Some("corelane.ex".to_owned()));
+
+        // A path that ends in no name, and none at all.
+        assert_eq!(name(22, r"\Downloads\"), None);
+        assert_eq!(name(0, ""), None);
+        // A length that is not whole units, and one that says more than
+        // is there, by a little and by as much as a number can.
+        assert_eq!(name(25, r"\corelane.exe"), None);
+        assert_eq!(name(34, r"\corelane.exe"), None);
+        assert_eq!(name(u32::MAX, r"\corelane.exe"), None);
+        assert_eq!(name(u32::MAX - 3, r"\corelane.exe"), None);
+        // Less than a length.
+        assert_eq!(last_name(&[0, 0, 0]), None);
+        assert_eq!(last_name(&[]), None);
     }
 }

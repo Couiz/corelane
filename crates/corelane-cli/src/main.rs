@@ -216,12 +216,16 @@ changed and nothing is run.
 FOLDER is on a hard disk of this machine, or a drive like one: not on a
 network drive, not behind a drive letter that stands for a folder, and with
 no link on the way to it.
-Only the files the release names are looked at.
+
+Only the files the release names are opened. Windows can make a program load
+what lies beside it, so what else FOLDER holds is listed by name and warned
+about: keep the files of a release in a folder that holds nothing else.
 
 The exit code is 0 when the manifest is signed, at least one file the
 release names was read and is that file, and each of the others either is
 too or was not there when it was looked for, and writing this out did not
-fail.
+fail. It answers for the files the release names: what else FOLDER holds
+does not change it.
 
 Usage: corelane verify [FOLDER]
 
@@ -693,7 +697,8 @@ fn uninstall() -> ExitCode {
 }
 
 /// Checks the files in a folder against the release whose signed manifest
-/// is among them.
+/// is among them, and says what else the folder holds. The exit code
+/// answers for the files the manifest names, whatever else there is.
 #[cfg(windows)]
 fn verify(folder: Option<PathBuf>) -> ExitCode {
     use corelane_core::release;
