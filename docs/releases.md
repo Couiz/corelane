@@ -1,8 +1,30 @@
 # Releases
 
 corelane runs with administrator rights, so it matters that the programs you
-install are the ones its makers built. This page says what a release consists
-of, how to check one, and how one is made.
+install are the ones its makers built. This page says how to update, what a
+release consists of, how to check one, and how one is made.
+
+## Updating
+
+corelane does not update itself. The first line of its menu in the notification area says which version you have, and so does `& "$env:ProgramFiles\corelane\corelane.exe" --version`. To move to a newer one:
+
+1. **Download** the zip of the [latest release](https://github.com/Couiz/corelane/releases/latest), `corelane.manifest` and `corelane.manifest.sig` into a new folder on a local disk, with nothing else in it, and open PowerShell there.
+2. **Check** it with the corelane that is installed, which is the one you already trust:
+
+   ```powershell
+   & "$env:ProgramFiles\corelane\corelane.exe" verify .
+   ```
+
+   The zip must be listed as `as signed`. The two programs are listed as `not here when looked for`: they are in the zip. The last line must be `The folder holds nothing else.` corelane 0.1.0 does not look at that, and ends with `Whatever else is in the folder was not looked at.` Look yourself then: `Get-ChildItem -Force` must list those three files and nothing more. [Checking a download with corelane](#checking-a-download-with-corelane) shows the whole output, and [what it says](#what-else-is-in-the-folder) when the folder holds more.
+3. **Install.** Unzip into another new folder, open PowerShell as administrator, under your own account, in that folder, and run:
+
+   ```powershell
+   .\corelane install
+   ```
+
+   This copies the new programs, asks the running corelane to leave, which puts everything back, puts both new programs in place of the old ones and asks for the new corelane to start. Stop a `corelane run` in a terminal with Ctrl+C first.
+
+Your configuration is not touched. If `install` says that an older program goes when Windows is next started, there is nothing for you to do; if it says that Windows did not take that order, delete the file it names later. If it stops part of the way, it says what is in place: put right what it complains of and run it again. [Commands](commands.md#installing-and-updating) has the detail.
 
 ## What comes with a release
 
