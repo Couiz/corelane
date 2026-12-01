@@ -1,4 +1,4 @@
-//! What a folder holds of a release.
+//! What a folder holds of a release, and what else it holds.
 //!
 //! The folder is anybody's: someone downloaded into it, and whoever looks
 //! may do so with administrator rights. So it is reached without following
@@ -13,16 +13,68 @@
 //! can change it meanwhile. A file that was not there cannot be held: one
 //! may have been put there since. What becomes of any of them afterwards
 //! is not known here.
+//!
+//! # What else the folder holds
+//!
+//! Only the files a release names are opened, but a program is not alone
+//! in its folder: Windows can make it load what lies beside it. So the
+//! folder is also asked for the names of everything in it, and what the
+//! release does not account for is counted and, for the first few, named.
+//! A file, a folder and a link count alike, whatever they are called:
+//! which of them Windows would make use of is not for a list kept here to
+//! say. The names are asked of the folder that was reached, the one the
+//! files were opened in, once those are held. None of what they name is
+//! opened, followed or read. The folder may hold any number of things, so
+//! the counting stops at [`MAX_OTHERS_COUNTED`] and the first
+//! [`MAX_OTHERS_NAMED`] names are kept.
+//!
+//! Which entry is the release's is not told by a name being like one of
+//! its names. Windows mostly takes `CORELANE.EXE` for `corelane.exe`, but
+//! a folder can be made to tell the two apart, and can then hold both,
+//! one of which was checked. So each file that was opened is asked what
+//! its folder calls it, and the entry by that very name, unit for unit, is
+//! the one that is the release's; where a file system does not say, the
+//! name it was opened by stands in, which is what an entry by exactly that
+//! name is opened by. A name of the release that led to something that
+//! could not be opened is spoken for in the same way: that entry is said
+//! not to have been checked, which is the worse news, and an entry by
+//! exactly that name is not listed a second time. One whose name differs
+//! in the case of a letter is listed as well, because nothing shows that
+//! it is what the name led to. Each name accounts for one entry and no
+//! more. Everything else is listed, a second name for a file that was
+//! checked among it.
+//!
+//! A list of names is not all there is to a folder, and this is what it
+//! does not show:
+//!
+//! - A short name that a file answers to besides its own. It leads to a
+//!   file that is listed by its own name, or to a file of the release,
+//!   which is as signed by whatever name it is reached.
+//! - The other streams of a file, such as the one Windows adds to say
+//!   where a download came from. A program is started from the stream that
+//!   was compared, and a library is not found in another.
+//! - What is in a folder that is listed, or behind a link.
+//! - What is put into the folder after it was listed.
 
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::Read as _;
+use std::ops::ControlFlow;
+use std::os::windows::ffi::OsStringExt as _;
 use std::path::Path;
 
 use super::{
     Differs, Entry, MANIFEST_NAME, MAX_MANIFEST_BYTES, MAX_SIGNATURES_BYTES, Manifest, PublicKey,
     Refused, SIGNATURES_NAME, verified,
 };
-use crate::datadir::{Reached, Unreached};
+use crate::datadir::{Reached, Unreached, name_in_folder};
+
+/// The most things a release does not account for that are counted in a
+/// folder.
+pub const MAX_OTHERS_COUNTED: usize = 1000;
+
+/// The most of them whose names are kept.
+pub const MAX_OTHERS_NAMED: usize = 10;
 
 /// How a file a manifest names stands in a folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +90,22 @@ pub enum Standing {
     Unread(String),
 }
 
+/// What a folder holds that a release does not account for: everything in
+/// it but the manifest, its signatures and the files the manifest names.
+/// Files, folders and links are among it alike.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Others {
+    /// The names of the first of them, in the order Windows listed them:
+    /// at most [`MAX_OTHERS_NAMED`]. They are as someone chose them, and
+    /// not fit to be shown as they are: see [`crate::foreign`].
+    pub names: Vec<OsString>,
+    /// How many there are, counted no further than
+    /// [`MAX_OTHERS_COUNTED`].
+    pub count: usize,
+    /// Whether there are more than were counted.
+    pub more: bool,
+}
+
 /// A release, and what a folder holds of it.
 ///
 /// The files that were looked at stay open, and as they are, until this is
@@ -48,6 +116,10 @@ pub struct Looked {
     pub manifest: Manifest,
     /// How each file stands that the manifest names, in its order.
     pub files: Vec<Standing>,
+    /// What else the folder held when its names were asked for, or why
+    /// they could not be had. Nothing here says anything of the files the
+    /// manifest names.
+    pub others: Result<Others, String>,
     /// The manifest, its signatures and the files that were compared: held,
     /// not read again.
     _held: Vec<File>,
@@ -56,10 +128,11 @@ pub struct Looked {
 impl Looked {
     /// What was found, without the files being kept as they are.
     #[must_use]
-    pub fn new(manifest: Manifest, files: Vec<Standing>) -> Self {
+    pub fn new(manifest: Manifest, files: Vec<Standing>, others: Result<Others, String>) -> Self {
         Self {
             manifest,
             files,
+            others,
             _held: Vec::new(),
         }
     }
@@ -81,7 +154,7 @@ pub enum LookError {
 }
 
 /// Looks at what `folder` holds of the release whose manifest is in it,
-/// if one of `keys` signed that manifest.
+/// if one of `keys` signed that manifest, and at what else it holds.
 ///
 /// # Errors
 ///
@@ -109,20 +182,82 @@ pub fn look(folder: &Path, keys: &[PublicKey]) -> Result<Looked, LookError> {
         })
     })?;
 
-    let mut held = Vec::new();
-    let manifest = whole(&reached, MANIFEST_NAME, MAX_MANIFEST_BYTES, &mut held)?;
-    let signatures = whole(&reached, SIGNATURES_NAME, MAX_SIGNATURES_BYTES, &mut held)?;
+    let mut spoken = Spoken::default();
+    let manifest = whole(&reached, MANIFEST_NAME, MAX_MANIFEST_BYTES, &mut spoken)?;
+    let signatures = whole(&reached, SIGNATURES_NAME, MAX_SIGNATURES_BYTES, &mut spoken)?;
     let manifest = verified(&manifest, &signatures, keys).map_err(LookError::Refused)?;
     let files = manifest
         .files
         .iter()
-        .map(|entry| standing(&reached, entry, &mut held))
+        .map(|entry| standing(&reached, entry, &mut spoken))
         .collect();
+    // Now that every file that was found is held: none of them can be
+    // given another name before the names are read.
+    let others = others(&reached, spoken.entries);
     Ok(Looked {
         manifest,
         files,
-        _held: held,
+        others,
+        _held: spoken.held,
     })
+}
+
+/// What has been spoken for in a folder: the files that were opened as
+/// files of a release, and the entry of the folder each of its names led
+/// to.
+#[derive(Default)]
+struct Spoken {
+    /// The files that were opened: held, not read again.
+    held: Vec<File>,
+    /// What the folder calls each entry that a name of the release led to,
+    /// whether or not it could be opened.
+    entries: Vec<Vec<u16>>,
+}
+
+impl Spoken {
+    /// Keeps `file`, which `name` opened, as it is, and takes the entry
+    /// of the folder that it is for spoken for.
+    fn hold(&mut self, file: File, name: &str) {
+        // By what the folder calls the file that is open, which need not
+        // be `name` letter for letter. Where the file system will not say,
+        // an entry called exactly `name` is still the one: nothing else is
+        // opened by a name while there is an entry that has it.
+        let entry = name_in_folder(&file).unwrap_or_else(|_| name.encode_utf16().collect());
+        self.entries.push(entry);
+        self.held.push(file);
+    }
+
+    /// Takes the entry called exactly `name` for spoken for. Something has
+    /// that name and could not be opened, which is what is said of it.
+    fn unopened(&mut self, name: &str) {
+        self.entries.push(name.encode_utf16().collect());
+    }
+}
+
+/// What `folder` holds besides the entries in `spoken`, or why its names
+/// could not be had.
+fn others(folder: &Reached, mut spoken: Vec<Vec<u16>>) -> Result<Others, String> {
+    let mut others = Others::default();
+    folder
+        .each_name(|name| {
+            // One entry for each name that was spoken for. Should a name
+            // ever come twice, the second is something else.
+            if let Some(at) = spoken.iter().position(|entry| entry == name) {
+                spoken.swap_remove(at);
+                return ControlFlow::Continue(());
+            }
+            if others.count == MAX_OTHERS_COUNTED {
+                others.more = true;
+                return ControlFlow::Break(());
+            }
+            others.count += 1;
+            if others.names.len() < MAX_OTHERS_NAMED {
+                others.names.push(OsString::from_wide(name));
+            }
+            ControlFlow::Continue(())
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(others)
 }
 
 /// Why a file in the folder was not opened, in words.
@@ -137,12 +272,13 @@ fn unopened(unreached: Unreached) -> String {
 }
 
 /// The bytes of the file called `name`, or one more than `most` of them:
-/// enough to tell that there are too many. The file stays open in `held`.
+/// enough to tell that there are too many. The file stays open in
+/// `spoken`.
 fn whole(
     folder: &Reached,
     name: &'static str,
     most: usize,
-    held: &mut Vec<File>,
+    spoken: &mut Spoken,
 ) -> Result<Vec<u8>, LookError> {
     let file = folder
         .file(name)
@@ -154,20 +290,23 @@ fn whole(
         .take(limit)
         .read_to_end(&mut bytes)
         .map_err(|error| LookError::Unread(name, error.to_string()))?;
-    held.push(file);
+    spoken.hold(file, name);
     Ok(bytes)
 }
 
-/// How the file `entry` names stands in `folder`. A file that was compared
-/// stays open in `held`.
-fn standing(folder: &Reached, entry: &Entry, held: &mut Vec<File>) -> Standing {
+/// How the file `entry` names stands in `folder`. A file that was opened
+/// stays open in `spoken`.
+fn standing(folder: &Reached, entry: &Entry, spoken: &mut Spoken) -> Standing {
     let file = match folder.file(&entry.name) {
         Ok(Some(file)) => file,
         Ok(None) => return Standing::Absent,
-        Err(unreached) => return Standing::Unread(unopened(unreached)),
+        Err(unreached) => {
+            spoken.unopened(&entry.name);
+            return Standing::Unread(unopened(unreached));
+        }
     };
     let compared = entry.compare(&mut &file);
-    held.push(file);
+    spoken.hold(file, &entry.name);
     match compared {
         Ok(Ok(())) => Standing::Same,
         Ok(Err(differs)) => Standing::Differs(differs),
@@ -221,6 +360,7 @@ mod tests {
         let looked = look(dir.path(), &[TEST_KEY]).unwrap();
         assert_eq!(looked.manifest, Manifest::parse(MANIFEST).unwrap());
         assert_eq!(looked.files, [Standing::Same, Standing::Same]);
+        assert_eq!(looked.others, Ok(Others::default()));
         drop(looked);
 
         // A `\` at the end names the same folder.
@@ -555,5 +695,313 @@ mod tests {
             refused(&dir.path().join("a-file"), &[TEST_KEY]),
             LookError::Folder(_)
         ));
+    }
+
+    /// What a folder with the release in it held besides.
+    fn others_in(folder: &Path) -> Others {
+        look(folder, &[TEST_KEY]).unwrap().others.unwrap()
+    }
+
+    /// The names of what a folder with the release in it held besides, in
+    /// the order of their units, when all of it was counted and named.
+    fn besides(folder: &Path) -> Vec<String> {
+        let others = others_in(folder);
+        assert!(!others.more, "{others:?}");
+        assert_eq!(others.count, others.names.len(), "{others:?}");
+        let mut names: Vec<String> = others
+            .names
+            .into_iter()
+            .map(|name| name.into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The path that Windows takes as it is, which is how a name is given
+    /// that it would otherwise change or refuse.
+    fn as_it_is(folder: &Path) -> PathBuf {
+        let mut path = OsString::from(r"\\?\");
+        path.push(folder);
+        PathBuf::from(path)
+    }
+
+    #[test]
+    fn what_a_folder_holds_besides_the_release_is_named_whatever_it_is() {
+        let dir = TempDir::new("release-others");
+        let folder = dir.path().join("release");
+        fs::create_dir(&folder).unwrap();
+        release_in(&folder);
+        // Nothing else: neither the manifest nor its signatures count,
+        // nor do the folder itself and the one above it.
+        let looked = look(&folder, &[TEST_KEY]).unwrap();
+        assert_eq!(looked.files, [Standing::Same, Standing::Same]);
+        assert_eq!(looked.others, Ok(Others::default()));
+        drop(looked);
+
+        // One other file.
+        fs::write(folder.join("bcrypt.dll"), "planted").unwrap();
+        assert_eq!(
+            others_in(&folder),
+            Others {
+                names: vec!["bcrypt.dll".into()],
+                count: 1,
+                more: false
+            }
+        );
+
+        // A folder: it is named, and what is in it is not.
+        let local = folder.join("corelane.exe.local");
+        fs::create_dir(&local).unwrap();
+        fs::write(local.join("inside.dll"), "planted").unwrap();
+        assert_eq!(besides(&folder), ["bcrypt.dll", "corelane.exe.local"]);
+
+        // A link: it is named, and not followed. What it leads to is not
+        // listed, and it makes no difference that it leads nowhere.
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("behind"), "").unwrap();
+        link(&folder.join("linked"), &elsewhere);
+        let all = ["bcrypt.dll", "corelane.exe.local", "linked"];
+        assert_eq!(besides(&folder), all);
+        fs::remove_file(elsewhere.join("behind")).unwrap();
+        fs::remove_dir(&elsewhere).unwrap();
+        assert!(fs::read_dir(folder.join("linked")).is_err());
+        assert_eq!(besides(&folder), all);
+
+        // What is said of the files of the release is said as before, and
+        // what else there is does not depend on how they stand.
+        let looked = look(&folder, &[TEST_KEY]).unwrap();
+        assert_eq!(looked.files, [Standing::Same, Standing::Same]);
+        drop(looked);
+        fs::write(folder.join("corelane.exe"), "other").unwrap();
+        fs::remove_file(folder.join("corelane-tray.exe")).unwrap();
+        let looked = look(&folder, &[TEST_KEY]).unwrap();
+        assert_eq!(
+            looked.files,
+            [Standing::Differs(Differs::Contents), Standing::Absent]
+        );
+        drop(looked);
+        assert_eq!(besides(&folder), all);
+    }
+
+    #[test]
+    fn a_link_to_a_file_beside_the_release_is_named_and_not_followed() {
+        use std::os::windows::fs::symlink_file;
+
+        /// What Windows says to an account that may not make such a link.
+        const PRIVILEGE_NOT_HELD: i32 = 1314;
+
+        let dir = release();
+        // It leads to no file at all.
+        match symlink_file(dir.path().join("nowhere"), dir.path().join("version.dll")) {
+            Ok(()) => {}
+            Err(error) if error.raw_os_error() == Some(PRIVILEGE_NOT_HELD) => {
+                eprintln!("skipped: this account may not make a link to a file");
+                return;
+            }
+            Err(error) => panic!("the link could not be made: {error}"),
+        }
+        assert_eq!(besides(dir.path()), ["version.dll"]);
+    }
+
+    #[test]
+    fn a_folder_that_holds_a_great_many_things_is_not_counted_to_the_end() {
+        let dir = release();
+        let add = |names: std::ops::Range<usize>| {
+            for number in names {
+                fs::write(dir.path().join(format!("other-{number:04}")), "").unwrap();
+            }
+        };
+        // As many as are counted: every one of them is, and the first few
+        // are named.
+        add(0..MAX_OTHERS_COUNTED);
+        let others = others_in(dir.path());
+        assert_eq!((others.count, others.more), (MAX_OTHERS_COUNTED, false));
+        assert_eq!(others.names.len(), MAX_OTHERS_NAMED);
+
+        // One more, and many more: that there are more is all that is
+        // known of them.
+        for most in [MAX_OTHERS_COUNTED + 1, MAX_OTHERS_COUNTED + 500] {
+            add(MAX_OTHERS_COUNTED..most);
+            let looked = look(dir.path(), &[TEST_KEY]).unwrap();
+            assert_eq!(looked.files, [Standing::Same, Standing::Same]);
+            let others = looked.others.unwrap();
+            assert_eq!((others.count, others.more), (MAX_OTHERS_COUNTED, true));
+            // The names are those of things that are there, each once.
+            let mut names = others.names;
+            assert_eq!(names.len(), MAX_OTHERS_NAMED);
+            names.sort();
+            names.dedup();
+            assert_eq!(names.len(), MAX_OTHERS_NAMED);
+            for name in names {
+                let name = name.into_string().unwrap();
+                assert!(name.starts_with("other-"), "{name}");
+                assert!(dir.path().join(name).is_file());
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_in_another_letter_case_is_the_releases_only_if_it_was_checked() {
+        // Where Windows does not tell letter case apart, the file by a
+        // name of the release in any case is the one that is checked.
+        let dir = release();
+        let renamed = |from: &str, to: &str| {
+            fs::rename(dir.path().join(from), dir.path().join(to)).unwrap();
+        };
+        renamed("corelane.exe", "CORELANE.EXE");
+        renamed(MANIFEST_NAME, "Corelane.Manifest");
+        let looked = look(dir.path(), &[TEST_KEY]).unwrap();
+        assert_eq!(looked.files, [Standing::Same, Standing::Same]);
+        assert_eq!(looked.others, Ok(Others::default()));
+        drop(looked);
+
+        // A second name for a file that was checked is not the entry that
+        // was.
+        fs::hard_link(
+            dir.path().join("CORELANE.EXE"),
+            dir.path().join("version.dll"),
+        )
+        .unwrap();
+        assert_eq!(besides(dir.path()), ["version.dll"]);
+        let looked = look(dir.path(), &[TEST_KEY]).unwrap();
+        assert_eq!(looked.files, [Standing::Same, Standing::Same]);
+        drop(looked);
+
+        // Where a folder is made to tell letter case apart, it can hold
+        // both, and one of them is not the file that was checked.
+        // Windows lets that be set for a folder while it is empty.
+        let dir = TempDir::new("release-letter-case");
+        let _ = Command::new("fsutil")
+            .args(["file", "setCaseSensitiveInfo"])
+            .arg(dir.path())
+            .arg("enable")
+            .output();
+        fs::write(dir.path().join("CORELANE.EXE"), "planted").unwrap();
+        fs::write(dir.path().join("Corelane-Tray.exe"), "planted").unwrap();
+        release_in(dir.path());
+        // Whether it worked shows in what the folder does, not in what
+        // the command returns: the release was written over the two files
+        // or beside them.
+        if fs::read(dir.path().join("CORELANE.EXE")).unwrap() != b"planted" {
+            eprintln!("skipped: a folder cannot be made to tell letter case apart here");
+            return;
+        }
+        assert_eq!(fs::read(dir.path().join("corelane.exe")).unwrap(), b"first");
+        let looked = look(dir.path(), &[TEST_KEY]).unwrap();
+        assert_eq!(looked.files, [Standing::Same, Standing::Same]);
+        drop(looked);
+        assert_eq!(besides(dir.path()), ["CORELANE.EXE", "Corelane-Tray.exe"]);
+
+        // With only the other one there, the file of the release is not,
+        // and the other one is not taken for it.
+        fs::remove_file(dir.path().join("corelane.exe")).unwrap();
+        let looked = look(dir.path(), &[TEST_KEY]).unwrap();
+        assert_eq!(looked.files, [Standing::Absent, Standing::Same]);
+        drop(looked);
+        assert_eq!(besides(dir.path()), ["CORELANE.EXE", "Corelane-Tray.exe"]);
+    }
+
+    #[test]
+    fn what_has_a_name_of_the_release_and_was_not_opened_is_said_once() {
+        let dir = release();
+        let tray = dir.path().join("corelane-tray.exe");
+        // A folder in the place of a file: it is said not to have been
+        // checked, and is not listed as something else as well.
+        fs::remove_file(&tray).unwrap();
+        fs::create_dir(&tray).unwrap();
+        let looked = look(dir.path(), &[TEST_KEY]).unwrap();
+        assert!(matches!(looked.files[1], Standing::Unread(_)));
+        assert_eq!(looked.others, Ok(Others::default()));
+        drop(looked);
+
+        // In another letter case, nothing tells that it is what was not
+        // opened, so it is listed.
+        fs::rename(&tray, dir.path().join("CORELANE-TRAY.EXE")).unwrap();
+        let looked = look(dir.path(), &[TEST_KEY]).unwrap();
+        assert!(matches!(looked.files[1], Standing::Unread(_)));
+        drop(looked);
+        assert_eq!(besides(dir.path()), ["CORELANE-TRAY.EXE"]);
+
+        // A file that someone is writing.
+        let dir = release();
+        let writer = File::options()
+            .append(true)
+            .open(dir.path().join("corelane.exe"))
+            .unwrap();
+        let looked = look(dir.path(), &[TEST_KEY]).unwrap();
+        assert!(matches!(looked.files[0], Standing::Unread(_)));
+        assert_eq!(looked.others, Ok(Others::default()));
+        drop(writer);
+    }
+
+    #[test]
+    fn names_are_kept_as_they_are_however_hostile_or_long() {
+        use std::os::windows::ffi::OsStrExt as _;
+
+        let dir = release();
+        let folder = as_it_is(dir.path());
+        let wide = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+        let mut names = vec![
+            // Reads as `evilexe.txt` where the order is turned round.
+            wide("evil\u{202e}txt.exe"),
+            // A control character that begins a sequence for a terminal.
+            wide("\u{9b}31mred"),
+            // What ends a line without being a line feed.
+            wide("one\u{2028}two"),
+            // Half of a pair, which is no character.
+            vec![u16::from(b'a'), 0xd800, u16::from(b'b')],
+            // As long as a name can be, and none of it to be seen.
+            wide(&"\u{202e}".repeat(255)),
+            // What Windows itself takes off the end of a name.
+            wide("ends in a space "),
+            wide("ends in a dot."),
+        ];
+        for name in &names {
+            fs::write(folder.join(OsString::from_wide(name)), "").unwrap();
+        }
+
+        let others = others_in(dir.path());
+        assert_eq!((others.count, others.more), (names.len(), false));
+        let mut kept: Vec<Vec<u16>> = others
+            .names
+            .iter()
+            .map(|name| name.encode_wide().collect())
+            .collect();
+        kept.sort();
+        names.sort();
+        assert_eq!(kept, names);
+
+        // Taken away as they were put there: not every one of them can be
+        // named in the ordinary way.
+        for name in &names {
+            fs::remove_file(folder.join(OsString::from_wide(name))).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_listed_is_said_to_be_one() {
+        /// Everyone, as Windows writes it.
+        const EVERYONE: &str = "*S-1-1-0";
+
+        let dir = release();
+        let icacls = |change: &[&str]| {
+            let changed = Command::new("icacls")
+                .arg(dir.path())
+                .args(change)
+                .output()
+                .unwrap();
+            assert!(changed.status.success(), "{changed:?}");
+        };
+        // Nobody may list it. The files in it can still be opened by
+        // their names.
+        icacls(&["/deny", &format!("{EVERYONE}:(RD)")]);
+        let looked = look(dir.path(), &[TEST_KEY]);
+        icacls(&["/remove:d", EVERYONE]);
+
+        let looked = looked.unwrap();
+        assert_eq!(looked.files, [Standing::Same, Standing::Same]);
+        let why = looked.others.unwrap_err();
+        assert_eq!(why, std::io::Error::from_raw_os_error(5).to_string());
     }
 }

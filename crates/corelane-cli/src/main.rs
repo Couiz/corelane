@@ -69,7 +69,9 @@ The file is corelane\\config.toml among your application settings, where
 kind of rule and switches none of them on. A configuration that is there
 already is left as it is.
 
-Run it from an ordinary terminal, not an elevated one.
+Run it from an ordinary terminal, not from one that was elevated. Where
+every terminal has administrator rights, as with User Account Control
+switched off, any of them will do.
 
 Usage: corelane init
 
@@ -99,6 +101,10 @@ changed is then put back.
 Without FILE, the configuration that `corelane init` creates is used.
 
 Needs an elevated terminal. Only one corelane can run at a time.
+
+The exit code is 1 when it could not start or could not go on, and when
+something could not be put back: that stays on record, and `corelane reset`
+tries it again.
 
 Usage: corelane run [FILE]
 
@@ -182,9 +188,11 @@ Options:
 const UNINSTALL_USAGE: &str = "\
 Remove what install put in place.
 
-corelane is stopped, which puts back everything it changed. Then the task
-that starts it, its programs and its own files are removed. Your
-configuration is left where it is.
+The task that starts corelane goes first, whatever else is found. Then
+corelane is stopped, which puts back everything it changed, and its
+programs and its own files are removed. Changes that a corelane which was
+ended left on record are put back first; the programs stay if one cannot
+be. Your configuration is left where it is.
 
 Needs an elevated terminal.
 
@@ -208,12 +216,16 @@ changed and nothing is run.
 FOLDER is on a hard disk of this machine, or a drive like one: not on a
 network drive, not behind a drive letter that stands for a folder, and with
 no link on the way to it.
-Only the files the release names are looked at.
+
+Only the files the release names are opened. Windows can make a program load
+what lies beside it, so what else FOLDER holds is listed by name and warned
+about: keep the files of a release in a folder that holds nothing else.
 
 The exit code is 0 when the manifest is signed, at least one file the
 release names was read and is that file, and each of the others either is
 too or was not there when it was looked for, and writing this out did not
-fail.
+fail. It answers for the files the release names: what else FOLDER holds
+does not change it.
 
 Usage: corelane verify [FOLDER]
 
@@ -482,28 +494,29 @@ fn config_file(named: Option<PathBuf>) -> Option<ConfigFile> {
     }
 }
 
-/// Whether this runs with administrator rights.
+/// Whether this process was elevated, and so has rights the other programs
+/// of its account do not have; or why that could not be told.
 #[cfg(windows)]
-fn elevated() -> bool {
-    corelane_core::datadir::is_administrator()
+fn elevated_from_limited() -> std::io::Result<bool> {
+    corelane_core::config::elevated_from_limited()
 }
 
-/// Whether this runs with administrator rights.
+/// Whether this process was elevated, and so has rights the other programs
+/// of its account do not have; or why that could not be told.
 #[cfg(not(windows))]
-fn elevated() -> bool {
-    false
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same shape as where Windows is asked"
+)]
+fn elevated_from_limited() -> std::io::Result<bool> {
+    Ok(false)
 }
 
 /// Creates a configuration to start from where `validate` and `run` look
 /// for one.
 fn init() -> ExitCode {
-    // The file goes into a folder its owner can put a link in the way of,
-    // which is nothing to write to with administrator rights.
-    if elevated() {
-        complain!(
-            "error: init writes to your own settings and must not run with administrator \
-             rights; use an ordinary terminal"
-        );
+    if let Some(why) = init::refusal(elevated_from_limited()) {
+        complain!("error: {why}");
         return ExitCode::FAILURE;
     }
     let file = match usual_config() {
@@ -542,23 +555,38 @@ fn validate(file: Option<PathBuf>) -> ExitCode {
 }
 
 /// Places programs as a configuration file says until Ctrl+C. What happens
-/// goes to standard output as it happens.
+/// goes to standard output as it happens. The exit code says whether it
+/// went on until it was asked to stop and then put everything back.
+///
+/// What a corelane that did not get to stop left changed is put back even
+/// when there is nothing to serve with: see [`recover`].
 fn run(file: Option<PathBuf>) -> ExitCode {
-    let Some(config) = config_file(file).and_then(|file| load(&file)) else {
+    let ready = config_file(file)
+        .and_then(|file| load(&file))
+        .and_then(|config| match detect() {
+            Ok(topology) => Some((config, topology)),
+            Err(message) => {
+                complain!("error: {message}");
+                None
+            }
+        });
+    let Some((config, topology)) = ready else {
+        recover();
         return ExitCode::FAILURE;
     };
-    match detect() {
-        Ok(topology) if serve(config, &topology) => ExitCode::SUCCESS,
-        Ok(_) => ExitCode::FAILURE,
-        Err(message) => {
-            complain!("error: {message}");
-            ExitCode::FAILURE
-        }
+    if serve(config, &topology) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
 #[cfg(windows)]
-use run::serve;
+use run::{recover, serve};
+
+/// Puts back what a corelane that did not get to stop left changed.
+#[cfg(not(windows))]
+fn recover() {}
 
 /// Places programs as `config` says until Ctrl+C, and returns whether all
 /// went well.
@@ -636,10 +664,12 @@ fn install() -> ExitCode {
                     Err(ReadError::NotFound)
                 )
             });
+            // `init` creates one, and is not for every terminal.
+            let init_refused_here = init::refusal(elevated_from_limited()).is_some();
             print(&install::installed(
-                &installed.folder,
-                installed.started,
+                &installed,
                 configured,
+                init_refused_here,
             ))
         }
         Err(error) => {
@@ -654,19 +684,8 @@ fn install() -> ExitCode {
 fn uninstall() -> ExitCode {
     match corelane_core::install::uninstall() {
         Ok(removed) => {
-            fn paths(paths: &[PathBuf]) -> Vec<&std::path::Path> {
-                paths.iter().map(PathBuf::as_path).collect()
-            }
-            let printed = print(&install::removed(
-                removed.task,
-                &paths(&removed.after_restart),
-                &paths(&removed.left),
-                removed
-                    .data_kept
-                    .as_ref()
-                    .map(|(path, why)| (path.as_path(), *why)),
-            ));
-            if removed.left.is_empty() && removed.data_kept.is_none() {
+            let printed = print(&install::removed(&removed));
+            if removed.is_complete() {
                 printed
             } else {
                 ExitCode::FAILURE
@@ -692,7 +711,8 @@ fn uninstall() -> ExitCode {
 }
 
 /// Checks the files in a folder against the release whose signed manifest
-/// is among them.
+/// is among them, and says what else the folder holds. The exit code
+/// answers for the files the manifest names, whatever else there is.
 #[cfg(windows)]
 fn verify(folder: Option<PathBuf>) -> ExitCode {
     use corelane_core::release;

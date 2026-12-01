@@ -46,7 +46,7 @@ Its goals, in priority order:
 1. Get `corelane.exe` and `corelane-tray.exe` from the
    [latest release](https://github.com/Couiz/corelane/releases/latest) and
    [check them](#checking-a-download), or [build them](#building). Keep the
-   two in one folder.
+   two in one folder, with nothing in it that does not come with the release.
 2. In an ordinary terminal, run `corelane init`. It creates
    `%APPDATA%\corelane\config.toml`, with every kind of rule explained and
    none switched on.
@@ -113,6 +113,11 @@ Without `FILE`, `validate` and `run` use the configuration that `init`
 creates. Every command explains itself with `--help`. Only one corelane runs
 on a computer at a time, in the notification area or in a terminal.
 
+`init` writes to a folder of your own, so it is refused in a terminal that
+was elevated. Where every terminal has administrator rights, as with User
+Account Control switched off or under the built-in Administrator account,
+there is no other kind, and `init` works in any of them.
+
 ## In the notification area
 
 `corelane-tray` does what `corelane run` does, without a terminal. Start it
@@ -142,6 +147,10 @@ combinations that work from inside a game.
 What corelane does is written to `log.txt` in `%ProgramData%\corelane`. The
 log names the programs you run, so only administrators can read it. It is
 kept to about a megabyte, with the megabyte before that in `log.old.txt`.
+Read it from an elevated terminal, for example with `notepad`, and do not
+open the folder in File Explorer: Explorer offers to give your account access
+for good, and corelane [refuses](#undoing-what-corelane-changed) a folder that
+lets in anyone but administrators.
 
 ## Installing and removing
 
@@ -156,20 +165,59 @@ kept to about a megabyte, with the megabyte before that in `log.old.txt`.
 - That is why only administrators can change the folder: whoever could
   replace a program in it would have those rights at your next sign-in.
   corelane makes the folder that way, and refuses to install into one that is
-  not.
+  not. If a task is there already that starts corelane from such a folder,
+  `install` removes it, as `uninstall` would, and says so: corelane then no
+  longer starts when you sign in, until the folder is put right and
+  `install` has run again.
 - The task is for the account that runs `corelane install`, so run it as
   yourself.
-- Running it again installs a newer corelane over an older one.
+- Running it again installs a newer corelane over an older one. The two
+  programs are replaced together or not at all: if one of the older ones
+  cannot be moved out of the way, because another program has it open and
+  will not let go, both stay as they were. A program of the older one that
+  is still running is moved out of the way all the same, and goes when
+  Windows is next started. If installing fails after that, it says what is
+  in place by then.
+- A program that is moved out of the way goes to a folder next to the one
+  for the programs, as a rule `C:\Program Files\corelane.old`. corelane
+  makes it for administrators only as well, and uses it only if it finds it
+  that way: a program that still runs with administrator rights must not
+  lie where anyone else could replace it. `install` and `uninstall` remove
+  what is in it once nothing uses it, and the folder with the last of it.
 
-`corelane uninstall`, also from an elevated terminal, stops corelane, which
-puts everything back, and removes the task, the programs and corelane's own
-files in `%ProgramData%\corelane`. Those files are kept, and it says so, if
-they record changes that were not put back. Your configuration stays where it
-is.
+`corelane uninstall`, also from an elevated terminal, removes the task
+first, so that nothing starts corelane with administrator rights from then
+on, whatever it finds next. Then it stops corelane, which puts everything
+back, and removes the programs and corelane's own files in
+`%ProgramData%\corelane`. Your configuration stays where it is.
+
+Changes that are still on record then, because corelane was ended without
+the chance to put them back, it puts back itself before it removes the
+programs, and it stops the listening for process starts that such a corelane
+left Windows with. What stays, it says:
+
+- If a change cannot be put back, the record stays and so do the programs:
+  `corelane reset` tries again, and then `corelane uninstall` removes the
+  rest.
+- A record that cannot be read stays, and so does one that was
+  [set aside](#undoing-what-corelane-changed) as unreadable earlier. The
+  programs go, and what the record of today lists is put back all the same.
+- A program that is still in use, such as the `corelane.exe` that is doing
+  the removing when it is the installed one, is moved out of its folder and
+  goes when Windows is next started. The folder for the programs goes at
+  once.
+- A folder of programs that others than administrators have been let into
+  is left exactly as it is: what is in such a folder is not corelane's to
+  remove.
 
 Both commands ask a corelane in the notification area to leave. They cannot
 ask a `corelane run` in a terminal, and refuse while one runs: stop it with
-Ctrl+C first.
+Ctrl+C first. `uninstall` has removed the task by then, and says so.
+
+`install` asks only when the new programs are copied and everything else is
+found in order, so that corelane is away for a moment and not for as long as
+installing takes. If installing fails after that, it asks the task to start
+corelane again, and says whether it saw it start.
 
 ## Checking a download
 
@@ -178,6 +226,13 @@ each of its files, and with the signature of corelane's makers on that
 manifest. `corelane verify <folder>` checks a download against them with the
 key built into the corelane that runs it, so run one you already trust: the
 installed one, not the one just downloaded.
+
+It opens only the files the release names, and it warns when the folder holds
+anything else: Windows can make a program load what lies beside it, so a
+program that is as signed can be made to run something that is not. Check a
+download in a folder that holds nothing else, and start the programs from
+that folder. The exit code answers for the files the release names; what
+else is in the folder is in the report.
 
 [docs/releases.md](docs/releases.md) shows what it prints, and how to check a
 first download, with no corelane to check it with.
@@ -208,8 +263,10 @@ Both only look. `status` says that it could not tell where it could not, and
 corelane changes two things about a program: its CPU Sets and, where a rule
 asks for it, its priority. Before it changes one, it writes down what the
 program had, and it puts that back when it is paused or stops. If it was
-stopped without getting the chance, `corelane reset` does it, from an
-elevated terminal and with no corelane running:
+stopped without getting the chance, the next corelane that starts does it
+before anything else, even one with no configuration it can use. `corelane
+reset` does it without starting one, from an elevated terminal and with no
+corelane running:
 
 ```console
 > corelane reset
@@ -220,12 +277,34 @@ A setting that something else has changed in the meantime is left as it is.
 One that Windows would not let corelane put back stays on record: corelane
 says so, and `corelane reset` tries it again.
 
+A lowered priority spreads: Windows starts a program at the priority of the
+program that starts it when that is below normal. corelane writes that down
+as a change of its own and puts it back like one, as far as it can tell that
+the priority came from there;
+[docs/configuration.md](docs/configuration.md#priority) says which programs
+that leaves out.
+
 That record is kept in `%ProgramData%\corelane`. What it says is acted on with
 administrator rights, so corelane creates the folder for Administrators and
 SYSTEM only, and refuses to use one that belongs to anyone else, lets anyone
-else in, or holds a file that does. Such a folder is never repaired, because
-there is no telling what was put in it; delete it from an elevated terminal
-and corelane makes a new one.
+else in, or holds a file that does. corelane never repairs such a folder:
+
+- If anyone else could change it, there is no telling what was put in it.
+  Delete it from an elevated terminal and corelane makes a new one.
+- If they can only read it, they cannot have put anything in it, and nothing
+  needs deleting. Explorer leaves the folder like that when you open it there
+  and choose "Continue": it adds an entry for your account. corelane says so,
+  and names the `icacls` commands that show the entry and take it away.
+
+A record that cannot be read is set aside in that folder as
+`journal.damaged`, and corelane goes on with a new one. Nothing can be put
+back from it: the programs it listed keep what corelane gave them until they
+are restarted. For as long as that file is there, corelane does not take the
+slate for clean. `corelane reset` puts back what it can and says that there
+is no telling what else is left, `status` and `doctor` say so too, and
+`uninstall` keeps the folder. corelane never deletes the file by itself:
+delete it once those programs have been restarted, for instance after
+Windows was restarted.
 
 ## Building
 

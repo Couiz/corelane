@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 
-use crate::status::{self, Configured, Programs, Seen, Unread};
+use crate::status::{self, Configured, Programs, Remedy, Seen, Unread};
 
 /// What a processor has for corelane to tell apart.
 #[derive(Debug)]
@@ -156,13 +156,25 @@ fn record(seen: &Seen) -> String {
             "What corelane has on record as changed and not put back could not be read: {}",
             unread.why()
         ),
+        // A record nobody could read is no clean slate, and what a later
+        // one lists is not all there may be.
+        Some(Ok(lines)) if lines.is_empty() && seen.set_aside.is_some() => {
+            "What corelane has on record as changed and not put back is not known: an earlier \
+             record could not be read and was set aside."
+                .to_owned()
+        }
         Some(Ok(lines)) if lines.is_empty() => {
             "Nothing is on record as changed by corelane and not put back.".to_owned()
         }
         Some(Ok(lines)) => format!(
             "On record as changed by corelane and not put back: {}, which `corelane status` \
-             lists.",
-            settings(lines.len())
+             lists.{}",
+            settings(lines.len()),
+            if seen.set_aside.is_some() {
+                " That may not be all: an earlier record could not be read and was set aside."
+            } else {
+                ""
+            }
         ),
     }
 }
@@ -194,18 +206,51 @@ fn problems(found: &Found) -> Vec<String> {
         Configured::Missing(_) | Configured::Valid(..) => {}
     }
     // A corelane that starts goes through everything in its data
-    // directory, and refuses all of it for one file others can change.
-    let refused = matches!(seen.on_record, Some(Err(Unread::Refused(_))))
-        || matches!(seen.lately, Err(Unread::Refused(_)));
-    if refused {
-        problems.push(
-            "corelane does not use a data directory that is not protected the way it leaves \
-             one, and does not start while that is in its place: deleting it from an elevated \
-             terminal lets corelane make a new one."
+    // directory, and refuses all of it for one file others can change or
+    // read.
+    let remedies: Vec<&Remedy> = [
+        seen.on_record.as_ref().and_then(|read| read.as_ref().err()),
+        seen.lately.as_ref().err(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Unread::remedy)
+    .collect();
+    if let Some(first) = remedies.first() {
+        // What others were able to change is not made good by keeping
+        // them from reading something else.
+        let remedy = remedies
+            .iter()
+            .find(|remedy| ***remedy == Remedy::Delete)
+            .unwrap_or(first);
+        problems.push(match remedy {
+            Remedy::Delete => "corelane does not use a data directory that is not protected \
+                               the way it leaves one, and does not start while that is in its \
+                               place: deleting it from an elevated terminal lets corelane make \
+                               a new one."
                 .to_owned(),
-        );
+            // Deleting it would cost the log, and a record of changes not
+            // yet put back, for nothing.
+            Remedy::TakeEntryAway(directory) => format!(
+                "corelane does not use a data directory that someone other than Administrators \
+                 and SYSTEM can read, and does not start while that is so. Nothing in it needs \
+                 deleting: from an elevated terminal, `icacls \"{directory}\"` shows who the \
+                 entry is for, and `icacls \"{directory}\" /remove:g <who> /T` takes it away, \
+                 from the files in it too.",
+                directory = directory.display()
+            ),
+        });
         // Nor does `corelane reset` use it.
         return problems;
+    }
+    if let Some(file) = &seen.set_aside {
+        problems.push(format!(
+            "An earlier record of corelane's changes could not be read and was set aside as \
+             {}, so there is no telling what is left to put back. For as long as that file is \
+             there, `corelane reset` says so and `corelane uninstall` keeps corelane's files. {}",
+            file.display(),
+            corelane_core::text::SETTLING_A_RECORD_SET_ASIDE
+        ));
     }
     match &seen.on_record {
         Some(Ok(lines)) if !lines.is_empty() => {
@@ -323,7 +368,7 @@ pub(crate) fn report(found: &Found) -> Report {
         }
     }
     Report {
-        text: status::plain(&out),
+        text: corelane_core::text::plain_lines(&out),
         problems: problems.len(),
     }
 }
@@ -730,6 +775,7 @@ mod tests {
         let refused = with(Seen {
             on_record: Some(Err(Unread::Refused(
                 "it belongs to someone else".to_owned(),
+                Remedy::Delete,
             ))),
             ..found().seen
         });
@@ -746,8 +792,12 @@ mod tests {
         // One file of the directory that others can change is enough,
         // whichever it is: a corelane that starts refuses the directory
         // for it. `corelane reset` does too, so it is not what to do.
-        let exposed =
-            || Unread::Refused("log.txt is not out of the reach of others: its list".to_owned());
+        let exposed = || {
+            Unread::Refused(
+                "log.txt is not out of the reach of others: its list".to_owned(),
+                Remedy::Delete,
+            )
+        };
         let log = with(Seen {
             trays: Vec::new(),
             lately: Err(exposed()),
@@ -771,6 +821,121 @@ mod tests {
                 .text
                 .contains("\nIts log could not be read: it is in use\n")
         );
+    }
+
+    #[test]
+    fn a_data_directory_others_can_only_read_is_not_for_deleting() {
+        let with = |seen: Seen| Found { seen, ..found() };
+        let changed = || {
+            Unread::Refused(
+                "journal is not out of the reach of others: its list".to_owned(),
+                Remedy::Delete,
+            )
+        };
+        let for_deleting = problems(&with(Seen {
+            on_record: Some(Err(changed())),
+            ..found().seen
+        }));
+        assert_eq!(for_deleting.len(), 1);
+        assert!(for_deleting[0].contains("deleting it from an elevated terminal"));
+
+        // What others can read and were never able to change is refused
+        // as well, and is not for deleting: that would cost the log and
+        // the record for nothing.
+        let read = || {
+            Unread::Refused(
+                "log.txt is not out of the reach of others: they can read it".to_owned(),
+                Remedy::TakeEntryAway(PathBuf::from(r"C:\ProgramData\corelane")),
+            )
+        };
+        let only_read = with(Seen {
+            lately: Err(read()),
+            ..found().seen
+        });
+        assert_eq!(
+            problems(&only_read),
+            [
+                "corelane does not use a data directory that someone other than Administrators \
+                 and SYSTEM can read, and does not start while that is so. Nothing in it needs \
+                 deleting: from an elevated terminal, `icacls \"C:\\ProgramData\\corelane\"` \
+                 shows who the entry is for, and `icacls \"C:\\ProgramData\\corelane\" \
+                 /remove:g <who> /T` takes it away, from the files in it too."
+            ]
+        );
+        assert_eq!(report(&only_read).problems, 1);
+        // One thing others were able to change, and none of it can be
+        // trusted, whatever else they can only read.
+        let both = with(Seen {
+            on_record: Some(Err(changed())),
+            lately: Err(read()),
+            ..found().seen
+        });
+        assert_eq!(problems(&both), for_deleting);
+        let both = with(Seen {
+            on_record: Some(Err(read())),
+            lately: Err(changed()),
+            ..found().seen
+        });
+        assert_eq!(problems(&both), for_deleting);
+    }
+
+    #[test]
+    fn a_record_that_was_set_aside_is_for_a_person_to_settle() {
+        let with = |seen: Seen| Found { seen, ..found() };
+        let file = || Some(PathBuf::from(r"C:\ProgramData\corelane\journal.damaged"));
+        let settle = "An earlier record of corelane's changes could not be read and was set \
+                      aside as C:\\ProgramData\\corelane\\journal.damaged, so there is no telling \
+                      what is left to put back. For as long as that file is there, `corelane \
+                      reset` says so and `corelane uninstall` keeps corelane's files. Whatever \
+                      that record listed stays as corelane left it until those programs are \
+                      restarted. Once they have been, for instance after Windows was restarted, \
+                      delete that file: corelane does not delete it by itself.";
+
+        // The record that took its place lists nothing, which is not
+        // taken for nothing being left.
+        let set_aside = with(Seen {
+            on_record: Some(Ok(Vec::new())),
+            set_aside: file(),
+            ..found().seen
+        });
+        assert_eq!(problems(&set_aside), [settle]);
+        assert_eq!(
+            record(&set_aside.seen),
+            "What corelane has on record as changed and not put back is not known: an earlier \
+             record could not be read and was set aside."
+        );
+        let said = report(&set_aside);
+        assert_eq!(said.problems, 1);
+        assert!(!said.text.contains("Nothing is on record"));
+        assert!(!said.text.contains("Nothing was found that needs doing"));
+
+        // What a corelane that runs has changed since is on record, and
+        // is not all there may be.
+        let at_work = with(Seen {
+            set_aside: file(),
+            ..found().seen
+        });
+        assert_eq!(problems(&at_work), [settle]);
+        assert_eq!(
+            record(&at_work.seen),
+            "On record as changed by corelane and not put back: 1 setting, which `corelane \
+             status` lists. That may not be all: an earlier record could not be read and was \
+             set aside."
+        );
+        // With nobody running, what is on record wants putting back as
+        // well.
+        let nobody = with(Seen {
+            trays: Vec::new(),
+            set_aside: file(),
+            ..found().seen
+        });
+        let both = problems(&nobody);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0], settle);
+        assert!(both[1].contains("`corelane reset` does"), "{}", both[1]);
+
+        // Without one, nothing of this is said.
+        assert!(!report(&found()).text.contains("set aside"));
     }
 
     #[test]
@@ -881,5 +1046,19 @@ mod tests {
         let text = report(&found).text;
         assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
         assert!(text.contains("A\u{fffd}[2JProcessor"));
+    }
+
+    #[test]
+    fn nor_can_what_acts_without_being_a_control_character() {
+        // A separator of lines and a direction for the text that follows.
+        let separated = Found {
+            seen: Seen {
+                trays: vec!["C:\\x\u{2028}y\u{202e}z\\corelane-tray.exe".to_owned()],
+                ..found().seen
+            },
+            ..found()
+        };
+        let text = report(&separated).text;
+        assert!(text.contains("(C:\\x\u{fffd}y\u{fffd}z\\corelane-tray.exe).\n"));
     }
 }

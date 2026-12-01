@@ -3,6 +3,23 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::process::PriorityClass;
+
+/// The priority class Windows starts a process in when the process that
+/// starts it names none: the class of that process if it is idle or below
+/// normal, and normal in every other case. `creator` is `None` for a
+/// process whose creator is of no interest.
+///
+/// The stand-ins for Windows in the tests start their processes by this,
+/// so that what a lowered process hands on is modelled in one place, and
+/// not by the code that is being tested.
+pub(crate) fn priority_at_start(creator: Option<PriorityClass>) -> PriorityClass {
+    match creator {
+        Some(class @ (PriorityClass::Idle | PriorityClass::BelowNormal)) => class,
+        Some(_) | None => PriorityClass::Normal,
+    }
+}
+
 /// A directory of its own for one test, removed when the test ends.
 pub(crate) struct TempDir(PathBuf);
 

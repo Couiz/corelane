@@ -60,8 +60,15 @@ impl fmt::Display for Section {
 pub enum ConfigErrorKind {
     /// The file is larger than [`MAX_CONFIG_BYTES`].
     TooLarge,
-    /// The file is not valid TOML; the text is the parser's explanation.
-    Syntax(String),
+    /// The file is not valid TOML.
+    Syntax {
+        /// The parser's explanation.
+        message: String,
+        /// Whether the problem comes after a backslash inside double
+        /// quotes. TOML reads a backslash there as the start of an escape,
+        /// which is what a Windows path written that way runs into.
+        after_backslash: bool,
+    },
     /// `schema` names a version this build does not read.
     UnsupportedSchema(String),
     /// A key the section does not understand.
@@ -152,9 +159,12 @@ impl fmt::Display for ConfigErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TooLarge => write!(f, "the file is larger than {} KiB", MAX_CONFIG_BYTES / 1024),
-            Self::Syntax(message) => {
+            Self::Syntax {
+                message,
+                after_backslash,
+            } => {
                 f.write_str(message)?;
-                if message.contains("escape") {
+                if *after_backslash {
                     f.write_str(
                         "; write Windows paths in single quotes, like 'C:\\Games\\**', \
                          or with forward slashes",
@@ -217,16 +227,18 @@ const MAX_MESSAGE_CHARS: usize = 400;
 impl fmt::Display for ConfigError {
     /// Writes `line L, column C: what is wrong`.
     ///
-    /// The file is untrusted and its text ends up in messages, so control
-    /// characters are replaced and the length is capped before anything
-    /// reaches a terminal.
+    /// The file is untrusted and its text ends up in messages, so whatever
+    /// acts on a terminal in place of being shown is replaced, as
+    /// [`crate::text::plain`] replaces it, and the length is capped before
+    /// anything reaches one.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "line {}, column {}: ", self.line, self.column)?;
-        let message = self.kind.to_string();
-        for c in message.chars().take(MAX_MESSAGE_CHARS) {
-            f.write_char(if c.is_control() { '\u{FFFD}' } else { c })?;
+        let message = crate::text::plain(&self.kind.to_string());
+        let mut characters = message.chars();
+        for character in characters.by_ref().take(MAX_MESSAGE_CHARS) {
+            f.write_char(character)?;
         }
-        if message.chars().count() > MAX_MESSAGE_CHARS {
+        if characters.next().is_some() {
             f.write_str("...")?;
         }
         Ok(())

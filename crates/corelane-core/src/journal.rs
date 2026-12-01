@@ -21,7 +21,10 @@
 //!
 //! The file is replaced as a whole, through a scratch file that is flushed
 //! and then renamed over it, so a reader finds either the old journal or the
-//! new one and never half of each. A lock file keeps a second corelane from
+//! new one and never half of each. Another program that has one of the two
+//! open at that moment, as a scanner has a file that was just written, makes
+//! Windows refuse the renaming; that passes, so it is tried again a few
+//! times before a save is given up. A lock file keeps a second corelane from
 //! working on the same journal.
 //!
 //! The directory that holds the journal must be one only administrators can
@@ -34,6 +37,8 @@ use std::fs::{self, File, TryLockError};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::thread;
+use std::time::Duration;
 
 use crate::process::{PriorityClass, ProcessKey, Property, Value};
 
@@ -42,11 +47,17 @@ const VERSION: &str = "1";
 const NO_SETS: &str = "-";
 
 /// Name of the journal inside its directory.
-const JOURNAL: &str = "journal";
+pub const JOURNAL: &str = "journal";
 /// Where the next journal is written before it replaces the current one.
 const SCRATCH: &str = "journal.new";
-/// Where a journal that cannot be read is moved to.
-const DAMAGED: &str = "journal.damaged";
+/// Where a journal that cannot be read is moved to: its name in the
+/// directory.
+///
+/// corelane never removes it. For as long as it is there, what corelane
+/// had changed when it was written is not known, whatever the journal next
+/// to it lists: see [`Record::Damaged`]. It is for a person to delete it,
+/// once the programs corelane had changed have been restarted.
+pub const DAMAGED: &str = "journal.damaged";
 /// Held open and locked for as long as a [`Journal`] lives.
 const LOCK: &str = "lock";
 
@@ -57,11 +68,27 @@ pub const MAX_CHANGES: usize = 8192;
 /// Largest journal that is read, in bytes.
 const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 
+/// How long a save waits before each further try at putting the new journal
+/// in place of the old one, after a try that failed in a way that may pass.
+///
+/// A quarter of a second in all: whatever looks at a file that was just
+/// written is done with it within moments, and a save runs on the thread
+/// that places programs, which does nothing else meanwhile.
+const REPLACE_AGAIN: [Duration; 5] = [
+    Duration::from_millis(10),
+    Duration::from_millis(20),
+    Duration::from_millis(40),
+    Duration::from_millis(80),
+    Duration::from_millis(100),
+];
+
 /// One change corelane made: what a property was and what it was set to.
 /// All values of a change are of the same property.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
-    /// The value the process had before corelane touched it.
+    /// The value the process had before corelane touched it, or would
+    /// have had, where it is on record for what corelane did to the
+    /// process that started it.
     pub before: Value,
     /// The value corelane gave it.
     pub applied: Value,
@@ -331,6 +358,56 @@ fn from_text(text: &str) -> Result<Changes, FormatError> {
     Ok(changes)
 }
 
+/// Whether a file operation failed in a way that may pass by itself within
+/// moments: another program has the file open, and does not share it the way
+/// the operation needs. Windows says so in three ways. Which one depends on
+/// which of the files is open and how, and on what the other program does
+/// with it.
+#[cfg(windows)]
+fn may_pass(error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
+
+    error
+        .raw_os_error()
+        .and_then(|code| u32::try_from(code).ok())
+        .is_some_and(|code| {
+            matches!(
+                code,
+                ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION
+            )
+        })
+}
+
+/// Whether a file operation failed in a way that may pass by itself within
+/// moments. Only Windows refuses to rename a file because someone has it
+/// open.
+#[cfg(not(windows))]
+fn may_pass(_error: &io::Error) -> bool {
+    false
+}
+
+/// Does `step` until it succeeds or fails for good. After a failure that
+/// `may_pass`, it waits the next of `waits` and tries again; when none is
+/// left, that failure is what comes of it.
+fn persist<T>(
+    waits: &[Duration],
+    may_pass: impl Fn(&io::Error) -> bool,
+    mut step: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let mut waits = waits.iter();
+    loop {
+        match step() {
+            Err(error) if may_pass(&error) => match waits.next() {
+                Some(wait) => thread::sleep(*wait),
+                None => return Err(error),
+            },
+            done => return done,
+        }
+    }
+}
+
 /// The changes a journal lists, each with the process and the property it
 /// is about.
 pub type Listed = Vec<(ProcessKey, Property, Change)>;
@@ -364,6 +441,75 @@ pub enum Record {
     Damaged,
 }
 
+/// What a directory has on record, as someone finds it who only looks:
+/// what its journal lists, and whether an earlier journal was set aside
+/// as unreadable.
+///
+/// Everyone who has to say what is left to put back goes by this, so that
+/// they say the same: nobody takes a directory for a clean slate that
+/// holds a journal nobody could read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnRecord {
+    /// What the journal lists just now, or what is wrong with it. A
+    /// directory without a journal lists nothing.
+    pub listed: Result<Listed, FormatError>,
+    /// Whether a journal that could not be read was set aside here, as
+    /// [`DAMAGED`], and is still there. What corelane had changed then is
+    /// not known, whatever the journal lists now.
+    pub set_aside: bool,
+}
+
+impl OnRecord {
+    /// What it comes to.
+    #[must_use]
+    pub fn record(&self) -> Record {
+        match &self.listed {
+            _ if self.set_aside => Record::Damaged,
+            Err(_) => Record::Damaged,
+            Ok(listed) if listed.is_empty() => Record::Empty,
+            Ok(_) => Record::Pending,
+        }
+    }
+}
+
+/// Opens a file of `dir` for reading by its name there; `None` if there is
+/// no such file.
+fn open_in(dir: &Path, name: &str) -> io::Result<Option<File>> {
+    match File::open(dir.join(name)) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether a journal that could not be read was set aside in the directory
+/// `open` opens the files of, and is still there. One that is there and
+/// cannot be opened is an error: not a "no".
+fn set_aside(open: impl FnOnce(&str) -> io::Result<Option<File>>) -> io::Result<bool> {
+    Ok(open(DAMAGED)?.is_some())
+}
+
+/// Looks at what the directory `open` opens the files of has on record.
+fn look(open: impl Fn(&str) -> io::Result<Option<File>>) -> io::Result<OnRecord> {
+    // The journal first. Nothing is held here, so a corelane may start in
+    // between and set an unreadable journal aside: it is then found either
+    // here, as one that makes no sense, or below, as one that was set
+    // aside. The other way round it could be missed in both places.
+    let listed = match open(JOURNAL)? {
+        None => Ok(Listed::new()),
+        Some(file) => Journal::read_from(file)?.map(|changes| {
+            changes
+                .into_iter()
+                .map(|((process, property), change)| (process, property, change))
+                .collect()
+        }),
+    };
+    Ok(OnRecord {
+        listed,
+        set_aside: set_aside(&open)?,
+    })
+}
+
 /// The journal of a directory, held so that no corelane can use it, and
 /// left exactly as it is.
 ///
@@ -379,30 +525,29 @@ pub struct Reserved {
 }
 
 impl Reserved {
-    /// What the journal says. Nothing is moved, removed or written.
+    /// What the directory has on record, each fact by itself: what its
+    /// journal lists, and whether an earlier one was set aside. Nothing is
+    /// moved, removed or written.
     ///
     /// # Errors
     ///
     /// Returns [`JournalError::Io`] when the journal cannot be read at
     /// all.
+    pub fn on_record(&self) -> Result<OnRecord, JournalError> {
+        look(|name| open_in(&self.dir, name)).map_err(|error| JournalError::Io {
+            doing: "reading the journal",
+            error,
+        })
+    }
+
+    /// What the journal says: what [`OnRecord`] comes to for its
+    /// directory. Nothing is moved, removed or written.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Reserved::on_record`].
     pub fn record(&self) -> Result<Record, JournalError> {
-        let io = |doing| move |error| JournalError::Io { doing, error };
-        let set_aside = self
-            .dir
-            .join(DAMAGED)
-            .try_exists()
-            .map_err(io("looking for a damaged journal"))?;
-        if set_aside {
-            return Ok(Record::Damaged);
-        }
-        Ok(
-            match Journal::read(&self.dir.join(JOURNAL)).map_err(io("reading the journal"))? {
-                None => Record::Empty,
-                Some(Ok(changes)) if changes.is_empty() => Record::Empty,
-                Some(Ok(_)) => Record::Pending,
-                Some(Err(_)) => Record::Damaged,
-            },
-        )
+        self.on_record().map(|found| found.record())
     }
 }
 
@@ -478,29 +623,36 @@ impl Journal {
         Ok((journal, Some(problem)))
     }
 
-    /// What the journal lists just now, for someone who only wants to
-    /// know. `open` is given the name of the journal in its directory and
-    /// opens it for reading, or says that there is no such file. Nothing
-    /// is held and nothing is changed, so this does not get in the way of
-    /// the corelane the journal belongs to, which replaces the file whole
-    /// whenever it saves.
+    /// What a directory has on record just now, for someone who only
+    /// wants to know. `open` is given the name of a file in the directory
+    /// and opens it for reading, or says that there is no such file.
+    /// Nothing is held and nothing is changed, so this does not get in the
+    /// way of the corelane the journal belongs to, which replaces the file
+    /// whole whenever it saves.
     ///
     /// # Errors
     ///
-    /// Returns an error when the journal is there and cannot be read, and
-    /// the inner error when it does not make sense.
-    pub fn peek(
-        open: impl FnOnce(&str) -> io::Result<Option<File>>,
-    ) -> io::Result<Result<Listed, FormatError>> {
-        let Some(file) = open(JOURNAL)? else {
-            return Ok(Ok(Vec::new()));
-        };
-        Ok(Self::read_from(file)?.map(|changes| {
-            changes
-                .into_iter()
-                .map(|((process, property), change)| (process, property, change))
-                .collect()
-        }))
+    /// Returns an error when a file of the record is there and cannot be
+    /// opened or read. That the journal does not make sense is no error:
+    /// it is what [`OnRecord::listed`] says then.
+    pub fn peek(open: impl Fn(&str) -> io::Result<Option<File>>) -> io::Result<OnRecord> {
+        look(open)
+    }
+
+    /// Whether a journal that could not be read was set aside in the
+    /// directory of this one, when it was opened or earlier, and is still
+    /// there: see [`DAMAGED`]. What this journal lists is then not all
+    /// that corelane may have left changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError::Io`] when what is there by that name cannot
+    /// be looked at.
+    pub fn has_set_aside(&self) -> Result<bool, JournalError> {
+        set_aside(|name| open_in(&self.dir, name)).map_err(|error| JournalError::Io {
+            doing: "looking for a journal that was set aside",
+            error,
+        })
     }
 
     /// Reads the journal file: `None` when there is none, otherwise the
@@ -598,12 +750,26 @@ impl Journal {
 
     /// Writes the journal to disk if it changed since it was last written.
     ///
+    /// Putting the new journal in place of the old one is tried again for
+    /// a moment when another program has one of them open, so this can take
+    /// a quarter of a second longer than the writing does.
+    ///
     /// # Errors
     ///
     /// Returns [`JournalError::Io`] when the journal cannot be written, and
     /// [`JournalError::Full`] when it would be larger than a journal that
     /// can be read back. The journal on disk is then still the previous one.
     pub fn save(&mut self) -> Result<(), JournalError> {
+        self.save_with(|new, journal| fs::rename(new, journal))
+    }
+
+    /// [`Journal::save`] with the step that puts the file that was written
+    /// in place of the journal left to the caller. It is given the two
+    /// paths, and is called again after a failure that may pass.
+    fn save_with(
+        &mut self,
+        mut replace: impl FnMut(&Path, &Path) -> io::Result<()>,
+    ) -> Result<(), JournalError> {
         if !self.unsaved {
             return Ok(());
         }
@@ -620,7 +786,9 @@ impl Journal {
         // The data must be on the disk before the name points at it.
         file.sync_all().map_err(io("flushing the journal"))?;
         drop(file);
-        fs::rename(&scratch, self.dir.join(JOURNAL)).map_err(io("replacing the journal"))?;
+        let journal = self.dir.join(JOURNAL);
+        persist(&REPLACE_AGAIN, may_pass, || replace(&scratch, &journal))
+            .map_err(io("replacing the journal"))?;
         self.unsaved = false;
         Ok(())
     }
@@ -788,12 +956,9 @@ corelane-journal 1
         let dir = TempDir::new("journal-peek");
         // The way someone who only looks opens a file of the directory.
         let peek = || {
-            Journal::peek(|name| match File::open(dir.path().join(name)) {
-                Ok(file) => Ok(Some(file)),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(error),
-            })
-            .unwrap()
+            let found = Journal::peek(|name| open_in(dir.path(), name)).unwrap();
+            assert!(!found.set_aside);
+            found.listed
         };
         assert_eq!(peek(), Ok(vec![]));
 
@@ -880,6 +1045,96 @@ corelane-journal 1
         fs::remove_file(&file).unwrap();
         fs::write(dir.path().join(DAMAGED), "what was this\n").unwrap();
         assert_eq!(reserved.record().unwrap(), Record::Damaged);
+    }
+
+    #[test]
+    fn a_journal_that_was_set_aside_is_no_clean_slate_to_anyone() {
+        let dir = TempDir::new("journal-set-aside");
+        let peek = || Journal::peek(|name| open_in(dir.path(), name)).unwrap();
+        let reserved = || Journal::reserve(dir.path()).unwrap().record().unwrap();
+        fs::write(dir.path().join(JOURNAL), "what is this\n").unwrap();
+
+        // Whoever opens the journal sets it aside and is told so, now and
+        // for as long as it is there.
+        let (journal, problem) = Journal::open(dir.path()).unwrap();
+        assert!(problem.is_some());
+        assert!(journal.is_empty());
+        assert!(journal.has_set_aside().unwrap());
+        drop(journal);
+        let (mut journal, problem) = Journal::open(dir.path()).unwrap();
+        assert_eq!(problem, None);
+        assert!(journal.has_set_aside().unwrap());
+
+        // Whoever only looks finds no journal, and is not told that
+        // nothing is left to put back.
+        let found = peek();
+        assert_eq!(found.listed, Ok(vec![]));
+        assert!(found.set_aside);
+        assert_eq!(found.record(), Record::Damaged);
+
+        // What a later run lists is listed, and is not all there may be.
+        journal.record(key(1), sets(&[], &[256])).unwrap();
+        journal.save().unwrap();
+        let found = peek();
+        assert_eq!(found.listed.as_ref().map(Vec::len), Ok(1));
+        assert!(found.set_aside);
+        assert_eq!(found.record(), Record::Damaged);
+        assert!(journal.has_set_aside().unwrap());
+        drop(journal);
+        // Whoever reserves the journal comes to the same.
+        assert_eq!(reserved(), Record::Damaged);
+
+        // It is settled by a person, who deletes the file. Nothing else
+        // has removed it or changed it meanwhile.
+        assert_eq!(
+            fs::read_to_string(dir.path().join(DAMAGED)).unwrap(),
+            "what is this\n"
+        );
+        fs::remove_file(dir.path().join(DAMAGED)).unwrap();
+        let found = peek();
+        assert!(!found.set_aside);
+        assert_eq!(found.record(), Record::Pending);
+        assert_eq!(reserved(), Record::Pending);
+        assert!(!open(&dir).has_set_aside().unwrap());
+    }
+
+    #[test]
+    fn what_is_on_record_comes_to_one_of_three_things() {
+        let listed = |changes: &[(ProcessKey, Change)]| -> Listed {
+            changes
+                .iter()
+                .map(|(process, change)| (*process, change.before.property(), change.clone()))
+                .collect()
+        };
+        let unreadable = FormatError {
+            line: 0,
+            kind: FormatErrorKind::Unreadable,
+        };
+        let comes_to = |listed: Result<Listed, FormatError>, set_aside| {
+            OnRecord { listed, set_aside }.record()
+        };
+        assert_eq!(comes_to(Ok(vec![]), false), Record::Empty);
+        assert_eq!(comes_to(Ok(listed(&example())), false), Record::Pending);
+        assert_eq!(comes_to(Err(unreadable.clone()), false), Record::Damaged);
+        // One that was set aside counts whatever the journal says now.
+        assert_eq!(comes_to(Ok(vec![]), true), Record::Damaged);
+        assert_eq!(comes_to(Ok(listed(&example())), true), Record::Damaged);
+        assert_eq!(comes_to(Err(unreadable), true), Record::Damaged);
+    }
+
+    #[test]
+    fn a_journal_set_aside_that_cannot_be_looked_at_is_not_taken_for_none() {
+        let dir = TempDir::new("journal-set-aside-unseen");
+        fs::write(dir.path().join(JOURNAL), EXAMPLE).unwrap();
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        // The journal can be read, and what may have been set aside cannot
+        // be looked at: that is not known, and is not said to be nothing.
+        let found = Journal::peek(|name| match name {
+            DAMAGED => Err(denied()),
+            name => open_in(dir.path(), name),
+        });
+        assert_eq!(found.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(set_aside(|_| Err(denied())).is_err());
     }
 
     #[test]
@@ -981,6 +1236,169 @@ corelane-journal 1
         assert!(matches!(journal.save(), Err(JournalError::Full)));
         assert_eq!(fs::read_to_string(dir.path().join(JOURNAL)).unwrap(), small);
         assert!(!dir.path().join(SCRATCH).exists());
+    }
+
+    #[test]
+    fn a_step_is_tried_again_only_after_a_failure_that_may_pass() {
+        let waits = [Duration::ZERO; 3];
+        let passing = |error: &io::Error| error.kind() == io::ErrorKind::Interrupted;
+        let interrupted = || io::Error::from(io::ErrorKind::Interrupted);
+        // What a step that fails as `failures` says comes to, and how often
+        // it was tried.
+        let run = |failures: &mut dyn Iterator<Item = io::Error>| {
+            let mut tries = 0;
+            let outcome = persist(&waits, passing, || {
+                tries += 1;
+                failures.next().map_or(Ok(tries), Err)
+            });
+            (outcome.map_err(|error| error.kind()), tries)
+        };
+
+        // Nothing is tried twice that worked.
+        assert_eq!(run(&mut std::iter::empty()), (Ok(1), 1));
+        // What passes is waited out.
+        assert_eq!(
+            run(&mut std::iter::repeat_with(interrupted).take(3)),
+            (Ok(4), 4)
+        );
+        // But not for ever: once for every wait, and the failure stands.
+        assert_eq!(
+            run(&mut std::iter::repeat_with(interrupted)),
+            (Err(io::ErrorKind::Interrupted), 4)
+        );
+        // What does not pass is not tried again, whenever it comes.
+        let lasting = || io::Error::from(io::ErrorKind::StorageFull);
+        assert_eq!(
+            run(&mut std::iter::once(lasting())),
+            (Err(io::ErrorKind::StorageFull), 1)
+        );
+        assert_eq!(
+            run(&mut [interrupted(), lasting()].into_iter()),
+            (Err(io::ErrorKind::StorageFull), 2)
+        );
+    }
+
+    #[test]
+    fn a_save_takes_a_fraction_of_a_second_longer_at_most() {
+        let longest: Duration = REPLACE_AGAIN.iter().sum();
+        assert!(longest <= Duration::from_millis(500), "{longest:?}");
+    }
+
+    /// What Windows says when another program has a file open and in the
+    /// way of a rename, and something it says that does not pass.
+    #[cfg(windows)]
+    mod refused {
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_DISK_FULL, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+        };
+
+        pub(super) const FOR_A_MOMENT: [u32; 3] = [
+            ERROR_ACCESS_DENIED,
+            ERROR_SHARING_VIOLATION,
+            ERROR_LOCK_VIOLATION,
+        ];
+        pub(super) const FOR_GOOD: u32 = ERROR_DISK_FULL;
+
+        pub(super) fn error(code: u32) -> std::io::Error {
+            std::io::Error::from_raw_os_error(i32::try_from(code).unwrap())
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_is_in_use_for_a_moment_is_a_failure_that_may_pass() {
+        for code in refused::FOR_A_MOMENT {
+            assert!(may_pass(&refused::error(code)), "{code}");
+        }
+        assert!(!may_pass(&refused::error(refused::FOR_GOOD)));
+        assert!(!may_pass(&io::Error::from(io::ErrorKind::NotFound)));
+        // An error that is not Windows' own has no code to go by.
+        assert!(!may_pass(&io::Error::other("something else")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_save_outlasts_a_journal_that_is_in_use_for_a_moment() {
+        for code in refused::FOR_A_MOMENT {
+            let dir = TempDir::new("journal-in-use");
+            let mut journal = open(&dir);
+            journal.record(key(1), sets(&[], &[256])).unwrap();
+
+            // Something looks at the file that was just written, and is
+            // done with it by the third try.
+            let mut tries = 0;
+            journal
+                .save_with(|new, journal| {
+                    tries += 1;
+                    if tries < 3 {
+                        return Err(refused::error(code));
+                    }
+                    fs::rename(new, journal)
+                })
+                .unwrap();
+            assert_eq!(tries, 3, "{code}");
+            drop(journal);
+
+            let journal = open(&dir);
+            assert_eq!(
+                journal.get(key(1), Property::CpuSets),
+                Some(&sets(&[], &[256]))
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_save_gives_up_on_a_journal_that_stays_in_use_and_can_be_made_again() {
+        let dir = TempDir::new("journal-kept-in-use");
+        let mut journal = open(&dir);
+        journal.record(key(1), sets(&[], &[256])).unwrap();
+        journal.save().unwrap();
+        journal.record(key(2), sets(&[], &[257])).unwrap();
+
+        let mut tries = 0;
+        let began = std::time::Instant::now();
+        let failed = journal.save_with(|_, _| {
+            tries += 1;
+            Err(refused::error(refused::FOR_A_MOMENT[1]))
+        });
+        // The thread that places programs is not held up for long.
+        assert!(began.elapsed() < Duration::from_secs(2));
+        assert!(
+            matches!(
+                failed,
+                Err(JournalError::Io {
+                    doing: "replacing the journal",
+                    ..
+                })
+            ),
+            "{failed:?}"
+        );
+        assert_eq!(tries, REPLACE_AGAIN.len() + 1);
+        // The journal on disk is still the one before.
+        let on_disk = fs::read_to_string(dir.path().join(JOURNAL)).unwrap();
+        assert!(on_disk.contains("256") && !on_disk.contains("257"));
+
+        // What was not written is still to be written.
+        journal.save().unwrap();
+        drop(journal);
+        assert_eq!(open(&dir).len(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_save_does_not_try_again_what_will_not_pass() {
+        let dir = TempDir::new("journal-refused");
+        let mut journal = open(&dir);
+        journal.record(key(1), sets(&[], &[256])).unwrap();
+
+        let mut tries = 0;
+        let failed = journal.save_with(|_, _| {
+            tries += 1;
+            Err(refused::error(refused::FOR_GOOD))
+        });
+        assert!(matches!(failed, Err(JournalError::Io { .. })), "{failed:?}");
+        assert_eq!(tries, 1);
     }
 
     #[test]

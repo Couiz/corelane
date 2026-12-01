@@ -21,6 +21,7 @@ use std::mem::{offset_of, size_of, zeroed};
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::ptr::null;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread::JoinHandle;
@@ -289,10 +290,26 @@ impl Drop for Session {
 }
 
 /// What the callback needs, at an address that stays put.
+///
+/// It is kept in an [`Arc`], and the address the callback is given is the
+/// one the `Arc` keeps it at. That address holds for as long as anyone has
+/// a reference, wherever the references themselves are moved. A `Box`
+/// would not do: the watcher is moved while the callback may already run,
+/// and moving a box ends the standing of every pointer taken from it
+/// before.
 struct Shared {
     sender: SyncSender<ProcessEvent>,
     /// Set when an event had to be dropped because the queue was full.
     missed: AtomicBool,
+}
+
+impl Shared {
+    /// What Windows is to hand the callback with every event: where
+    /// `shared` is kept. Whoever lets the callback run must hold a
+    /// reference to `shared` for as long as it may run.
+    fn context(shared: &Arc<Self>) -> *mut c_void {
+        Arc::as_ptr(shared).cast_mut().cast()
+    }
 }
 
 /// A consumer of the session. Closed when dropped, which also makes a
@@ -300,16 +317,17 @@ struct Shared {
 struct Trace(PROCESSTRACE_HANDLE);
 
 impl Trace {
-    /// Opens the session for reading. `shared` must stay where it is until
-    /// no `ProcessTrace` on this trace is running any more.
-    fn open(name: &mut [u16; NAME_UNITS], shared: &Shared) -> Result<Self, WatchError> {
+    /// Opens the session for reading. The callback is handed `shared`, so
+    /// whoever runs `ProcessTrace` on this trace must hold a reference to
+    /// it until that has returned.
+    fn open(name: &mut [u16; NAME_UNITS], shared: &Arc<Shared>) -> Result<Self, WatchError> {
         // SAFETY: the structure is plain data for which all zeroes is valid.
         let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { zeroed() };
         logfile.LoggerName = name.as_mut_ptr();
         logfile.Anonymous1.ProcessTraceMode =
             PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
         logfile.Anonymous2.EventRecordCallback = Some(on_event);
-        logfile.Context = std::ptr::from_ref(shared).cast_mut().cast::<c_void>();
+        logfile.Context = Shared::context(shared);
         // SAFETY: `logfile` is fully initialised and `name` outlives the
         // call; Windows copies what it needs.
         let trace = unsafe { OpenTraceW(&raw mut logfile) };
@@ -361,9 +379,11 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     let Some(event) = decode(descriptor.Id, descriptor.Version, data) else {
         return;
     };
-    // SAFETY: `UserContext` is the `Shared` that `Trace::open` handed to
-    // Windows. The watcher keeps it boxed, and frees it only after the
-    // thread that runs this callback has ended.
+    // SAFETY: `UserContext` is where `Shared::context` found the `Shared`
+    // that `Trace::open` handed to Windows. It is kept in an `Arc`, and the
+    // thread this callback runs on holds a reference to it until
+    // `ProcessTrace` has returned. It is only ever shared, never written to
+    // as a whole.
     let shared = unsafe { &*record.UserContext.cast::<Shared>() };
     match shared.sender.try_send(event) {
         // The receiver being gone only means nobody listens any more.
@@ -378,9 +398,9 @@ pub struct Watcher {
     session: Option<Session>,
     trace: Option<Trace>,
     thread: Option<JoinHandle<u32>>,
-    /// Boxed so that the address Windows was given stays valid wherever the
-    /// watcher is moved. Freed after the thread has ended: see `Drop`.
-    shared: Box<Shared>,
+    /// What the callback writes to. The thread that runs the callback
+    /// holds a reference of its own, so this one may go at any time.
+    shared: Arc<Shared>,
     /// Released last, so that no other watcher starts while this one still
     /// has a session.
     _lock: File,
@@ -425,21 +445,28 @@ impl Watcher {
         session.enable_process_events()?;
 
         let (sender, receiver) = sync_channel(QUEUE);
-        let shared = Box::new(Shared {
+        let shared = Arc::new(Shared {
             sender,
             missed: AtomicBool::new(false),
         });
         let trace = Trace::open(&mut name, &shared)?;
 
         let handle = trace.0.Value;
+        // The callback runs inside `ProcessTrace` and nowhere else, so the
+        // thread that calls it is the one to keep what the callback is
+        // handed.
+        let handed = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
             .name("corelane-events".to_owned())
             .spawn(move || {
                 let trace = PROCESSTRACE_HANDLE { Value: handle };
                 // Returns when the session is stopped or the trace closed.
-                // SAFETY: `trace` is one open handle, and null times mean
-                // "everything".
-                unsafe { ProcessTrace(&raw const trace, 1, null(), null()) }
+                // SAFETY: `trace` is one open handle, null times mean
+                // "everything", and `handed` keeps what the callback is
+                // given in place until the call has returned.
+                let code = unsafe { ProcessTrace(&raw const trace, 1, null(), null()) };
+                drop(handed);
+                code
             })
             .map_err(|error| WatchError::Io {
                 doing: "starting the thread that receives events",
@@ -517,8 +544,8 @@ impl Drop for Watcher {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        // `shared` is freed after this, now that no callback can run, and
-        // the lock is released last of all.
+        // No callback can run any more. The lock is released after this,
+        // last of all.
     }
 }
 
@@ -569,6 +596,94 @@ mod tests {
             ProcessEvent::Exited { process } => Some(process),
             ProcessEvent::Started { .. } => None,
         }
+    }
+
+    /// When the processes of [`report_exit`] were created.
+    const CREATED: u64 = 0x01DB_1234_5678_9ABC;
+
+    /// Calls the callback as Windows does, with an event from `provider`
+    /// that says the process `pid` exited, in the first layout that event
+    /// had, and with `context` for what the trace was opened with.
+    ///
+    /// # Safety
+    ///
+    /// `context` must be null, or where a `Shared` is kept that stays there
+    /// until this returns.
+    unsafe fn report_exit(provider: GUID, pid: u32, context: *mut c_void) {
+        let mut data = Vec::new();
+        data.extend(pid.to_le_bytes());
+        data.extend(CREATED.to_le_bytes());
+        let mut record = EVENT_RECORD::default();
+        record.EventHeader.ProviderId = provider;
+        record.EventHeader.EventDescriptor.Id = 2;
+        record.UserData = data.as_mut_ptr().cast();
+        record.UserDataLength = u16::try_from(data.len()).unwrap();
+        record.UserContext = context;
+        // SAFETY: the record is whole and its data is as long as it says,
+        // both until the call returns, and the caller vouches for the
+        // context.
+        unsafe { on_event(&raw mut record) };
+    }
+
+    fn exit_of(pid: u32) -> ProcessEvent {
+        ProcessEvent::Exited {
+            process: Subject {
+                pid,
+                created: Some(CREATED),
+            },
+        }
+    }
+
+    #[test]
+    fn the_callback_hands_events_on_wherever_the_references_have_gone() {
+        let (sender, receiver) = sync_channel(2);
+        let shared = Arc::new(Shared {
+            sender,
+            missed: AtomicBool::new(false),
+        });
+        // What Windows is given when the trace is opened. An address as a
+        // number, so that it can be handed to another thread as Windows
+        // hands it to the one that runs the callback.
+        let context = Shared::context(&shared) as usize;
+        // As a watcher does it: one reference goes to the thread the
+        // callback runs on, and the other is moved about with the watcher
+        // while that thread is already running.
+        let handed = Arc::clone(&shared);
+        let moved_about = Box::new(shared);
+        let events = std::thread::spawn(move || {
+            let context = context as *mut c_void;
+            let other = GUID::from_u128(0x1234_5678_9abc_def0_1234_5678_9abc_def0);
+            // Not an event of the provider that was asked for.
+            // SAFETY: `handed` keeps the `Shared` the context is the
+            // address of, here and below.
+            unsafe { report_exit(other, 1, context) };
+            // One that came with nothing to hand it on to.
+            // SAFETY: the context is null.
+            unsafe { report_exit(PROVIDER, 2, std::ptr::null_mut()) };
+            // SAFETY: the callback takes a missing record for none.
+            unsafe { on_event(std::ptr::null_mut()) };
+            // One more than there is room for.
+            for pid in [10, 20, 30] {
+                // SAFETY: as for the first.
+                unsafe { report_exit(PROVIDER, pid, context) };
+            }
+            drop(handed);
+        });
+        events.join().unwrap();
+
+        let shared = *moved_about;
+        assert_eq!(receiver.try_recv(), Ok(exit_of(10)));
+        assert_eq!(receiver.try_recv(), Ok(exit_of(20)));
+        assert!(receiver.try_recv().is_err());
+        // The third found the queue full, and that is on record.
+        assert!(shared.missed.swap(false, Ordering::Relaxed));
+
+        // With nobody left to receive, events are dropped and not missed.
+        drop(receiver);
+        // SAFETY: `shared` keeps the `Shared` the context is the address
+        // of.
+        unsafe { report_exit(PROVIDER, 40, Shared::context(&shared)) };
+        assert!(!shared.missed.load(Ordering::Relaxed));
     }
 
     #[test]

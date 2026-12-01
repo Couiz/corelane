@@ -19,8 +19,8 @@ does not pass.
 
 ## Checking a download with corelane
 
-Put the files in one folder, the manifest and its signature among them, and
-name the folder to a corelane you already have:
+Put the files in a folder of their own, the manifest and its signature among
+them, and name the folder to a corelane you already have:
 
 ```console
 > corelane verify Downloads\corelane
@@ -31,22 +31,84 @@ corelane.manifest in Downloads\corelane is signed by the makers of corelane. It 
   corelane-0.1.0-windows-x64.zip  761432 bytes  as signed
 
 Every file of the release is here, and is the one the release names.
-Whatever else is in the folder was not looked at.
+The folder holds nothing else.
 ```
 
 - A corelane checks with the key it was built with, so use one you trust:
   the one that is installed, not the one that was just downloaded.
 - Nothing is changed and nothing in the folder is run.
-- Only the files the manifest names are looked at. One that is not in the
-  folder is listed as `not here when looked for`; that is no fault as long as
-  one of them is there.
+- Only the files the manifest names are opened and compared. One that is not
+  in the folder is listed as `not here when looked for`; that is no fault as
+  long as one of them is there.
 - What is said holds for each file as it was when it was looked at. A file
   that was read cannot be changed while corelane looks at the rest; one that
   was not there may have been put there since.
+- The signature says who made a release, not how new it is. An older release
+  passes like any other; one that is older than the corelane that checks it
+  gets a line that says so. Whether there is a newer release than both,
+  corelane cannot tell: it does not go to the network.
+
+### What else is in the folder
+
+A program is not alone in its folder. Windows can make it load what lies
+beside it: a library by a name the program asks for, or what a folder such as
+`corelane.exe.local` holds. A `corelane.exe` that is as signed can so be made
+to run something that is not, with the rights it was started with. So
+`corelane verify` also asks the folder for the names of everything in it, and
+says what the release does not name:
+
+```console
+Every file of the release is here, and is the one the release names.
+
+The folder also holds 2 things that the release does not name:
+
+  "bcrypt.dll"
+  "corelane.exe.local"
+
+Windows can make a program load what lies beside it, so a program that is started from this folder may run something that was not checked. Keep the files of the release in a folder that holds nothing else, and check again.
+```
+
+Do what it says before you start a program from the folder: move the files
+of the release to a new folder, or take everything else out, and check
+again. What comes out of the archive counts too, if it is unpacked where it
+was checked. The line `The folder holds nothing else.` is printed only when
+that is so.
+
+- Everything the release does not name is reported alike: a file, a folder
+  or a link, whatever it is called. corelane does not sort them into
+  dangerous and harmless, because which names Windows acts on is not for a
+  list to keep up with.
+- Something counts as the release's only if it is what was checked. Windows
+  mostly takes `CORELANE.EXE` for `corelane.exe`, and then it is that file
+  that is compared. A folder can be made to tell the two apart and to hold
+  both: the one that was not compared is reported. So is a second name, a
+  hard link, for a file that was compared. What has a name of the release
+  and could not be opened is reported as `not checked`, and is listed here
+  as well unless it has exactly that name, letter case included.
+- Only names are read. Nothing the release does not name is opened, and no
+  link is followed. So the list does not show what is in a folder that is
+  listed or behind a link, what was put into the folder after it was listed,
+  the other streams of a file, such as the one Windows adds to say where a
+  download came from, or a short name such as `CORELA~1.EXE` that a file
+  answers to besides its own. A short name leads to a file that is reported
+  by its own name, or to a file of the release, which is as signed by
+  whatever name it is reached; a program is started from the stream that was
+  compared, and a library is not found in another.
+- The folder may hold any number of things. Up to 1000 are counted and the
+  first 10 are named, in the order Windows lists them; the report says when
+  there are more than it named or counted.
+- The names are someone else's words. Each is written between quotation
+  marks on a line of its own, with every character that is not a printable
+  character of ASCII as its number, `<U+202E>` for example, so that a name
+  cannot act on the terminal or pass for what corelane says. A name in
+  another script therefore shows as numbers. `<`, `"` and a space at either
+  end of a name are written as numbers too, and a name longer than 64
+  characters as shown ends in `<...>`.
+- If the folder cannot be listed, the report says so, with the same advice.
 
 | Exit code | Meaning |
 | --------- | ------- |
-| 0 | The manifest is signed, at least one file the release names was read and is that file, and each of the others either is too or was not there when it was looked for. |
+| 0 | The manifest is signed, at least one file the release names was read and is that file, and each of the others either is too or was not there when it was looked for. This answers for the files the release names and for nothing else: what else the folder holds is warned about in the report and does not change the exit code. |
 | 1 | Any failure. A file that could not be opened or read counts like a file that is another, and so does a report that could not be written, to a program that stopped reading for example. |
 | 2 | The command line could not be understood. |
 
@@ -94,6 +156,10 @@ Get-Item corelane.exe, corelane-tray.exe | ForEach-Object {
     '{0} {1} {2}' -f $_.Name, $_.Length, (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower()
 }
 ```
+
+Neither step looks at [what else is in the folder](#what-else-is-in-the-folder).
+Before you start a program from it, see that it holds nothing but the files
+of the release: `Get-ChildItem -Force` lists them, hidden ones included.
 
 ## The manifest
 
