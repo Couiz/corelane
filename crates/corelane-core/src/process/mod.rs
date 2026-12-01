@@ -65,6 +65,26 @@ pub enum Image {
 }
 
 impl Image {
+    /// What a process is known by, going by the two forms in which Windows
+    /// names the program it runs: `usual`, the full path in the form paths
+    /// usually have, and `native`, the form the kernel uses. Either is
+    /// `None` when Windows will not say.
+    ///
+    /// The path in the usual form is what a process is known by wherever
+    /// there is one. `native` is asked for only where there is none, which
+    /// is the case for a process without an executable file, and
+    /// [`Image::without_file`] says what it makes the process.
+    #[must_use]
+    pub fn known_by(
+        usual: Option<String>,
+        native: impl FnOnce() -> Option<String>,
+    ) -> Option<Self> {
+        match usual {
+            Some(path) => Some(Self::Path(path.into())),
+            None => Self::without_file(&native()?),
+        }
+    }
+
     /// What a process is known by when Windows has no path for it in the
     /// ordinary form, going by `native`: what Windows calls its program in
     /// the form the kernel uses.
@@ -357,6 +377,33 @@ mod tests {
         ] {
             assert_eq!(Image::without_file(native), None, "{native}");
         }
+    }
+
+    #[test]
+    fn a_process_windows_has_no_path_for_is_known_by_its_bare_name() {
+        let native = |name: &'static str| move || Some(name.to_owned());
+        // No path in the usual form, which is what asking for the path of
+        // `vmmemWSL` comes to, and a bare name in the kernel's form.
+        assert_eq!(
+            Image::known_by(None, native("vmmemWSL")),
+            Some(Image::Name("vmmemWSL".into()))
+        );
+        // No path and no name to speak of: `System`, or an ordinary
+        // program whose path could not be put in the usual form.
+        assert_eq!(Image::known_by(None, native("")), None);
+        assert_eq!(
+            Image::known_by(None, native(r"\Device\HarddiskVolume3\Games\game.exe")),
+            None
+        );
+        assert_eq!(Image::known_by(None, || None), None);
+        // Where there is a path, that is what the process is known by, and
+        // the kernel's form is not asked for.
+        assert_eq!(
+            Image::known_by(Some(r"C:\Games\game.exe".to_owned()), || {
+                panic!("the kernel's form was asked for")
+            }),
+            Some(Image::Path(r"C:\Games\game.exe".into()))
+        );
     }
 
     #[test]

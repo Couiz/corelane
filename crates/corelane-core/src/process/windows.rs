@@ -456,13 +456,12 @@ impl Handle {
     /// have (`C:\Games\game.exe`). The few processes Windows makes without
     /// an executable file have no such path, and asking for it fails. What
     /// is left then is the name Windows gives the program in the form the
-    /// kernel uses, and [`Image::without_file`] says whether that is the
-    /// name of such a process.
+    /// kernel uses, and [`Image::known_by`] says whether that is the name
+    /// of such a process.
     fn image(&self) -> Option<Image> {
-        match self.image_name(PROCESS_NAME_WIN32) {
-            Some(path) => Some(Image::Path(path.into())),
-            None => Image::without_file(&self.image_name(PROCESS_NAME_NATIVE)?),
-        }
+        Image::known_by(self.image_name(PROCESS_NAME_WIN32), || {
+            self.image_name(PROCESS_NAME_NATIVE)
+        })
     }
 
     /// What Windows calls the program this process runs, in one of the two

@@ -266,8 +266,9 @@ pub enum Skip {
     Unknown,
     /// It has no executable file: Windows made it for work of its own, as
     /// it makes the virtual machine of WSL 2 and the process that keeps
-    /// the registry. Whatever session it is in, only a rule that names it
-    /// places it.
+    /// the registry. Whatever session it is in, `[background]` does not
+    /// move it: only a rule that names it places it, or a game that
+    /// started it.
     NoFile,
     /// It runs in another session than the engine: a service, or a program
     /// of another user.

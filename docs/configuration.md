@@ -93,7 +93,10 @@ cores = ["freq", "e-cores"]
 ```
 
 This rule moves the whole virtual machine, and with it everything that runs
-inside WSL. corelane cannot place single Linux programs.
+inside WSL. corelane cannot place single Linux programs. Like every rule, it
+[changes nothing](#groups-a-processor-does-not-have) on a processor that has
+none of its groups, and then writes nothing to the log either:
+`corelane validate` shows which processors the rule comes to on yours.
 
 - The name is compared like a file name, with the same wildcards and the same
   rules for [letter case](#letter-case). It has no `.exe` at its end, so
