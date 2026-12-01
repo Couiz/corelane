@@ -16,5 +16,8 @@ path = "src/main.rs"
 [dependencies]
 corelane-core.workspace = true
 
+[dev-dependencies]
+corelane-test-support.workspace = true
+
 [lints]
 workspace = true
