@@ -12,7 +12,7 @@ Games on the 3D V-Cache cores, everything else on the other cores, on Windows.
   <img src="assets/readme/lanes-light.svg" width="720" alt="A 16-core Ryzen 9 X3D twice: everything crowded onto the V-Cache cores, then separated by corelane.">
 </picture>
 
-<sub>Top: Game Mode with AMD's driver parks the other cores. Bottom: corelane.</sub>
+<sub>Top: Game Mode lets Windows park the other cores during a game. Bottom: corelane.</sub>
 
 </div>
 
@@ -72,7 +72,7 @@ Half the cores of a Ryzen 9 X3D have 3D V-Cache. The usual fix parks the others 
    ```
 
    `.\corelane topology` shows your processor.
-4. **Ask the doctor.** `.\corelane doctor` lists what is in corelane's way and how to fix it. Above all, Game Mode with AMD's 3D V-Cache Performance Optimizer can keep the other cores parked: turn Game Mode off under Settings > Gaming.
+4. **Ask the doctor.** `.\corelane doctor` lists what is in corelane's way and how to fix it. Above all, it says whether Windows may park the other cores during a game, which Game Mode can bring about, and whether turning Game Mode off ends that ([more](docs/how-it-works.md#game-mode-and-parked-cores)).
 5. **Try.** No program has been touched yet. In PowerShell as administrator (same folder, your own account):
 
    ```powershell

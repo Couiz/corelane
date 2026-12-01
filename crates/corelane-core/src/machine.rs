@@ -92,11 +92,12 @@ fn game_mode_from(code: u32, value: u32) -> Result<GameMode, u32> {
 /// on some of their cores, the 3D V-Cache Performance Optimizer.
 ///
 /// As far as the code of one version of it was read (1.0.0.12), and it
-/// was not watched at work, the service parks nothing: all it does is have AMD's driver told which half
-/// of the processor is to rank first, the cores without the extra cache as
-/// a rule and the ones with it while Windows' power mode is the one for
-/// games. Whether cores are parked is up to the power configuration, which
-/// [`crate::power`] reads, and is so whether this service runs or not.
+/// was not watched at work, the service parks nothing: all it does is have
+/// AMD's driver told which half of the processor is to rank first, the
+/// cores without the extra cache as a rule and the ones with it while
+/// Windows' power mode is the one for games. Whether cores are parked is
+/// up to the power configuration, which [`crate::power`] reads, and is so
+/// whether this service runs or not.
 ///
 /// # Errors
 ///
