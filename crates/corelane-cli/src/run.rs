@@ -4,7 +4,7 @@
 //! words. What is here sends those lines to the terminal.
 
 #[cfg(windows)]
-pub(crate) use windows::serve;
+pub(crate) use windows::{recover, serve};
 
 #[cfg(windows)]
 mod windows {
@@ -13,7 +13,7 @@ mod windows {
     use corelane_core::config::Config;
     use corelane_core::datadir::DataDirError;
     use corelane_core::output::Lines;
-    use corelane_core::run::{self, Inbox, Report, RunError, Served};
+    use corelane_core::run::{self, Inbox, Recovered, Report, RunError, Served};
     use corelane_core::text;
     use corelane_core::topology::Topology;
 
@@ -108,6 +108,57 @@ mod windows {
         // that is stuck does not keep the program from ending.
         let _ = lines.finish(LAST_WORDS);
         Ok(complaints(&served))
+    }
+
+    /// Puts back what a corelane that did not get to stop left changed,
+    /// for when there is nothing to serve with: a configuration or a
+    /// processor that cannot be used is no reason to leave programs as
+    /// that corelane left them. What came of it goes to standard output,
+    /// and what went wrong to standard error.
+    ///
+    /// Without administrator rights there is nothing to be done, and
+    /// nothing more is said: `run` needs them anyway, and the person is
+    /// told why it did not start already.
+    pub(crate) fn recover() {
+        // Only for the words. Without it the programs are put back all the
+        // same, and no more is said than that the record was gone through.
+        let topology = corelane_core::topology::detect().ok();
+        let mut said = Vec::new();
+        let mut unsaid = false;
+        let recovered = run::recover(|report| match &topology {
+            Some(topology) => said.extend(text::report(&report, topology)),
+            None => unsaid = true,
+        });
+        if unsaid {
+            said.push(
+                "the record an earlier corelane left of its changes was gone through; the \
+                 processor could not be read, so what came of each is not said here"
+                    .to_owned(),
+            );
+        }
+        if let Ok(mut lines) = Lines::to(std::io::stdout()) {
+            for line in said {
+                lines.say(line);
+            }
+            let _ = lines.finish(LAST_WORDS);
+        }
+        let complaint = match recovered {
+            // Another corelane has the record, and looks after it.
+            Ok(Recovered::Done { left: 0 } | Recovered::InUse)
+            | Err(RunError::DataDir(DataDirError::NeedsAdministrator)) => return,
+            Ok(Recovered::Done { left }) => complaints(&Served {
+                errors: Vec::new(),
+                left,
+            })
+            .concat(),
+            Err(error) => format!(
+                "what an earlier corelane may have left changed could not be seen to: {error}"
+            ),
+        };
+        if let Ok(mut errors) = Lines::to(std::io::stderr()) {
+            errors.say(format!("error: {complaint}"));
+            let _ = errors.finish(LAST_WORDS);
+        }
     }
 
     #[cfg(test)]

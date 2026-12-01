@@ -557,22 +557,36 @@ fn validate(file: Option<PathBuf>) -> ExitCode {
 /// Places programs as a configuration file says until Ctrl+C. What happens
 /// goes to standard output as it happens. The exit code says whether it
 /// went on until it was asked to stop and then put everything back.
+///
+/// What a corelane that did not get to stop left changed is put back even
+/// when there is nothing to serve with: see [`recover`].
 fn run(file: Option<PathBuf>) -> ExitCode {
-    let Some(config) = config_file(file).and_then(|file| load(&file)) else {
+    let ready = config_file(file)
+        .and_then(|file| load(&file))
+        .and_then(|config| match detect() {
+            Ok(topology) => Some((config, topology)),
+            Err(message) => {
+                complain!("error: {message}");
+                None
+            }
+        });
+    let Some((config, topology)) = ready else {
+        recover();
         return ExitCode::FAILURE;
     };
-    match detect() {
-        Ok(topology) if serve(config, &topology) => ExitCode::SUCCESS,
-        Ok(_) => ExitCode::FAILURE,
-        Err(message) => {
-            complain!("error: {message}");
-            ExitCode::FAILURE
-        }
+    if serve(config, &topology) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
 #[cfg(windows)]
-use run::serve;
+use run::{recover, serve};
+
+/// Puts back what a corelane that did not get to stop left changed.
+#[cfg(not(windows))]
+fn recover() {}
 
 /// Places programs as `config` says until Ctrl+C, and returns whether all
 /// went well.
