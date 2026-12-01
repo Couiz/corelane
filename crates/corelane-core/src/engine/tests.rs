@@ -3650,15 +3650,13 @@ fn a_process_without_an_executable_file_that_refuses_is_reported_once() {
 
     let notices = engine.started(registry.clone()).unwrap();
 
-    assert_eq!(
-        notices,
-        [placed(
-            &registry,
-            Source::Rule { line: 1 },
-            sets("freq"),
-            Err(ApplyError::Process(ProcessError::Denied))
-        )]
+    let refused = placed(
+        &registry,
+        Source::Rule { line: 1 },
+        sets("freq"),
+        Err(ApplyError::Process(ProcessError::Denied)),
     );
+    assert_eq!(notices, std::slice::from_ref(&refused));
     assert_eq!(machine.cores(124), anywhere());
     assert!(engine.applier.journal().is_empty());
 
@@ -3674,9 +3672,61 @@ fn a_process_without_an_executable_file_that_refuses_is_reported_once() {
     // Not even once it would take the change: what was refused is not
     // asked for again.
     machine.fake.refusing.borrow_mut().clear();
-    assert_eq!(engine.sync(vec![registry]).unwrap(), []);
+    assert_eq!(engine.sync(vec![registry.clone()]).unwrap(), []);
     assert_eq!(machine.cores(124), anywhere());
+
+    // A pause has nothing to put back and nothing to say. It makes the
+    // engine forget what it asked of every process, so going on asks this
+    // one once more, and says once what came of it.
+    machine.fake.refusing.borrow_mut().insert(124);
+    assert_eq!(engine.release().unwrap(), []);
+    assert_eq!(engine.sync(vec![registry.clone()]).unwrap(), [refused]);
+    assert_eq!(engine.sync(vec![registry]).unwrap(), []);
+    assert!(engine.applier.journal().is_empty());
     assert_eq!(engine.stop().unwrap(), []);
+}
+
+#[test]
+fn a_process_without_an_executable_file_that_will_not_go_back_is_said_once() {
+    let machine = Machine::new("engine-no-file-stuck");
+    let mut engine = machine.engine_with(WITH_MACHINE, &ryzen_9950x3d());
+    let vm = without_file(500, "vmmemWSL");
+    run(&machine, &mut engine, vm.clone());
+    machine.fake.refusing.borrow_mut().insert(500);
+
+    // Its rule is gone, and it gives nothing back: said by its name, once
+    // for each value.
+    let stuck = [
+        not_released(&vm, Property::CpuSets, ProcessError::Denied),
+        not_released(&vm, Property::Priority, ProcessError::Denied),
+    ];
+    assert_eq!(
+        engine.reconfigure(setup(CONFIG, &ryzen_9950x3d())).unwrap(),
+        stuck
+    );
+    // It is tried at every look, like any program, and not said again.
+    for _ in 0..3 {
+        assert_eq!(engine.sync(vec![vm.clone()]).unwrap(), []);
+        assert_eq!(machine.cores(500), sets("freq:no-smt"));
+    }
+
+    // A pause gives its own account, and going on has nothing to add.
+    assert_eq!(engine.release().unwrap(), stuck);
+    assert_eq!(engine.sync(vec![vm.clone()]).unwrap(), []);
+
+    // That it went back at last is said, by its name again.
+    machine.fake.refusing.borrow_mut().clear();
+    assert_eq!(
+        engine.sync(vec![vm.clone()]).unwrap(),
+        [
+            released(&vm, Property::CpuSets, Released::Restored),
+            released(&vm, Property::Priority, Released::Restored),
+        ]
+    );
+    assert_eq!(machine.cores(500), anywhere());
+    assert_eq!(machine.priority(500), NORMAL);
+    assert!(engine.applier.journal().is_empty());
+    assert!(engine.unreturned.is_empty());
 }
 
 #[test]
@@ -3746,4 +3796,78 @@ fn a_game_brings_along_what_it_starts_even_without_an_executable_file() {
             placed(&child, source, ABOVE, Ok(Applied::Changed)),
         ]
     );
+}
+
+#[test]
+fn what_a_game_without_an_executable_file_started_stays_its_like_any_games() {
+    /// A game that has no executable file, below a path that every file
+    /// of a name like it matches, and that its bare name would match too
+    /// if it were ever put to a rule as a path.
+    const NAMED_GAME: &str = r#"
+[[rule]]
+path = "**/vmmem*"
+cores = "ccd1"
+
+[[rule]]
+name = "vmmemWSL"
+cores = "cache"
+game = true
+
+[background]
+cores = "freq"
+"#;
+    /// [`NAMED_GAME`] with the process no longer a game.
+    const NAMED_NO_GAME: &str = r#"
+[[rule]]
+name = "vmmemWSL"
+cores = "cache"
+
+[[rule]]
+name = "game.exe"
+cores = "cache"
+game = true
+
+[background]
+cores = "freq"
+"#;
+    let machine = Machine::new("engine-no-file-lineage");
+    let mut engine = machine.engine_with(NAMED_GAME, &ryzen_9950x3d());
+    let vm = without_file(500, "vmmemWSL");
+    let helper = child_of(500, program(510, "helper.exe"));
+    let source = Source::Game { line: 6 };
+    let as_the_games = [
+        placed(&helper, source, sets("cache"), Ok(Applied::Changed)),
+        Notice::BackgroundOn,
+    ];
+
+    // The game is remembered by its name, and it is the `name` rule that
+    // says the name is a game: the path above it is not asked.
+    run(&machine, &mut engine, vm);
+    let notices = run(&machine, &mut engine, helper.clone());
+    assert_eq!(notices[..1], as_the_games[..1]);
+
+    // It stays the game's when the game is gone, through a pause...
+    end(&machine, &mut engine, 500);
+    assert!(engine.background_applies());
+    engine.release().unwrap();
+    assert_eq!(machine.cores(510), anywhere());
+    assert_eq!(engine.sync(vec![helper.clone()]).unwrap(), as_the_games);
+    // ...and through a reload of the same configuration,
+    assert_eq!(
+        engine
+            .reconfigure(setup(NAMED_GAME, &ryzen_9950x3d()))
+            .unwrap(),
+        []
+    );
+    // for as long as the configuration has that name as a game.
+    assert_eq!(
+        engine
+            .reconfigure(setup(NAMED_NO_GAME, &ryzen_9950x3d()))
+            .unwrap(),
+        [
+            Notice::BackgroundOff,
+            released(&helper, Property::CpuSets, Released::Restored),
+        ]
+    );
+    assert_eq!(machine.cores(510), anywhere());
 }

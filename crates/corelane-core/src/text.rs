@@ -621,6 +621,69 @@ mod tests {
     }
 
     #[test]
+    fn the_name_of_a_process_without_a_file_cannot_take_over_what_shows_it() {
+        let topology = topology();
+        // Windows makes these processes and names them, and still the name
+        // is not corelane's own words: it is shown like a file name.
+        let image = named("vmmem\u{1b}[2J\nWSL\u{202e}");
+        let shown = "vmmem\u{fffd}[2J\u{fffd}WSL\u{fffd}";
+
+        let line = placed(
+            &topology,
+            Some(image.clone()),
+            Source::Rule { line: 3 },
+            Value::Priority(PriorityClass::Idle),
+            Ok(Applied::Changed),
+        )
+        .unwrap();
+        assert_eq!(
+            line,
+            format!("{shown} (1234): priority idle (rule on line 3)")
+        );
+        assert!(!line.chars().any(acts), "{line:?}");
+
+        let refused = placed(
+            &topology,
+            Some(image.clone()),
+            Source::Rule { line: 3 },
+            Value::Priority(PriorityClass::Idle),
+            Err(ApplyError::Process(ProcessError::Denied)),
+        )
+        .unwrap();
+        assert!(refused.starts_with(&format!("{shown} (1234): could not set")));
+        assert!(!refused.chars().any(acts), "{refused:?}");
+
+        let released = notice(
+            &Notice::Released {
+                release: Release {
+                    process: process(77),
+                    property: Property::Priority,
+                    outcome: Ok(Released::Restored),
+                },
+                image: Some(image.clone()),
+            },
+            &topology,
+        );
+        assert_eq!(
+            released.unwrap(),
+            format!("{shown} (77): priority put back")
+        );
+        let change = crate::journal::Change::new(
+            Value::Priority(PriorityClass::Normal),
+            Value::Priority(PriorityClass::Idle),
+        );
+        assert_eq!(
+            on_record(
+                process(77),
+                Sighting::Running(Some(&image)),
+                &change,
+                &topology
+            ),
+            format!("{shown} (77): priority idle")
+        );
+    }
+
+    #[test]
     fn a_placement_that_changed_nothing_has_no_line() {
         let topology = topology();
         for outcome in [
