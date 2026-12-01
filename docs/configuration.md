@@ -86,14 +86,16 @@ of WSL 2: whatever runs inside WSL shows up as its processor time. A `name`
 rule matches such a process by the name Windows has for it:
 
 ```toml
-# The WSL 2 virtual machine, and with it everything that runs inside WSL.
+# The process of the WSL 2 virtual machine.
 [[rule]]
 name = "vmmemWSL"
 cores = ["freq", "e-cores"]
 ```
 
-This rule moves the virtual machine as a whole: corelane cannot place single
-Linux programs. Like every rule, it
+This rule sets the CPU Sets of the virtual machine's process, as a whole:
+corelane cannot place single Linux programs. That Windows then keeps the
+work inside WSL on those CPUs follows from how CPU Sets work but has not been
+measured. Like every rule, it
 [changes nothing](#groups-a-processor-does-not-have) on a processor that has
 none of its groups, and then writes nothing to the log either:
 `corelane validate` shows which processors the rule comes to on yours.
@@ -109,7 +111,9 @@ none of its groups, and then writes nothing to the log either:
   started it.
 
 Such a rule works like any other: what it changes is written to the log, and
-put back when corelane pauses or stops, or when the rule is removed.
+put back when corelane pauses or stops. When the configuration is reloaded
+without the rule, the next rule that matches the process applies to it, and
+what no rule asks for any more is put back.
 
 Windows does not let every one of these processes be changed. On Windows 11,
 `vmmemWSL` accepts [CPU Sets](#cpu-sets-not-affinity-masks). `Registry` and
