@@ -5,17 +5,17 @@ Commands are typed in PowerShell, in the folder that holds corelane: `.\corelane
 | Command | What it does | Administrator terminal | What it changes |
 | ------- | ------------ | ---------------------- | --------------- |
 | `topology` | Shows your processor and the core groups it has. | not needed | Nothing. |
-| `init` | Creates a configuration to start from, with every rule switched off. | refused | Writes that one file. One that is there already is left as it is. |
+| `init` | Creates a configuration to start from, with every rule switched off. | refused ([with one exception](#the-configuration-file)) | Writes that one file. One that is there already is left as it is. |
 | `validate [FILE]` | Checks a configuration and shows which cores each rule comes to. | not needed | Nothing. |
-| `run [FILE]` | Places programs as the configuration says until Ctrl+C, then puts everything back. | required | The cores and priority of running programs, while it runs. |
-| `status` | Says whether corelane is running, installed and validly configured. | shows more | Nothing. |
+| `run [FILE]` | Places programs as the configuration says until Ctrl+C, then puts back what it changed. | required | The cores and priority of running programs, while it runs. |
+| `status` | Says whether corelane is running, whether its programs and a task by its name are in place, and whether your configuration is valid. | shows more | Nothing. |
 | `doctor` | Looks for what is in corelane's way, and says what to do about it. | shows more | Nothing. |
-| `reset` | Puts back what a corelane that crashed or was killed left changed. | required | Puts back, and changes nothing else. |
-| `install` | Copies corelane to `C:\Program Files\corelane` and starts it at every sign-in. | required | That folder and a sign-in task. |
-| `uninstall` | Removes what `install` put in place. | required | Removes the task, the programs and corelane's own files. |
-| `verify [FOLDER]` | Checks a downloaded release against its signed manifest. | not needed | Nothing. |
+| `reset` | Puts back what a corelane that crashed or was killed left changed. | required | Puts those settings back, stops the listening for process starts it left going, and sets aside a record it cannot read. |
+| `install` | Copies corelane to `C:\Program Files\corelane`, or wherever Windows keeps programs, and starts it at every sign-in. | required | That folder and a sign-in task. |
+| `uninstall` | Removes what `install` put in place. | required | Removes the task, the programs and corelane's own files, and puts back what is still on record. |
+| `verify [FOLDER]` | Checks a downloaded release against its signed manifest, and says what else is in the folder. | not needed | Nothing. |
 
-"Shows more": from an administrator terminal, `status` also lists what corelane has on record as changed and not put back, with the last lines of the log, and `doctor` counts those changes. Where they could not find something out, they say so instead of guessing.
+"Shows more": it takes an administrator terminal to read corelane's data folder. From one, `status` also lists what corelane has on record as changed and not put back, with the last lines of the log, and `doctor` counts those changes. Where they could not find something out, they say so instead of guessing.
 
 ## The configuration file
 
@@ -27,6 +27,8 @@ Without `FILE`, `validate` and `run` use `%APPDATA%\corelane\config.toml`: the f
 ```
 
 `%APPDATA%` belongs to the account the terminal runs as. If you open an administrator terminal with another account's password, corelane looks in that account's folder; name your file in full then. [Configuration](configuration.md) describes every setting, and [what `validate` prints](configuration.md#checking-a-file).
+
+`init` writes to a folder of your own, so it is refused in a terminal that was elevated. Where every terminal has administrator rights, as with User Account Control switched off or under the built-in Administrator account, there is no other kind, and `init` works in any of them.
 
 ## What `run` prints
 
@@ -41,31 +43,63 @@ game.exe (25116): priority above-normal (rule on line 12)
 browser.exe (9120): CPUs 16-31 (background)
 ```
 
-Ctrl+C puts everything back; so does closing the terminal window, signing out or shutting down. corelane in the notification area writes the same lines to [its log](how-it-works.md#the-log).
+Ctrl+C puts everything back, and corelane then says `corelane has stopped.` If Windows refused a setting, an error after that says how many stay on record for `reset` to try again. Closing the terminal window, signing out and shutting down put things back too, in the few seconds Windows allows for it. corelane in the notification area writes the same lines to [its log](how-it-works.md#the-log).
+
+With a configuration it cannot use, `run` places nothing, but it still puts back what an earlier corelane [left changed](how-it-works.md#undo).
 
 ## One corelane at a time
 
-Only one corelane places programs: the one in the notification area, or one `corelane run`. A second one refuses to start, and `reset` refuses while one is running. `install` and `uninstall` ask the corelane in the notification area to leave, but they cannot ask a `corelane run` in a terminal: stop it with Ctrl+C first. The commands that only look (`topology`, `validate`, `status`, `doctor`, `verify`) work at any time.
+Only one corelane places programs: the one in the notification area, or one `corelane run`. A second one refuses to start, and `reset` refuses while one is running. `install` and `uninstall` ask the corelane in the notification area to leave, but they cannot ask a `corelane run` in a terminal, and refuse while one runs: stop it with Ctrl+C first. `uninstall` has removed the sign-in task by then, and says so. The commands that only look (`topology`, `validate`, `status`, `doctor`, `verify`) work at any time.
 
-## Installing, and the installed copy
+## Installing and updating
 
-- `install` needs `corelane.exe` and `corelane-tray.exe` next to each other. The sign-in task is for the account that runs `install`, so run it as yourself.
-- Running `install` again, from the folder of a newer release, puts the newer corelane over the older one. See [Updating](releases.md#updating).
-- `uninstall` leaves your configuration where it is. It also keeps `C:\ProgramData\corelane`, and says so, if changes are still on record there: run `reset`, then `uninstall` again.
+`install` needs `corelane.exe` and `corelane-tray.exe` next to each other. Keep them in a folder with nothing in it that does not come with the release ([why](releases.md#what-else-is-in-the-folder)). The sign-in task is for the account that runs `install`, so run it as yourself.
+
+```console
+> corelane install
+corelane is installed in C:\Program Files\corelane and starts whenever you sign in.
+It is running now: look for its icon in the notification area.
+```
+
+Running `install` again, from the folder of a newer release, puts the newer corelane over the older one ([Updating](releases.md#updating)):
+
+- **Both programs or neither.** If an older program cannot be moved out of the way, because another program has it open and will not let go, both stay as they were. A later step that fails is taken back, or `install` says which program is where.
+- **An older program that is still running** is moved out of the way all the same, as a rule to `C:\Program Files\corelane.old`, and goes when Windows is next started. `install` says where it is, and if Windows did not take that order: then delete the file yourself later.
+- **corelane is away for a moment only.** It is asked to leave once the new programs are copied and everything else is found in order. If installing fails after that, `install` says what is in place by then, asks the task to start corelane again, and says whether it saw it start; from a folder it cannot trust, it starts nothing. Put right what it reports, then run `install` again.
+- **A program folder that others than administrators can change** is not installed into, and `install` [removes a sign-in task](how-it-works.md#why-it-needs-administrator-rights) that starts corelane from it, or says that it could not.
 
 `install` does not put corelane on the `PATH`. After it, the unzipped folder is no longer needed; call the installed copy by its full path:
 
 ```powershell
-& "C:\Program Files\corelane\corelane.exe" status
+& "$env:ProgramFiles\corelane\corelane.exe" status
 ```
+
+## Removing
+
+`uninstall` removes the sign-in task first, so that nothing starts corelane with administrator rights from then on, whatever it finds next. If it cannot, it stops there. Then it stops corelane, which puts everything back, and removes the programs and corelane's own files in `C:\ProgramData\corelane`. Your configuration stays where it is.
+
+```console
+> corelane uninstall
+corelane no longer starts when you sign in, and its programs are removed.
+Your configuration is yours and stays where it is.
+```
+
+Changes that are still on record, because a corelane was ended without the chance to put them back, `uninstall` puts back itself before it removes the programs. It also stops the listening for process starts that such a corelane left Windows with. What stays, it says:
+
+- **A change that cannot be put back** keeps the record and the programs. `reset` tries again, and then `uninstall` removes the rest.
+- **A record that cannot be read** stays, as `journal`, and so does one that was [set aside](how-it-works.md#undo) as `journal.damaged` earlier. The programs go, and what a readable record of today lists is put back all the same.
+- **A program that is still in use**, such as the installed `corelane.exe` when it is the one doing the removing, is moved, as a rule to `C:\Program Files\corelane.old`, and goes when Windows is next started, unless `uninstall` says that Windows did not take that order. The folder for the programs goes at once, if nothing else is in it or uses it.
+- **A program folder that others than administrators can change** is left exactly as it is: what is in such a folder is not corelane's to remove.
+
+[Troubleshooting](troubleshooting.md#installing-and-removing) says what to do about each.
 
 ## The icon and its menu
 
-corelane in the notification area has no terminal. Its icon in the notification area shows what it is doing:
+`corelane-tray.exe` does what `corelane run` does, without a terminal. `install` has Windows start it at sign-in; you can also start it yourself and allow it to make changes. Its icon in the notification area shows what it is doing:
 
 | Icon | Meaning |
 | ---- | ------- |
-| Three bars | Programs are being placed. |
+| Three bars | Starting, or placing programs. |
 | Two upright bars | Paused: everything is put back, and nothing is placed until you resume. |
 | A square | Not running. The menu says why. |
 
@@ -74,11 +108,11 @@ The menu opens with either mouse button. Its first line shows the version and th
 - **Pause** and **Resume** get corelane out of the way for a while without closing it.
 - **Reload configuration** reads the file again. A file with a problem is not taken: the configuration in use stays in use, and the problems are shown.
 - **Edit configuration** opens the file in your editor, [without corelane's administrator rights](how-it-works.md#why-it-needs-administrator-rights).
-- **Show recent activity** shows the last lines of the log.
+- **Show recent activity** shows the last lines of the log, and how to [read all of it](how-it-works.md#the-log).
 - **Start** and **Why is it not running?** take the place of Pause and Reload while corelane is not running.
 - **Exit** puts everything back and leaves.
 
-[Hotkeys](configuration.md#hotkeys) can pause and reload from inside a game.
+[Hotkeys](configuration.md#hotkeys) can pause and reload from inside a game. corelane has them while it is running or paused, and gives them back while it is not running.
 
 ## `topology --dump`
 
@@ -103,4 +137,13 @@ and so on, to the last logical processor.
 | 1 | It could not, or it found something for you to do (see below). |
 | 2 | The command line could not be understood. |
 
-Code 1 also means: `validate` found problems in the file; `doctor` listed something under "To put right"; `reset` could not put everything back, and can be run again; `uninstall` had to leave something behind; `verify` could not confirm the download ([details](releases.md#checking-a-download-with-corelane)). `status` gives 0 whatever it finds: its answer is in what it prints.
+Code 1 also means:
+
+- `validate` found problems in the file.
+- `doctor` listed something under "To put right".
+- `run` could not put everything back when it stopped. That stays on record, and `reset` tries it again.
+- `reset` could not put everything back, and can be run again; or a record is set aside as `journal.damaged`, so it cannot tell whether that was all.
+- `uninstall` had to leave something behind. A program that goes when Windows is next started does not count.
+- `verify` could not confirm the files the release names ([details](releases.md#checking-a-download-with-corelane)). What else the folder holds is in its report, and does not change the code.
+
+`status` gives 0 whatever it finds: its answer is in what it prints.

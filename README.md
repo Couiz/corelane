@@ -22,11 +22,11 @@ Half the cores of a Ryzen 9 X3D have 3D V-Cache. The usual fix parks the others 
 
 - **Games get the V-Cache cores.** A rule names a game or a whole library; what the game starts comes along.
 - **Everything without a rule moves aside while a game runs**, then gets its cores back. Windows itself, services and known anti-cheat, launchers and graphics driver tools stay where they are.
-- **Nothing permanent.** CPU Sets tell Windows which cores a program should prefer, without locking it there. No registry, power plan or BIOS change; no driver, service or network. Stop corelane and it puts back what it changed.
+- **Nothing permanent.** CPU Sets tell Windows which cores a program should prefer, without locking it there. No registry, power plan or BIOS change; no driver, service or network. Stop corelane and it puts back what it changed ([Undo](#undo)).
 
 ## Is it for you?
 
-- **Yes:** Ryzen 9 X3D with V-Cache on only some cores (7900X3D, 7950X3D, 9900X3D, 9950X3D), 64-bit Windows 10 or 11, administrator rights.
+- **Yes:** Ryzen 9 X3D with V-Cache on only some cores (7900X3D, 7950X3D, 9900X3D, 9950X3D), 64-bit Windows 11, or Windows 10 (untested), administrator rights.
 - **Not much:** X3D with V-Cache on every core (7800X3D, 9800X3D and the like): nothing to separate.
 - **Also:** Intel processors with performance and efficiency cores, through [other core groups](docs/configuration.md#cores).
 
@@ -36,12 +36,12 @@ Half the cores of a Ryzen 9 X3D have 3D V-Cache. The usual fix parks the others 
 
 ## Get started
 
-1. **Download** the zip from the [latest release](https://github.com/Couiz/corelane/releases/latest), unzip it, keeping its two programs together, and open PowerShell there. corelane runs as administrator, so [check the download](docs/releases.md#checking-a-download-without-corelane) first; SmartScreen may still warn.
+1. **Download** the zip, `corelane.manifest` and `corelane.manifest.sig` from the [latest release](https://github.com/Couiz/corelane/releases/latest). Unzip into a new folder, add the two small files and nothing else (Windows can make a program load what lies beside it), and open PowerShell there. corelane runs as administrator, so [check the download](docs/releases.md#checking-a-download-without-corelane) first; SmartScreen may still warn.
 2. **Configure**, in an ordinary (not administrator) PowerShell:
 
    ```powershell
    .\corelane init
-   notepad $env:APPDATA\corelane\config.toml
+   notepad "$env:APPDATA\corelane\config.toml"
    ```
 
    `init` wrote examples, all switched off. Paste this below them and save:
@@ -72,35 +72,35 @@ Half the cores of a Ryzen 9 X3D have 3D V-Cache. The usual fix parks the others 
    ```
 
    `.\corelane topology` shows your processor.
-4. **Try.** No program has been touched yet. In PowerShell as administrator (same folder, your own account):
+4. **Ask the doctor.** `.\corelane doctor` lists what is in corelane's way and how to fix it. Above all, Game Mode with AMD's 3D V-Cache Performance Optimizer can keep the other cores parked: turn Game Mode off under Settings > Gaming.
+5. **Try.** No program has been touched yet. In PowerShell as administrator (same folder, your own account):
 
    ```powershell
    .\corelane run
    ```
 
-   Start a game. Ctrl+C stops corelane and puts everything back. Nothing is installed.
-5. **Keep.** Stop the trial with Ctrl+C, then:
+   Start a game. Ctrl+C stops corelane, which puts back what it changed. Nothing is installed.
+6. **Keep.** Stop the trial with Ctrl+C, then:
 
    ```powershell
    .\corelane install
    ```
 
-   This copies corelane to `C:\Program Files\corelane` and starts it in the notification area at every sign-in. It also asks for a start right away and says whether it saw one. Its menu has Pause, Edit configuration and Reload configuration; optional [hotkeys](docs/configuration.md#hotkeys) work even in a game.
-6. **Ask the doctor.** `.\corelane doctor` lists what is in corelane's way and how to fix it. Above all, Game Mode with AMD's 3D V-Cache Performance Optimizer can keep the other cores parked: turn Game Mode off under Settings > Gaming.
+   This copies corelane, usually to `C:\Program Files\corelane`, and starts it in the notification area at every sign-in. It also asks for a start right away and says whether it saw one. Its menu has Pause, Edit configuration and Reload configuration; optional [hotkeys](docs/configuration.md#hotkeys) work even in a game.
 
 ## Undo
 
-- **Stop it:** Pause or Exit in the menu, or Ctrl+C for `corelane run`. Everything is put back.
-- **It crashed or was killed:** `.\corelane reset` (administrator) puts back what is on record, unless something else changed it since; what Windows refuses stays there for a retry. Restarting an affected program clears it too.
-- **Remove it:** `.\corelane uninstall` (administrator, no `corelane run` going) removes the sign-in task, the programs and corelane's files, but not your configuration. If it keeps its data folder, it says why and what to do.
+- **Stop it:** Pause or Exit in the menu, or Ctrl+C for `corelane run`. Everything is put back, or corelane says what was not.
+- **It crashed, was killed or left something:** start it again, or run `.\corelane reset` (administrator). Either puts back what is on record, unless something else changed it since; what Windows refuses stays there for a retry. Restarting an affected program clears it too.
+- **Remove it:** `.\corelane uninstall` (administrator, no `corelane run` going) removes the sign-in task, the programs and corelane's files, but not your configuration. If it has to keep something, it says what, why and what to do.
 
 ## Help
 
-`.\corelane status` says whether corelane is running, installed and validly configured; `.\corelane doctor` says what is in its way. See [Troubleshooting](docs/troubleshooting.md), [Commands](docs/commands.md) and [How it works](docs/how-it-works.md), or [open an issue](https://github.com/Couiz/corelane/issues) with your `.\corelane topology --dump` (processor name and core layout, nothing else).
+`.\corelane status` checks whether corelane is running, its installed files and sign-in task, and your configuration. See [Troubleshooting](docs/troubleshooting.md), [Commands](docs/commands.md) and [How it works](docs/how-it-works.md), or [open an issue](https://github.com/Couiz/corelane/issues) with your `.\corelane topology --dump` (processor name and core layout, nothing else).
 
 ## Build and contribute
 
-On Windows, with the MSVC build tools and rustup (`rust-toolchain.toml` names the toolchain), `cargo build --release --locked` puts both programs in `target\release`. To contribute, read [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately: [SECURITY.md](SECURITY.md).
+On Windows, with the MSVC build tools and rustup, which installs the toolchain `rust-toolchain.toml` names, `cargo build --release --locked` puts both programs in `target\release`. To contribute, read [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately: [SECURITY.md](SECURITY.md).
 
 ## License
 
