@@ -98,16 +98,24 @@ So corelane uses its data folder only if it belongs to Administrators or SYSTEM,
 
 ## Game Mode and parked cores
 
-A parked core is one Windows keeps work off while it can. On a Ryzen 9 X3D, two things do this together while a game runs: Windows' Game Mode, and the 3D V-Cache Performance Optimizer, a service AMD installs for these processors. They park the cores with less cache, so the game lands on the V-Cache cores, and so does everything else that is open. That is the top row of the picture in the README. Game Mode alone parks nothing.
+A parked core is one Windows keeps work off while it can. Whether Windows may park cores is up to its power configuration, which corelane does not change:
 
-corelane leaves both alone, and they get in its way: a program corelane places on a parked core may not get to run there, so background programs can end up back on the game's cores. Switch Game Mode off in **Settings > Gaming > Game Mode**. It is a setting of your Windows account, and it is on until you turn it off. AMD's service can stay.
+- **The power plan** says what share of the logical processors of each NUMA node stays unparked (`CPMINCORES`); a desktop processor is usually one node. At 100%, [Microsoft documents](https://learn.microsoft.com/windows-hardware/customize/power-settings/options-for-core-parking-cpmincores), core parking is off. `powercfg /qh scheme_current sub_processor CPMINCORES` shows it.
+- **Power profiles** put values of their own in the plan's place while they are in force, and may allow more parking than the plan or less. The one named `GameMode` is, [Microsoft documents](https://learn.microsoft.com/windows-hardware/customize/power-settings/configure-processor-power-management-options), in force while Game Mode is on and a game is being played. On a Ryzen 9 9950X3D with AMD's software installed, the plan says 100% and that profile 50%: Game Mode lets Windows park half of the processor during a game. `powercfg /queryprofile scheme_current profile_gamemode` shows it.
+- **AMD's 3D V-Cache Performance Optimizer**, a service AMD installs for these processors, does not park cores as far as the code of one version (1.0.0.12) was read; it was not watched at work. What was read has AMD's driver told which half of the processor ranks first: the V-Cache cores for a game. So the cores that are parked may be the others, and the game may then land on the V-Cache cores along with everything else that is open. That is what the top row of the picture in the README shows.
 
-With Game Mode off, no game has the other cores parked for it any more, and Windows runs a game where it sees fit unless a rule asks for the V-Cache cores. A rule asks: a game that places its own threads [keeps its say](configuration.md#cpu-sets-not-affinity-masks).
+Parked cores get in corelane's way: a program corelane places on a parked core may not get to run there, so background programs can end up back on the game's cores. Where the plan says 100% and the `GameMode` profile allows parking, switching Game Mode off takes that profile out of force: **Settings > Gaming > Game Mode**. It is a setting of your Windows account, and it is on until you turn it off. AMD's service can stay. Other profiles can still allow parking, such as Battery Saver's on battery power, and so can `CPMINCORES1` for the cores of the second efficiency class of a hybrid processor; `doctor` reads neither. Where the plan itself allows parking, cores may be parked with Game Mode off too, and with Game Mode on the profile's value holds during a game instead, which may allow more parking or less.
 
-`corelane doctor` reports all three parts. On a PC where they are out of corelane's way:
+With Game Mode off and the plan at 100%, the `GameMode` profile no longer lets Windows park the other cores for a game, and Windows runs a game where it sees fit unless a rule asks for the V-Cache cores. A rule asks: a game that places its own threads [keeps its say](configuration.md#cpu-sets-not-affinity-masks).
+
+`corelane doctor` reads all of this: Game Mode, AMD's service, the plan's share and the profile's for the power supply in use (and for a plan on record as laid over the active one, the power mode chosen in Settings), and which CPUs are parked. On a processor with `cache` and `freq` cores it also shows the scheduling classes Windows gave each; Windows does not document what those mean, and the report says that preferring the higher ones is an assumption. It advises under "Worth knowing" only what follows from the power configuration, and suggests switching Game Mode off only where the plan itself switches parking off. On the Ryzen 9 9950X3D above, with Game Mode off:
 
 ```console
 Game Mode is off for the account this runs as.
 AMD 3D V-Cache Performance Optimizer is running.
+Under the active power plan on AC power, the minimum share of the CPUs of each NUMA node to keep unparked (CPMINCORES) is 100%, which switches core parking off. Under that plan, Windows' power profile named GameMode puts 50% in its place, which allows core parking while that profile is in force.
+Windows gave the CPUs of `freq` the higher scheduling classes when it was asked: 8-14, against 0-7 for `cache`. What a scheduling class means is not documented; that Windows prefers the CPUs with the higher ones is an assumption.
 No CPUs were parked when Windows was asked.
 ```
+
+Where the registry holds no value for the profile, `doctor` says so and concludes nothing from it: Windows may go by a value it keeps elsewhere, and `powercfg /queryprofile` asks it directly.
