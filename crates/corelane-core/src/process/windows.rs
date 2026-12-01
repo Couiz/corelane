@@ -40,13 +40,13 @@ use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetExitCodeProcess, GetPriorityClass,
     GetProcessDefaultCpuSets, GetProcessTimes, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
-    NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SET_INFORMATION, PROCESS_SET_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    QueryFullProcessImageNameW, REALTIME_PRIORITY_CLASS, SetPriorityClass,
-    SetProcessDefaultCpuSets, WaitForSingleObject,
+    NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_NAME_FORMAT, PROCESS_NAME_NATIVE,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
+    PROCESS_SET_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+    REALTIME_PRIORITY_CLASS, SetPriorityClass, SetProcessDefaultCpuSets, WaitForSingleObject,
 };
 
-use super::{PriorityClass, ProcessError, ProcessKey, Processes, Property, Replaced, Value};
+use super::{Image, PriorityClass, ProcessError, ProcessKey, Processes, Property, Replaced, Value};
 
 /// Longest path Windows hands out, in UTF-16 units.
 const LONGEST_PATH: usize = 32_768;
@@ -66,9 +66,9 @@ pub struct Details {
     /// for this very process; `None` when Windows would not say. Like
     /// every bare id, it may have passed to another process since.
     pub parent: Option<u32>,
-    /// The full path of its executable, such as `C:\Games\game.exe`; `None`
-    /// when Windows would not say.
-    pub image: Option<String>,
+    /// What Windows calls the program it runs (see [`Image`]); `None` when
+    /// Windows would not say.
+    pub image: Option<Image>,
     /// The session it runs in; `None` when Windows would not say.
     pub session: Option<u32>,
 }
@@ -208,6 +208,22 @@ fn last_error() -> ProcessError {
     match unsafe { GetLastError() } {
         ERROR_ACCESS_DENIED => ProcessError::Denied,
         code => ProcessError::Os(code),
+    }
+}
+
+/// What a process is known by, going by the two forms in which Windows
+/// names the program it runs: `usual`, the full path in the form paths
+/// usually have, and `native`, the form the kernel uses. Either is `None`
+/// when Windows will not say.
+///
+/// The path in the usual form is what a process is known by wherever there
+/// is one. The few processes Windows makes without an executable file have
+/// none, and asking for it fails; only then is `native` asked for, and
+/// [`Image::without_file`] says whether it is the name of such a process.
+fn known_by(usual: Option<String>, native: impl FnOnce() -> Option<String>) -> Option<Image> {
+    match usual {
+        Some(path) => Some(Image::Path(path.into())),
+        None => Image::without_file(&native()?),
     }
 }
 
@@ -447,34 +463,41 @@ impl Handle {
         (status >= 0 && sequence != 0).then_some(sequence)
     }
 
-    /// The full path of the executable, in the form paths usually have
-    /// (`C:\Games\game.exe`); `None` when Windows will not say.
-    fn image(&self) -> Option<String> {
-        let mut path = vec![0u16; 512];
+    /// What Windows calls the program this process runs; `None` when it
+    /// will not say. See [`known_by`] for what is made of the two forms
+    /// Windows has for that.
+    fn image(&self) -> Option<Image> {
+        known_by(self.image_name(PROCESS_NAME_WIN32), || {
+            self.image_name(PROCESS_NAME_NATIVE)
+        })
+    }
+
+    /// What Windows calls the program this process runs, in one of the two
+    /// forms it has: the one paths usually have (`PROCESS_NAME_WIN32`), or
+    /// the one the kernel uses (`PROCESS_NAME_NATIVE`), in which a path
+    /// begins at a device, as in `\Device\HarddiskVolume3\Games\game.exe`.
+    /// `None` when Windows will not say.
+    fn image_name(&self, form: PROCESS_NAME_FORMAT) -> Option<String> {
+        let mut name = vec![0u16; 512];
         loop {
-            let mut length = u32::try_from(path.len()).unwrap_or(u32::MAX);
-            // SAFETY: the handle is open with the right to query, `path` is
+            let mut length = u32::try_from(name.len()).unwrap_or(u32::MAX);
+            // SAFETY: the handle is open with the right to query, `name` is
             // valid for writes of `length` units, which is no more than it
             // holds, and `length` is valid for a read and a write.
             let ok = unsafe {
-                QueryFullProcessImageNameW(
-                    self.0,
-                    PROCESS_NAME_WIN32,
-                    path.as_mut_ptr(),
-                    &raw mut length,
-                )
+                QueryFullProcessImageNameW(self.0, form, name.as_mut_ptr(), &raw mut length)
             };
             if ok != 0 {
                 // On success `length` is what was written, without the
                 // terminator.
-                return Some(String::from_utf16_lossy(path.get(..length as usize)?));
+                return Some(String::from_utf16_lossy(name.get(..length as usize)?));
             }
             // SAFETY: the function has no preconditions.
             let too_small = unsafe { GetLastError() } == ERROR_INSUFFICIENT_BUFFER;
-            if !too_small || path.len() >= LONGEST_PATH {
+            if !too_small || name.len() >= LONGEST_PATH {
                 return None;
             }
-            path.resize(LONGEST_PATH, 0);
+            name.resize(LONGEST_PATH, 0);
         }
     }
 
@@ -925,11 +948,83 @@ mod tests {
         let later = System.details(later.key.pid).unwrap();
         assert!(runner.sequence.unwrap() < details.sequence.unwrap());
         assert!(details.sequence.unwrap() < later.sequence.unwrap());
-        let image = std::path::PathBuf::from(details.image.unwrap());
+        let Some(Image::Path(image)) = details.image else {
+            panic!("a program with an executable file is known by its path");
+        };
+        let image = std::path::PathBuf::from(&*image);
         assert!(image.is_absolute(), "{}", image.display());
         assert_eq!(image.file_name(), own.file_name());
         assert!(details.session.is_some());
         assert_eq!(details.session, session_of(std::process::id()));
+    }
+
+    #[test]
+    fn a_process_windows_has_no_path_for_is_known_by_its_bare_name() {
+        let native = |name: &'static str| move || Some(name.to_owned());
+        // No path in the usual form, which is what asking for the path of
+        // `vmmemWSL` comes to, and a bare name in the kernel's form.
+        assert_eq!(
+            known_by(None, native("vmmemWSL")),
+            Some(Image::Name("vmmemWSL".into()))
+        );
+        // No path and no name to speak of: `System`, or an ordinary
+        // program whose path could not be put in the usual form.
+        assert_eq!(known_by(None, native("")), None);
+        assert_eq!(
+            known_by(None, native(r"\Device\HarddiskVolume3\Games\game.exe")),
+            None
+        );
+        assert_eq!(known_by(None, || None), None);
+        // Where there is a path, that is what the process is known by, and
+        // the kernel's form is not asked for.
+        assert_eq!(
+            known_by(Some(r"C:\Games\game.exe".to_owned()), || {
+                panic!("the kernel's form was asked for")
+            }),
+            Some(Image::Path(r"C:\Games\game.exe".into()))
+        );
+    }
+
+    #[test]
+    fn the_kernel_names_an_ordinary_program_by_a_path_too() {
+        let target = Target::start();
+        let handle = Handle::open(target.key.pid, 0).unwrap();
+
+        // A path from the device up, with the same file at its end as the
+        // path in the usual form.
+        let native = handle.image_name(PROCESS_NAME_NATIVE).unwrap();
+        let usual = handle.image_name(PROCESS_NAME_WIN32).unwrap();
+        assert!(native.starts_with(r"\Device\"), "{native}");
+        assert_eq!(native.rsplit('\\').next(), usual.rsplit('\\').next());
+
+        // So a program whose path could not be put in the usual form is
+        // never taken for a process that has no executable file.
+        assert_eq!(Image::without_file(&native), None);
+        assert_eq!(handle.image(), Some(Image::Path(usual.into())));
+    }
+
+    #[test]
+    #[ignore = "needs administrator rights"]
+    fn elevated_a_process_without_an_executable_file_is_known_by_its_name() {
+        let images: Vec<Option<Image>> = System
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter_map(|pid| System.details(pid).ok())
+            .map(|details| details.image)
+            .collect();
+
+        // Windows keeps the registry in a process it makes itself, on every
+        // machine, and calls it by this name.
+        assert!(
+            images.contains(&Some(Image::Name("Registry".into()))),
+            "no process is known by the name Registry"
+        );
+        // The kernel's own process, which always has this id, can be
+        // looked at but has no name to be known by.
+        let system = System.details(4).unwrap();
+        assert_eq!(system.image, None);
+        assert_eq!(system.session, Some(0));
     }
 
     #[test]

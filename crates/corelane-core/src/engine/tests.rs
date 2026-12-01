@@ -127,6 +127,11 @@ fn anywhere() -> Value {
     Value::cpu_sets([])
 }
 
+/// The program whose executable is at `path`.
+fn at(path: &str) -> Image {
+    Image::Path(path.into())
+}
+
 /// An ordinary program of the user: in the engine's session, outside the
 /// Windows directory.
 fn program(pid: u32, name: &str) -> Facts {
@@ -135,8 +140,19 @@ fn program(pid: u32, name: &str) -> Facts {
         // Created in the order of their ids.
         sequence: Some(u64::from(pid)),
         parent: None,
-        image: Some(format!(r"C:\Programs\{name}")),
+        image: Some(at(&format!(r"C:\Programs\{name}"))),
         session: Some(SESSION),
+    }
+}
+
+/// A process Windows made without an executable file, as it makes the
+/// virtual machine of WSL 2: known by `name` alone, and in the session of
+/// the services.
+fn without_file(pid: u32, name: &str) -> Facts {
+    Facts {
+        image: Some(Image::Name(name.into())),
+        session: Some(0),
+        ..program(pid, name)
     }
 }
 
@@ -234,7 +250,7 @@ fn placed(
 ) -> Notice {
     Notice::Placed {
         process: facts.process,
-        image: facts.image.as_deref().map(Arc::from),
+        image: facts.image.clone(),
         source,
         value,
         outcome,
@@ -248,7 +264,7 @@ fn released(facts: &Facts, property: Property, outcome: Released) -> Notice {
             property,
             outcome: Ok(outcome),
         },
-        image: facts.image.as_deref().map(Arc::from),
+        image: facts.image.clone(),
     }
 }
 
@@ -697,11 +713,11 @@ fn the_background_leaves_alone_what_it_must_not_touch() {
         ..program(101, "updater.exe")
     };
     let system = Facts {
-        image: Some(r"c:\WINDOWS\System32\dwm.exe".to_owned()),
+        image: Some(at(r"c:\WINDOWS\System32\dwm.exe")),
         ..program(102, "dwm.exe")
     };
     let launcher = Facts {
-        image: Some(r"D:\Steam\STEAM.EXE".to_owned()),
+        image: Some(at(r"D:\Steam\STEAM.EXE")),
         ..program(103, "steam.exe")
     };
     let anti_cheat = program(104, "EasyAntiCheat_EOS.exe");
@@ -715,7 +731,7 @@ fn the_background_leaves_alone_what_it_must_not_touch() {
     };
     // Next to the Windows directory, not in it.
     let neighbour = Facts {
-        image: Some(r"C:\Windows.old\tool.exe".to_owned()),
+        image: Some(at(r"C:\Windows.old\tool.exe")),
         ..program(107, "tool.exe")
     };
     let everyone = [
@@ -755,7 +771,7 @@ fn a_rule_reaches_what_the_background_leaves_alone() {
     let mut engine = machine.engine();
     let service = Facts {
         session: Some(0),
-        image: Some(r"C:\Windows\encoder.exe".to_owned()),
+        image: Some(at(r"C:\Windows\encoder.exe")),
         ..program(100, "encoder.exe")
     };
 
@@ -1080,7 +1096,7 @@ fn not_released(facts: &Facts, property: Property, error: ProcessError) -> Notic
             property,
             outcome: Err(error),
         },
-        image: facts.image.as_deref().map(Arc::from),
+        image: facts.image.clone(),
     }
 }
 
@@ -2982,7 +2998,7 @@ fn what_a_lowered_program_starts_that_is_not_to_be_low_is_put_back_at_once() {
     // undoes what corelane did, it places nothing.
     let late = child_of(100, program(120, "updater.exe"));
     let system = Facts {
-        image: Some(r"C:\Windows\System32\tool.exe".to_owned()),
+        image: Some(at(r"C:\Windows\System32\tool.exe")),
         ..child_of(100, program(130, "tool.exe"))
     };
     machine.start(&late);
@@ -3352,4 +3368,506 @@ fn an_inherited_priority_that_cannot_be_written_down_stops_everything() {
     ));
     // Nothing was changed that is not on record.
     assert_eq!(machine.priority(110), BELOW);
+}
+
+/// [`CONFIG`] with a rule in front for the virtual machine of WSL 2, which
+/// has no executable file, and above that a path for every file of a name
+/// like it.
+const WITH_MACHINE: &str = r#"
+[[rule]]
+path = "**/vmmem*"
+cores = "ccd0"
+
+[[rule]]
+name = "vmmemWSL"
+cores = "freq:no-smt"
+priority = "below-normal"
+
+[[rule]]
+name = "game.exe"
+cores = "cache"
+priority = "above-normal"
+game = true
+
+[background]
+cores = "freq"
+"#;
+
+/// Line of the rule for `vmmemWSL` in [`WITH_MACHINE`].
+const MACHINE_LINE: usize = 6;
+
+#[test]
+fn a_name_rule_places_a_process_that_has_no_executable_file() {
+    let machine = Machine::new("engine-no-file");
+    let mut engine = machine.engine_with(WITH_MACHINE, &ryzen_9950x3d());
+    let vm = without_file(500, "vmmemWSL");
+
+    let notices = run(&machine, &mut engine, vm.clone());
+
+    // By the rule that names it, not by the path above that rule: the
+    // notices name it, and what it had is on record like any other change.
+    let source = Source::Rule { line: MACHINE_LINE };
+    assert_eq!(
+        notices,
+        [
+            placed(&vm, source, sets("freq:no-smt"), Ok(Applied::Changed)),
+            placed(&vm, source, BELOW, Ok(Applied::Changed)),
+        ]
+    );
+    assert_eq!(machine.cores(500), sets("freq:no-smt"));
+    assert_eq!(machine.priority(500), BELOW);
+    let on_record = |property| engine.applier.journal().get(vm.process, property).cloned();
+    assert_eq!(
+        on_record(Property::CpuSets),
+        Some(Change::new(anywhere(), sets("freq:no-smt")))
+    );
+    assert_eq!(
+        on_record(Property::Priority),
+        Some(Change::new(NORMAL, BELOW))
+    );
+
+    // A file of that name is a program like any other, and the path is
+    // for it.
+    run(&machine, &mut engine, program(600, "vmmemWSL"));
+    assert_eq!(machine.cores(600), sets("ccd0"));
+    assert_eq!(machine.priority(600), NORMAL);
+
+    // Stopping puts it back, and leaves nothing for the next run to find.
+    let notices = engine.stop().unwrap();
+    assert_eq!(
+        notices[..2],
+        [
+            released(&vm, Property::CpuSets, Released::Restored),
+            released(&vm, Property::Priority, Released::Restored),
+        ]
+    );
+    assert_eq!(machine.cores(500), anywhere());
+    assert_eq!(machine.priority(500), NORMAL);
+    assert!(machine.applier().journal().is_empty());
+}
+
+#[test]
+fn a_path_rule_is_not_for_a_process_without_an_executable_file() {
+    // A path that matches every program there is, and nothing else.
+    let config = "[[rule]]\npath = \"**\"\ncores = \"cache\"\n";
+    let machine = Machine::new("engine-no-file-path");
+    let mut engine = machine.engine_with(config, &ryzen_9950x3d());
+
+    let vm = without_file(500, "vmmemWSL");
+    assert_eq!(run(&machine, &mut engine, vm.clone()), []);
+    run(&machine, &mut engine, program(100, "tool.exe"));
+
+    assert_eq!(machine.cores(500), anywhere());
+    assert_eq!(machine.cores(100), sets("cache"));
+    // Nor does looking again make it one.
+    assert_eq!(engine.sync(vec![vm, program(100, "tool.exe")]).unwrap(), []);
+    assert_eq!(machine.cores(500), anywhere());
+}
+
+#[test]
+fn a_reload_gives_a_process_without_an_executable_file_its_rule_and_takes_it_away() {
+    let machine = Machine::new("engine-no-file-reload");
+    // Nothing names it at first.
+    let mut engine = machine.engine();
+    let vm = without_file(500, "vmmemWSL");
+    assert_eq!(run(&machine, &mut engine, vm.clone()), []);
+
+    // A configuration that does: what the engine kept of the process is
+    // enough to find the rule by.
+    let notices = engine
+        .reconfigure(setup(WITH_MACHINE, &ryzen_9950x3d()))
+        .unwrap();
+    let source = Source::Rule { line: MACHINE_LINE };
+    assert_eq!(
+        notices,
+        [
+            placed(&vm, source, sets("freq:no-smt"), Ok(Applied::Changed)),
+            placed(&vm, source, BELOW, Ok(Applied::Changed)),
+        ]
+    );
+    assert_eq!(machine.cores(500), sets("freq:no-smt"));
+
+    // And one that no longer does: it gets back what it had.
+    let notices = engine.reconfigure(setup(CONFIG, &ryzen_9950x3d())).unwrap();
+    assert_eq!(
+        notices,
+        [
+            released(&vm, Property::CpuSets, Released::Restored),
+            released(&vm, Property::Priority, Released::Restored),
+        ]
+    );
+    assert_eq!(machine.cores(500), anywhere());
+    assert_eq!(machine.priority(500), NORMAL);
+    assert_eq!(engine.known(), 1);
+}
+
+#[test]
+fn a_name_that_can_be_read_at_last_gets_its_rule() {
+    let machine = Machine::new("engine-no-file-later");
+    let mut engine = machine.engine_with(WITH_MACHINE, &ryzen_9950x3d());
+    let vm = without_file(500, "vmmemWSL");
+    // When its start was reported, Windows had no name for it yet.
+    let nameless = Facts {
+        image: None,
+        ..vm.clone()
+    };
+    assert_eq!(run(&machine, &mut engine, nameless.clone()), []);
+    assert_eq!(machine.cores(500), anywhere());
+
+    // The next look at every process finds it with one.
+    let notices = engine.sync(vec![vm.clone()]).unwrap();
+
+    let source = Source::Rule { line: MACHINE_LINE };
+    assert_eq!(
+        notices,
+        [
+            placed(&vm, source, sets("freq:no-smt"), Ok(Applied::Changed)),
+            placed(&vm, source, BELOW, Ok(Applied::Changed)),
+        ]
+    );
+    // What was read once holds when it cannot be read again, through
+    // another look and a reload, and is still what the process is called
+    // when it is put back.
+    assert_eq!(engine.sync(vec![nameless]).unwrap(), []);
+    assert_eq!(
+        engine
+            .reconfigure(setup(WITH_MACHINE, &ryzen_9950x3d()))
+            .unwrap(),
+        []
+    );
+    assert_eq!(machine.cores(500), sets("freq:no-smt"));
+    assert_eq!(
+        engine.stop().unwrap(),
+        [
+            released(&vm, Property::CpuSets, Released::Restored),
+            released(&vm, Property::Priority, Released::Restored),
+        ]
+    );
+}
+
+#[test]
+fn the_background_never_moves_a_process_without_an_executable_file() {
+    // Whenever the background applies, and wherever the engine runs: on
+    // the desktop of a user, or where the services are, which is where
+    // most of these processes are too.
+    for (when, own_session) in [
+        ("game-running", SESSION),
+        ("game-running", 0),
+        ("always", SESSION),
+        ("always", 0),
+    ] {
+        let case = format!("when = {when}, engine in session {own_session}");
+        let config = format!(
+            "[[rule]]\nname = \"game.exe\"\ncores = \"cache\"\ngame = true\n\n\
+             [background]\ncores = \"freq\"\nwhen = \"{when}\"\n"
+        );
+        let host = Host {
+            pid: OWN,
+            session: own_session,
+            windows: r"C:\Windows".to_owned(),
+        };
+        let setup = || {
+            let config = Config::parse(&config).unwrap();
+            Setup::new(config, &ryzen_9950x3d(), host.clone()).unwrap()
+        };
+        let machine = Machine::new("engine-no-file-background");
+        let (mut engine, _) = Engine::new(setup(), machine.applier()).unwrap();
+
+        // An ordinary program in the engine's session, which the
+        // background is for.
+        let ordinary = Facts {
+            session: Some(own_session),
+            ..program(100, "browser.exe")
+        };
+        // Processes without an executable file that no rule names: in the
+        // engine's own session, in another, and in one that could not be
+        // read. The last is called what a program could be called.
+        let names = [
+            "vmmemWSL",
+            "vmmem",
+            "Registry",
+            "MemCompression",
+            "tool.exe",
+        ];
+        let sessions = [Some(own_session), Some(own_session + 1), None];
+        let mut everyone = vec![ordinary];
+        for (pid, name) in (500..).zip(names) {
+            for (nth, session) in (0..).zip(sessions) {
+                everyone.push(Facts {
+                    session,
+                    ..without_file(pid * 10 + nth, name)
+                });
+            }
+        }
+        let game = program(200, "game.exe");
+        everyone.push(game.clone());
+
+        // Reported one by one as they start, the game last; then found
+        // again by a look at every process; then judged again by a reload.
+        for facts in &everyone {
+            run(&machine, &mut engine, facts.clone());
+        }
+        engine.sync(everyone.clone()).unwrap();
+        engine.reconfigure(setup()).unwrap();
+
+        assert!(engine.background_applies(), "{case}");
+        assert_eq!(machine.cores(100), sets("freq"), "{case}");
+        assert_eq!(machine.cores(200), sets("cache"), "{case}");
+        for facts in &everyone[1..everyone.len() - 1] {
+            let pid = facts.process.pid;
+            assert_eq!(machine.cores(pid), anywhere(), "{case}, process {pid}");
+            assert_eq!(machine.priority(pid), NORMAL, "{case}, process {pid}");
+            // And that is for what it is, whatever its session: only a
+            // program with an executable file gets as far as being asked
+            // where it runs.
+            assert_eq!(
+                engine.setup.skip(facts),
+                Some(Skip::NoFile),
+                "{case}, process {pid}"
+            );
+        }
+        // Nothing but the two programs was ever written down as changed.
+        let changed: BTreeSet<u32> = engine
+            .applier
+            .journal()
+            .changes()
+            .map(|(process, _, _)| process.pid)
+            .collect();
+        assert_eq!(changed, BTreeSet::from([100, 200]), "{case}");
+    }
+}
+
+#[test]
+fn a_process_without_an_executable_file_that_refuses_is_reported_once() {
+    // The process that keeps the registry can be looked at, and Windows
+    // lets nobody change it.
+    let config = "[[rule]]\nname = \"Registry\"\ncores = \"freq\"\n";
+    let machine = Machine::new("engine-no-file-refused");
+    let mut engine = machine.engine_with(config, &ryzen_9950x3d());
+    let registry = without_file(124, "Registry");
+    machine.start(&registry);
+    machine.fake.refusing.borrow_mut().insert(124);
+
+    let notices = engine.started(registry.clone()).unwrap();
+
+    let refused = placed(
+        &registry,
+        Source::Rule { line: 1 },
+        sets("freq"),
+        Err(ApplyError::Process(ProcessError::Denied)),
+    );
+    assert_eq!(notices, std::slice::from_ref(&refused));
+    assert_eq!(machine.cores(124), anywhere());
+    assert!(engine.applier.journal().is_empty());
+
+    // Every later look at it says nothing and asks for nothing, and
+    // neither does a reload of the same configuration.
+    for _ in 0..3 {
+        assert_eq!(engine.sync(vec![registry.clone()]).unwrap(), []);
+    }
+    assert_eq!(
+        engine.reconfigure(setup(config, &ryzen_9950x3d())).unwrap(),
+        []
+    );
+    // Not even once it would take the change: what was refused is not
+    // asked for again.
+    machine.fake.refusing.borrow_mut().clear();
+    assert_eq!(engine.sync(vec![registry.clone()]).unwrap(), []);
+    assert_eq!(machine.cores(124), anywhere());
+
+    // A pause has nothing to put back and nothing to say. It makes the
+    // engine forget what it asked of every process, so going on asks this
+    // one once more, and says once what came of it.
+    machine.fake.refusing.borrow_mut().insert(124);
+    assert_eq!(engine.release().unwrap(), []);
+    assert_eq!(engine.sync(vec![registry.clone()]).unwrap(), [refused]);
+    assert_eq!(engine.sync(vec![registry]).unwrap(), []);
+    assert!(engine.applier.journal().is_empty());
+    assert_eq!(engine.stop().unwrap(), []);
+}
+
+#[test]
+fn a_process_without_an_executable_file_that_will_not_go_back_is_said_once() {
+    let machine = Machine::new("engine-no-file-stuck");
+    let mut engine = machine.engine_with(WITH_MACHINE, &ryzen_9950x3d());
+    let vm = without_file(500, "vmmemWSL");
+    run(&machine, &mut engine, vm.clone());
+    machine.fake.refusing.borrow_mut().insert(500);
+
+    // Its rule is gone, and it gives nothing back: said by its name, once
+    // for each value.
+    let stuck = [
+        not_released(&vm, Property::CpuSets, ProcessError::Denied),
+        not_released(&vm, Property::Priority, ProcessError::Denied),
+    ];
+    assert_eq!(
+        engine.reconfigure(setup(CONFIG, &ryzen_9950x3d())).unwrap(),
+        stuck
+    );
+    // It is tried at every look, like any program, and not said again.
+    for _ in 0..3 {
+        assert_eq!(engine.sync(vec![vm.clone()]).unwrap(), []);
+        assert_eq!(machine.cores(500), sets("freq:no-smt"));
+    }
+
+    // A pause gives its own account, and going on has nothing to add.
+    assert_eq!(engine.release().unwrap(), stuck);
+    assert_eq!(engine.sync(vec![vm.clone()]).unwrap(), []);
+
+    // That it went back at last is said, by its name again.
+    machine.fake.refusing.borrow_mut().clear();
+    assert_eq!(
+        engine.sync(vec![vm.clone()]).unwrap(),
+        [
+            released(&vm, Property::CpuSets, Released::Restored),
+            released(&vm, Property::Priority, Released::Restored),
+        ]
+    );
+    assert_eq!(machine.cores(500), anywhere());
+    assert_eq!(machine.priority(500), NORMAL);
+    assert!(engine.applier.journal().is_empty());
+    assert!(engine.unreturned.is_empty());
+}
+
+#[test]
+fn a_process_without_an_executable_file_can_be_a_game() {
+    let config = r#"
+[[rule]]
+name = "vmmemWSL"
+cores = "cache"
+game = true
+
+[background]
+cores = "freq"
+"#;
+    let machine = Machine::new("engine-no-file-game");
+    let mut engine = machine.engine_with(config, &ryzen_9950x3d());
+    let browser = program(100, "browser.exe");
+    assert_eq!(run(&machine, &mut engine, browser.clone()), []);
+    let vm = without_file(500, "vmmemWSL");
+
+    // The background makes room for it as for any game...
+    let notices = run(&machine, &mut engine, vm.clone());
+    assert_eq!(
+        notices,
+        [
+            placed(
+                &vm,
+                Source::Rule { line: 2 },
+                sets("cache"),
+                Ok(Applied::Changed)
+            ),
+            Notice::BackgroundOn,
+            placed(
+                &browser,
+                Source::Background,
+                sets("freq"),
+                Ok(Applied::Changed)
+            ),
+        ]
+    );
+
+    // ...and no longer when it is gone.
+    assert_eq!(
+        end(&machine, &mut engine, 500),
+        [
+            Notice::BackgroundOff,
+            released(&browser, Property::CpuSets, Released::Restored),
+        ]
+    );
+}
+
+#[test]
+fn a_game_brings_along_what_it_starts_even_without_an_executable_file() {
+    let machine = Machine::new("engine-no-file-child");
+    let mut engine = machine.engine();
+    run(&machine, &mut engine, program(200, "game.exe"));
+
+    // Placed with the game whatever it is, like a child whose executable
+    // could not be read.
+    let child = child_of(200, without_file(510, "vmmem"));
+    let notices = run(&machine, &mut engine, child.clone());
+
+    let source = Source::Game { line: GAME_LINE };
+    assert_eq!(
+        notices,
+        [
+            placed(&child, source, sets("cache"), Ok(Applied::Changed)),
+            placed(&child, source, ABOVE, Ok(Applied::Changed)),
+        ]
+    );
+}
+
+#[test]
+fn what_a_game_without_an_executable_file_started_stays_its_like_any_games() {
+    /// A game that has no executable file, below a path that every file
+    /// of a name like it matches, and that its bare name would match too
+    /// if it were ever put to a rule as a path.
+    const NAMED_GAME: &str = r#"
+[[rule]]
+path = "**/vmmem*"
+cores = "ccd1"
+
+[[rule]]
+name = "vmmemWSL"
+cores = "cache"
+game = true
+
+[background]
+cores = "freq"
+"#;
+    /// [`NAMED_GAME`] with the process no longer a game.
+    const NAMED_NO_GAME: &str = r#"
+[[rule]]
+name = "vmmemWSL"
+cores = "cache"
+
+[[rule]]
+name = "game.exe"
+cores = "cache"
+game = true
+
+[background]
+cores = "freq"
+"#;
+    let machine = Machine::new("engine-no-file-lineage");
+    let mut engine = machine.engine_with(NAMED_GAME, &ryzen_9950x3d());
+    let vm = without_file(500, "vmmemWSL");
+    let helper = child_of(500, program(510, "helper.exe"));
+    let source = Source::Game { line: 6 };
+    let as_the_games = [
+        placed(&helper, source, sets("cache"), Ok(Applied::Changed)),
+        Notice::BackgroundOn,
+    ];
+
+    // The game is remembered by its name, and it is the `name` rule that
+    // says the name is a game: the path above it is not asked.
+    run(&machine, &mut engine, vm);
+    let notices = run(&machine, &mut engine, helper.clone());
+    assert_eq!(notices[..1], as_the_games[..1]);
+
+    // It stays the game's when the game is gone, through a pause...
+    end(&machine, &mut engine, 500);
+    assert!(engine.background_applies());
+    engine.release().unwrap();
+    assert_eq!(machine.cores(510), anywhere());
+    assert_eq!(engine.sync(vec![helper.clone()]).unwrap(), as_the_games);
+    // ...and through a reload of the same configuration,
+    assert_eq!(
+        engine
+            .reconfigure(setup(NAMED_GAME, &ryzen_9950x3d()))
+            .unwrap(),
+        []
+    );
+    // for as long as the configuration has that name as a game.
+    assert_eq!(
+        engine
+            .reconfigure(setup(NAMED_NO_GAME, &ryzen_9950x3d()))
+            .unwrap(),
+        [
+            Notice::BackgroundOff,
+            released(&helper, Property::CpuSets, Released::Restored),
+        ]
+    );
+    assert_eq!(machine.cores(510), anywhere());
 }
