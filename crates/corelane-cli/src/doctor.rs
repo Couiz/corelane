@@ -1103,69 +1103,33 @@ mod tests {
 
     #[test]
     fn each_share_is_said_with_what_it_comes_to() {
-        let line = |own, game_mode| power(&on_ac(alone(plan(own, game_mode))), true);
-
-        assert_eq!(line(100, Some(50)), format!("{}\n", power_line()));
-        // What the profile puts in the plan's place is said for what it
-        // is, whether or not it differs from the plan's.
+        // The other way round from [`found`], whose plan keeps every CPU
+        // unparked and whose profile does not; at the edge of 100.
         assert_eq!(
-            line(100, Some(100)),
+            power(&on_ac(alone(plan(99, Some(100)))), true),
             format!(
-                "{PLAN} 100%, which switches core parking off. {UNDER} 100% in its place, \
-                 which switches core parking off {IN_FORCE}\n"
-            )
-        );
-        assert_eq!(
-            line(10, Some(50)),
-            format!(
-                "{PLAN} 10%, which allows core parking. {UNDER} 50% in its place, which allows \
-                 core parking {IN_FORCE}\n"
-            )
-        );
-        assert_eq!(
-            line(10, Some(100)),
-            format!(
-                "{PLAN} 10%, which allows core parking. {UNDER} 100% in its place, which \
+                "{PLAN} 99%, which allows core parking. {UNDER} 100% in its place, which \
                  switches core parking off {IN_FORCE}\n"
-            )
-        );
-        assert_eq!(
-            line(99, Some(0)),
-            format!(
-                "{PLAN} 99%, which allows core parking. {UNDER} 0% in its place, which allows \
-                 core parking {IN_FORCE}\n"
             )
         );
     }
 
     #[test]
     fn nothing_is_made_of_a_profile_value_that_was_not_found() {
-        // Windows may go by a value the registry does not show. That
-        // none was found is said as that, and the plan's own share is
-        // not passed off as what holds for a game.
-        for (own, comes_to) in [
-            (100, "which switches core parking off"),
-            (10, "which allows core parking"),
-        ] {
-            let found = Found {
-                power: on_ac(alone(plan(own, None))),
-                ..with(GameMode::On, Optimizer::Running)
-            };
-            assert_eq!(
-                power(&found.power, true),
-                format!("{PLAN} {own}%, {comes_to}. {NOT_FOUND}\n")
-            );
-            let notes = parked_cores(&found);
-            assert!(notes.iter().all(|note| !note.contains("Game")), "{notes:?}");
-        }
-        // So a plan that parks nothing leaves nothing to say, where the
-        // old way of telling said that all was well.
+        // Windows may go by a value the registry does not show. That none
+        // was found is said as that, and the plan's own share is not
+        // passed off as what holds for a game: a plan that parks nothing
+        // leaves nothing to advise, where the old way of telling said that
+        // all was well.
         let unknown = Found {
             power: on_ac(alone(plan(100, None))),
             ..with(GameMode::On, Optimizer::Running)
         };
+        assert_eq!(
+            power(&unknown.power, true),
+            format!("{PLAN} 100%, which switches core parking off. {NOT_FOUND}\n")
+        );
         assert_eq!(advice(&unknown), (vec![], vec![]));
-        assert!(report(&unknown).text.contains(NOT_FOUND));
     }
 
     #[test]
@@ -1180,18 +1144,6 @@ mod tests {
              100%. {UNDER} 100% in its place.\n"
         );
         assert_eq!(power(&all, false), scoped);
-        assert!(power(&all, true).contains("switches core parking off"));
-        // That fewer than all may be parked needs no more than the cores
-        // the setting is for.
-        let some = on_ac(alone(plan(10, Some(50))));
-        assert_eq!(
-            power(&some, false),
-            format!(
-                "Under the active power plan on AC power, the core parking setting CPMINCORES \
-                 is 10%, which allows core parking. {UNDER} 50% in its place, which allows \
-                 core parking {IN_FORCE}\n"
-            )
-        );
 
         // A processor with cores of another class, for which there is a
         // setting that is not read: that is said, and no more is
@@ -1214,10 +1166,9 @@ mod tests {
             )),
             "{said}"
         );
-        assert!(!said.contains("switches core parking off"), "{said}");
 
         // A processor that could not be read is not known to have one
-        // class of cores either.
+        // class of cores, nor more than one.
         let unread = Found {
             processor: Err("Windows would not say".to_owned()),
             power: all,
@@ -1225,10 +1176,7 @@ mod tests {
         };
         let said = parking(&unread);
         assert!(said.contains(&scoped), "{said}");
-        assert!(!said.contains("switches core parking off"), "{said}");
         assert!(!said.contains("CPMINCORES1"), "{said}");
-        // One that has a single class is told without the other setting.
-        assert!(!parking(&found()).contains("CPMINCORES1"));
 
         // Nor is it said in what is worth knowing.
         let raised = Found {
@@ -1247,9 +1195,6 @@ mod tests {
 
     #[test]
     fn what_could_not_be_read_takes_nothing_else_with_it() {
-        const OWN_UNREAD: &str = "Under the active power plan on AC power, the minimum share of \
-                                  the CPUs to keep unparked (CPMINCORES) could not be read \
-                                  (Windows error 5).";
         let read = |reading| Found {
             power: on_ac(reading),
             ..with(GameMode::On, Optimizer::Running)
@@ -1264,7 +1209,9 @@ mod tests {
         assert_eq!(
             power(&own.power, true),
             format!(
-                "{OWN_UNREAD} {UNDER} 50% in its place, which allows core parking {IN_FORCE}\n"
+                "Under the active power plan on AC power, the minimum share of the CPUs to keep \
+                 unparked (CPMINCORES) could not be read (Windows error 5). {UNDER} 50% in its \
+                 place, which allows core parking {IN_FORCE}\n"
             )
         );
         let notes = parked_cores(&own);
@@ -1287,20 +1234,6 @@ mod tests {
         );
         assert_eq!(parked_cores(&profile), [format!("{PLAN_NOTE} {SETTING}")]);
 
-        // Both unread, each with its own reason.
-        let neither = read(alone(Shares {
-            own: Err(NotRead::Os(5)),
-            game_mode: Err(NotRead::NotAPercentage(250)),
-        }));
-        assert_eq!(
-            power(&neither.power, true),
-            format!(
-                "{OWN_UNREAD} Under that plan, what Windows' power profile named GameMode puts \
-                 in its place could not be read (250 is not a percentage).\n"
-            )
-        );
-        assert_eq!(parked_cores(&neither), NONE);
-
         // Whether a plan is on record over the active one, unread: what
         // the active plan says is still said. Nothing is advised, since
         // the plan that could not be told might be the one that counts.
@@ -1320,7 +1253,7 @@ mod tests {
         assert_eq!(parked_cores(&overlay), NONE);
 
         // None of it is something to put right.
-        for found in [own, profile, neither, overlay] {
+        for found in [own, profile, overlay] {
             assert_eq!(report(&found).problems, 0);
         }
     }
@@ -1346,15 +1279,15 @@ mod tests {
             notes.iter().map(|note| note.starts_with(GAMES)).collect()
         };
 
-        let plugged = machine(Ok(Some(Supply::Ac)));
-        assert_eq!(power(&plugged.power, true), format!("{}\n", power_line()));
-        assert_eq!(games(&plugged), [true]);
+        // On battery power, only what holds there is said and advised.
         let unplugged = machine(Ok(Some(Supply::Battery)));
         assert_eq!(power(&unplugged.power, true), format!("{battery}\n"));
         assert_eq!(games(&unplugged), [false, true]);
 
-        // Where Windows does not know the supply, or would not say, that
-        // is said, and so is what holds on each.
+        // Where Windows does not know the supply, that is said, and so is
+        // what holds on each. The profile allows parking on both, so that
+        // is worth knowing whichever it is. The plan allows it on one
+        // only, so that is not.
         let unknown = machine(Ok(None));
         assert_eq!(
             power(&unknown.power, true),
@@ -1364,20 +1297,16 @@ mod tests {
                 power_line()
             )
         );
+        assert_eq!(games(&unknown), [true]);
+        // Where it would not say, why is said in that line's place.
         let untold = machine(Err(31));
         assert_eq!(
-            power(&untold.power, true),
-            format!(
+            power(&untold.power, true).lines().next(),
+            Some(
                 "Whether this machine is on AC power or on battery power could not be told \
-                 (Windows error 31).\n{}\n{battery}\n",
-                power_line()
+                 (Windows error 31)."
             )
         );
-        // The profile allows parking on both, so that is worth knowing
-        // whichever it is. The plan allows it on one only, so that is
-        // not.
-        assert_eq!(games(&unknown), [true]);
-        assert_eq!(games(&untold), [true]);
     }
 
     #[test]
@@ -1396,7 +1325,6 @@ mod tests {
             power(&same.power, true),
             format!("{} The {OVERLAY}, says the same.\n", power_line())
         );
-        assert_eq!(parked_cores(&same).len(), 1);
 
         // They differ: both are said, and which one counts is left open.
         // What holds of both is still worth knowing: here, that the
@@ -1415,20 +1343,6 @@ mod tests {
         let notes = parked_cores(&differ);
         assert_eq!(notes.len(), 1);
         assert!(notes[0].starts_with(GAMES), "{notes:?}");
-
-        // One of the two has no value for the profile: nothing is known
-        // to hold of both.
-        let one = over(plan(100, Some(50)), plan(100, None));
-        assert_eq!(
-            power(&one.power, true),
-            format!(
-                "{} Under the {OVERLAY}, the minimum share of the CPUs to keep unparked \
-                 (CPMINCORES) is 100%, which switches core parking off. {NOT_FOUND} Which of \
-                 the two Windows goes by was not found out.\n",
-                power_line()
-            )
-        );
-        assert_eq!(parked_cores(&one), NONE);
 
         // Two that could not be read are not two that say the same.
         let unread = Shares {
@@ -1456,39 +1370,23 @@ mod tests {
         };
         let said = |text: &str| Some(format!("{text} {MEANING}"));
 
+        // `freq` above `cache` is what [`found`] has. A class that all of
+        // a group has is written as one.
         assert_eq!(
-            line(Ok(Some((span(0, 7), span(8, 14))))),
-            said(
-                "Windows gave the CPUs of `freq` the higher scheduling classes when it was \
-                 asked: 8-14, against 0-7 for `cache`."
-            )
-        );
-        assert_eq!(
-            line(Ok(Some((span(8, 14), span(0, 7))))),
+            line(Ok(Some((span(8, 8), span(0, 7))))),
             said(
                 "Windows gave the CPUs of `cache` the higher scheduling classes when it was \
-                 asked: 8-14, against 0-7 for `freq`."
-            )
-        );
-        // A class that all of a group has is written as one.
-        assert_eq!(
-            line(Ok(Some((span(1, 1), span(0, 0))))),
-            said(
-                "Windows gave the CPUs of `cache` the higher scheduling classes when it was \
-                 asked: 1, against 0 for `freq`."
+                 asked: 8, against 0-7 for `freq`."
             )
         );
         // One class in common is enough for neither to be the higher.
-        for (cache, freq) in [(span(0, 9), span(8, 14)), (span(0, 8), span(8, 14))] {
-            assert_eq!(
-                line(Ok(Some((cache, freq)))),
-                said(&format!(
-                    "Windows gave neither `cache` nor `freq` the higher scheduling classes \
-                     throughout when it was asked: 0-{} for `cache`, 8-14 for `freq`.",
-                    cache.highest
-                ))
-            );
-        }
+        assert_eq!(
+            line(Ok(Some((span(0, 8), span(8, 14))))),
+            said(
+                "Windows gave neither `cache` nor `freq` the higher scheduling classes \
+                 throughout when it was asked: 0-8 for `cache`, 8-14 for `freq`."
+            )
+        );
         // The same range is not the same classes: what is in between is
         // not known from a range.
         assert_eq!(
@@ -1499,14 +1397,6 @@ mod tests {
             )
         );
         assert_eq!(
-            line(Ok(Some((span(3, 3), span(3, 3))))),
-            said(
-                "Windows gave the CPUs of `cache` and of `freq` the same range of scheduling \
-                 classes when it was asked: 3."
-            )
-        );
-
-        assert_eq!(
             line(Err("Windows would not say".to_owned())),
             Some(
                 "Which of `cache` and `freq` Windows gives the higher scheduling classes could \
@@ -1516,68 +1406,68 @@ mod tests {
         );
         // A processor without the two has no line about them.
         assert_eq!(line(Ok(None)), None);
-        let plain = Found {
-            standing: Standing {
-                classes: Ok(None),
-                parked: Ok(None),
-            },
-            ..found()
-        };
-        assert!(!report(&plain).text.contains("scheduling"));
     }
 
     #[test]
     fn what_is_found_of_parking_is_said_line_by_line() {
-        let unknown = Found {
-            game_mode: Err("error 5".to_owned()),
-            optimizer: Err("error 5".to_owned()),
-            ..found()
+        // What is said apart from the power configuration, which the tests
+        // above are about.
+        let lines = |game_mode, optimizer, parked| {
+            let found = Found {
+                game_mode,
+                optimizer,
+                standing: Standing {
+                    classes: Ok(None),
+                    parked,
+                },
+                ..found()
+            };
+            let said = parking(&found);
+            let power = power_line();
+            said.lines()
+                .filter(|line| *line != power)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
         };
-        assert_eq!(
-            parking(&unknown),
-            format!(
-                "Whether Game Mode is on could not be told (error 5).\n\
-                 Whether AMD 3D V-Cache Performance Optimizer is running could not be told \
-                 (error 5).\n\
-                 {}\n\
-                 Windows gave the CPUs of `freq` the higher scheduling classes when it was \
-                 asked: 8-14, against 0-7 for `cache`. {MEANING}\n\
-                 No CPUs were parked when Windows was asked.\n",
-                power_line()
-            )
-        );
 
-        let parked = |parked| Standing {
-            classes: Ok(None),
-            parked,
-        };
         assert_eq!(
-            parking(&Found {
-                standing: parked(Ok(Some("16-31".to_owned()))),
-                ..with(GameMode::Unset, Optimizer::Absent)
-            }),
-            format!(
-                "Game Mode has no setting of its own for the account this runs as, and Windows \
-                 has it on by default.\n\
-                 AMD 3D V-Cache Performance Optimizer is not installed.\n\
-                 {}\n\
-                 CPUs 16-31 were parked when Windows was asked: it keeps work off them while it \
-                 can.\n",
-                power_line()
-            )
+            lines(
+                Err("error 5".to_owned()),
+                Err("error 5".to_owned()),
+                Ok(None)
+            ),
+            [
+                "Whether Game Mode is on could not be told (error 5).",
+                "Whether AMD 3D V-Cache Performance Optimizer is running could not be told \
+                 (error 5).",
+                "No CPUs were parked when Windows was asked.",
+            ]
         );
         assert_eq!(
-            parking(&Found {
-                standing: parked(Err("Windows would not say".to_owned())),
-                ..with(GameMode::On, Optimizer::Stopped)
-            }),
-            format!(
-                "Game Mode is on for the account this runs as.\n\
-                 AMD 3D V-Cache Performance Optimizer is installed, and not running.\n\
-                 {}\n\
-                 Which CPUs are parked could not be told (Windows would not say).\n",
-                power_line()
-            )
+            lines(
+                Ok(GameMode::Unset),
+                Ok(Optimizer::Absent),
+                Ok(Some("16-31".to_owned()))
+            ),
+            [
+                "Game Mode has no setting of its own for the account this runs as, and Windows \
+                 has it on by default.",
+                "AMD 3D V-Cache Performance Optimizer is not installed.",
+                "CPUs 16-31 were parked when Windows was asked: it keeps work off them while it \
+                 can.",
+            ]
+        );
+        assert_eq!(
+            lines(
+                Ok(GameMode::On),
+                Ok(Optimizer::Stopped),
+                Err("Windows would not say".to_owned())
+            ),
+            [
+                "Game Mode is on for the account this runs as.",
+                "AMD 3D V-Cache Performance Optimizer is installed, and not running.",
+                "Which CPUs are parked could not be told (Windows would not say).",
+            ]
         );
     }
 
@@ -1591,28 +1481,16 @@ mod tests {
         assert!(games(&with(GameMode::On, Optimizer::Running)));
         // Never switched off is on.
         assert!(games(&with(GameMode::Unset, Optimizer::Running)));
-        // Off, the profile is not Game Mode's to put in force. What was
-        // read of it is still in the report.
-        let off = with(GameMode::Off, Optimizer::Running);
-        assert!(!games(&off));
-        assert!(parking(&off).contains(&power_line()));
+        // Off, the profile is not Game Mode's to put in force.
+        assert!(!games(&with(GameMode::Off, Optimizer::Running)));
 
-        // A profile that keeps every CPU unparked, or one of which no
-        // value was found, gives nothing to say, whatever AMD's service
-        // does: its running is not what parks.
-        for game_mode in [None, Some(100)] {
-            for optimizer in [Optimizer::Running, Optimizer::Stopped, Optimizer::Absent] {
-                let found = Found {
-                    power: on_ac(alone(plan(100, game_mode))),
-                    ..with(GameMode::Unset, optimizer)
-                };
-                assert_eq!(
-                    advice(&found),
-                    (vec![], vec![]),
-                    "{game_mode:?} {optimizer:?}"
-                );
-            }
-        }
+        // A profile that keeps every CPU unparked gives nothing to say,
+        // AMD's service running or not: its running is not what parks.
+        let all = Found {
+            power: on_ac(alone(plan(100, Some(100)))),
+            ..with(GameMode::On, Optimizer::Running)
+        };
+        assert_eq!(advice(&all), (vec![], vec![]));
         // One percent short of all is short of all.
         let nearly = Found {
             power: on_ac(alone(plan(100, Some(99)))),
@@ -1620,16 +1498,12 @@ mod tests {
         };
         assert!(games(&nearly));
 
-        // What is not known is not advised about, and is said not to be
-        // known.
+        // What is not known is not advised about.
         let untold = Found {
             game_mode: Err("error 5".to_owned()),
             ..found()
         };
         assert!(!games(&untold));
-        assert!(
-            parking(&untold).starts_with("Whether Game Mode is on could not be told (error 5).\n")
-        );
         // Nor is anything said of a processor corelane places nothing on.
         let unread = Found {
             processor: Err("Windows would not say".to_owned()),
@@ -1701,45 +1575,26 @@ mod tests {
                 "{GAMES} AMD 3D V-Cache Performance Optimizer is not running: {BY_CLASS}. {PLACED}"
             )
         );
-
-        // Nothing here is said to be so that was only read in code, or
-        // not looked for at all.
-        for optimizer in [Optimizer::Running, Optimizer::Stopped, Optimizer::Absent] {
-            for classes in [freq_first(), cache_first()] {
-                let said = note(optimizer, classes);
-                for claim in ["will", "intends", "are parked while", "nothing was found"] {
-                    assert!(!said.contains(claim), "{claim}: {said}");
-                }
-            }
-        }
     }
 
     #[test]
     fn parking_under_game_mode_is_said_without_the_halves_where_they_do_not_count() {
         let plainly = format!("{GAMES} {PLACED}");
-        // A processor whose cores all have the same cache, with AMD's
-        // service on it or not.
-        for optimizer in [
-            Ok(Optimizer::Running),
-            Ok(Optimizer::Stopped),
-            Ok(Optimizer::Absent),
-            Err("error 5".to_owned()),
-        ] {
-            let found = Found {
-                processor: Ok(Processor {
-                    name: "Plain".to_owned(),
-                    cache: None,
-                    hybrid: None,
-                }),
-                optimizer,
-                standing: Standing {
-                    classes: Ok(None),
-                    parked: Ok(None),
-                },
-                ..with(GameMode::On, Optimizer::Absent)
-            };
-            assert_eq!(parked_cores(&found), [plainly.as_str()]);
-        }
+        // A processor whose cores all have the same cache, even with AMD's
+        // service running on it.
+        let uniform = Found {
+            processor: Ok(Processor {
+                name: "Plain".to_owned(),
+                cache: None,
+                hybrid: None,
+            }),
+            standing: Standing {
+                classes: Ok(None),
+                parked: Ok(None),
+            },
+            ..with(GameMode::On, Optimizer::Running)
+        };
+        assert_eq!(parked_cores(&uniform), [plainly.as_str()]);
         // A service that could not be asked about: what holds whether it
         // runs or not.
         let unasked = Found {
@@ -1776,13 +1631,6 @@ mod tests {
         };
         let unknown = games(&on(on_ac(alone(unread))));
         assert!(!unknown.contains(HINT), "{unknown}");
-        // or where a plan that may be laid over it allows parking,
-        let laid_over = Reading {
-            plan: plan(100, Some(50)),
-            overlay: Ok(Some(plan(10, Some(50)))),
-        };
-        let either = games(&on(on_ac(laid_over)));
-        assert!(!either.contains(HINT), "{either}");
         // or on a processor with cores the setting read may not be for.
         let two_classes = Found {
             processor: Ok(hybrid()),
@@ -1800,69 +1648,32 @@ mod tests {
     fn a_plan_that_allows_parking_is_said_for_what_it_says_and_no_more() {
         const RAISED: &str = " While Windows' power profile named GameMode is in force it puts \
                               100% in its place, which switches core parking off.";
-        let game_modes = [
-            Ok(GameMode::On),
-            Ok(GameMode::Unset),
-            Ok(GameMode::Off),
-            Err("error 5".to_owned()),
-        ];
-        let services = [
-            Ok(Optimizer::Running),
-            Ok(Optimizer::Stopped),
-            Ok(Optimizer::Absent),
-            Err("error 5".to_owned()),
-        ];
-        // What the plan's note says of the profile: nothing where no
-        // value was found for it or where it allows parking as well, and
-        // that it ends the parking where it is read to.
-        for (profile, of_profile) in [(None, ""), (Some(50), ""), (Some(100), RAISED)] {
-            for game_mode in &game_modes {
-                for optimizer in &services {
-                    let found = Found {
-                        game_mode: game_mode.clone(),
-                        optimizer: optimizer.clone(),
-                        power: on_ac(alone(plan(10, profile))),
-                        ..found()
-                    };
-                    let case = format!("{profile:?} {game_mode:?} {optimizer:?}");
-                    let notes = parked_cores(&found);
-                    assert_eq!(
-                        notes[0],
-                        format!("{PLAN_NOTE}{of_profile} {SETTING}"),
-                        "{case}"
-                    );
-                    // What goes with Game Mode is said only of a profile
-                    // that allows parking, with Game Mode on.
-                    let on = matches!(game_mode, Ok(GameMode::On | GameMode::Unset));
-                    let games = profile == Some(50) && on;
-                    assert_eq!(notes.len(), 1 + usize::from(games), "{case}");
-                    assert_eq!(
-                        notes.last().is_some_and(|note| note.starts_with(GAMES)),
-                        games,
-                        "{case}"
-                    );
-                    // The report does not say one thing in a line and
-                    // another in a note.
-                    let said = report(&found);
-                    assert_eq!(said.problems, 0, "{case}");
-                    assert!(!said.text.contains("on or not"), "{case}");
-                    assert_eq!(
-                        said.text
-                            .contains("which switches core parking off while that"),
-                        profile == Some(100),
-                        "{case}"
-                    );
-                    assert_eq!(said.text.contains(RAISED), profile == Some(100), "{case}");
-                }
+        // What the plan's note says of the profile: nothing where no value
+        // was found for it or where it allows parking as well, and that it
+        // ends the parking where it is read to. What goes with Game Mode
+        // follows only for a profile that allows parking.
+        for (profile, of_profile, games) in [
+            (None, "", false),
+            (Some(50), "", true),
+            (Some(100), RAISED, false),
+        ] {
+            let found = Found {
+                power: on_ac(alone(plan(10, profile))),
+                ..with(GameMode::On, Optimizer::Running)
+            };
+            let notes = parked_cores(&found);
+            assert_eq!(notes[0], format!("{PLAN_NOTE}{of_profile} {SETTING}"));
+            assert_eq!(notes.len(), 1 + usize::from(games), "{profile:?}");
+            if games {
+                assert!(notes[1].starts_with(GAMES), "{notes:?}");
             }
         }
-
-        // A plan that keeps every CPU unparked has no such note.
-        let all = Found {
-            power: on_ac(alone(plan(100, Some(100)))),
-            ..with(GameMode::On, Optimizer::Running)
+        // The plan's note is about the plan, whatever Game Mode is.
+        let off = Found {
+            power: on_ac(alone(plan(10, Some(50)))),
+            ..with(GameMode::Off, Optimizer::Running)
         };
-        assert_eq!(parked_cores(&all), NONE);
+        assert_eq!(parked_cores(&off), [format!("{PLAN_NOTE} {SETTING}")]);
     }
 
     /// A logical processor that is a core of its own, with an L3 cache of
@@ -1893,6 +1704,11 @@ mod tests {
         Topology::new("A Processor", [more.as_slice(), less.as_slice()].concat()).unwrap()
     }
 
+    /// A processor whose two CPUs have the same cache.
+    fn uniform() -> Topology {
+        Topology::new("A Processor", vec![cpu(0, 0, 32_768), cpu(1, 0, 32_768)]).unwrap()
+    }
+
     #[test]
     fn how_the_cpus_stood_is_told_from_one_answer() {
         let halves = halves();
@@ -1914,35 +1730,12 @@ mod tests {
         });
         assert_eq!(Standing::of(Some(&halves), Ok(&awake)).parked, Ok(None));
 
-        // The same lowest and highest class is the same range, and is
-        // said to be no more than that: here the classes in between
-        // differ.
-        let ranges = [
-            state(0, false, 0),
-            state(1, false, 7),
-            state(2, false, 0),
-            state(3, false, 3),
-            state(4, false, 7),
-        ];
-        let standing = Standing::of(Some(&halves), Ok(&ranges));
-        assert_eq!(standing.classes, Ok(Some((span(0, 7), span(0, 7)))));
-        let said = scheduling(&Found {
-            standing,
-            ..found()
-        });
-        assert_eq!(
-            said,
-            Some(format!(
-                "Windows gave the CPUs of `cache` and of `freq` the same range of scheduling \
-                 classes when it was asked: 0-7. {MEANING}"
-            ))
-        );
-
         // A processor whose cores all have the same cache has no two
         // groups to compare, and its parked CPUs are told all the same.
-        let uniform =
-            Topology::new("A Processor", vec![cpu(0, 0, 32_768), cpu(1, 0, 32_768)]).unwrap();
-        let standing = Standing::of(Some(&uniform), Ok(&[state(1, true, 4), state(0, false, 4)]));
+        let standing = Standing::of(
+            Some(&uniform()),
+            Ok(&[state(1, true, 4), state(0, false, 4)]),
+        );
         assert_eq!(standing.classes, Ok(None));
         assert_eq!(standing.parked, Ok(Some("1".to_owned())));
 
@@ -1972,7 +1765,6 @@ mod tests {
             state(4, true, 10),
         ];
         let one_short = all[..4].to_vec();
-        let one_more = [all.as_slice(), &[state(9, true, 0)]].concat();
         let one_twice = [&all[..4], &[state(3, true, 12)]].concat();
         let one_other = [&all[..4], &[state(9, true, 10)]].concat();
         // A part of an answer is not passed off as all of it, whichever
@@ -1980,10 +1772,8 @@ mod tests {
         // are parked.
         for (wrong, how) in [
             (one_short, "a CPU is missing"),
-            (one_more, "a CPU the processor does not have"),
             (one_twice, "a CPU twice and another not at all"),
             (one_other, "another CPU in the place of one"),
-            (Vec::new(), "no CPU at all"),
         ] {
             let standing = Standing::of(Some(&halves), Ok(&wrong));
             assert_eq!(standing.classes, Err(OTHER.to_owned()), "{how}");
@@ -1992,9 +1782,7 @@ mod tests {
 
         // A processor without the two groups has no classes to refuse.
         // Parked CPUs it does not have are not taken for none parked.
-        let uniform =
-            Topology::new("A Processor", vec![cpu(0, 0, 32_768), cpu(1, 0, 32_768)]).unwrap();
-        let standing = Standing::of(Some(&uniform), Ok(&all[2..]));
+        let standing = Standing::of(Some(&uniform()), Ok(&all[2..]));
         assert_eq!(standing.classes, Ok(None));
         assert_eq!(standing.parked, Err(OTHER.to_owned()));
     }

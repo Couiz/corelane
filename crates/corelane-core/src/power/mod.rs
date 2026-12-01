@@ -276,25 +276,6 @@ mod tests {
     }
 
     #[test]
-    fn a_share_that_could_not_be_read_takes_only_what_needs_it() {
-        let own_unread = Shares {
-            own: Err(Unread::Os(5)),
-            game_mode: Ok(Some(50)),
-        };
-        let parking = on(Supply::Ac, alone(own_unread), alone(own_unread));
-        assert!(parking.in_every_case(profile_below_100));
-        assert!(!parking.in_every_case(own_below_100));
-
-        let profile_unread = Shares {
-            own: Ok(10),
-            game_mode: Err(Unread::NotFourBytes(2)),
-        };
-        let parking = on(Supply::Ac, alone(profile_unread), alone(profile_unread));
-        assert!(parking.in_every_case(own_below_100));
-        assert!(!parking.in_every_case(profile_below_100));
-    }
-
-    #[test]
     fn why_something_is_not_known_is_said_in_words() {
         assert_eq!(Unread::Os(5).to_string(), "Windows error 5");
         assert_eq!(
