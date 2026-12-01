@@ -372,16 +372,18 @@ impl Installing for Install<'_> {
 
     fn swap(&mut self) -> Result<Vec<Displaced>, InstallError> {
         let staged = std::mem::take(&mut self.staged);
-        if staged.is_empty() {
-            return Ok(Vec::new());
+        // Nothing is staged when the programs are installed from where
+        // they are already. What was moved out of their way earlier is
+        // still seen to below.
+        if !staged.is_empty() {
+            // That corelane has let go of the log does not say that its
+            // process has ended, and other programs may run from these
+            // files too. Most are gone in a moment. What still runs then
+            // is moved out of its place like the rest, and stays where it
+            // was moved to for as long as it runs.
+            let programs: Vec<&Path> = staged.iter().map(|new| new.to.as_path()).collect();
+            wait_for_end(&programs, ENDING);
         }
-        // That corelane has let go of the log does not say that its
-        // process has ended, and other programs may run from these files
-        // too. Most are gone in a moment. What still runs then is moved
-        // out of its place like the rest, and stays where it was moved to
-        // for as long as it runs.
-        let programs: Vec<&Path> = staged.iter().map(|new| new.to.as_path()).collect();
-        wait_for_end(&programs, ENDING);
         swap(
             staged,
             &self.place.aside,
@@ -1236,20 +1238,22 @@ fn take_log(data: &DataDir) -> Result<(LogFile, bool), InstallError> {
             if window.is_null() {
                 break;
             }
-            if !asked.contains(&window) {
+            // SAFETY: posting takes no pointers.
+            if !asked.contains(&window) && unsafe { PostMessageW(window, WM_CLOSE, 0, 0) } != 0 {
+                // One that could not be asked, as when its queue is full,
+                // is asked again next time.
                 asked.push(window);
-                // SAFETY: posting takes no pointers.
-                unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
             }
         }
         thread::sleep(Duration::from_millis(100));
     }
 }
 
-/// Removes the programs and their folder, which was found fit. A program
-/// that is in use, this one if it is the installed one, is moved out of
-/// the folder and goes when Windows is next started. `ready` gives the
-/// folder it is moved to: see [`Aside::ready`].
+/// Removes the programs and their folder, which was found fit or is not
+/// there. A program that is in use, this one if it is the installed one,
+/// is moved out of the folder and goes when Windows is next started.
+/// `ready` gives the folder it is moved to: see [`Aside::ready`]. What
+/// is in that folder from before goes too, once nothing uses it.
 fn remove_programs(
     place: &Place,
     ready: fn(&Path) -> Result<Aside, InstallError>,

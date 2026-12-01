@@ -568,8 +568,9 @@ pub(crate) trait Removal {
     /// be read after all.
     fn put_back(&mut self) -> Result<Option<Vec<Release>>, InstallError>;
 
-    /// Removes the programs and their folder, and notes what goes later
-    /// or not at all.
+    /// Removes the programs and their folder, if they are there, and what
+    /// was moved out of their way earlier, and notes what goes later or
+    /// not at all.
     fn remove_programs(&mut self, removed: &mut Removed);
 
     /// Removes corelane's own files and the directory they are in, and
@@ -649,12 +650,14 @@ fn remove_the_rest(steps: &mut impl Removal, removed: &mut Removed) -> Result<()
         },
     }
     match folder {
-        Folder::Missing => {}
         Folder::Unfit { path, why } => {
             removed.programs_kept = Some(ProgramsKept::Untrusted { path, why });
         }
         Folder::Fit if kept.pending => removed.programs_kept = Some(ProgramsKept::ForReset),
-        Folder::Fit => steps.remove_programs(removed),
+        // A folder that is gone may have been removed by an earlier
+        // `uninstall`, which moved a program that was in use out of it:
+        // that is removed now, if nothing uses it any more.
+        Folder::Fit | Folder::Missing => steps.remove_programs(removed),
     }
     if kept.holds() {
         steps.keep_data(kept, removed);
@@ -1477,7 +1480,7 @@ mod tests {
     }
 
     #[test]
-    fn where_there_is_no_folder_there_are_no_programs_to_remove() {
+    fn where_there_is_no_folder_what_was_moved_out_of_it_is_still_removed() {
         let mut steps = Steps {
             task: Ok(false),
             folder: Folder::Missing,
@@ -1492,6 +1495,7 @@ mod tests {
                 "stop listening",
                 "folder",
                 "record",
+                "remove programs",
                 "remove data"
             ]
         );
