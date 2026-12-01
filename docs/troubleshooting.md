@@ -19,6 +19,12 @@ Recent activity shows a line such as `game.exe (25116): CPUs 0-15 (rule on line 
 
 Then check the file with `.\corelane validate`.
 
+### WSL, or another program without an executable file, is not placed
+
+Windows makes a few processes itself, with no file behind them, such as `vmmemWSL`, the virtual machine of WSL 2. Give one a `name` rule, written as the **Details** tab of Task Manager shows it and without `.exe`: `name = "vmmemWSL"`. A `path` rule never matches such a process, and `[background]` never moves one ([more](configuration.md#programs-without-an-executable-file)).
+
+A line with `could not set` in recent activity means Windows refused the change, as it does for `Registry` and `MemCompression` whoever asks. corelane says so once and does not keep asking.
+
 ### A rule does nothing on this processor
 
 The rule names a core group your processor does not have, such as `cache` on an X3D with V-Cache on every core. `validate` shows it as running "nowhere", with the reason:
