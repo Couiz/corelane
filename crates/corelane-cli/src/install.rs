@@ -89,7 +89,14 @@ pub(crate) fn removed(removed: &Removed) -> String {
         data_kept,
     } = removed;
     let mut out = String::new();
-    out.push_str(match (task, programs_kept.is_none() && left.is_empty()) {
+    // With the task gone, what is said first is the programs; without
+    // one, it is the whole of what was left.
+    let gone = if *task {
+        programs_kept.is_none() && left.is_empty()
+    } else {
+        removed.is_complete()
+    };
+    out.push_str(match (task, gone) {
         (true, true) => {
             "corelane no longer starts when you sign in, and its programs are removed.\n"
         }
@@ -492,6 +499,47 @@ mod tests {
                  The folder can go with that file.\n\
                  Your configuration is yours and stays where it is.\n"
             )
+        );
+    }
+
+    #[test]
+    fn what_was_left_is_not_said_to_be_removed_when_some_of_it_stays() {
+        let kept = removed(&Removed {
+            task: false,
+            data_kept: Some((
+                data(),
+                Kept {
+                    set_aside: true,
+                    ..Kept::default()
+                },
+            )),
+            ..Removed::default()
+        });
+        assert!(
+            kept.starts_with(
+                "corelane was not set to start when you sign in. Not all of what was left of it \
+                 could be removed.\n"
+            ),
+            "{kept}"
+        );
+        let listening = removed(&Removed {
+            task: false,
+            listening: Listening::NotStopped("denied".to_owned()),
+            ..Removed::default()
+        });
+        assert!(
+            listening.starts_with(
+                "corelane was not set to start when you sign in. Not all of what was left of it \
+                 could be removed.\n"
+            ),
+            "{listening}"
+        );
+        let nothing = removed(&Removed::default());
+        assert!(
+            nothing.starts_with(
+                "corelane was not set to start when you sign in. What was left of it is removed.\n"
+            ),
+            "{nothing}"
         );
     }
 
