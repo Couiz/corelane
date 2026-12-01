@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 494" role="img" aria-labelledby="t d">
+  <title id="t">Where programs run on a 16-core processor with V-Cache on half its cores</title>
+  <desc id="d">Top, Game Mode: the other cores are parked, and the game shares the V-Cache cores with a browser, voice chat and a recorder. Bottom, corelane: the game is alone on the V-Cache cores, and the browser, voice chat and recorder run on the other cores, which stay awake.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+    .title { font-size: 26px; font-weight: 700; fill: #1f2328; }
+    .group { font-size: 21px; fill: #59636e; }
+    .state { font-size: 22px; font-style: italic; fill: #59636e; text-anchor: middle; }
+    .label { font-size: 22px; text-anchor: middle; fill: #1f2328; }
+    .label.game { font-weight: 700; fill: #ffffff; }
+    .cache { fill: #c5e8f0; stroke: #0891b2; stroke-width: 2; }
+    .other { fill: #dfe4ea; stroke: #818b98; stroke-width: 2; }
+    .parked { fill: none; stroke: #aab3bd; stroke-width: 2; stroke-dasharray: 5 4; }
+    .lane { fill: #f6f8fa; stroke: #d1d9e0; stroke-width: 2; }
+    .lane.off { fill: none; stroke: #aab3bd; stroke-dasharray: 7 6; }
+    .chip.bg { fill: #ffffff; stroke: #818b98; stroke-width: 2; }
+    .chip.game { fill: #0891b2; }
+    .rule { stroke: #d1d9e0; stroke-width: 2; }
+  </style>
+  <text class="title" x="24" y="40">Game Mode + driver</text>
+  <text class="group" x="24" y="74">V-Cache cores</text>
+  <text class="group" x="382" y="74">other cores</text>
+  <rect class="cache" x="24" y="86" width="34" height="34" rx="6"/><rect class="cache" x="64" y="86" width="34" height="34" rx="6"/><rect class="cache" x="104" y="86" width="34" height="34" rx="6"/><rect class="cache" x="144" y="86" width="34" height="34" rx="6"/><rect class="cache" x="184" y="86" width="34" height="34" rx="6"/><rect class="cache" x="224" y="86" width="34" height="34" rx="6"/><rect class="cache" x="264" y="86" width="34" height="34" rx="6"/><rect class="cache" x="304" y="86" width="34" height="34" rx="6"/>
+  <rect class="parked" x="382" y="86" width="34" height="34" rx="6"/><rect class="parked" x="422" y="86" width="34" height="34" rx="6"/><rect class="parked" x="462" y="86" width="34" height="34" rx="6"/><rect class="parked" x="502" y="86" width="34" height="34" rx="6"/><rect class="parked" x="542" y="86" width="34" height="34" rx="6"/><rect class="parked" x="582" y="86" width="34" height="34" rx="6"/><rect class="parked" x="622" y="86" width="34" height="34" rx="6"/><rect class="parked" x="662" y="86" width="34" height="34" rx="6"/>
+  <rect class="lane" x="24" y="130" width="314" height="96" rx="12"/>
+  <rect class="lane off" x="382" y="130" width="314" height="96" rx="12"/>
+  <rect class="chip game" x="32" y="138" width="145" height="36" rx="18"/><text class="label game" x="104.5" y="164">game</text>
+  <rect class="chip bg" x="185" y="138" width="145" height="36" rx="18"/><text class="label bg" x="257.5" y="164">browser</text>
+  <rect class="chip bg" x="32" y="182" width="145" height="36" rx="18"/><text class="label bg" x="104.5" y="208">voice chat</text>
+  <rect class="chip bg" x="185" y="182" width="145" height="36" rx="18"/><text class="label bg" x="257.5" y="208">recorder</text>
+  <text class="state" x="539.0" y="186">parked</text>
+  <line class="rule" x1="24" y1="248" x2="696" y2="248"/>
+  <text class="title" x="24" y="294">corelane</text>
+  <text class="group" x="24" y="328">V-Cache cores</text>
+  <text class="group" x="382" y="328">other cores</text>
+  <rect class="cache" x="24" y="340" width="34" height="34" rx="6"/><rect class="cache" x="64" y="340" width="34" height="34" rx="6"/><rect class="cache" x="104" y="340" width="34" height="34" rx="6"/><rect class="cache" x="144" y="340" width="34" height="34" rx="6"/><rect class="cache" x="184" y="340" width="34" height="34" rx="6"/><rect class="cache" x="224" y="340" width="34" height="34" rx="6"/><rect class="cache" x="264" y="340" width="34" height="34" rx="6"/><rect class="cache" x="304" y="340" width="34" height="34" rx="6"/>
+  <rect class="other" x="382" y="340" width="34" height="34" rx="6"/><rect class="other" x="422" y="340" width="34" height="34" rx="6"/><rect class="other" x="462" y="340" width="34" height="34" rx="6"/><rect class="other" x="502" y="340" width="34" height="34" rx="6"/><rect class="other" x="542" y="340" width="34" height="34" rx="6"/><rect class="other" x="582" y="340" width="34" height="34" rx="6"/><rect class="other" x="622" y="340" width="34" height="34" rx="6"/><rect class="other" x="662" y="340" width="34" height="34" rx="6"/>
+  <rect class="lane" x="24" y="384" width="314" height="96" rx="12"/>
+  <rect class="lane" x="382" y="384" width="314" height="96" rx="12"/>
+  <rect class="chip game" x="108.5" y="414.0" width="145" height="36" rx="18"/><text class="label game" x="181.0" y="440.0">game</text>
+  <rect class="chip bg" x="390" y="392" width="145" height="36" rx="18"/><text class="label bg" x="462.5" y="418">browser</text>
+  <rect class="chip bg" x="543" y="392" width="145" height="36" rx="18"/><text class="label bg" x="615.5" y="418">voice chat</text>
+  <rect class="chip bg" x="466.5" y="436" width="145" height="36" rx="18"/><text class="label bg" x="539.0" y="462">recorder</text>
+</svg>

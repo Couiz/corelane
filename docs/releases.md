@@ -1,8 +1,30 @@
 # Releases
 
 corelane runs with administrator rights, so it matters that the programs you
-install are the ones its makers built. This page says what a release consists
-of, how to check one, and how one is made.
+install are the ones its makers built. This page says how to update, what a
+release consists of, how to check one, and how one is made.
+
+## Updating
+
+corelane does not update itself. The first line of its menu in the notification area says which version you have. To move to a newer one:
+
+1. **Download** the zip of the [latest release](https://github.com/Couiz/corelane/releases/latest), `corelane.manifest` and `corelane.manifest.sig` into one folder on a local disk, and open PowerShell there.
+2. **Check** it with the corelane that is installed, which is the one you already trust:
+
+   ```powershell
+   & "C:\Program Files\corelane\corelane.exe" verify .
+   ```
+
+   The zip must be listed as `as signed`. [Checking a download with corelane](#checking-a-download-with-corelane) shows the whole output.
+3. **Install.** Unzip, open PowerShell as administrator, under your own account, in the unzipped folder, and run:
+
+   ```powershell
+   .\corelane install
+   ```
+
+   This asks the running corelane to leave, which puts everything back, copies the new programs over the old ones and asks for the new corelane to start. Stop a `corelane run` in a terminal with Ctrl+C first.
+
+Your configuration is not touched.
 
 ## What comes with a release
 

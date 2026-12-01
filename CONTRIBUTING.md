@@ -95,3 +95,10 @@ cores and caches, nothing else. Captured dumps live in
 - Behaviour that cannot be exercised on hosted CI runners (processor topology,
   vendor drivers, real games) is listed in the pull request together with how
   it was checked by hand.
+
+## Licensing of contributions
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in the work by you, as defined in the Apache-2.0 license, shall
+be dual licensed under the MIT and Apache-2.0 licenses, without any additional
+terms or conditions.
