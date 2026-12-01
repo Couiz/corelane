@@ -6,7 +6,7 @@ Start with `.\corelane doctor`: it looks at the processor, your configuration, G
 
 ### The other cores stay idle during a game
 
-The likely cause is core parking: with Game Mode on, Windows' power profile for games can let Windows park those cores while a game runs, so background programs are back on the game's cores ([why](how-it-works.md#game-mode-and-parked-cores)). AMD's 3D V-Cache Performance Optimizer does not park them; it may decide which ones are parked. `doctor` says under "Worth knowing" when the power configuration allows parking and Game Mode is on, and suggests switching Game Mode off (**Settings > Gaming > Game Mode**) where that ends it. If it says the power plan itself allows parking, Game Mode makes no difference to that.
+The likely cause is core parking: with Game Mode on, Windows' power profile for games can let Windows park those cores while a game runs, so background programs are back on the game's cores ([why](how-it-works.md#game-mode-and-parked-cores)). AMD's 3D V-Cache Performance Optimizer does not park them, as far as its code was read; it may decide which ones are parked. `doctor` says under "Worth knowing" when the power configuration allows parking and Game Mode is on, and suggests switching Game Mode off (**Settings > Gaming > Game Mode**) where the power plan itself switches parking off. If it says the power plan itself allows parking, cores may be parked with Game Mode off too.
 
 ### A game is not picked up
 

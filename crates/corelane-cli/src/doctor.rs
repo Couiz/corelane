@@ -224,7 +224,7 @@ fn shares(under: &str, shares: &Shares, one_class: bool) -> String {
     // Only of a processor with one efficiency class is the setting known
     // to be about all of the CPUs. Elsewhere it is named and no more.
     let setting = if one_class {
-        "the minimum share of the CPUs to keep unparked (CPMINCORES)"
+        "the minimum share of the CPUs of each NUMA node to keep unparked (CPMINCORES)"
     } else {
         "the core parking setting CPMINCORES"
     };
@@ -272,12 +272,19 @@ fn reading(supply: &str, reading: &Reading, one_class: bool) -> String {
     );
     let _ = match &reading.overlay {
         Ok(None) => Ok(()),
-        // Both read in full, and the same.
-        Ok(Some(overlay)) if overlay == plan && plan.own.is_ok() && plan.game_mode.is_ok() => {
+        // Both read in full, and the same. A value that was not found is
+        // not known to be the same as another that was not found. Windows
+        // also answers for a plan that has no value of its own, with the
+        // active plan's, so the same answer says nothing of where it is
+        // kept.
+        Ok(Some(overlay))
+            if overlay == plan && plan.own.is_ok() && matches!(plan.game_mode, Ok(Some(_))) =>
+        {
             write!(
                 out,
-                " The plan on record for the power mode, which Windows may lay over the active \
-                 one, says the same."
+                " For the plan on record for the power mode, which Windows may lay over the \
+                 active one, Windows gives the same, as it also does where that plan has no \
+                 value of its own."
             )
         }
         Ok(Some(overlay)) => write!(
@@ -669,9 +676,14 @@ fn parked_cores(found: &Found) -> Vec<String> {
     );
     // Switching Game Mode off leaves the plan's own share, which may allow
     // more parking than the profile does. It is only suggested where the
-    // plan is known to switch core parking off.
+    // plan is known to switch core parking off, and it does not end
+    // parking that another profile allows: Battery Saver's, for one.
     if one_class(found) && power.in_every_case(|plan| plan.own == Ok(100)) {
-        note.push_str(" You can turn Game Mode off in Settings, under Gaming.");
+        note.push_str(
+            " Turning Game Mode off, in Settings under Gaming, takes that profile out of force; \
+             other power profiles Windows may bring into force, such as Battery Saver's, are \
+             not read here.",
+        );
     }
     notes.push(note);
     notes
@@ -856,7 +868,7 @@ mod tests {
     /// How every line about a power plan begins and goes on, on AC power
     /// and with nothing left unread.
     const PLAN: &str = "Under the active power plan on AC power, the minimum share of the CPUs \
-                        to keep unparked (CPMINCORES) is";
+                        of each NUMA node to keep unparked (CPMINCORES) is";
     const UNDER: &str = "Under that plan, Windows' power profile named GameMode puts";
     const IN_FORCE: &str = "while that profile is in force.";
 
@@ -885,8 +897,10 @@ mod tests {
     /// Game Mode is on: how it begins and how it ends.
     const GAMES: &str = "Game Mode is on and Windows' power profile named GameMode allows core \
                          parking, so cores may be parked while a game runs.";
-    const PLACED: &str = "What corelane places on a parked core may not get to run there. You \
-                          can turn Game Mode off in Settings, under Gaming.";
+    const PLACED: &str = "What corelane places on a parked core may not get to run there. \
+                          Turning Game Mode off, in Settings under Gaming, takes that profile \
+                          out of force; other power profiles Windows may bring into force, such \
+                          as Battery Saver's, are not read here.";
 
     /// No notes.
     const NONE: [&str; 0] = [];
@@ -1009,10 +1023,10 @@ mod tests {
              named corelane.\n\
              Game Mode is off for the account this runs as.\n\
              AMD 3D V-Cache Performance Optimizer is running.\n\
-             Under the active power plan on AC power, the minimum share of the CPUs to keep \
-             unparked (CPMINCORES) is 100%, which switches core parking off. Under that plan, \
-             Windows' power profile named GameMode puts 50% in its place, which allows core \
-             parking while that profile is in force.\n\
+             Under the active power plan on AC power, the minimum share of the CPUs of each \
+             NUMA node to keep unparked (CPMINCORES) is 100%, which switches core parking \
+             off. Under that plan, Windows' power profile named GameMode puts 50% in its \
+             place, which allows core parking while that profile is in force.\n\
              Windows gave the CPUs of `freq` the higher scheduling classes when it was asked: \
              8-14, against 0-7 for `cache`. What a scheduling class means is not documented; \
              that Windows prefers the CPUs with the higher ones is an assumption.\n\
@@ -1052,8 +1066,9 @@ mod tests {
              parking, so cores may be parked while a game runs. AMD 3D V-Cache Performance \
              Optimizer is running. It may ask for the cores of `cache` to rank first for a \
              game, and the cores that are parked may then be those of `freq`. What corelane \
-             places on a parked core may not get to run there. You can turn Game Mode off in \
-             Settings, under Gaming.\n  \
+             places on a parked core may not get to run there. Turning Game Mode off, in \
+             Settings under Gaming, takes that profile out of force; other power profiles \
+             Windows may bring into force, such as Battery Saver's, are not read here.\n  \
              - CPU Set Setter is running as well. If it sets cores on the same programs, \
              corelane and such a program undo each other's work: use one at a time.\n"
         );
@@ -1209,9 +1224,9 @@ mod tests {
         assert_eq!(
             power(&own.power, true),
             format!(
-                "Under the active power plan on AC power, the minimum share of the CPUs to keep \
-                 unparked (CPMINCORES) could not be read (Windows error 5). {UNDER} 50% in its \
-                 place, which allows core parking {IN_FORCE}\n"
+                "Under the active power plan on AC power, the minimum share of the CPUs of each \
+                 NUMA node to keep unparked (CPMINCORES) could not be read (Windows error 5). \
+                 {UNDER} 50% in its place, which allows core parking {IN_FORCE}\n"
             )
         );
         let notes = parked_cores(&own);
@@ -1261,9 +1276,9 @@ mod tests {
     #[test]
     fn a_supply_that_is_not_known_is_said_and_so_is_what_holds_on_each() {
         let battery = format!(
-            "Under the active power plan on battery power, the minimum share of the CPUs to \
-             keep unparked (CPMINCORES) is 10%, which allows core parking. {UNDER} 50% in its \
-             place, which allows core parking {IN_FORCE}"
+            "Under the active power plan on battery power, the minimum share of the CPUs of \
+             each NUMA node to keep unparked (CPMINCORES) is 10%, which allows core parking. \
+             {UNDER} 50% in its place, which allows core parking {IN_FORCE}"
         );
         // The shares of the machine this was written on.
         let machine = |supply| Found {
@@ -1323,7 +1338,11 @@ mod tests {
         let same = over(plan(100, Some(50)), plan(100, Some(50)));
         assert_eq!(
             power(&same.power, true),
-            format!("{} The {OVERLAY}, says the same.\n", power_line())
+            format!(
+                "{} For the {OVERLAY}, Windows gives the same, as it also does where that plan \
+                 has no value of its own.\n",
+                power_line()
+            )
         );
 
         // They differ: both are said, and which one counts is left open.
@@ -1333,16 +1352,19 @@ mod tests {
         assert_eq!(
             power(&differ.power, true),
             format!(
-                "{} Under the {OVERLAY}, the minimum share of the CPUs to keep unparked \
-                 (CPMINCORES) is 10%, which allows core parking. {UNDER} 25% in its place, \
-                 which allows core parking {IN_FORCE} Which of the two Windows goes by was not \
-                 found out.\n",
+                "{} Under the {OVERLAY}, the minimum share of the CPUs of each NUMA node to keep \
+                 unparked (CPMINCORES) is 10%, which allows core parking. {UNDER} 25% in its \
+                 place, which allows core parking {IN_FORCE} Which of the two Windows goes by was \
+                 not found out.\n",
                 power_line()
             )
         );
         let notes = parked_cores(&differ);
         assert_eq!(notes.len(), 1);
         assert!(notes[0].starts_with(GAMES), "{notes:?}");
+        // The active plan switches parking off but the other allows it,
+        // so switching Game Mode off is not suggested.
+        assert!(!notes[0].contains("Turning Game Mode off"), "{notes:?}");
 
         // Two that could not be read are not two that say the same.
         let unread = Shares {
@@ -1350,7 +1372,14 @@ mod tests {
             game_mode: Ok(Some(50)),
         };
         let said = power(&over(unread, unread).power, true);
-        assert!(!said.contains("says the same"), "{said}");
+        assert!(!said.contains("gives the same"), "{said}");
+        assert!(
+            said.ends_with("Which of the two Windows goes by was not found out.\n"),
+            "{said}"
+        );
+        // Nor are two profile values that were not found.
+        let said = power(&over(plan(100, None), plan(100, None)).power, true);
+        assert!(!said.contains("gives the same"), "{said}");
         assert!(
             said.ends_with("Which of the two Windows goes by was not found out.\n"),
             "{said}"
@@ -1606,7 +1635,9 @@ mod tests {
 
     #[test]
     fn game_mode_is_only_said_to_be_worth_switching_off_where_that_ends_the_parking() {
-        const HINT: &str = "You can turn Game Mode off in Settings, under Gaming.";
+        const HINT: &str = "Turning Game Mode off, in Settings under Gaming, takes that profile \
+                            out of force; other power profiles Windows may bring into force, \
+                            such as Battery Saver's, are not read here.";
         let games = |found: &Found| {
             let notes = parked_cores(found);
             let note = notes.iter().find(|note| note.starts_with(GAMES));

@@ -72,7 +72,7 @@ Half the cores of a Ryzen 9 X3D have 3D V-Cache. The usual fix parks the others 
    ```
 
    `.\corelane topology` shows your processor.
-4. **Ask the doctor.** `.\corelane doctor` lists what is in corelane's way and how to fix it. Above all, it says whether Windows may park the other cores during a game, which Game Mode can bring about, and whether turning Game Mode off ends that ([more](docs/how-it-works.md#game-mode-and-parked-cores)).
+4. **Ask the doctor.** `.\corelane doctor` lists what is in corelane's way and how to fix it. Above all, it says whether Windows may park the other cores during a game, which Game Mode can bring about, and whether turning Game Mode off may help ([more](docs/how-it-works.md#game-mode-and-parked-cores)).
 5. **Try.** No program has been touched yet. In PowerShell as administrator (same folder, your own account):
 
    ```powershell
