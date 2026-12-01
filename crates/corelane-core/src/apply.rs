@@ -30,12 +30,22 @@
 //!   corelane's is looked at immediately before it is changed, but Windows
 //!   cannot compare and change at once: a change another program makes in
 //!   the instant between the two is overwritten.
+//!
+//! One kind of change is corelane's without corelane having made it.
+//! Windows starts a process in the priority class of the process that
+//! starts it when that class is below normal, so lowering a process lowers
+//! everything it starts from then on. [`Applier::record_inherited`] puts
+//! such a process on record as changed, with the class it would have
+//! started in as the value to go back to. Nothing is written to the
+//! process for that, and from there it is undone like any other change.
 
 use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::journal::{Change, Journal, JournalError};
-use crate::process::{ProcessError, ProcessKey, Processes, Property, Replaced, Value};
+use crate::process::{
+    PriorityClass, ProcessError, ProcessKey, Processes, Property, Replaced, Value,
+};
 
 /// What came of asking for a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +118,20 @@ pub struct Release {
 pub struct Applier<P> {
     processes: P,
     journal: Journal,
+}
+
+/// The class a priority is, if it is one that a process hands on to what
+/// it starts.
+///
+/// Windows gives a new process the class of its creator when that is idle
+/// or below normal and the creator names none for it, and normal in every
+/// other case. A class above normal is never handed on, and neither are
+/// CPU Sets.
+fn handed_on(value: &Value) -> Option<PriorityClass> {
+    match value {
+        Value::Priority(class @ (PriorityClass::Idle | PriorityClass::BelowNormal)) => Some(*class),
+        Value::Priority(_) | Value::CpuSets(_) => None,
+    }
 }
 
 /// A change that is in the journal and still has to be made.
@@ -298,6 +322,79 @@ impl<P: Processes> Applier<P> {
                 self.journal.forget(process, property);
             }
         }
+    }
+
+    /// Puts on record that `process` has its priority class from
+    /// `creator`, which has it from corelane, and returns whether it did.
+    ///
+    /// The caller says that `creator` started `process`, and that it did
+    /// so after corelane gave `creator` the class it has on record. That
+    /// cannot be seen from here. Everything else is looked at here, and
+    /// the process goes on record only if all of it holds:
+    ///
+    /// - the journal holds a settled change to the priority of `creator`,
+    ///   to a class a process hands on to what it starts: idle or below
+    ///   normal;
+    /// - `creator` is there, and has that class now;
+    /// - `process` has exactly that class too;
+    /// - nothing is on record about the priority of `process` yet.
+    ///
+    /// The value to go back to is the class `process` would have started
+    /// in without corelane: the one `creator` had before, if that was one
+    /// it would have handed on as well, and normal otherwise.
+    ///
+    /// The process is not written to: what is recorded is in place
+    /// already. The journal is on disk when this returns `true`, so
+    /// whatever is done about the process next finds the record there.
+    ///
+    /// A process that `creator` gave this very class on purpose, or that
+    /// gave it to itself before it was looked at here, cannot be told from
+    /// one that only took it over. It goes on record all the same, and
+    /// that is the price of this.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`JournalError`] when the journal cannot be written.
+    /// Nothing is on record about the process then.
+    pub fn record_inherited(
+        &mut self,
+        process: ProcessKey,
+        creator: ProcessKey,
+    ) -> Result<bool, JournalError> {
+        let Some(change) = self.inherited(process, creator) else {
+            return Ok(false);
+        };
+        if self.journal.record(process, change).is_err() {
+            // No room. The process is left as it is, as it would be for
+            // any other change there is no room for.
+            return Ok(false);
+        }
+        if let Err(error) = self.journal.save() {
+            self.journal.forget(process, Property::Priority);
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    /// The change to put on record for a process that has its priority
+    /// class from `creator`, if it is shown to.
+    fn inherited(&self, process: ProcessKey, creator: ProcessKey) -> Option<Change> {
+        let lowered = self.journal.get(creator, Property::Priority)?;
+        // A change in the middle of being replaced says the creator has
+        // one of two classes, which is not knowing what it handed on.
+        if lowered.pending.is_some() || self.journal.get(process, Property::Priority).is_some() {
+            return None;
+        }
+        handed_on(&lowered.applied)?;
+        let has = |process| self.processes.read(process, Property::Priority).ok();
+        if has(creator)? != lowered.applied || has(process)? != lowered.applied {
+            return None;
+        }
+        let otherwise = handed_on(&lowered.before).unwrap_or(PriorityClass::Normal);
+        let before = Value::Priority(otherwise);
+        // Corelane never changes a class into itself, but a journal is a
+        // file, and a file can say anything.
+        (before != lowered.applied).then(|| Change::new(before, lowered.applied.clone()))
     }
 
     /// Undoes every change to the given processes.

@@ -17,6 +17,7 @@ use std::ffi::{OsStr, c_void};
 use std::fs::{self, File};
 use std::io;
 use std::mem::{offset_of, size_of, zeroed};
+use std::ops::ControlFlow;
 use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
@@ -25,14 +26,17 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_COMPLETE_IF_OPLOCKED, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    FILE_COMPLETE_IF_OPLOCKED, FILE_DIRECTORY_FILE, FILE_NAMES_INFORMATION,
+    FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+    FileNamesInformation, NtCreateFile, NtQueryDirectoryFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_BUSY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME,
-    ERROR_INVALID_OWNER, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GetLastError, LocalFree, NTSTATUS,
-    OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_NAME_TOO_LONG,
-    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OPLOCK_BREAK_IN_PROGRESS, UNICODE_STRING,
+    ERROR_ALREADY_EXISTS, ERROR_BAD_PATHNAME, ERROR_BUSY, ERROR_FILE_NOT_FOUND,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DATA, ERROR_INVALID_NAME, ERROR_INVALID_OWNER,
+    ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GetLastError, LocalFree, NTSTATUS,
+    OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_NAME_TOO_LONG, STATUS_NO_MORE_FILES,
+    STATUS_NO_SUCH_FILE, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OPLOCK_BREAK_IN_PROGRESS,
+    STATUS_SUCCESS, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
@@ -49,18 +53,21 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx,
-    QueryDosDeviceW, READ_CONTROL, SYNCHRONIZE,
+    FILE_LIST_DIRECTORY, FILE_NAME_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileNormalizedNameInfo, FileStandardInfo,
+    GetFileInformationByHandleEx, QueryDosDeviceW, READ_CONTROL, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::System::Registry::{
+    HKEY_LOCAL_MACHINE, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
+    RegGetValueW,
+};
+use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows_sys::Win32::UI::Shell::FOLDERID_ProgramData;
-
-use crate::paths::known_folder;
 
 use super::{
-    DataDirError, Entry, Exposed, Protection, Trustee, Unprotected, admit, judge, judge_directory,
+    DataDirError, Entry, Exposed, Protection, Trustee, Unprotected, admit, drive_of, judge,
+    judge_directory, program_data,
 };
 
 /// Name of the directory, inside the machine's folder for program data.
@@ -132,15 +139,25 @@ pub struct DataDir {
 ///
 /// What is in the directory is not judged when the directory is, as it is
 /// for a [`DataDir`]: that would be going by the path again. Each file is
-/// judged when it is opened, and one that others can change is not given.
+/// judged when it is opened, and one that others are let at is not given.
 #[derive(Debug)]
 pub struct Located {
+    /// Where the directory was when it was judged.
+    path: PathBuf,
     /// Open on the directory that was judged, without keeping anyone from
     /// removing it.
     judged: File,
 }
 
 impl Located {
+    /// Where the directory was when it was judged: for naming it, or a
+    /// file of it, to a person. Nothing is to be opened by it, since what
+    /// is there by now may be another directory; see [`Located::open`].
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Opens a file of the directory for reading, without keeping anyone
     /// from writing to it, replacing it or removing it; `None` if the
     /// directory has no file by that name. `name` is a name and not a
@@ -153,7 +170,7 @@ impl Located {
     /// left alone with it, and when Windows would not open it, which it
     /// will not once the directory has been removed. When the file was
     /// opened and is a link, or one that others than administrators can
-    /// change, the error holds an [`Exposed`] that says so.
+    /// change or read, the error holds an [`Exposed`] that says so.
     pub fn open(&self, name: &str) -> io::Result<Option<File>> {
         let Some(file) = open_in(&self.judged, name)? else {
             return Ok(None);
@@ -233,6 +250,15 @@ fn open_in(dir: &File, name: &str) -> io::Result<Option<File>> {
 /// who goes by a path that anyone may have put something at: whoever made
 /// what is there cannot keep the opening waiting.
 fn look_at_without_waiting(path: &Path) -> io::Result<File> {
+    open_at_without_waiting(path, 0, IN_NOBODYS_WAY)
+}
+
+/// Opens what is at `path`, itself and not what it may link to, without
+/// waiting for anyone: with the rights given on top of reading its
+/// attributes and its protection, and leaving to others what `sharing`
+/// says. The path must be spelled out: a drive, and then names with one
+/// `\` before each.
+fn open_at_without_waiting(path: &Path, access: u32, sharing: u32) -> io::Result<File> {
     // The path as Windows itself takes it, which it only does when
     // nothing in it is left to be worked out. It is taken as it is
     // spelled: a drive, and then names with one `\` before each.
@@ -259,9 +285,9 @@ fn look_at_without_waiting(path: &Path) -> io::Result<File> {
     open_without_waiting(
         None,
         &mut name,
-        READ_CONTROL | FILE_READ_ATTRIBUTES,
+        access | READ_CONTROL | FILE_READ_ATTRIBUTES,
         0,
-        IN_NOBODYS_WAY,
+        sharing,
     )
     .map_err(failure)
 }
@@ -385,6 +411,238 @@ impl Reached {
         }
         Ok(Some(file))
     }
+
+    /// Tells `visit` the name of each thing the folder holds, a file, a
+    /// folder or a link alike, in the order Windows lists them, until
+    /// there are no more or `visit` breaks off. The folder's entries for
+    /// itself and for the one above it are not among them.
+    ///
+    /// The folder that is listed is the one that was reached, wherever its
+    /// path leads by now, and its names are all that is asked for: nothing
+    /// in it is opened, and nothing a name may link to is gone to. A name
+    /// is the one in full; that a file may answer to a short one as well
+    /// is not told, nor what streams it has.
+    ///
+    /// This goes on for as long as Windows has names and `visit` takes
+    /// them. A folder that is anybody's can hold any number: whoever lists
+    /// one says when it is enough.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Windows would not list the folder, and when
+    /// what it gave is not a list of names.
+    pub(crate) fn each_name(
+        &self,
+        mut visit: impl FnMut(&[u16]) -> ControlFlow<()>,
+    ) -> io::Result<()> {
+        const DOT: u16 = 0x2e;
+
+        // The folder again, by the handle and no name, with the right to
+        // list it: it was reached with no more than it takes to tell a
+        // link from a folder.
+        let listed = open_without_waiting(
+            Some(&self.0),
+            &mut [],
+            FILE_LIST_DIRECTORY,
+            FILE_DIRECTORY_FILE,
+            IN_NOBODYS_WAY,
+        )
+        .map_err(failure)?;
+        let mut room = vec![0_u64; ROOM_WORDS];
+        // Every folder but the first of a drive lists itself and the one
+        // above it. Each is passed over once: a name that comes again is
+        // an entry like any other, so that nothing is skipped without end.
+        let mut own = [false; 2];
+        let mut first = true;
+        loop {
+            let mut outcome = IO_STATUS_BLOCK::default();
+            // SAFETY: the handle is open on a folder, and was opened so
+            // that a call returns when it is done. `outcome` is valid for
+            // a write, and `room` for one of the length given, aligned as
+            // the records are. No event, no routine and no pattern for
+            // the names are given.
+            let status = unsafe {
+                NtQueryDirectoryFile(
+                    listed.as_raw_handle(),
+                    null_mut(),
+                    None,
+                    null(),
+                    &raw mut outcome,
+                    room.as_mut_ptr().cast(),
+                    ROOM_BYTES,
+                    FileNamesInformation,
+                    false,
+                    null(),
+                    first,
+                )
+            };
+            match status {
+                STATUS_SUCCESS => {}
+                STATUS_NO_MORE_FILES => return Ok(()),
+                // How a folder with nothing at all in it answers when it
+                // is first asked.
+                STATUS_NO_SUCH_FILE if first => return Ok(()),
+                // Anything else, a record that does not fit among them:
+                // nothing was written that can be gone by.
+                status => return Err(failure(status)),
+            }
+            first = false;
+            let visited = bytes_of(&room, outcome.Information).and_then(|records| {
+                names_in(&records, |name| {
+                    let which = match name {
+                        [DOT] => Some(0),
+                        [DOT, DOT] => Some(1),
+                        _ => None,
+                    };
+                    match which {
+                        Some(which) if !own[which] => {
+                            own[which] = true;
+                            ControlFlow::Continue(())
+                        }
+                        _ => visit(name),
+                    }
+                })
+            });
+            match visited {
+                Some(ControlFlow::Continue(())) => {}
+                Some(ControlFlow::Break(())) => return Ok(()),
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "what Windows gave for the folder is not a list of names",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// How many words of eight bytes make room for the longest path Windows
+/// has, 32767 units, with its length before it. Storage of such words is
+/// aligned for whatever Windows writes into it.
+const ROOM_WORDS: usize = (size_of::<u32>() + 2 * 32767).div_ceil(size_of::<u64>());
+
+/// That room in bytes.
+#[expect(clippy::cast_possible_truncation, reason = "a little over 64 KiB")]
+const ROOM_BYTES: u32 = (ROOM_WORDS * size_of::<u64>()) as u32;
+
+/// The name a file that is open has in its folder, as the file system has
+/// it: in the letter case it is kept in, however the name was written to
+/// open it, and in full where it was opened by a short name. This is the
+/// name its folder lists it by.
+///
+/// # Errors
+///
+/// Returns an error when the file system would not say, and when what it
+/// said is not a name.
+pub(crate) fn name_in_folder(file: &File) -> io::Result<Vec<u16>> {
+    let mut room = vec![0_u64; ROOM_WORDS];
+    // SAFETY: the handle is open, and `room` is valid for a write of the
+    // length given and aligned as what is written is.
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileNormalizedNameInfo,
+            room.as_mut_ptr().cast(),
+            ROOM_BYTES,
+        )
+    };
+    if read == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    bytes_of(&room, ROOM_WORDS * size_of::<u64>())
+        .and_then(|path| last_name(&path))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "what Windows gave for the file is not a name",
+            )
+        })
+}
+
+/// The first `count` bytes of `room`, copied out; `None` if it has fewer.
+/// What Windows wrote is read from the copy, whose every byte can be
+/// reached without saying how the words were laid out.
+fn bytes_of(room: &[u64], count: usize) -> Option<Vec<u8>> {
+    if count > size_of_val(room) {
+        return None;
+    }
+    Some(
+        room.iter()
+            .flat_map(|word| word.to_ne_bytes())
+            .take(count)
+            .collect(),
+    )
+}
+
+/// The number of four bytes at `at` in `bytes`; `None` if it is not all
+/// there.
+fn number_at(bytes: &[u8], at: usize) -> Option<usize> {
+    let end = at.checked_add(size_of::<u32>())?;
+    let number: [u8; 4] = bytes.get(at..end)?.try_into().ok()?;
+    usize::try_from(u32::from_ne_bytes(number)).ok()
+}
+
+/// The units of UTF-16 that take `length` bytes at `at` in `bytes`;
+/// `None` if they are not all there, or if `length` is not a number of
+/// whole units.
+fn units_at(bytes: &[u8], at: usize, length: usize) -> Option<Vec<u16>> {
+    let end = at.checked_add(length)?;
+    let (units, []) = bytes.get(at..end)?.as_chunks::<2>() else {
+        return None;
+    };
+    Some(units.iter().copied().map(u16::from_ne_bytes).collect())
+}
+
+/// Tells `visit` each name in `records`, which is what Windows wrote when
+/// asked for the names in a folder: one record after another, each saying
+/// how long its name is and where the next record begins. Says whether
+/// `visit` broke off; `None` if the records are not what they should be.
+///
+/// Nothing a record says is taken on trust. A name ends within what was
+/// written, and the next record begins after the name of this one and
+/// within what was written, so each step leads forward and to something
+/// that is there.
+fn names_in(
+    records: &[u8],
+    mut visit: impl FnMut(&[u16]) -> ControlFlow<()>,
+) -> Option<ControlFlow<()>> {
+    const NEXT_AT: usize = offset_of!(FILE_NAMES_INFORMATION, NextEntryOffset);
+    const LENGTH_AT: usize = offset_of!(FILE_NAMES_INFORMATION, FileNameLength);
+    const NAME_AT: usize = offset_of!(FILE_NAMES_INFORMATION, FileName);
+
+    let mut rest = records;
+    loop {
+        let next = number_at(rest, NEXT_AT)?;
+        let length = number_at(rest, LENGTH_AT)?;
+        let name = units_at(rest, NAME_AT, length)?;
+        // Nothing in a folder is without a name.
+        if name.is_empty() {
+            return None;
+        }
+        if visit(&name).is_break() {
+            return Some(ControlFlow::Break(()));
+        }
+        // The last record says so with a zero.
+        if next == 0 {
+            return Some(ControlFlow::Continue(()));
+        }
+        if next < NAME_AT.checked_add(length)? {
+            return None;
+        }
+        rest = rest.get(next..)?;
+    }
+}
+
+/// The last name of the path Windows wrote into `info` when asked what an
+/// open file is called: the length of the path in bytes, and then the
+/// path, with a `\` before each name. `None` if that is not what is
+/// there.
+fn last_name(info: &[u8]) -> Option<Vec<u16>> {
+    let length = number_at(info, offset_of!(FILE_NAME_INFO, FileNameLength))?;
+    let path = units_at(info, offset_of!(FILE_NAME_INFO, FileName), length)?;
+    let name = path.rsplit(|&unit| unit == u16::from(b'\\')).next()?;
+    (!name.is_empty()).then(|| name.to_vec())
 }
 
 /// The volume a drive letter stands for, by the name Windows itself has
@@ -533,9 +791,12 @@ impl DataDir {
     /// [`DataDirError::CreatesAsOther`] when the files it creates would not
     /// belong to Administrators or SYSTEM, and
     /// [`DataDirError::Unprotected`] when a directory is there that others
-    /// could have written to, or that holds something they still can. Such
-    /// a directory is never repaired: corelane cannot know what was put in
-    /// it.
+    /// are let into, or that holds something they are. Such a directory is
+    /// never repaired: where others could write, corelane cannot know what
+    /// was put in it, and where they can only read, taking that away is
+    /// for whoever gave it. Returns [`DataDirError::Os`] when Windows would not open what
+    /// is there, which includes another program asking to be left alone
+    /// with it: that is not waited for.
     pub fn open() -> Result<Self, DataDirError> {
         require_fit_process()?;
         Self::open_at(&location()?)
@@ -585,7 +846,12 @@ impl DataDir {
         // Anyone may have put something at the path, so it is opened
         // without waiting for them. And the path is not gone by again:
         // what it leads to may be another directory by now.
-        Ok(Self::judged(path, look_at_without_waiting)?.map(|judged| Located { judged }))
+        Ok(
+            Self::judged(path, look_at_without_waiting)?.map(|judged| Located {
+                path: path.to_owned(),
+                judged,
+            }),
+        )
     }
 
     fn find_at(path: &Path) -> Result<Option<Self>, DataDirError> {
@@ -776,17 +1042,109 @@ fn require_fit_process() -> Result<(), DataDirError> {
     }
 }
 
-/// Where the data directory belongs on this machine.
+/// Where the data directory belongs on this machine: in the folder the
+/// machine keeps program data in.
 ///
-/// Windows is asked for the folder rather than the environment, which is
-/// handed down by whoever started this process and says what they like.
+/// The environment has no say in where that is. It is handed down by
+/// whoever started this process and says what they like, and whoever
+/// decided where this directory is would decide which journal is acted on
+/// with administrator rights, and could keep two corelanes from finding
+/// each other's locks. That rules out asking Windows for the folder as
+/// well: Windows has it on record with a variable for the drive, and fills
+/// that in from the environment of whoever asks. So the record is read as
+/// it is kept, and the drive is the one Windows itself is on.
 fn location() -> Result<PathBuf, DataDirError> {
-    known_folder(&FOLDERID_ProgramData)
-        .map(|folder| folder.join(NAME))
-        .map_err(|code| DataDirError::Os {
-            doing: "finding the folder for program data",
-            code,
-        })
+    let recorded = recorded_program_data()?;
+    let folder = program_data(&recorded, &system_drive()?)?;
+    Ok(Path::new(&folder).join(NAME))
+}
+
+/// The drive Windows is installed on, such as `C:`, as Windows has it and
+/// not as the environment names it.
+fn system_drive() -> Result<String, DataDirError> {
+    const FINDING: &str = "finding the drive Windows is on";
+    const ROOM: u32 = 512;
+    let failed = |code| DataDirError::Os {
+        doing: FINDING,
+        code,
+    };
+
+    let mut folder = [0u16; ROOM as usize];
+    // SAFETY: the buffer is valid for a write of as many units as it is
+    // said to have.
+    let length = unsafe { GetSystemWindowsDirectoryW(folder.as_mut_ptr(), ROOM) } as usize;
+    if length == 0 {
+        return Err(last_error(FINDING));
+    }
+    // More than there was room for is how much room it would have taken.
+    let written = folder
+        .get(..length)
+        .ok_or(failed(ERROR_INSUFFICIENT_BUFFER))?;
+    let folder = String::from_utf16(written).map_err(|_| failed(ERROR_BAD_PATHNAME))?;
+    drive_of(&folder)
+        .map(str::to_owned)
+        .ok_or(failed(ERROR_BAD_PATHNAME))
+}
+
+/// What Windows has on record as the folder the machine keeps program data
+/// in, as it is kept: `%SystemDrive%\ProgramData` as a rule, with the
+/// variable not filled in. Only administrators can change the record.
+fn recorded_program_data() -> Result<String, DataDirError> {
+    // Room for the longest path Windows takes without being asked to.
+    recorded_program_data_in(260)
+}
+
+/// [`recorded_program_data`], read into room for `room` units of text to
+/// begin with, and into as much as it takes after that.
+fn recorded_program_data_in(room: usize) -> Result<String, DataDirError> {
+    const READING: &str = "reading where Windows keeps program data";
+    const KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
+    const VALUE: &str = "ProgramData";
+    /// Text, with or without variables in it, handed over as it is kept:
+    /// left to itself, the function would fill the variables in from the
+    /// environment. Read where a 64-bit Windows keeps it, whatever this
+    /// program was built as.
+    const AS_KEPT: u32 =
+        RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND | RRF_SUBKEY_WOW6464KEY;
+    let failed = |code| DataDirError::Os {
+        doing: READING,
+        code,
+    };
+    let terminated = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+
+    let (key, value) = (terminated(KEY), terminated(VALUE));
+    let mut text = vec![0u16; room];
+    loop {
+        let room = u32::try_from(text.len() * 2).map_err(|_| failed(ERROR_MORE_DATA))?;
+        let mut bytes = room;
+        // SAFETY: the two names end with a NUL, `text` is valid for a write
+        // of `bytes` bytes and aligned for the text that is written to it,
+        // and `bytes` is valid for a read and a write.
+        let code = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key.as_ptr(),
+                value.as_ptr(),
+                AS_KEPT,
+                null_mut(),
+                text.as_mut_ptr().cast(),
+                &raw mut bytes,
+            )
+        };
+        match code {
+            ERROR_SUCCESS => {
+                // `bytes` is what was written, and the text ends at the
+                // first terminator.
+                let written = text.get(..bytes as usize / 2).unwrap_or(&text);
+                let end = written.iter().position(|&unit| unit == 0);
+                let written = &written[..end.unwrap_or(written.len())];
+                return String::from_utf16(written).map_err(|_| failed(ERROR_INVALID_DATA));
+            }
+            // `bytes` is the room it takes.
+            ERROR_MORE_DATA if bytes > room => text.resize((bytes as usize).div_ceil(2), 0),
+            code => return Err(failed(code)),
+        }
+    }
 }
 
 /// Creates the directory with the protection `sddl` describes, unless
@@ -855,40 +1213,35 @@ pub(crate) fn inspect(path: &Path) -> Result<(u32, Protection), u32> {
     Ok((attributes, protection))
 }
 
-/// Opens what is at `path`, itself and not what it may link to, with the
-/// rights and the sharing given on top of reading its attributes and its
-/// protection.
-fn open(path: &Path, access: u32, sharing: u32) -> io::Result<File> {
-    File::options()
-        .access_mode(access | READ_CONTROL | FILE_READ_ATTRIBUTES)
-        .share_mode(sharing)
-        // The first flag is what lets a directory be opened at all.
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-}
-
 /// Opens the directory to judge it and to keep it in place. Others may go
 /// on using it, but nobody can rename or remove it until the handle is
 /// closed.
+///
+/// What is at the path is not known to be corelane's until it has been
+/// judged: any user of the machine can put a file or a folder there first,
+/// and ask to be told before anyone else opens it. So it is opened without
+/// waiting for them, and fails where it would have had to wait.
 fn hold(path: &Path) -> io::Result<File> {
     // Listing the directory is asked for although nothing is listed
     // through this handle: Windows only lets a handle stand in the way of a
     // rename or a removal if it was opened for the contents, not just for
     // the attributes and the protection.
-    open(
+    open_at_without_waiting(
         path,
         FILE_LIST_DIRECTORY,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
     )
 }
 
-/// Opens something to judge it, without getting in anyone's way.
+/// Opens what is at `path` to judge it, itself and not what it may link
+/// to, without getting in anyone's way.
 fn look_at(path: &Path) -> io::Result<File> {
-    open(
-        path,
-        0,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-    )
+    File::options()
+        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+        .share_mode(IN_NOBODYS_WAY)
+        // The first flag is what lets a directory be opened at all.
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
 }
 
 /// The attributes of what a handle is open on.
@@ -1081,15 +1434,18 @@ unsafe fn entries(list: *const ACL) -> Result<Vec<Entry>, DataDirError> {
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
     use windows_sys::Win32::Security::Authorization::SetNamedSecurityInfoW;
     use windows_sys::Win32::Security::{
         PROTECTED_DACL_SECURITY_INFORMATION, UNPROTECTED_DACL_SECURITY_INFORMATION,
     };
+    use windows_sys::Win32::UI::Shell::FOLDERID_ProgramData;
 
     use super::*;
     use crate::journal::Journal;
+    use crate::paths::known_folder;
     use crate::testing::TempDir;
 
     /// A protection that is corelane's own but for a grant to ordinary
@@ -1182,9 +1538,11 @@ mod tests {
         fs::create_dir(&path).unwrap();
         fs::write(path.join("journal"), "kept").unwrap();
         let located = Located {
+            path: path.clone(),
             judged: look_at(&path).unwrap(),
         };
         assert!(!located.is_removed());
+        assert_eq!(located.path(), path);
 
         let opened = |name: &str| open_in(&located.judged, name);
         let mut held = opened("journal").unwrap().unwrap();
@@ -1257,8 +1615,7 @@ mod tests {
 
         use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
-        use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
-        use windows_sys::Win32::System::Threading::CreateEventW;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
 
         /// Asks for a level 1 oplock.
         const FSCTL_REQUEST_OPLOCK_LEVEL_1: u32 = 0x0009_0000;
@@ -1272,14 +1629,9 @@ mod tests {
                 .custom_flags(FILE_FLAG_OVERLAPPED)
                 .open(path)
                 .unwrap();
-            // What Windows writes to when the request is answered, which
-            // is after this returns at the earliest: it is never freed.
-            let pending: &'static mut OVERLAPPED = Box::leak(Box::default());
-            // SAFETY: no name and no protection are given.
-            pending.hEvent = unsafe { CreateEventW(null(), 1, 0, null()) };
-            assert!(!pending.hEvent.is_null());
             // SAFETY: the handle is open, the request takes and gives no
-            // data, and `pending` lives as long as the process.
+            // data, and what it is answered in lives as long as the
+            // process.
             let asked = unsafe {
                 DeviceIoControl(
                     file.as_raw_handle(),
@@ -1289,7 +1641,7 @@ mod tests {
                     null_mut(),
                     0,
                     null_mut(),
-                    pending,
+                    never_answered(),
                 )
             };
             // SAFETY: the function only reads this thread's last error.
@@ -1300,6 +1652,105 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         panic!("nobody was let alone with {}", path.display());
+    }
+
+    /// What Windows writes to when a request is answered that the test
+    /// never sees answered. That is after the request returns at the
+    /// earliest, so it is never freed.
+    fn never_answered() -> &'static mut windows_sys::Win32::System::IO::OVERLAPPED {
+        use windows_sys::Win32::System::Threading::CreateEventW;
+
+        let pending = Box::leak(Box::<windows_sys::Win32::System::IO::OVERLAPPED>::default());
+        // SAFETY: no name and no protection are given.
+        pending.hEvent = unsafe { CreateEventW(null(), 1, 0, null()) };
+        assert!(!pending.hEvent.is_null());
+        pending
+    }
+
+    /// Opens the folder at `path` with the right to remove it, and asks to
+    /// be told before anyone opens it who does not let others use that
+    /// right, never to answer: until what is returned is dropped, whoever
+    /// opens the folder to keep it in place, and waits for the answer,
+    /// waits for good. Unlike a file, a folder cannot be had to oneself;
+    /// this is what can be asked for one.
+    fn left_alone_with_folder(path: &Path) -> File {
+        use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_OVERLAPPED};
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+
+        /// Asks for an oplock of the kinds named in what is sent along.
+        const FSCTL_REQUEST_OPLOCK: u32 = 0x0009_0240;
+        /// `OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_HANDLE`: to be
+        /// told before the folder changes, and before an opening that
+        /// this handle is in the way of.
+        const READ_AND_HANDLE: u32 = 0x1 | 0x2;
+        /// `REQUEST_OPLOCK_INPUT_FLAG_REQUEST`.
+        const REQUEST: u32 = 0x1;
+
+        /// `REQUEST_OPLOCK_INPUT_BUFFER`.
+        #[repr(C)]
+        struct Asked {
+            version: u16,
+            length: u16,
+            level: u32,
+            flags: u32,
+        }
+        /// `REQUEST_OPLOCK_OUTPUT_BUFFER`.
+        #[repr(C)]
+        #[derive(Default)]
+        struct Answered {
+            version: u16,
+            length: u16,
+            original_level: u32,
+            new_level: u32,
+            flags: u32,
+            access: u32,
+            sharing: u16,
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "a few bytes each")]
+        const BYTES: (u16, u32, u32) = (
+            size_of::<Asked>() as u16,
+            size_of::<Asked>() as u32,
+            size_of::<Answered>() as u32,
+        );
+
+        let folder = File::options()
+            .access_mode(DELETE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OVERLAPPED | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap();
+        let asked = Asked {
+            version: 1,
+            length: BYTES.0,
+            level: READ_AND_HANDLE,
+            flags: REQUEST,
+        };
+        // Written to when the request is answered, like what goes with it.
+        let answered: &'static mut Answered = Box::leak(Box::default());
+        // SAFETY: the handle is open, what is sent is read before the call
+        // returns and is as long as it is said to be, and what the answer
+        // goes to, and what it is answered in, live as long as the process.
+        let taken = unsafe {
+            DeviceIoControl(
+                folder.as_raw_handle(),
+                FSCTL_REQUEST_OPLOCK,
+                (&raw const asked).cast(),
+                BYTES.1,
+                (&raw mut *answered).cast(),
+                BYTES.2,
+                null_mut(),
+                never_answered(),
+            )
+        };
+        // SAFETY: the function only reads this thread's last error.
+        let code = unsafe { GetLastError() };
+        assert!(
+            taken == 0 && code == ERROR_IO_PENDING,
+            "nobody was let alone with {}: error {code}",
+            path.display()
+        );
+        folder
     }
 
     #[test]
@@ -1425,6 +1876,80 @@ mod tests {
     }
 
     #[test]
+    fn what_anyone_put_in_the_place_of_the_directory_does_not_keep_the_opening_waiting() {
+        type Opening = fn(&Path) -> Result<Option<DataDir>, DataDirError>;
+        // To use what is there, and to use it or make it.
+        let openings: [Opening; 2] = [DataDir::find_at, |path| DataDir::open_at(path).map(Some)];
+        let temp = TempDir::new("datadir-squatted-held");
+        let path = temp.path().join("data");
+        let refused_with = |open: Opening, holder: File| {
+            let mut holder = Some(holder);
+            let place = path.clone();
+            promptly(&mut holder, move || open(&place)).err()
+        };
+        let not_opened = |code| {
+            Some(DataDirError::Os {
+                doing: OPENING,
+                code,
+            })
+        };
+
+        // A file by the directory's name, which any user of the machine
+        // can make where the data directory goes, and be left alone with.
+        fs::write(&path, "").unwrap();
+        for open in openings {
+            assert_eq!(
+                refused_with(open, left_alone_with(&path)),
+                not_opened(ERROR_BUSY)
+            );
+        }
+        // Let go, it is looked at and refused for what it is.
+        assert_eq!(refused(&path), Unprotected::NotADirectory);
+        fs::remove_file(&path).unwrap();
+
+        // A folder by its name, which they can make as well. The opening
+        // that keeps it in place is one their hold on it is in the way of.
+        fs::create_dir(&path).unwrap();
+        for open in openings {
+            assert_eq!(
+                refused_with(open, left_alone_with_folder(&path)),
+                not_opened(ERROR_SHARING_VIOLATION)
+            );
+        }
+        // Let go, it is opened, and judged by who made it and where.
+        assert!(!matches!(
+            DataDir::find_at(&path),
+            Err(DataDirError::Os { .. })
+        ));
+    }
+
+    #[test]
+    fn a_directory_that_is_held_stays_where_it_is() {
+        let temp = TempDir::new("datadir-held");
+        let path = temp.path().join("data");
+        let moved = temp.path().join("moved");
+        fs::create_dir(&path).unwrap();
+
+        let held = hold(&path).unwrap();
+        assert!(fs::rename(&path, &moved).is_err());
+        assert!(fs::remove_dir(&path).is_err());
+        // Others go on using it meanwhile, and any number may hold it.
+        fs::write(path.join("journal"), "kept").unwrap();
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
+        fs::remove_file(path.join("journal")).unwrap();
+        let again = hold(&path).unwrap();
+        // What is held is the directory itself, not what a link leads to.
+        assert_eq!(
+            attributes_of(&held),
+            attributes_of(&look_at(&path).unwrap())
+        );
+
+        drop((held, again));
+        fs::rename(&path, &moved).unwrap();
+        fs::remove_dir(&moved).unwrap();
+    }
+
+    #[test]
     #[ignore = "needs administrator rights"]
     fn elevated_reads_only_what_is_in_the_directory_that_was_judged() {
         use std::io::Read as _;
@@ -1489,6 +2014,52 @@ mod tests {
         // Looked for again, it is the one that is there now.
         let again = DataDir::locate_at(&path).unwrap().unwrap();
         assert!(again.open("journal").unwrap().is_some());
+    }
+
+    #[test]
+    #[ignore = "needs administrator rights"]
+    fn elevated_a_record_that_was_set_aside_is_seen_in_the_directory_that_was_judged() {
+        use crate::journal::{DAMAGED, Record};
+
+        admitted();
+        let temp = TempDir::new("datadir-on-record");
+        let path = temp.path().join("data");
+        drop(DataDir::open_at(&path).unwrap());
+        let located = DataDir::locate_at(&path).unwrap().unwrap();
+        // What the directory is called to a person.
+        assert_eq!(located.path(), path);
+        // The way someone looks who must not keep the directory in place.
+        let look = || Journal::peek(|name| located.open(name));
+        assert_eq!(look().unwrap().record(), Record::Empty);
+
+        // A journal nobody can read is set aside by the corelane that
+        // finds it. Whoever looks afterwards finds no journal, and is
+        // not to take that for nothing being left.
+        fs::write(path.join("journal"), "what is this\n").unwrap();
+        let (journal, problem) = Journal::open(&path).unwrap();
+        assert!(problem.is_some());
+        drop(journal);
+        let found = look().unwrap();
+        assert_eq!(found.listed, Ok(Vec::new()));
+        assert!(found.set_aside);
+        assert_eq!(found.record(), Record::Damaged);
+
+        // One that ordinary users may write to is not taken for there or
+        // for not there: it is what the whole directory is refused for.
+        let granted = Command::new("icacls")
+            .arg(path.join(DAMAGED))
+            .args(["/grant", "*S-1-5-32-545:(F)"])
+            .output()
+            .unwrap();
+        assert!(granted.status.success(), "{granted:?}");
+        let refused = look().unwrap_err();
+        assert_eq!(
+            refused.get_ref().unwrap().downcast_ref::<Exposed>(),
+            Some(&Exposed {
+                name: DAMAGED.to_owned(),
+                why: Unprotected::AccessList
+            })
+        );
     }
 
     /// Takes every entry of its own off what is at `path`. Its folder's are
@@ -1659,12 +2230,171 @@ mod tests {
         assert!(!passed_on("(GR,GE,DE)").reads_only);
     }
 
+    /// The entries of what is at `path`, read by its name. That takes no
+    /// more than owning it, and is all that whoever runs this has of a
+    /// directory that lets nobody in but administrators.
+    fn entries_at(path: &Path) -> Vec<Entry> {
+        use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
+
+        let name = wide(path.as_os_str()).unwrap();
+        let mut list: *mut ACL = null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: the path is terminated, and the pointers that are given
+        // are where the function leaves its answers. The list points into
+        // the descriptor, which it allocated.
+        let code = unsafe {
+            GetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &raw mut list,
+                null_mut(),
+                &raw mut descriptor,
+            )
+        };
+        assert_eq!(code, ERROR_SUCCESS, "{}", path.display());
+        let _descriptor = Local(descriptor);
+        assert!(!list.is_null());
+        // SAFETY: Windows returned the list inside the descriptor, which is
+        // still allocated.
+        unsafe { entries(list) }.unwrap()
+    }
+
+    #[test]
+    fn what_others_may_only_read_is_put_right_by_taking_their_entry_away() {
+        /// The users of the machine, as `icacls` takes them.
+        const USERS: &str = "*S-1-5-32-545";
+
+        let dir = TempDir::new("datadir-read");
+        // Made in a folder that hands full rights on, which is what lets
+        // this test look at the directory and remove it again although the
+        // directory itself lets nobody in but administrators.
+        let within = dir.path().join("within");
+        create(&within, LETS_USERS_IN).unwrap();
+        let data = Tried(within.join("data"));
+        // corelane's own protection but for the owner, who is whoever runs
+        // this and cannot make it Administrators without their rights. So
+        // the owner is put right in what was read: it is the list that is
+        // tried here.
+        create(&data.0, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)").unwrap();
+        let judged = || {
+            judge_directory(&Protection {
+                owner: Trustee::Administrators,
+                entries: Some(entries_at(&data.0)),
+            })
+        };
+        let icacls = |arguments: &[&str]| {
+            Command::new("icacls")
+                .arg(&data.0)
+                .args(arguments)
+                .output()
+                .unwrap()
+        };
+        assert_eq!(judged(), Ok(()));
+
+        // What Explorer adds for whoever opens the directory in it and
+        // chooses "Continue", here for all users.
+        let granted = icacls(&["/grant", &format!("{USERS}:(OI)(CI)(RX)")]);
+        assert!(granted.status.success(), "{granted:?}");
+        assert_eq!(judged(), Err(Unprotected::ReadByOthers));
+        // The command that is named to whoever is refused for it. What it
+        // returns is not gone by here: once the entry is off the directory
+        // it goes on to what is inside, which only an administrator is let
+        // into by then, and says so to anyone else.
+        icacls(&["/remove:g", USERS, "/T"]);
+        assert_eq!(judged(), Ok(()));
+
+        // Anything more than reading is not put right like that.
+        let granted = icacls(&["/grant", &format!("{USERS}:(OI)(CI)(RX,WD)")]);
+        assert!(granted.status.success(), "{granted:?}");
+        assert_eq!(judged(), Err(Unprotected::AccessList));
+        data.remove().unwrap();
+    }
+
     #[test]
     fn the_directory_belongs_under_the_folder_for_program_data() {
         let location = location().unwrap();
         assert!(location.is_absolute(), "{}", location.display());
         assert_eq!(location.file_name(), Some(OsStr::new(NAME)));
         assert!(location.parent().unwrap().is_dir());
+        // Where nobody has put anything in the environment's place, that is
+        // the folder Windows itself comes to.
+        assert_eq!(
+            location.parent(),
+            known_folder(&FOLDERID_ProgramData).ok().as_deref()
+        );
+        // And it is spelled the way the opening that waits for nobody takes
+        // it.
+        assert!(look_at_without_waiting(location.parent().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn the_record_is_read_whole_however_little_room_it_is_given_at_first() {
+        let recorded = recorded_program_data().unwrap();
+        assert_ne!(recorded, "");
+        assert!(!recorded.contains('\0'), "{recorded:?}");
+        for room in [0, 1, recorded.len(), recorded.len() + 1] {
+            assert_eq!(
+                recorded_program_data_in(room).as_ref(),
+                Ok(&recorded),
+                "{room}"
+            );
+        }
+    }
+
+    /// Set in the environment of this test program when it is started again
+    /// to say where the data directory belongs: the file to say it in.
+    const SAYS_WHERE: &str = "CORELANE_TEST_SAYS_WHERE";
+
+    /// Not a test of anything: when started by the test below, in an
+    /// environment of that test's choosing, this writes down where the
+    /// data directory belongs.
+    #[test]
+    fn child_that_says_where_the_directory_belongs() {
+        let Some(file) = std::env::var_os(SAYS_WHERE) else {
+            return;
+        };
+        fs::write(file, format!("{:?}", location())).unwrap();
+    }
+
+    #[test]
+    fn the_environment_has_no_say_in_where_the_directory_belongs() {
+        const CHILD: &str = "datadir::windows::tests::child_that_says_where_the_directory_belongs";
+
+        let temp = TempDir::new("datadir-environment");
+        let here = format!("{:?}", Ok::<_, DataDirError>(location().unwrap()));
+        // What Windows goes by when it is asked for the folder, in small
+        // letters, on another machine and on a drive there is none of; and
+        // the names the environment has for the folder itself and for the
+        // one Windows is in.
+        for (number, changed) in [
+            &[("SystemDrive", "c:")][..],
+            &[("SystemDrive", r"\\localhost\C$")],
+            &[("SystemDrive", "0:")],
+            &[
+                ("ProgramData", r"C:\Users\Public"),
+                ("ALLUSERSPROFILE", r"C:\Users\Public"),
+            ],
+            &[("SystemRoot", r"D:\Elsewhere"), ("windir", r"D:\Elsewhere")],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let said = temp.path().join(format!("said-{number}"));
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", CHILD])
+                .env(SAYS_WHERE, &said)
+                .envs(changed.iter().copied())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{changed:?}: {status}");
+            assert_eq!(fs::read_to_string(&said).unwrap(), here, "{changed:?}");
+        }
     }
 
     #[test]
@@ -1872,6 +2602,31 @@ mod tests {
         let kept = temp.path().join("kept");
         create(&kept, "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)").unwrap();
         assert_eq!(refused(&kept), Unprotected::NotPassedOn);
+
+        // The right grants, and one for ordinary users to read by. Nothing
+        // can have been put in it, and it is refused for what it is.
+        let read = temp.path().join("read");
+        create(
+            &read,
+            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)",
+        )
+        .unwrap();
+        assert_eq!(refused(&read), Unprotected::ReadByOthers);
+        assert!(matches!(
+            DataDir::locate_at(&read),
+            Err(DataDirError::Unprotected {
+                why: Unprotected::ReadByOthers,
+                ..
+            })
+        ));
+        // With the entry taken away as the refusal says, it is used.
+        let put_right = Command::new("icacls")
+            .arg(&read)
+            .args(["/remove:g", "*S-1-5-32-545", "/T"])
+            .output()
+            .unwrap();
+        assert!(put_right.status.success(), "{put_right:?}");
+        assert!(DataDir::find_at(&read).unwrap().is_some());
     }
 
     #[test]
@@ -1903,6 +2658,24 @@ mod tests {
         fs::remove_file(&journal).unwrap();
         assert!(DataDir::find_at(&path).unwrap().is_some());
 
+        // A file ordinary users may read and not change is refused for
+        // that, and is none the worse once they no longer may.
+        fs::write(&journal, "kept").unwrap();
+        let icacls = |arguments: &[&str]| {
+            let ran = Command::new("icacls")
+                .arg(&journal)
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert!(ran.status.success(), "{arguments:?}: {ran:?}");
+        };
+        icacls(&["/grant", "*S-1-5-32-545:(R)"]);
+        assert_eq!(refusal(&path), (journal.clone(), Unprotected::ReadByOthers));
+        icacls(&["/remove:g", "*S-1-5-32-545", "/T"]);
+        assert!(DataDir::find_at(&path).unwrap().is_some());
+        assert_eq!(fs::read_to_string(&journal).unwrap(), "kept");
+        fs::remove_file(&journal).unwrap();
+
         // A folder that lets users in, and a link out of the directory.
         let folder = path.join("folder");
         create(&folder, &format!("O:BA{LETS_USERS_IN}")).unwrap();
@@ -1914,5 +2687,314 @@ mod tests {
         assert_eq!(refusal(&path), (from.clone(), Unprotected::Link));
         fs::remove_dir(&from).unwrap();
         assert!(DataDir::find_at(&path).unwrap().is_some());
+    }
+
+    /// The names a folder lists, in the order of their units.
+    fn names(reached: &Reached) -> Vec<String> {
+        let mut names = Vec::new();
+        reached
+            .each_name(|name| {
+                names.push(String::from_utf16(name).unwrap());
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_folder_is_listed_by_the_way_it_was_reached_and_nothing_in_it_is_gone_to() {
+        let dir = TempDir::new("reached-names");
+        let folder = dir.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        let reached = Reached::at(&folder).unwrap();
+        // Itself and the folder above are not what it holds.
+        assert_eq!(names(&reached), [] as [String; 0]);
+
+        // A file, a folder and a link: each by its name, and nothing of
+        // what is in a folder or behind a link.
+        fs::write(folder.join("a file"), "").unwrap();
+        fs::create_dir(folder.join("a folder")).unwrap();
+        fs::write(folder.join("a folder").join("inside"), "").unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("behind the link"), "").unwrap();
+        link(&folder.join("a link"), &elsewhere);
+        let held = ["a file", "a folder", "a link"];
+        assert_eq!(names(&reached), held);
+        // Each listing begins at the beginning.
+        assert_eq!(names(&reached), held);
+
+        // Whoever lists says when it is enough.
+        let mut taken = 0;
+        reached
+            .each_name(|_| {
+                taken += 1;
+                ControlFlow::Break(())
+            })
+            .unwrap();
+        assert_eq!(taken, 1);
+
+        // Another folder is at the path now. What is listed is the one
+        // that was reached.
+        fs::rename(&folder, dir.path().join("aside")).unwrap();
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("planted"), "").unwrap();
+        assert_eq!(names(&reached), held);
+        assert_eq!(names(&Reached::at(&folder).unwrap()), ["planted"]);
+
+        // The first folder of a drive has no entries for itself and for
+        // one above, and none is made up for it.
+        let drive = dir.path().ancestors().last().unwrap();
+        let first = names(&Reached::at(drive).unwrap());
+        assert_ne!(first, [] as [String; 0]);
+        assert!(!first.iter().any(|name| name == "." || name == ".."));
+    }
+
+    #[test]
+    fn an_open_file_is_known_by_the_name_its_folder_lists_it_by() {
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        let dir = TempDir::new("reached-name");
+        let reached = Reached::at(dir.path()).unwrap();
+        let name = |file: &File| String::from_utf16(&name_in_folder(file).unwrap()).unwrap();
+
+        // In the letter case it is kept in, not the one it was asked for
+        // in.
+        fs::write(dir.path().join("CoreLane.EXE"), "").unwrap();
+        // A file with two names: each opening knows the one it went by.
+        fs::hard_link(
+            dir.path().join("CoreLane.EXE"),
+            dir.path().join("other.dll"),
+        )
+        .unwrap();
+        let file = reached.file("corelane.exe").unwrap().unwrap();
+        let other = reached.file("OTHER.DLL").unwrap().unwrap();
+        assert_eq!(name(&file), "CoreLane.EXE");
+        assert_eq!(name(&other), "other.dll");
+        assert_eq!(names(&reached), ["CoreLane.EXE", "other.dll"]);
+        drop((file, other));
+
+        // By the name in full when it was opened by a short one, where
+        // the drive gives files such names.
+        let long = dir.path().join("a name that is long.txt");
+        fs::write(&long, "").unwrap();
+        let path: Vec<u16> = long.as_os_str().encode_wide().chain([0]).collect();
+        let mut short = [0_u16; 512];
+        // SAFETY: the path ends with a NUL, and the buffer is valid for a
+        // write of the length that is given.
+        let written = unsafe { GetShortPathNameW(path.as_ptr(), short.as_mut_ptr(), 512) };
+        assert!(written > 0 && written < 512, "{written}");
+        let short = String::from_utf16(&short[..written as usize]).unwrap();
+        let short = short.rsplit('\\').next().unwrap();
+        if short.eq_ignore_ascii_case("a name that is long.txt") {
+            eprintln!("skipped: this drive gives files no short names");
+            return;
+        }
+        let file = reached.file(short).unwrap().unwrap();
+        assert_eq!(name(&file), "a name that is long.txt");
+    }
+
+    /// A record as Windows writes one for a name in a folder, saying
+    /// that the next begins `next` bytes on and that its name takes
+    /// `length` bytes, whatever `name` is.
+    fn record(next: u32, length: u32, name: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend(next.to_ne_bytes());
+        // Where the entry is in the folder, which nobody goes by.
+        bytes.extend(0x5555_5555_u32.to_ne_bytes());
+        bytes.extend(length.to_ne_bytes());
+        bytes.extend(name.encode_utf16().flat_map(u16::to_ne_bytes));
+        bytes
+    }
+
+    /// The names in `records` up to the one called `stop`, or that they
+    /// are not what they should be.
+    fn read(records: &[u8], stop: &str) -> Option<(Vec<String>, ControlFlow<()>)> {
+        let mut names = Vec::new();
+        // More steps than records of the smallest size fit: reading that
+        // does not come to an end fails here instead of going on.
+        let mut steps = records.len() / 12 + 1;
+        let flow = names_in(records, |name| {
+            steps = steps.checked_sub(1).expect("the reading does not end");
+            names.push(String::from_utf16(name).unwrap());
+            if names.last().is_some_and(|name| name == stop) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })?;
+        Some((names, flow))
+    }
+
+    #[test]
+    fn names_are_read_from_records_as_they_are_laid_out() {
+        let on = ControlFlow::Continue(());
+        // One name, and three, the second padded as Windows pads them.
+        assert_eq!(
+            read(&record(0, 6, "abc"), ""),
+            Some((vec!["abc".to_owned()], on))
+        );
+        let mut three = record(16, 2, "a");
+        three.extend([0; 2]);
+        three.extend(record(24, 10, "bcdef"));
+        three.extend([0; 2]);
+        three.extend(record(0, 4, "gh"));
+        let all = vec!["a".to_owned(), "bcdef".to_owned(), "gh".to_owned()];
+        assert_eq!(read(&three, ""), Some((all.clone(), on)));
+        // The last record may be followed by more than its name.
+        three.extend([0; 5]);
+        assert_eq!(read(&three, ""), Some((all, on)));
+        // Whoever reads says when it is enough.
+        assert_eq!(
+            read(&three, "bcdef"),
+            Some((
+                vec!["a".to_owned(), "bcdef".to_owned()],
+                ControlFlow::Break(())
+            ))
+        );
+        // A name is the units it is given as, whatever they are.
+        let mut odd = record(0, 4, "");
+        odd.extend([0xd800_u16, 0x202e].into_iter().flat_map(u16::to_ne_bytes));
+        let mut seen = Vec::new();
+        let flow = names_in(&odd, |name| {
+            seen.push(name.to_vec());
+            ControlFlow::Continue(())
+        });
+        assert_eq!(flow, Some(on));
+        assert_eq!(seen, [[0xd800, 0x202e]]);
+    }
+
+    #[test]
+    fn records_that_say_more_than_is_there_are_not_gone_by() {
+        // Nothing, and less than the part every record has.
+        assert_eq!(read(&[], ""), None);
+        for length in 0..12 {
+            assert_eq!(read(&record(0, 2, "a")[..length], ""), None, "{length}");
+        }
+        // A name that ends after what was written, by one byte and by as
+        // much as a number can say.
+        assert_eq!(read(&record(0, 8, "abc"), ""), None);
+        assert_eq!(read(&record(0, 7, "abc"), ""), None);
+        assert_eq!(read(&record(0, u32::MAX, "abc"), ""), None);
+        assert_eq!(read(&record(0, u32::MAX - 11, "abc"), ""), None);
+        // Half a unit, and no name at all.
+        assert_eq!(read(&record(0, 5, "abc"), ""), None);
+        assert_eq!(read(&record(0, 0, "abc"), ""), None);
+
+        // A next record that begins where this one has not ended: at its
+        // own start, in the part every record has, or in its name. None
+        // of these is followed, so none is followed round and round.
+        let after = record(0, 2, "z");
+        for next in [1, 4, 11, 12, 13, 17] {
+            let mut records = record(next, 6, "abc");
+            records.extend(&after);
+            assert_eq!(read(&records, ""), None, "{next}");
+        }
+        // One that begins right after the name is.
+        let mut records = record(18, 6, "abc");
+        records.extend(&after);
+        assert_eq!(
+            read(&records, "").map(|(names, _)| names),
+            Some(vec!["abc".to_owned(), "z".to_owned()])
+        );
+        // A next record that is not there: past the end, at the end, with
+        // only a part of it written, and as far off as a number can say.
+        for next in [19, 31, 32, 4096, u32::MAX] {
+            let mut records = record(next, 6, "abc");
+            records.extend(&after);
+            assert_eq!(read(&records, ""), None, "{next}");
+        }
+        // The name before a record that is wrong was still read: what is
+        // wrong is told, not left out.
+        let mut seen = 0;
+        let mut records = record(18, 6, "abc");
+        records.extend(record(0, 400, "z"));
+        assert_eq!(
+            names_in(&records, |_| {
+                seen += 1;
+                ControlFlow::Continue(())
+            }),
+            None
+        );
+        assert_eq!(seen, 1);
+    }
+
+    #[test]
+    fn what_windows_wrote_is_read_only_as_far_as_there_is_room() {
+        let room = [0x0807_0605_0403_0201_u64.to_le(), u64::MAX];
+        assert_eq!(bytes_of(&room, 0), Some(vec![]));
+        assert_eq!(bytes_of(&room, 3), Some(vec![1, 2, 3]));
+        assert_eq!(bytes_of(&room, 16).map(|bytes| bytes.len()), Some(16));
+        assert_eq!(bytes_of(&room, 17), None);
+        assert_eq!(bytes_of(&room, usize::MAX), None);
+        assert_eq!(bytes_of(&[], 1), None);
+
+        let bytes = [1, 0, 0, 0, 2, 0, 0, 0, 3];
+        assert_eq!(
+            number_at(&bytes, 0),
+            Some(u32::from_ne_bytes([1, 0, 0, 0]) as usize)
+        );
+        assert_eq!(
+            number_at(&bytes, 4),
+            Some(u32::from_ne_bytes([2, 0, 0, 0]) as usize)
+        );
+        assert_eq!(
+            number_at(&bytes, 5),
+            Some(u32::from_ne_bytes([0, 0, 0, 3]) as usize)
+        );
+        assert_eq!(number_at(&bytes, 6), None);
+        assert_eq!(number_at(&bytes, 9), None);
+        assert_eq!(number_at(&bytes, usize::MAX), None);
+        assert_eq!(number_at(&bytes, usize::MAX - 3), None);
+
+        assert_eq!(units_at(&bytes, 0, 0), Some(vec![]));
+        assert_eq!(units_at(&bytes, 9, 0), Some(vec![]));
+        assert_eq!(units_at(&bytes, 10, 0), None);
+        assert_eq!(units_at(&bytes, 4, 4).map(|units| units.len()), Some(2));
+        assert_eq!(units_at(&bytes, 4, 3), None);
+        assert_eq!(units_at(&bytes, 4, 6), None);
+        assert_eq!(units_at(&bytes, 8, 2), None);
+        assert_eq!(units_at(&bytes, 1, usize::MAX), None);
+        assert_eq!(units_at(&bytes, usize::MAX, 2), None);
+    }
+
+    /// What Windows writes when asked what an open file is called: a
+    /// path, said to take `length` bytes.
+    fn called(length: u32, path: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend(length.to_ne_bytes());
+        bytes.extend(path.encode_utf16().flat_map(u16::to_ne_bytes));
+        // The room is larger than what was written into it.
+        bytes.extend([0xaa; 6]);
+        bytes
+    }
+
+    #[test]
+    fn the_name_of_an_open_file_is_the_last_of_its_path() {
+        let name = |length, path| {
+            last_name(&called(length, path)).map(|name| String::from_utf16(&name).unwrap())
+        };
+        assert_eq!(
+            name(46, r"\Downloads\corelane.exe"),
+            Some("corelane.exe".to_owned())
+        );
+        // In the first folder of a drive.
+        assert_eq!(name(26, r"\corelane.exe"), Some("corelane.exe".to_owned()));
+        // No more of what is there than the length says.
+        assert_eq!(name(24, r"\corelane.exe"), Some("corelane.ex".to_owned()));
+
+        // A path that ends in no name, and none at all.
+        assert_eq!(name(22, r"\Downloads\"), None);
+        assert_eq!(name(0, ""), None);
+        // A length that is not whole units, and one that says more than
+        // is there, by a little and by as much as a number can.
+        assert_eq!(name(25, r"\corelane.exe"), None);
+        assert_eq!(name(34, r"\corelane.exe"), None);
+        assert_eq!(name(u32::MAX, r"\corelane.exe"), None);
+        assert_eq!(name(u32::MAX - 3, r"\corelane.exe"), None);
+        // Less than a length.
+        assert_eq!(last_name(&[0, 0, 0]), None);
+        assert_eq!(last_name(&[]), None);
     }
 }

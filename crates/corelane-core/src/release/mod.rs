@@ -33,7 +33,7 @@ mod folder;
 mod windows;
 
 #[cfg(windows)]
-pub use folder::{LookError, Looked, Standing, look};
+pub use folder::{LookError, Looked, MAX_OTHERS_COUNTED, MAX_OTHERS_NAMED, Others, Standing, look};
 
 /// The name of the manifest among the files of a release.
 pub const MANIFEST_NAME: &str = "corelane.manifest";

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use super::*;
 use crate::journal::MAX_CHANGES;
 use crate::process::PriorityClass;
-use crate::testing::TempDir;
+use crate::testing::{TempDir, priority_at_start};
 
 type Values = BTreeMap<(ProcessKey, Property), Value>;
 
@@ -74,6 +74,7 @@ const NORMAL: Value = Value::Priority(PriorityClass::Normal);
 const ABOVE: Value = Value::Priority(PriorityClass::AboveNormal);
 const BELOW: Value = Value::Priority(PriorityClass::BelowNormal);
 const HIGH: Value = Value::Priority(PriorityClass::High);
+const IDLE: Value = Value::Priority(PriorityClass::Idle);
 
 impl Fake {
     /// A process as Windows starts it: no CPU Sets, normal priority.
@@ -81,6 +82,19 @@ impl Fake {
         for value in [sets(&[]), NORMAL] {
             self.set(pid, value);
         }
+        key(pid)
+    }
+
+    /// A process as Windows starts it for another that names no priority
+    /// for it: no CPU Sets, and the priority of that process if it is
+    /// below normal.
+    fn start_from(&self, creator: u32, pid: u32) -> ProcessKey {
+        let class = match self.get(creator, Property::Priority) {
+            Value::Priority(class) => class,
+            Value::CpuSets(_) => unreachable!(),
+        };
+        self.set(pid, sets(&[]));
+        self.set(pid, Value::Priority(priority_at_start(Some(class))));
         key(pid)
     }
 
@@ -920,6 +934,318 @@ fn a_journal_left_in_the_middle_of_a_replacement_can_be_built_on() {
 
     second.release_all().unwrap();
     assert_eq!(fake.get(1, Property::Priority), NORMAL);
+}
+
+/// A process corelane lowered, and one it started after that, which
+/// Windows started at the same priority.
+fn lowered_and_what_it_started<'f>(
+    fake: &'f Fake,
+    dir: &Path,
+) -> (Applier<&'f Fake>, ProcessKey, ProcessKey) {
+    let browser = fake.start(1);
+    let mut applier = applier(fake, dir);
+    assert_eq!(
+        applier.apply(&[(browser, BELOW)]).unwrap(),
+        [Ok(Applied::Changed)]
+    );
+    let tab = fake.start_from(1, 2);
+    assert_eq!(fake.get(2, Property::Priority), BELOW);
+    fake.writes.borrow_mut().clear();
+    (applier, browser, tab)
+}
+
+#[test]
+fn a_priority_taken_over_from_a_lowered_process_goes_on_record_and_back() {
+    let dir = TempDir::new("apply-inherited");
+    let fake = Fake::default();
+    let (mut applier, browser, tab) = lowered_and_what_it_started(&fake, dir.path());
+
+    assert!(applier.record_inherited(tab, browser).unwrap());
+
+    // On record and on disk as a change from the priority it would have
+    // started with, and neither process was written to for it.
+    assert_eq!(
+        applier.journal().get(tab, Property::Priority),
+        Some(&Change::new(NORMAL, BELOW))
+    );
+    assert_eq!(
+        on_disk(dir.path()),
+        [
+            "1 77 priority normal below-normal",
+            "2 77 priority normal below-normal"
+        ]
+    );
+    assert!(fake.writes.borrow().is_empty());
+    // Once is enough.
+    assert!(!applier.record_inherited(tab, browser).unwrap());
+
+    let report = applier.release(&[tab]).unwrap();
+    assert_eq!(
+        released(&report),
+        [(2, Property::Priority, Ok(Released::Restored))]
+    );
+    assert_eq!(fake.get(2, Property::Priority), NORMAL);
+    // The process that handed it on keeps what it was given.
+    assert_eq!(fake.get(1, Property::Priority), BELOW);
+}
+
+#[test]
+fn what_an_inherited_priority_goes_back_to_is_what_would_have_been_inherited_anyway() {
+    let dir = TempDir::new("apply-inherited-before");
+    let fake = Fake::default();
+    // A process that ran at idle priority before corelane, which it would
+    // have handed on as well.
+    let indexer = fake.start(1);
+    fake.set(1, IDLE);
+    let mut applier = applier(&fake, dir.path());
+    applier.apply(&[(indexer, BELOW)]).unwrap();
+    let worker = fake.start_from(1, 2);
+
+    assert!(applier.record_inherited(worker, indexer).unwrap());
+
+    assert_eq!(
+        applier.journal().get(worker, Property::Priority),
+        Some(&Change::new(IDLE, BELOW))
+    );
+    applier.release_all().unwrap();
+    assert_eq!(fake.get(2, Property::Priority), IDLE);
+    assert_eq!(fake.get(1, Property::Priority), IDLE);
+}
+
+#[test]
+fn a_later_run_puts_back_what_was_inherited() {
+    let dir = TempDir::new("apply-inherited-recover");
+    let fake = Fake::default();
+    {
+        let (mut applier, browser, tab) = lowered_and_what_it_started(&fake, dir.path());
+        assert!(applier.record_inherited(tab, browser).unwrap());
+        // What that one started in turn.
+        let helper = fake.start_from(2, 3);
+        assert!(applier.record_inherited(helper, tab).unwrap());
+        // Dropped without releasing, as a run that was killed.
+    }
+
+    // Nothing but the journal to go by, as for `corelane reset`.
+    let mut next = applier(&fake, dir.path());
+    let report = next.release_all().unwrap();
+
+    assert_eq!(report.len(), 3);
+    for pid in [1, 2, 3] {
+        assert_eq!(fake.get(pid, Property::Priority), NORMAL, "process {pid}");
+    }
+    assert!(next.journal().is_empty());
+}
+
+#[test]
+fn another_priority_for_what_inherited_one_still_goes_back_to_normal() {
+    let dir = TempDir::new("apply-inherited-replaced");
+    let fake = Fake::default();
+    let (mut applier, browser, tab) = lowered_and_what_it_started(&fake, dir.path());
+    assert!(applier.record_inherited(tab, browser).unwrap());
+
+    assert_eq!(
+        applier.apply(&[(tab, ABOVE)]).unwrap(),
+        [Ok(Applied::Changed)]
+    );
+    assert_eq!(
+        applier.journal().get(tab, Property::Priority),
+        Some(&Change::new(NORMAL, ABOVE))
+    );
+    // It no longer has a priority that it hands on.
+    let helper = fake.start_from(2, 3);
+    assert!(!applier.record_inherited(helper, tab).unwrap());
+
+    applier.release(&[tab]).unwrap();
+    assert_eq!(fake.get(2, Property::Priority), NORMAL);
+}
+
+#[test]
+fn asking_for_the_priority_it_would_have_had_ends_the_record_of_an_inherited_one() {
+    let dir = TempDir::new("apply-inherited-normal");
+    let fake = Fake::default();
+    let (mut applier, browser, tab) = lowered_and_what_it_started(&fake, dir.path());
+    assert!(applier.record_inherited(tab, browser).unwrap());
+
+    assert_eq!(
+        applier.apply(&[(tab, NORMAL)]).unwrap(),
+        [Ok(Applied::Changed)]
+    );
+
+    assert_eq!(fake.get(2, Property::Priority), NORMAL);
+    assert_eq!(applier.journal().get(tab, Property::Priority), None);
+}
+
+#[test]
+fn a_priority_is_not_taken_for_inherited_on_a_guess() {
+    /// Whether a process that `prepare` has had its way with is taken to
+    /// have inherited its priority, and what it has afterwards.
+    fn tried(name: &str, prepare: impl Fn(&Fake, &mut Applier<&Fake>)) -> (bool, Value) {
+        let dir = TempDir::new(name);
+        let fake = Fake::default();
+        let (mut applier, browser, tab) = lowered_and_what_it_started(&fake, dir.path());
+        prepare(&fake, &mut applier);
+        fake.writes.borrow_mut().clear();
+        let recorded = applier.record_inherited(tab, browser).unwrap();
+        // Looking is all it ever does.
+        assert!(fake.writes.borrow().is_empty(), "{name}");
+        let after = fake.read(tab, Property::Priority).unwrap_or(NORMAL);
+        (recorded, after)
+    }
+
+    // As it should be: it is.
+    assert_eq!(tried("apply-guess-none", |_, _| {}), (true, BELOW));
+
+    // The process has another priority than the one it would have
+    // inherited: someone gave it that.
+    assert_eq!(
+        tried("apply-guess-idle", |fake, _| fake.set(2, IDLE)),
+        (false, IDLE)
+    );
+    assert_eq!(
+        tried("apply-guess-normal", |fake, _| fake.set(2, NORMAL)),
+        (false, NORMAL)
+    );
+    // The one that started it no longer has the priority corelane gave it,
+    // so there is no telling what it had when it started this one.
+    assert_eq!(
+        tried("apply-guess-creator-changed", |fake, _| fake.set(1, NORMAL)),
+        (false, BELOW)
+    );
+    assert_eq!(
+        tried("apply-guess-creator-idle", |fake, _| fake.set(1, IDLE)),
+        (false, BELOW)
+    );
+    // Or is gone, or cannot be looked at.
+    assert_eq!(
+        tried("apply-guess-creator-gone", |fake, _| fake.exit(1)),
+        (false, BELOW)
+    );
+    assert_eq!(
+        tried("apply-guess-creator-closed", |fake, _| {
+            fake.unreadable
+                .borrow_mut()
+                .insert((key(1), Property::Priority));
+        }),
+        (false, BELOW)
+    );
+    // Corelane has taken its change to that one back.
+    assert_eq!(
+        tried("apply-guess-released", |fake, applier| {
+            applier.release(&[key(1)]).unwrap();
+            fake.set(1, BELOW);
+        }),
+        (false, BELOW)
+    );
+    // Something is on record about the priority of the process already.
+    assert_eq!(
+        tried("apply-guess-on-record", |fake, applier| {
+            applier.apply(&[(key(2), ABOVE)]).unwrap();
+            fake.set(2, BELOW);
+        }),
+        (false, BELOW)
+    );
+    // The process is gone.
+    assert_eq!(
+        tried("apply-guess-gone", |fake, _| fake.exit(2)),
+        (false, NORMAL)
+    );
+}
+
+#[test]
+fn only_a_priority_corelane_lowered_is_taken_to_be_handed_on() {
+    // The process had the low priority before corelane, which is then not
+    // corelane's doing, and nothing is on record about it.
+    let dir = TempDir::new("apply-inherited-own");
+    let fake = Fake::default();
+    let browser = fake.start(1);
+    fake.set(1, BELOW);
+    let mut applier = applier(&fake, dir.path());
+    assert_eq!(
+        applier.apply(&[(browser, BELOW)]).unwrap(),
+        [Ok(Applied::AlreadySet)]
+    );
+    let tab = fake.start_from(1, 2);
+    assert!(!applier.record_inherited(tab, browser).unwrap());
+    drop(applier);
+
+    // A priority corelane raised is not handed on by Windows, so a
+    // process that has it has it from its creator's own hand.
+    let dir = TempDir::new("apply-inherited-raised");
+    let fake = Fake::default();
+    let game = fake.start(1);
+    let mut applier = self::applier(&fake, dir.path());
+    applier.apply(&[(game, ABOVE)]).unwrap();
+    let helper = fake.start_from(1, 2);
+    assert_eq!(fake.get(2, Property::Priority), NORMAL);
+    fake.set(2, ABOVE);
+    assert!(!applier.record_inherited(helper, game).unwrap());
+    // Nor are CPU Sets.
+    applier.apply(&[(game, sets(&[256]))]).unwrap();
+    fake.set(2, sets(&[256]));
+    assert!(!applier.record_inherited(helper, game).unwrap());
+    assert_eq!(applier.journal().len(), 2);
+}
+
+#[test]
+fn a_creator_in_the_middle_of_a_replacement_hands_nothing_on_for_certain() {
+    let dir = TempDir::new("apply-inherited-pending");
+    // The journal of a run that died while it was giving a process that
+    // it had lowered another priority.
+    fs::write(
+        dir.path().join("journal"),
+        "corelane-journal 1\n1 77 priority normal below-normal above-normal\n",
+    )
+    .unwrap();
+    let fake = Fake::default();
+    fake.start(1);
+    fake.set(1, BELOW);
+    let tab = fake.start_from(1, 2);
+    let mut applier = applier(&fake, dir.path());
+
+    assert!(!applier.record_inherited(tab, key(1)).unwrap());
+
+    assert_eq!(applier.journal().len(), 1);
+}
+
+#[test]
+fn an_inherited_priority_is_not_on_record_unless_it_is_on_disk() {
+    let dir = TempDir::new("apply-inherited-unsaved");
+    let fake = Fake::default();
+    let (mut applier, browser, tab) = lowered_and_what_it_started(&fake, dir.path());
+    // A folder where the journal's scratch file belongs.
+    fs::create_dir(dir.path().join("journal.new")).unwrap();
+
+    assert!(matches!(
+        applier.record_inherited(tab, browser),
+        Err(JournalError::Io { .. })
+    ));
+
+    // Nothing in memory says more than the disk does.
+    assert_eq!(applier.journal().get(tab, Property::Priority), None);
+    assert_eq!(on_disk(dir.path()), ["1 77 priority normal below-normal"]);
+    assert_eq!(fake.get(2, Property::Priority), BELOW);
+}
+
+#[test]
+fn an_inherited_priority_the_journal_has_no_room_for_is_left_alone() {
+    let dir = TempDir::new("apply-inherited-full");
+    let fake = Fake::default();
+    let mut applier = applier(&fake, dir.path());
+    *fake.journal.borrow_mut() = None;
+    let browser = fake.start(1);
+    applier.apply(&[(browser, BELOW)]).unwrap();
+    let tab = fake.start_from(1, 2);
+    let filler: Requests = (10..)
+        .map(|pid| (fake.start(pid), sets(&[256])))
+        .take(MAX_CHANGES - 1)
+        .collect();
+    applier.apply(&filler).unwrap();
+    assert_eq!(applier.journal().len(), MAX_CHANGES);
+
+    assert!(!applier.record_inherited(tab, browser).unwrap());
+
+    assert_eq!(applier.journal().get(tab, Property::Priority), None);
+    assert_eq!(fake.get(2, Property::Priority), BELOW);
 }
 
 #[test]

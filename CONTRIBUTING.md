@@ -59,7 +59,8 @@ cargo test -p corelane-core --lib --locked -- --ignored hardware_ryzen_9950x3d
 
 `corelane-tray.exe` asks for administrator rights when it is started, so
 `cargo run -p corelane-tray` only works from an elevated terminal. Its tests
-do not: they are built from the library, which asks for nothing.
+do not: they are built from the library, which asks for nothing, and the one
+that looks at the program reads it without starting it.
 
 Dependency licences and advisories are checked with [cargo-deny]:
 

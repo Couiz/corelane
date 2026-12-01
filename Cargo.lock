@@ -7,6 +7,7 @@ name = "corelane-cli"
 version = "0.1.0"
 dependencies = [
  "corelane-core",
+ "corelane-test-support",
 ]
 
 [[package]]
@@ -18,10 +19,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "corelane-test-support"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
 name = "corelane-tray"
 version = "0.1.0"
 dependencies = [
  "corelane-core",
+ "corelane-test-support",
  "windows-sys",
 ]
 

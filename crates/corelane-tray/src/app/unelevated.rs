@@ -247,7 +247,17 @@ fn trust(token: &OwnedHandle) -> Result<u32, OpenError> {
 /// Windows writes a small structure and, behind it, the identifier the
 /// structure points to. It is kept where it was written, on the heap, so
 /// that the pointer inside stays good wherever this value goes.
-struct Identifier(Box<[u64; Identifier::WORDS]>);
+///
+/// The memory is a `Vec`'s and not a `Box`'s for the sake of that
+/// pointer. A `Box` stands for sole access to what it points to, and
+/// claims it anew each time it is moved; under the aliasing model Rust
+/// code is checked against (Stacked Borrows), a pointer into the memory
+/// that was made before the move, as the one Windows wrote was, may not
+/// be read through after it, though it works. A `Vec` makes no such
+/// claim: it hands out the address of its memory, here and in
+/// [`Identifier::sid`], without borrowing what is in it. Its length is
+/// never changed, so the memory is never moved.
+struct Identifier(Vec<u64>);
 
 impl Identifier {
     /// Enough for the structure and the longest identifier there can be,
@@ -261,7 +271,10 @@ impl Identifier {
         kind: TOKEN_INFORMATION_CLASS,
         doing: &'static str,
     ) -> Result<Self, OpenError> {
-        let mut memory = Box::new([0u64; Self::WORDS]);
+        let mut memory = vec![0u64; Self::WORDS];
+        // Measured before the address is taken: nothing borrows the
+        // memory between that and Windows writing to it.
+        let size = u32::try_from(size_of_val(memory.as_slice())).unwrap_or(0);
         let mut length = 0;
         // SAFETY: `memory` is valid for a write of the size that is
         // passed, and `length` for a write.
@@ -270,7 +283,7 @@ impl Identifier {
                 token.as_raw_handle(),
                 kind,
                 memory.as_mut_ptr().cast(),
-                u32::try_from(size_of::<[u64; Self::WORDS]>()).unwrap_or(0),
+                size,
                 &raw mut length,
             )
         };

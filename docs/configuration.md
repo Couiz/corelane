@@ -83,15 +83,51 @@ Rules with `game = true` are what [`[background]`](#background) waits for.
 - A game counts as running until the last of those processes is gone. If one
   stays behind after you close the game, the background stays where it was
   moved until that process exits too.
+- A process corelane has taken for a game's stays the game's for as long as
+  it runs, also after the game that started it has exited. Pausing and
+  resuming does not change that. Neither does reloading the configuration, as
+  long as the program that was the game is still a game in it: the process is
+  then placed as the new configuration places that game.
 - corelane only takes a process for a game's if the game is still running
-  when it learns of the process, a fraction of a second after the process
-  starts. A launcher that exits the moment it has started the real executable
-  does not bring it along; give that executable a rule of its own.
+  when it learns of the process: a fraction of a second after the process
+  starts, or when corelane itself starts, since it remembers nothing from one
+  run to the next. A launcher that exits the moment it has started the real
+  executable does not bring it along; give that executable a rule of its own.
 
 ### `priority`
 
 Priorities above `above-normal` are not offered: a program that never yields
 could starve the rest of the system from there.
+
+`below-normal` reaches further than the rule says. Windows starts a program
+at the priority of the program that starts it when that is below normal, so
+whatever a program with `priority = "below-normal"` starts from then on
+begins at below normal too. corelane takes that for a change of its own, and
+keeps in mind what the program would have started with instead, which is
+normal as a rule:
+
+- A program whose own rule asks for `below-normal` keeps it, and gets the
+  other back when everything is put back: when corelane is paused or stops.
+- A program whose own rule asks for another priority gets that one, and goes
+  back to what it would have started with, not to below normal.
+- Every other program gets it back as soon as corelane sees the program, a
+  fraction of a second after it starts. To keep what a program starts at the
+  low priority as well, give those programs a rule that asks for it.
+
+It does so only where it can tell that a program has the low priority from
+corelane's change and from nothing else. One thing it cannot tell: a program
+that a lowered program starts at below normal on purpose, or that lowers
+itself the moment it starts, looks no different from one that only took the
+priority over, and is treated like it. These keep the low priority until they
+exit:
+
+- a program whose starter had exited before corelane saw the program;
+- what was started by a program that corelane could not put back when it was
+  paused, or that an earlier corelane left lowered when it was stopped without
+  the chance to clean up;
+- what a program started in the moment before corelane put that program back
+  itself;
+- a program Windows will not let corelane look at or change.
 
 ## Background
 
@@ -153,10 +189,20 @@ they are how people type:
   Windows that is the `AltGr` key, which types characters on many keyboards:
   `ą` on a Polish one, `@` on a German one.
 
+Two more are refused because they would never fire: Windows lets a program
+claim them, and then never tells it that they were pressed.
+
+- `Ctrl` with `Pause` or `ScrollLock`, whatever else is held. While `Ctrl` is
+  down, Windows takes either key for `Break`. Without `Ctrl` they are keys like
+  any other: `Alt+Pause` works.
+- `Ctrl+Alt+Delete`, which Windows keeps for itself.
+
 `pause` and `reload` cannot have the same combination. Everything else is
 yours to choose, so pick combinations nothing else needs.
 While a hotkey is corelane's, no program sees that combination any more, the
 one in front included: with `pause = "Ctrl+C"` you could no longer copy.
+corelane has its hotkeys while it is running or paused. When it is not
+running, they are back with your programs until it is started again.
 
 A combination that another program or Windows itself has registered as a
 hotkey of its own is left to it: corelane says so in its log, and the menu
@@ -281,8 +327,8 @@ On AMD Ryzen 9 9950X3D 16-Core Processor:
   38    everything else         freq            CPUs 16-31  while a game is running
 ```
 
-Problems are listed with their position, all at once rather than one per run
-(a file with more than a hundred gets the first hundred and a count of the
+Problems are listed with their position, together rather than one per run (a
+file with more than a hundred gets the first hundred and a count of the
 rest):
 
 ```console
@@ -293,6 +339,22 @@ broken.toml: line 4, column 12: 'priority' cannot be 'high'; expected below-norm
 ```
 
 The exit code is 0 for a valid file and 1 otherwise.
+
+A few problems only show once another one is out of the way:
+
+- A file that is not valid TOML, such as one with a quotation mark that is
+  never closed or a key that is set twice, gets that one problem. Until it is
+  put right there is no telling what the rest of the file says.
+- A value with more than one thing wrong with it gets the first:
+  `"Ctrl+Ctrl+Escape"` is told that `Ctrl` is named twice, and only the next
+  time that `Escape` is no key corelane knows.
+- That `[background]` waits for a game no rule marks is held back while
+  something else may be the reason. A rule with a problem of its own may be
+  the game, and so may one in a table whose name corelane does not know; a key
+  of `[background]` that it does not know may be `when`.
+- What is past a [limit](#strictness-and-limits) is not looked at: the rules
+  and the core groups beyond the most there may be, and all of a file that is
+  too large.
 
 ## Sharing a configuration
 

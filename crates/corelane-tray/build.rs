@@ -1,9 +1,12 @@
 //! Puts the application manifest into `corelane-tray.exe`.
 //!
 //! The manifest is what makes Windows ask for administrator rights when the
-//! program is started, rather than start it without them. Only the
-//! executable gets it: a test program that carried it could not be run from
-//! an ordinary terminal.
+//! program is started, rather than start it without them. It also keeps
+//! Windows from being told which libraries to load by what lies beside the
+//! program, a `corelane-tray.exe.local` or a `corelane-tray.exe.manifest`:
+//! neither is looked at for a program that has a manifest of its own. Only
+//! the executable gets it: a test program that carried it could not be run
+//! from an ordinary terminal.
 
 use std::env;
 use std::path::PathBuf;

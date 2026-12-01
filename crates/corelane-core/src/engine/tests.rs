@@ -6,7 +6,7 @@ use super::*;
 use crate::apply::Released;
 use crate::journal::Journal;
 use crate::process::PriorityClass;
-use crate::testing::TempDir;
+use crate::testing::{TempDir, priority_at_start};
 use crate::topology::testing::{ryzen_9800x3d, ryzen_9950x3d};
 
 /// The session the engine runs in, in these tests.
@@ -38,6 +38,7 @@ const GAME_LINE: usize = 2;
 
 const NORMAL: Value = Value::Priority(PriorityClass::Normal);
 const ABOVE: Value = Value::Priority(PriorityClass::AboveNormal);
+const BELOW: Value = Value::Priority(PriorityClass::BelowNormal);
 
 /// Processes that exist only in memory.
 #[derive(Default)]
@@ -45,6 +46,9 @@ struct Fake {
     values: RefCell<BTreeMap<(ProcessKey, Property), Value>>,
     /// Ids of processes that refuse every change.
     refusing: RefCell<BTreeSet<u32>>,
+    /// What those processes refuse with, if not with
+    /// [`ProcessError::Denied`].
+    refusal: Cell<Option<ProcessError>>,
     /// How many of the next changes are refused, whichever process they
     /// are for.
     refuse_next: Cell<u32>,
@@ -91,7 +95,7 @@ impl Processes for Fake {
             .get_mut(&(process, value.property()))
             .ok_or(ProcessError::Gone)?;
         if self.refusing.borrow().contains(&process.pid) {
-            return Err(ProcessError::Denied);
+            return Err(self.refusal.get().unwrap_or(ProcessError::Denied));
         }
         if self.refuse_next.get() > 0 {
             self.refuse_next.set(self.refuse_next.get() - 1);
@@ -174,10 +178,22 @@ impl Machine {
         engine
     }
 
-    /// A process as Windows starts it: no CPU Sets, normal priority.
+    /// A process as Windows starts it: no CPU Sets, and the priority of
+    /// the process that starts it if that is below normal, normal
+    /// otherwise.
     fn start(&self, facts: &Facts) {
+        let creator = facts
+            .parent
+            .and_then(|parent| self.fake.read(key(parent), Property::Priority).ok())
+            .and_then(|priority| match priority {
+                Value::Priority(class) => Some(class),
+                Value::CpuSets(_) => None,
+            });
         self.fake.set(facts.process.pid, anywhere());
-        self.fake.set(facts.process.pid, NORMAL);
+        self.fake.set(
+            facts.process.pid,
+            Value::Priority(priority_at_start(creator)),
+        );
     }
 
     fn cores(&self, pid: u32) -> Value {
@@ -343,6 +359,137 @@ fn a_game_brings_along_what_it_starts() {
     run(&machine, &mut engine, grandchild);
     assert_eq!(machine.cores(120), sets("cache"));
     assert_eq!(machine.priority(120), ABOVE);
+}
+
+#[test]
+fn a_game_reported_after_what_it_started_still_brings_it_along() {
+    let machine = Machine::new("engine-child-first");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    run(&machine, &mut engine, browser.clone());
+    // Windows reports the game last: after what it started, and after
+    // what that started in turn.
+    let game = program(200, "game.exe");
+    let real = child_of(200, program(210, "game-win64.exe"));
+    let helper = child_of(210, program(220, "crash-handler.exe"));
+    machine.start(&game);
+    assert_eq!(run(&machine, &mut engine, helper.clone()), []);
+    assert_eq!(run(&machine, &mut engine, real.clone()), []);
+
+    let notices = engine.started(game.clone()).unwrap();
+
+    // All three are placed as the game, and none of them is moved out of
+    // the way of its own game first.
+    let rule = Source::Rule { line: GAME_LINE };
+    let started = Source::Game { line: GAME_LINE };
+    assert_eq!(
+        notices,
+        [
+            placed(&game, rule, sets("cache"), Ok(Applied::Changed)),
+            placed(&game, rule, ABOVE, Ok(Applied::Changed)),
+            placed(&real, started, sets("cache"), Ok(Applied::Changed)),
+            placed(&real, started, ABOVE, Ok(Applied::Changed)),
+            placed(&helper, started, sets("cache"), Ok(Applied::Changed)),
+            placed(&helper, started, ABOVE, Ok(Applied::Changed)),
+            Notice::BackgroundOn,
+            placed(
+                &browser,
+                Source::Background,
+                sets("freq"),
+                Ok(Applied::Changed)
+            ),
+        ]
+    );
+    // And they count as the game when the launcher is gone.
+    end(&machine, &mut engine, 200);
+    end(&machine, &mut engine, 210);
+    assert!(engine.background_applies());
+    end(&machine, &mut engine, 220);
+    assert!(!engine.background_applies());
+}
+
+#[test]
+fn a_game_reported_late_takes_what_it_started_back_from_the_background() {
+    let machine = Machine::new("engine-child-first-moved");
+    let mut engine = machine.engine();
+    // Another game is running, so what is reported ahead of its own game
+    // makes room like any other program.
+    run(&machine, &mut engine, program(150, "game.exe"));
+    let game = program(200, "game.exe");
+    let real = child_of(200, program(210, "game-win64.exe"));
+    machine.start(&game);
+    run(&machine, &mut engine, real.clone());
+    assert_eq!(machine.cores(210), sets("freq"));
+
+    let notices = engine.started(game).unwrap();
+
+    let started = Source::Game { line: GAME_LINE };
+    assert_eq!(
+        notices[2..],
+        [
+            placed(&real, started, sets("cache"), Ok(Applied::Changed)),
+            placed(&real, started, ABOVE, Ok(Applied::Changed)),
+        ]
+    );
+    // What it goes back to in the end is what it had before corelane.
+    engine.stop().unwrap();
+    assert_eq!(machine.cores(210), anywhere());
+    assert_eq!(machine.priority(210), NORMAL);
+}
+
+#[test]
+fn a_game_reported_late_leaves_a_program_its_own_rule() {
+    let machine = Machine::new("engine-child-first-own-rule");
+    let mut engine = machine.engine();
+    let game = program(200, "game.exe");
+    let encoder = child_of(200, program(210, "encoder.exe"));
+    let tool = child_of(210, program(220, "tool.exe"));
+    machine.start(&game);
+    run(&machine, &mut engine, tool);
+    run(&machine, &mut engine, encoder);
+
+    engine.started(game).unwrap();
+
+    assert_eq!(machine.cores(210), sets("freq:no-smt"));
+    assert_eq!(machine.priority(210), NORMAL);
+    // Its rule does not make the encoder a game, so what it started is
+    // nobody's but the background's.
+    assert_eq!(machine.cores(220), sets("freq"));
+    assert_eq!(machine.priority(220), NORMAL);
+}
+
+#[test]
+fn a_game_reported_late_is_held_to_the_same_proof() {
+    let machine = Machine::new("engine-child-first-proof");
+    let mut engine = machine.engine();
+    // A program that names the id of the game as its parent, but was
+    // created before the game: the id was another process's then.
+    let older = child_of(200, program(150, "tool.exe"));
+    // One whose place among the others Windows would not give.
+    let unordered = Facts {
+        sequence: None,
+        ..child_of(200, program(210, "helper.exe"))
+    };
+    run(&machine, &mut engine, older);
+    run(&machine, &mut engine, unordered);
+
+    run(&machine, &mut engine, program(200, "game.exe"));
+
+    for pid in [150, 210] {
+        assert_eq!(machine.cores(pid), sets("freq"), "process {pid}");
+        assert_eq!(machine.priority(pid), NORMAL, "process {pid}");
+    }
+
+    // Nor does a game that is gone by the time it is reported bring
+    // anything along.
+    let machine = Machine::new("engine-child-first-gone");
+    let mut engine = machine.engine();
+    let real = child_of(200, program(210, "game-win64.exe"));
+    run(&machine, &mut engine, real);
+    engine.started(program(200, "game.exe")).unwrap();
+    assert_eq!(machine.cores(210), anywhere());
+    assert_eq!(machine.priority(210), NORMAL);
+    assert!(!engine.background_applies());
 }
 
 #[test]
@@ -1121,6 +1268,141 @@ fn a_program_that_would_not_move_back_is_asked_again_later() {
     assert_eq!(machine.cores(100), anywhere());
     // Once is enough.
     assert_eq!(engine.sync(vec![browser, editor]).unwrap(), []);
+}
+
+#[test]
+fn a_program_that_will_not_move_back_is_said_once() {
+    let machine = Machine::new("engine-stuck-once");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    run(&machine, &mut engine, browser.clone());
+    run(&machine, &mut engine, program(200, "game.exe"));
+    machine.fake.refusing.borrow_mut().insert(100);
+    assert_eq!(
+        end(&machine, &mut engine, 200),
+        [
+            Notice::BackgroundOff,
+            not_released(&browser, Property::CpuSets, ProcessError::Denied),
+        ]
+    );
+
+    // It is tried every time everything is gone over, for as long as the
+    // browser runs, and that is not said every time.
+    for _ in 0..3 {
+        assert_eq!(engine.sync(vec![browser.clone()]).unwrap(), []);
+        assert_eq!(machine.cores(100), sets("freq"));
+    }
+
+    // Another reason is news, once.
+    let full = ProcessError::Os(1450);
+    machine.fake.refusal.set(Some(full));
+    assert_eq!(
+        engine.sync(vec![browser.clone()]).unwrap(),
+        [not_released(&browser, Property::CpuSets, full)]
+    );
+    assert_eq!(engine.sync(vec![browser.clone()]).unwrap(), []);
+    // And so is the first one, when it is the reason again.
+    machine.fake.refusal.set(None);
+    assert_eq!(
+        engine.sync(vec![browser.clone()]).unwrap(),
+        [not_released(
+            &browser,
+            Property::CpuSets,
+            ProcessError::Denied
+        )]
+    );
+    assert_eq!(engine.sync(vec![browser.clone()]).unwrap(), []);
+
+    // That it went back at last is said.
+    machine.fake.refusing.borrow_mut().clear();
+    assert_eq!(
+        engine.sync(vec![browser.clone()]).unwrap(),
+        [released(&browser, Property::CpuSets, Released::Restored)]
+    );
+
+    // After that, the same reason as before is news again.
+    run(&machine, &mut engine, program(300, "game.exe"));
+    assert_eq!(machine.cores(100), sets("freq"));
+    machine.fake.refusing.borrow_mut().insert(100);
+    assert_eq!(
+        end(&machine, &mut engine, 300),
+        [
+            Notice::BackgroundOff,
+            not_released(&browser, Property::CpuSets, ProcessError::Denied),
+        ]
+    );
+    assert_eq!(engine.sync(vec![browser]).unwrap(), []);
+}
+
+#[test]
+fn each_value_that_will_not_go_back_is_said_once() {
+    let machine = Machine::new("engine-stuck-once-each");
+    let mut engine = machine.engine();
+    let game = program(200, "game.exe");
+    run(&machine, &mut engine, game.clone());
+    // Started by the game, and unreadable at first: placed as the game's,
+    // cores and priority.
+    let voice = child_of(200, program(210, "voice.exe"));
+    let unreadable = Facts {
+        image: None,
+        ..voice.clone()
+    };
+    run(&machine, &mut engine, unreadable);
+
+    // Its own rule asks for nothing, but it gives nothing back.
+    machine.fake.refusing.borrow_mut().insert(210);
+    let running = vec![game, voice.clone()];
+    assert_eq!(
+        engine.sync(running.clone()).unwrap(),
+        [
+            not_released(&voice, Property::CpuSets, ProcessError::Denied),
+            not_released(&voice, Property::Priority, ProcessError::Denied),
+        ]
+    );
+    assert_eq!(engine.sync(running.clone()).unwrap(), []);
+    assert_eq!(engine.sync(running).unwrap(), []);
+}
+
+#[test]
+fn what_was_said_before_a_pause_is_not_said_again_after_it() {
+    let machine = Machine::new("engine-stuck-once-pause");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    run(&machine, &mut engine, browser.clone());
+    run(&machine, &mut engine, program(200, "game.exe"));
+    machine.fake.refusing.borrow_mut().insert(100);
+    end(&machine, &mut engine, 200);
+    let stuck = not_released(&browser, Property::CpuSets, ProcessError::Denied);
+
+    // The pause gives its own account of what did not go back...
+    assert_eq!(engine.release().unwrap(), [stuck]);
+    // ...and going on finds nothing new to say about it,
+    assert_eq!(engine.sync(vec![browser.clone()]).unwrap(), []);
+    assert_eq!(engine.sync(vec![browser.clone()]).unwrap(), []);
+    // until it goes back.
+    machine.fake.refusing.borrow_mut().clear();
+    assert_eq!(
+        engine.sync(vec![browser.clone()]).unwrap(),
+        [released(&browser, Property::CpuSets, Released::Restored)]
+    );
+    // Nothing is kept about a value that is no longer on record.
+    assert!(engine.unreturned.is_empty());
+}
+
+#[test]
+fn what_is_said_of_a_value_is_forgotten_with_its_process() {
+    let machine = Machine::new("engine-stuck-once-gone");
+    let mut engine = machine.engine();
+    let browser = program(100, "browser.exe");
+    run(&machine, &mut engine, browser.clone());
+    run(&machine, &mut engine, program(200, "game.exe"));
+    machine.fake.refusing.borrow_mut().insert(100);
+    end(&machine, &mut engine, 200);
+    assert_eq!(engine.unreturned.len(), 1);
+
+    end(&machine, &mut engine, 100);
+
+    assert!(engine.unreturned.is_empty());
 }
 
 #[test]
@@ -2115,7 +2397,7 @@ fn a_configuration_without_rules_takes_everything_back() {
 }
 
 #[test]
-fn a_games_child_stays_the_games_through_a_reload_while_the_game_runs() {
+fn a_games_child_stays_the_games_through_a_reload() {
     let machine = Machine::new("engine-reconfigure-child");
     let mut engine = machine.engine();
     run(&machine, &mut engine, program(200, "game.exe"));
@@ -2135,12 +2417,172 @@ fn a_games_child_stays_the_games_through_a_reload_while_the_game_runs() {
     assert_eq!(machine.cores(210), sets("ccd1"));
     assert_eq!(machine.priority(210), NORMAL);
 
-    // Once the game is gone, a reload has nothing to tell that the helper
-    // was the game's, and it is a program like any other.
+    // That the game is gone makes the helper no less the game's: it is
+    // placed as the configuration that comes in places the game.
     end(&machine, &mut engine, 200);
     engine.reconfigure(setup(CONFIG, &ryzen_9950x3d())).unwrap();
-    assert_eq!(machine.cores(210), anywhere());
+    assert_eq!(machine.cores(210), sets("cache"));
+    assert_eq!(machine.priority(210), ABOVE);
+    assert!(engine.background_applies());
+}
+
+/// A launcher that a rule makes a game, the real executable it started,
+/// and a browser, with the launcher gone again: what is left when a game
+/// is started through a launcher that does not stay.
+fn after_the_launcher(machine: &Machine, engine: &mut Engine<&Fake>) -> (Facts, Facts) {
+    let browser = program(100, "browser.exe");
+    let real = child_of(200, program(210, "game-win64.exe"));
+    run(machine, engine, browser.clone());
+    run(machine, engine, program(200, "game.exe"));
+    run(machine, engine, real.clone());
+    end(machine, engine, 200);
+    assert_eq!(machine.cores(210), sets("cache"));
+    assert_eq!(machine.cores(100), sets("freq"));
+    (browser, real)
+}
+
+#[test]
+fn the_same_configuration_again_leaves_a_game_without_its_launcher_alone() {
+    let machine = Machine::new("engine-reconfigure-orphan");
+    let mut engine = machine.engine();
+    after_the_launcher(&machine, &mut engine);
+
+    let notices = engine.reconfigure(setup(CONFIG, &ryzen_9950x3d())).unwrap();
+
+    // Only what differs is touched, and nothing differs.
+    assert_eq!(notices, []);
+    assert_eq!(machine.cores(210), sets("cache"));
+    assert_eq!(machine.priority(210), ABOVE);
+    assert_eq!(machine.cores(100), sets("freq"));
+    assert!(engine.background_applies());
+}
+
+#[test]
+fn a_games_child_is_the_games_for_as_long_as_the_program_is_a_game() {
+    /// [`CONFIG`] with the rule for `game.exe` no longer a game's.
+    const NO_GAME: &str = r#"
+[[rule]]
+name = "game.exe"
+cores = "cache"
+
+[[rule]]
+name = "launcher.exe"
+cores = "cache"
+game = true
+
+[background]
+cores = "freq"
+"#;
+    let machine = Machine::new("engine-reconfigure-no-game");
+    let mut engine = machine.engine();
+    let (browser, real) = after_the_launcher(&machine, &mut engine);
+
+    // The program that started it is no game any more, so it is a program
+    // like any other, and no game is running.
+    let notices = engine
+        .reconfigure(setup(NO_GAME, &ryzen_9950x3d()))
+        .unwrap();
+    assert_eq!(
+        notices,
+        [
+            Notice::BackgroundOff,
+            released(&browser, Property::CpuSets, Released::Restored),
+            released(&real, Property::CpuSets, Released::Restored),
+            released(&real, Property::Priority, Released::Restored),
+        ]
+    );
     assert!(!engine.background_applies());
+
+    // What started it has not changed, only what the configuration makes
+    // of it: once the program is a game again, so is what it started.
+    engine.reconfigure(setup(CONFIG, &ryzen_9950x3d())).unwrap();
+    assert_eq!(machine.cores(210), sets("cache"));
+    assert_eq!(machine.priority(210), ABOVE);
+    assert_eq!(machine.cores(100), sets("freq"));
+}
+
+#[test]
+fn a_rule_of_its_own_beats_the_game_after_a_reload_too() {
+    /// [`CONFIG`] with a rule for the executable the launcher starts.
+    const OWN_RULE: &str = r#"
+[[rule]]
+name = "game.exe"
+cores = "cache"
+priority = "above-normal"
+game = true
+
+[[rule]]
+name = "game-win64.exe"
+cores = "ccd1"
+
+[background]
+cores = "freq"
+"#;
+    let machine = Machine::new("engine-reconfigure-own-rule");
+    let mut engine = machine.engine();
+    after_the_launcher(&machine, &mut engine);
+
+    engine
+        .reconfigure(setup(OWN_RULE, &ryzen_9950x3d()))
+        .unwrap();
+
+    assert_eq!(machine.cores(210), sets("ccd1"));
+    assert_eq!(machine.priority(210), NORMAL);
+    // Its rule does not make it a game, and the launcher is gone.
+    assert!(!engine.background_applies());
+    assert_eq!(machine.cores(100), anywhere());
+}
+
+#[test]
+fn a_child_follows_the_process_that_started_it_while_that_one_is_there() {
+    /// [`CONFIG`] with a rule that makes a game of what the game starts.
+    const SECOND_GAME: &str = r#"
+[[rule]]
+name = "game.exe"
+cores = "cache"
+priority = "above-normal"
+game = true
+
+[[rule]]
+name = "second.exe"
+cores = "ccd1"
+game = true
+
+[background]
+cores = "freq"
+"#;
+    let machine = Machine::new("engine-reconfigure-chain");
+    let mut engine = machine.engine();
+    run(&machine, &mut engine, program(200, "game.exe"));
+    run(
+        &machine,
+        &mut engine,
+        child_of(200, program(210, "second.exe")),
+    );
+    run(
+        &machine,
+        &mut engine,
+        child_of(210, program(220, "helper.exe")),
+    );
+    assert_eq!(machine.cores(220), sets("cache"));
+
+    // What started the helper is a game by a rule of its own now, and the
+    // helper is placed like it, as one that starts after this would be.
+    engine
+        .reconfigure(setup(SECOND_GAME, &ryzen_9950x3d()))
+        .unwrap();
+    assert_eq!(machine.cores(210), sets("ccd1"));
+    assert_eq!(machine.cores(220), sets("ccd1"));
+    assert_eq!(machine.priority(220), NORMAL);
+
+    // And it stays with that one when both of the others are gone.
+    end(&machine, &mut engine, 200);
+    end(&machine, &mut engine, 210);
+    engine
+        .reconfigure(setup(SECOND_GAME, &ryzen_9950x3d()))
+        .unwrap();
+    assert_eq!(machine.cores(220), sets("ccd1"));
+    assert!(engine.background_applies());
 }
 
 #[test]
@@ -2166,6 +2608,106 @@ fn releasing_puts_everything_back_and_leaves_the_engine_usable() {
     assert_eq!(machine.cores(100), sets("freq"));
     assert_eq!(machine.cores(200), sets("cache"));
     assert_eq!(machine.priority(200), ABOVE);
+}
+
+#[test]
+fn a_games_child_is_the_games_again_after_a_pause() {
+    let machine = Machine::new("engine-release-child");
+    let mut engine = machine.engine();
+    let (browser, real) = after_the_launcher(&machine, &mut engine);
+    // What the game started in turn, and a program started by the browser.
+    let helper = child_of(210, program(220, "crash-handler.exe"));
+    let tab = child_of(100, program(110, "browser-helper.exe"));
+    run(&machine, &mut engine, helper.clone());
+    run(&machine, &mut engine, tab.clone());
+
+    // Placing is paused: everything is put back.
+    engine.release().unwrap();
+    assert_eq!(engine.known(), 0);
+    for pid in [100, 110, 210, 220] {
+        assert_eq!(machine.cores(pid), anywhere(), "process {pid}");
+    }
+    assert_eq!(machine.priority(210), NORMAL);
+
+    // It goes on, long after the launcher has exited: everything is where
+    // it was before the pause.
+    let running = vec![browser, tab, real.clone(), helper.clone()];
+    let notices = engine.sync(running.clone()).unwrap();
+
+    let source = Source::Game { line: GAME_LINE };
+    assert_eq!(
+        notices[..5],
+        [
+            placed(&real, source, sets("cache"), Ok(Applied::Changed)),
+            placed(&real, source, ABOVE, Ok(Applied::Changed)),
+            placed(&helper, source, sets("cache"), Ok(Applied::Changed)),
+            placed(&helper, source, ABOVE, Ok(Applied::Changed)),
+            Notice::BackgroundOn,
+        ]
+    );
+    assert!(engine.background_applies());
+    assert_eq!(machine.cores(100), sets("freq"));
+    assert_eq!(machine.cores(110), sets("freq"));
+    // And the game still counts as running until the last of them is gone.
+    assert_eq!(engine.sync(running).unwrap(), []);
+    end(&machine, &mut engine, 210);
+    assert!(engine.background_applies());
+    end(&machine, &mut engine, 220);
+    assert!(!engine.background_applies());
+}
+
+#[test]
+fn a_configuration_taken_while_paused_decides_about_a_games_child() {
+    let machine = Machine::new("engine-release-reconfigure");
+    let mut engine = machine.engine();
+    let (browser, real) = after_the_launcher(&machine, &mut engine);
+
+    // A configuration comes in while placing is paused, and is handed
+    // over just before placing goes on.
+    engine.release().unwrap();
+    engine
+        .reconfigure(setup(CHANGED, &ryzen_9950x3d()))
+        .unwrap();
+    engine.sync(vec![browser, real]).unwrap();
+
+    // The launcher's program is a game in it, on other cores.
+    assert_eq!(machine.cores(210), sets("ccd1"));
+    assert_eq!(machine.priority(210), NORMAL);
+    assert_eq!(machine.cores(100), sets("freq"));
+}
+
+#[test]
+fn what_is_remembered_through_a_pause_is_dropped_with_the_process() {
+    let machine = Machine::new("engine-release-bounded");
+    let mut engine = machine.engine();
+    let (browser, real) = after_the_launcher(&machine, &mut engine);
+    let helper = child_of(210, program(220, "crash-handler.exe"));
+    run(&machine, &mut engine, helper.clone());
+    assert_eq!(engine.lineage.len(), 2);
+
+    // One of the game's processes exits while placing is paused, when
+    // nobody is told of exits.
+    engine.release().unwrap();
+    assert_eq!(engine.lineage.len(), 2);
+    machine.fake.exit(220);
+    engine.sync(vec![browser.clone(), real.clone()]).unwrap();
+    assert_eq!(
+        engine.lineage.keys().collect::<Vec<_>>(),
+        [&real.process],
+        "only what is still running is remembered"
+    );
+
+    // A process that cannot be shown to be gone is kept in mind, like the
+    // record of any other...
+    engine.release().unwrap();
+    machine.fake.exit(210);
+    machine.fake.closed.borrow_mut().insert(210);
+    engine.sync(vec![browser.clone()]).unwrap();
+    assert_eq!(engine.lineage.len(), 1);
+    // ...and dropped as soon as it can.
+    machine.fake.closed.borrow_mut().clear();
+    engine.sync(vec![browser]).unwrap();
+    assert!(engine.lineage.is_empty());
 }
 
 #[test]
@@ -2230,7 +2772,12 @@ fn what_is_on_record_for_a_program_no_list_has_is_taken_back() {
     run(&machine, &mut engine, browser.clone());
     run(&machine, &mut engine, program(200, "game.exe"));
     machine.fake.refusing.borrow_mut().insert(100);
-    engine.release().unwrap();
+    // The pause says that the browser would not go back.
+    let notices = engine.release().unwrap();
+    assert_eq!(
+        notices[0],
+        not_released(&browser, Property::CpuSets, ProcessError::Denied)
+    );
     machine.fake.exit(200);
     assert_eq!(machine.cores(100), sets("freq"));
     let stray = |outcome| Notice::Released {
@@ -2242,14 +2789,19 @@ fn what_is_on_record_for_a_program_no_list_has_is_taken_back() {
         image: None,
     };
 
-    // It still refuses: tried every time, said once.
+    // It still refuses: tried every time, and not said a second time.
+    for _ in 0..3 {
+        assert_eq!(engine.sync(Vec::new()).unwrap(), []);
+        assert_eq!(machine.cores(100), sets("freq"));
+    }
+    assert_eq!(engine.known(), 0);
+    // Another reason is said, once as well.
+    machine.fake.refusal.set(Some(ProcessError::Unsupported));
     assert_eq!(
         engine.sync(Vec::new()).unwrap(),
-        [stray(Err(ProcessError::Denied))]
+        [stray(Err(ProcessError::Unsupported))]
     );
     assert_eq!(engine.sync(Vec::new()).unwrap(), []);
-    assert_eq!(engine.sync(Vec::new()).unwrap(), []);
-    assert_eq!(engine.known(), 0);
 
     // Once it lets itself be changed, it gets back what it had.
     machine.fake.refusing.borrow_mut().clear();
@@ -2259,6 +2811,42 @@ fn what_is_on_record_for_a_program_no_list_has_is_taken_back() {
     );
     assert_eq!(machine.cores(100), anywhere());
     assert_eq!(engine.sync(Vec::new()).unwrap(), []);
+}
+
+#[test]
+fn what_a_dead_run_left_on_a_program_no_list_has_is_said_once() {
+    let machine = Machine::new("engine-stray-recovery-alive");
+    let browser = program(100, "browser.exe");
+    {
+        let mut engine = machine.engine();
+        run(&machine, &mut engine, browser.clone());
+        run(&machine, &mut engine, program(200, "game.exe"));
+    }
+    machine.fake.exit(200);
+    machine.fake.refusing.borrow_mut().insert(100);
+    let (mut engine, _) = Engine::new(setup(CONFIG, &ryzen_9950x3d()), machine.applier()).unwrap();
+    let stray = |outcome| Notice::Released {
+        release: Release {
+            process: browser.process,
+            property: Property::CpuSets,
+            outcome,
+        },
+        image: None,
+    };
+
+    // The browser is in no list, and will not go back: the engine that
+    // found it on record says so once, and goes on trying.
+    assert_eq!(
+        engine.sync(Vec::new()).unwrap(),
+        [stray(Err(ProcessError::Denied))]
+    );
+    assert_eq!(engine.sync(Vec::new()).unwrap(), []);
+    assert_eq!(engine.sync(Vec::new()).unwrap(), []);
+    machine.fake.refusing.borrow_mut().clear();
+    assert_eq!(
+        engine.sync(Vec::new()).unwrap(),
+        [stray(Ok(Released::Restored))]
+    );
 }
 
 #[test]
@@ -2281,4 +2869,487 @@ fn what_a_dead_run_left_on_a_program_that_is_gone_is_dropped() {
 
     drop(engine);
     assert!(machine.applier().journal().is_empty());
+}
+
+/// A browser that is to run at a low priority, a helper that is to run at a
+/// raised one, and nothing about anything else.
+const LOWERED: &str = r#"
+[[rule]]
+name = "browser.exe"
+cores = "freq"
+priority = "below-normal"
+
+[[rule]]
+name = "helper.exe"
+cores = "all"
+priority = "above-normal"
+"#;
+
+/// Line of the rule for `browser.exe` in [`LOWERED`].
+const BROWSER_LINE: usize = 2;
+/// Line of the rule for `helper.exe` in [`LOWERED`].
+const HELPER_LINE: usize = 7;
+
+/// An engine with [`LOWERED`], and the browser running at the priority its
+/// rule gave it. Whatever it starts from here on, Windows starts at that
+/// priority.
+fn with_a_lowered_browser(machine: &Machine) -> (Engine<&Fake>, Facts) {
+    let mut engine = machine.engine_with(LOWERED, &ryzen_9950x3d());
+    let browser = program(100, "browser.exe");
+    run(machine, &mut engine, browser.clone());
+    assert_eq!(machine.priority(100), BELOW);
+    (engine, browser)
+}
+
+/// What the journal holds about the priority of a process.
+fn priority_on_record(engine: &Engine<&Fake>, pid: u32) -> Option<Change> {
+    engine
+        .applier
+        .journal()
+        .get(key(pid), Property::Priority)
+        .cloned()
+}
+
+#[test]
+fn what_a_lowered_program_starts_is_on_record_and_put_back_with_it() {
+    let machine = Machine::new("engine-inherited");
+    let (mut engine, browser) = with_a_lowered_browser(&machine);
+    let tab = child_of(100, program(110, "browser.exe"));
+
+    let notices = run(&machine, &mut engine, tab.clone());
+
+    // Its rule asks for the priority it started with, so it keeps it, and
+    // only its cores are news. But the priority is corelane's doing, and
+    // on record as that.
+    assert_eq!(
+        notices,
+        [placed(
+            &tab,
+            Source::Rule { line: BROWSER_LINE },
+            sets("freq"),
+            Ok(Applied::Changed)
+        )]
+    );
+    assert_eq!(machine.priority(110), BELOW);
+    assert_eq!(
+        priority_on_record(&engine, 110),
+        Some(Change::new(NORMAL, BELOW))
+    );
+
+    // A pause puts it back with everything else.
+    let notices = engine.release().unwrap();
+    assert!(notices.contains(&released(&tab, Property::Priority, Released::Restored)));
+    assert_eq!(machine.priority(100), NORMAL);
+    assert_eq!(machine.priority(110), NORMAL);
+
+    // When placing goes on, both are lowered by their rule, and what the
+    // browser starts from then on is seen to again.
+    engine.sync(vec![browser, tab]).unwrap();
+    assert_eq!(machine.priority(110), BELOW);
+    let window = child_of(100, program(120, "browser.exe"));
+    run(&machine, &mut engine, window);
+    assert_eq!(
+        priority_on_record(&engine, 120),
+        Some(Change::new(NORMAL, BELOW))
+    );
+
+    // And so does a stop.
+    engine.stop().unwrap();
+    for pid in [100, 110, 120] {
+        assert_eq!(machine.priority(pid), NORMAL, "process {pid}");
+    }
+    assert!(machine.applier().journal().is_empty());
+}
+
+#[test]
+fn what_a_lowered_program_starts_that_is_not_to_be_low_is_put_back_at_once() {
+    let machine = Machine::new("engine-inherited-unwanted");
+    let (mut engine, browser) = with_a_lowered_browser(&machine);
+    let updater = child_of(100, program(110, "updater.exe"));
+
+    let notices = run(&machine, &mut engine, updater.clone());
+
+    // No rule is for it, so nothing asks for the priority it got.
+    assert_eq!(
+        notices,
+        [released(&updater, Property::Priority, Released::Restored)]
+    );
+    assert_eq!(machine.priority(110), NORMAL);
+    assert_eq!(priority_on_record(&engine, 110), None);
+
+    // One whose start went unreported is put back by the look that finds
+    // it, and so is one that `[background]` would leave alone: this
+    // undoes what corelane did, it places nothing.
+    let late = child_of(100, program(120, "updater.exe"));
+    let system = Facts {
+        image: Some(r"C:\Windows\System32\tool.exe".to_owned()),
+        ..child_of(100, program(130, "tool.exe"))
+    };
+    machine.start(&late);
+    machine.start(&system);
+    assert_eq!(machine.priority(120), BELOW);
+    let running = vec![browser, updater, system.clone(), late.clone()];
+    assert_eq!(
+        engine.sync(running.clone()).unwrap(),
+        [
+            released(&system, Property::Priority, Released::Restored),
+            released(&late, Property::Priority, Released::Restored),
+        ]
+    );
+    assert_eq!(machine.priority(120), NORMAL);
+    assert_eq!(machine.priority(130), NORMAL);
+    assert_eq!(engine.sync(running).unwrap(), []);
+}
+
+#[test]
+fn a_rule_for_another_priority_goes_back_to_what_the_program_would_have_had() {
+    let machine = Machine::new("engine-inherited-own-rule");
+    let (mut engine, _) = with_a_lowered_browser(&machine);
+    let helper = child_of(100, program(110, "helper.exe"));
+
+    let notices = run(&machine, &mut engine, helper.clone());
+
+    assert_eq!(
+        notices,
+        [placed(
+            &helper,
+            Source::Rule { line: HELPER_LINE },
+            ABOVE,
+            Ok(Applied::Changed)
+        )]
+    );
+    assert_eq!(machine.priority(110), ABOVE);
+    // What it goes back to is not the priority it started with, which was
+    // corelane's doing as well.
+    assert_eq!(
+        priority_on_record(&engine, 110),
+        Some(Change::new(NORMAL, ABOVE))
+    );
+    engine.stop().unwrap();
+    assert_eq!(machine.priority(110), NORMAL);
+}
+
+#[test]
+fn what_inherited_a_priority_hands_it_on_in_turn() {
+    let machine = Machine::new("engine-inherited-chain");
+    let (mut engine, browser) = with_a_lowered_browser(&machine);
+    let tab = child_of(100, program(110, "browser.exe"));
+    run(&machine, &mut engine, tab.clone());
+
+    // What the tab starts has the priority from the tab, which has it
+    // from the browser.
+    let updater = child_of(110, program(120, "updater.exe"));
+    assert_eq!(
+        run(&machine, &mut engine, updater.clone()),
+        [released(&updater, Property::Priority, Released::Restored)]
+    );
+    assert_eq!(machine.priority(120), NORMAL);
+    let frame = child_of(110, program(130, "browser.exe"));
+    run(&machine, &mut engine, frame.clone());
+    assert_eq!(
+        priority_on_record(&engine, 130),
+        Some(Change::new(NORMAL, BELOW))
+    );
+
+    // A process and what it started, found in one look, in whatever order
+    // the list has them.
+    let window = child_of(100, program(140, "browser.exe"));
+    let tool = child_of(140, program(150, "tool.exe"));
+    machine.start(&window);
+    machine.start(&tool);
+    assert_eq!(machine.priority(150), BELOW);
+    engine
+        .sync(vec![tool, updater, window, frame, tab, browser])
+        .unwrap();
+    assert_eq!(
+        priority_on_record(&engine, 140),
+        Some(Change::new(NORMAL, BELOW))
+    );
+    assert_eq!(machine.priority(150), NORMAL);
+
+    engine.stop().unwrap();
+    for pid in [100, 110, 120, 130, 140, 150] {
+        assert_eq!(machine.priority(pid), NORMAL, "process {pid}");
+    }
+}
+
+#[test]
+fn what_a_lowered_game_starts_is_put_back_with_the_game() {
+    let config = r#"
+[[rule]]
+name = "game.exe"
+cores = "cache"
+priority = "below-normal"
+game = true
+"#;
+    let machine = Machine::new("engine-inherited-game");
+    let mut engine = machine.engine_with(config, &ryzen_9950x3d());
+    run(&machine, &mut engine, program(200, "game.exe"));
+    let helper = child_of(200, program(210, "crash-handler.exe"));
+
+    let notices = run(&machine, &mut engine, helper.clone());
+
+    // Placed like the game, whose priority it has already.
+    assert_eq!(
+        notices,
+        [placed(
+            &helper,
+            Source::Game { line: 2 },
+            sets("cache"),
+            Ok(Applied::Changed)
+        )]
+    );
+    assert_eq!(machine.priority(210), BELOW);
+    engine.release().unwrap();
+    assert_eq!(machine.priority(210), NORMAL);
+}
+
+#[test]
+fn a_new_engine_puts_back_what_a_lowered_program_started_under_a_dead_one() {
+    let machine = Machine::new("engine-inherited-recover");
+    let tab = child_of(100, program(110, "browser.exe"));
+    {
+        let (mut engine, _) = with_a_lowered_browser(&machine);
+        run(&machine, &mut engine, tab.clone());
+        // Dropped without stopping, as a run that was killed.
+    }
+    assert_eq!(machine.priority(110), BELOW);
+
+    let (_engine, recovered) =
+        Engine::new(setup(LOWERED, &ryzen_9950x3d()), machine.applier()).unwrap();
+
+    assert!(recovered.contains(&Notice::Recovered(Release {
+        process: tab.process,
+        property: Property::Priority,
+        outcome: Ok(Released::Restored),
+    })));
+    assert_eq!(machine.priority(100), NORMAL);
+    assert_eq!(machine.priority(110), NORMAL);
+}
+
+#[test]
+fn a_low_priority_from_before_its_creator_was_lowered_is_left_alone() {
+    let browser = program(100, "browser.exe");
+    // Two that the browser runs at a low priority of its own accord: one
+    // its rule matches as well, and one no rule is for.
+    let own = child_of(100, program(110, "browser.exe"));
+    let worker = child_of(100, program(120, "worker.exe"));
+    let start = |machine: &Machine| {
+        for facts in [&browser, &own, &worker] {
+            machine.start(facts);
+        }
+        machine.fake.set(110, BELOW);
+        machine.fake.set(120, BELOW);
+    };
+    let untouched = |machine: &Machine, engine: Engine<&Fake>| {
+        assert_eq!(machine.priority(100), BELOW);
+        for pid in [110, 120] {
+            assert_eq!(machine.priority(pid), BELOW, "process {pid}");
+            assert_eq!(priority_on_record(&engine, pid), None, "process {pid}");
+        }
+        // Not put "back" either, when everything else is.
+        engine.stop().unwrap();
+        assert_eq!(machine.priority(100), NORMAL);
+        for pid in [110, 120] {
+            assert_eq!(machine.priority(pid), BELOW, "process {pid}");
+        }
+    };
+
+    // All three are there when the engine starts.
+    let machine = Machine::new("engine-inherited-earlier");
+    let mut engine = machine.engine_with(LOWERED, &ryzen_9950x3d());
+    start(&machine);
+    let running = vec![browser.clone(), own.clone(), worker.clone()];
+    engine.sync(running.clone()).unwrap();
+    assert_eq!(engine.sync(running).unwrap(), []);
+    untouched(&machine, engine);
+
+    // They are reported before the browser is.
+    let machine = Machine::new("engine-inherited-earlier-reported");
+    let mut engine = machine.engine_with(LOWERED, &ryzen_9950x3d());
+    start(&machine);
+    for facts in [&worker, &own, &browser] {
+        engine.started(facts.clone()).unwrap();
+    }
+    untouched(&machine, engine);
+
+    // The browser is lowered by a configuration that comes in later.
+    let machine = Machine::new("engine-inherited-earlier-reload");
+    let mut engine = machine.engine();
+    start(&machine);
+    for facts in [&browser, &own, &worker] {
+        engine.started(facts.clone()).unwrap();
+    }
+    engine
+        .reconfigure(setup(LOWERED, &ryzen_9950x3d()))
+        .unwrap();
+    // What it starts from then on is another matter.
+    let updater = child_of(100, program(130, "updater.exe"));
+    assert_eq!(
+        run(&machine, &mut engine, updater.clone()),
+        [released(&updater, Property::Priority, Released::Restored)]
+    );
+    untouched(&machine, engine);
+}
+
+#[test]
+fn a_low_priority_is_not_taken_for_inherited_without_proof() {
+    // The process that started it is gone by the time the engine hears of
+    // it.
+    let machine = Machine::new("engine-inherited-orphan");
+    let (mut engine, _) = with_a_lowered_browser(&machine);
+    let orphan = child_of(100, program(110, "updater.exe"));
+    machine.start(&orphan);
+    machine.fake.exit(100);
+    assert_eq!(engine.started(orphan).unwrap(), []);
+    assert_eq!(machine.priority(110), BELOW);
+
+    let machine = Machine::new("engine-inherited-unproven");
+    let (mut engine, _) = with_a_lowered_browser(&machine);
+    // Windows would not say where it comes in the order of creation.
+    let unordered = Facts {
+        sequence: None,
+        ..child_of(100, program(110, "updater.exe"))
+    };
+    // It names the id of the browser as its parent, but was created
+    // before the browser: the id was another process's then.
+    let older = child_of(100, program(90, "updater.exe"));
+    // It has a lower priority still, which someone gave it.
+    let idle = child_of(100, program(120, "updater.exe"));
+    for facts in [&unordered, &older, &idle] {
+        machine.start(facts);
+    }
+    machine.fake.set(120, Value::Priority(PriorityClass::Idle));
+    for facts in [unordered, older, idle] {
+        assert_eq!(engine.started(facts).unwrap(), []);
+    }
+    assert_eq!(machine.priority(110), BELOW);
+    assert_eq!(machine.priority(90), BELOW);
+    assert_eq!(machine.priority(120), Value::Priority(PriorityClass::Idle));
+    assert_eq!(engine.applier.journal().len(), 2);
+}
+
+#[test]
+fn a_low_priority_given_later_is_not_taken_for_inherited() {
+    let machine = Machine::new("engine-inherited-later");
+    let (mut engine, browser) = with_a_lowered_browser(&machine);
+    let updater = child_of(100, program(110, "updater.exe"));
+    run(&machine, &mut engine, updater.clone());
+    assert_eq!(machine.priority(110), NORMAL);
+
+    // The user lowers it by hand. It has what the browser would have
+    // handed on, and did not get it from there.
+    machine.fake.set(110, BELOW);
+
+    let running = vec![browser, updater];
+    assert_eq!(engine.sync(running.clone()).unwrap(), []);
+    assert_eq!(engine.sync(running).unwrap(), []);
+    assert_eq!(machine.priority(110), BELOW);
+    engine.stop().unwrap();
+    assert_eq!(machine.priority(110), BELOW);
+}
+
+#[test]
+fn what_the_engine_did_not_see_lowered_hands_nothing_on_as_far_as_it_knows() {
+    let browser = program(100, "browser.exe");
+    let updater = child_of(100, program(110, "updater.exe"));
+
+    // A run that died left the browser lowered, and the browser would not
+    // go back when the next run started.
+    let machine = Machine::new("engine-inherited-unseen");
+    {
+        let mut engine = machine.engine_with(LOWERED, &ryzen_9950x3d());
+        run(&machine, &mut engine, browser.clone());
+    }
+    machine.fake.refusing.borrow_mut().insert(100);
+    let (mut engine, _) = Engine::new(setup(LOWERED, &ryzen_9950x3d()), machine.applier()).unwrap();
+    machine.fake.refusing.borrow_mut().clear();
+    // It has what its rule asks for, so it is left as it is.
+    assert_eq!(engine.sync(vec![browser.clone()]).unwrap(), []);
+    assert_eq!(machine.priority(100), BELOW);
+    // Since when, the engine cannot say.
+    assert_eq!(run(&machine, &mut engine, updater.clone()), []);
+    assert_eq!(machine.priority(110), BELOW);
+
+    // The same after a pause the browser would not go back for.
+    let machine = Machine::new("engine-inherited-unseen-pause");
+    let (mut engine, _) = with_a_lowered_browser(&machine);
+    machine.fake.refusing.borrow_mut().insert(100);
+    engine.release().unwrap();
+    machine.fake.refusing.borrow_mut().clear();
+    assert_eq!(engine.sync(vec![browser]).unwrap(), []);
+    assert_eq!(machine.priority(100), BELOW);
+    assert_eq!(run(&machine, &mut engine, updater), []);
+    assert_eq!(machine.priority(110), BELOW);
+}
+
+#[test]
+fn what_a_process_started_before_it_was_put_back_is_out_of_reach() {
+    let machine = Machine::new("engine-inherited-window");
+    let (mut engine, _) = with_a_lowered_browser(&machine);
+    // An updater that starts an installer before corelane has heard of
+    // either: the installer starts at the priority the updater still has.
+    let updater = child_of(100, program(110, "updater.exe"));
+    let installer = child_of(110, program(120, "installer.exe"));
+    machine.start(&updater);
+    machine.start(&installer);
+
+    // The updater is put back when its start is reported...
+    assert_eq!(
+        engine.started(updater.clone()).unwrap(),
+        [released(&updater, Property::Priority, Released::Restored)]
+    );
+    // ...and with that nothing is on record that would tell whether the
+    // installer was started before or after it.
+    assert_eq!(engine.started(installer).unwrap(), []);
+    assert_eq!(machine.priority(120), BELOW);
+}
+
+#[test]
+fn an_inherited_priority_that_will_not_go_back_is_tried_again() {
+    let machine = Machine::new("engine-inherited-stuck");
+    let (mut engine, browser) = with_a_lowered_browser(&machine);
+    let updater = child_of(100, program(110, "updater.exe"));
+    machine.start(&updater);
+    machine.fake.refusing.borrow_mut().insert(110);
+
+    assert_eq!(
+        engine.started(updater.clone()).unwrap(),
+        [not_released(
+            &updater,
+            Property::Priority,
+            ProcessError::Denied
+        )]
+    );
+    // It stays on record for as long as it is not back.
+    assert_eq!(
+        priority_on_record(&engine, 110),
+        Some(Change::new(NORMAL, BELOW))
+    );
+    let running = vec![browser, updater.clone()];
+    assert_eq!(engine.sync(running.clone()).unwrap(), []);
+
+    machine.fake.refusing.borrow_mut().clear();
+    assert_eq!(
+        engine.sync(running).unwrap(),
+        [released(&updater, Property::Priority, Released::Restored)]
+    );
+    assert_eq!(machine.priority(110), NORMAL);
+}
+
+#[test]
+fn an_inherited_priority_that_cannot_be_written_down_stops_everything() {
+    let machine = Machine::new("engine-inherited-journal");
+    let (mut engine, _) = with_a_lowered_browser(&machine);
+    let updater = child_of(100, program(110, "updater.exe"));
+    machine.start(&updater);
+    // A folder where the journal's scratch file belongs.
+    std::fs::create_dir(machine.dir.path().join("journal.new")).unwrap();
+
+    assert!(matches!(
+        engine.started(updater),
+        Err(JournalError::Io { .. })
+    ));
+    // Nothing was changed that is not on record.
+    assert_eq!(machine.priority(110), BELOW);
 }

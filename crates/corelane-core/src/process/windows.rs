@@ -5,13 +5,23 @@
 //! from being reused, so between the check and the change the id cannot move
 //! to another process.
 //!
+//! Who the process is comes before what it allows. It is opened to be
+//! looked at first, which takes no more than the "limited" right to query,
+//! and only a process that turned out to be the one that was meant is then
+//! opened to be changed. The other way round, an id that has passed to a
+//! process corelane may not change would be answered with "access denied"
+//! for good, where the truth is that the process that was meant is gone. A
+//! process that refuses even to be looked at leaves no way to tell: "access
+//! denied" is then all there is to say, and it is what is said.
+//!
 //! The access rights asked for are the narrowest that do the job: the
 //! "limited" rights to read and to set CPU Sets, which software guarding a
 //! process (an anti-cheat driver, for example) is least likely to object
 //! to, and the fuller right to set information only for a priority change.
-//! The right to wait on the process is asked for as well, because it is the
-//! one sure way to tell that a process has exited; where it is refused, the
-//! process is opened without it and its exit code has to do.
+//! To look at a process, the right to wait on it is asked for as well,
+//! because it is the one sure way to tell that a process has exited; where
+//! it is refused, the process is opened without it and its exit code has to
+//! do.
 
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -99,10 +109,7 @@ impl System {
     /// process cannot be opened: then there is no telling which process it
     /// is.
     pub fn details(self, pid: u32) -> Result<Details, ProcessError> {
-        let handle = match Handle::open(pid, PROCESS_SYNCHRONIZE) {
-            Err(ProcessError::Denied) => Handle::open(pid, 0)?,
-            opened => opened?,
-        };
+        let handle = Handle::to_look_at(pid)?;
         let created = handle.created()?;
         if !handle.is_running()? {
             return Err(ProcessError::Gone);
@@ -162,27 +169,27 @@ const ENTRY_BYTES: u32 = size_of::<PROCESSENTRY32W>() as u32;
 
 impl Processes for System {
     fn read(&self, process: ProcessKey, property: Property) -> Result<Value, ProcessError> {
-        Handle::of(process, PROCESS_QUERY_LIMITED_INFORMATION)?.read(property)
+        Handle::of(process)?.read(property)
     }
 
     fn write(&self, process: ProcessKey, value: &Value) -> Result<(), ProcessError> {
-        Handle::of(process, right_to_set(value.property()))?.write(value)
+        Changeable::of(process, value.property())?.write(value)
     }
 
-    /// Looks and changes through one handle, with nothing in between but
-    /// the comparison.
+    /// Looks and changes with the process held open throughout, and
+    /// nothing in between but the comparison.
     fn replace(
         &self,
         process: ProcessKey,
         expected: &[&Value],
         value: &Value,
     ) -> Result<Replaced, ProcessError> {
-        let handle = Handle::of(process, right_to_set(value.property()))?;
-        let current = handle.read(value.property())?;
+        let process = Changeable::of(process, value.property())?;
+        let current = process.known.read(value.property())?;
         if !expected.contains(&&current) {
             return Ok(Replaced::Found(current));
         }
-        handle.write(value)?;
+        process.write(value)?;
         Ok(Replaced::Done)
     }
 }
@@ -227,6 +234,50 @@ fn value_of(class: PriorityClass) -> u32 {
     }
 }
 
+/// A process that is known to be the one that was meant, and open to have
+/// one of its properties changed.
+struct Changeable {
+    /// Open to be looked at. This is what says who the process is and
+    /// whether it still runs.
+    known: Handle,
+    /// Open with the right to change the property.
+    writer: Handle,
+}
+
+impl Changeable {
+    /// Opens `process`, and only that process, to change `property` on it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessError::Gone`] when the process has exited or its
+    /// id has passed to another, whatever that other one allows, and
+    /// [`ProcessError::Denied`] when it is there and refuses.
+    fn of(process: ProcessKey, property: Property) -> Result<Self, ProcessError> {
+        let known = Handle::of(process)?;
+        // `known` is open on the process that was meant, so its id cannot
+        // have passed on: whatever this is refused, that process refuses.
+        let writer = Handle::open(process.pid, right_to_set(property))?;
+        // What is changed is this handle's process, so it is this handle
+        // that has to be shown to be on the right one. It costs one
+        // question, and then nothing rests on how Windows hands out ids.
+        if !writer.is(process)? {
+            return Err(ProcessError::Gone);
+        }
+        Ok(Self { known, writer })
+    }
+
+    /// Sets the property `value` belongs to. A change that fails on a
+    /// process that has exited by then is reported as what it is: the
+    /// process is gone, whatever Windows made of the attempt.
+    fn write(&self, value: &Value) -> Result<(), ProcessError> {
+        let written = self.writer.write(value);
+        if written.is_err() && self.known.is_running() == Ok(false) {
+            return Err(ProcessError::Gone);
+        }
+        written
+    }
+}
+
 /// An open process. Closed when dropped.
 struct Handle(HANDLE);
 
@@ -254,19 +305,34 @@ impl Handle {
         })
     }
 
-    /// Opens `process`, and only that process: not one that has exited, and
-    /// not a later one with the same id.
-    fn of(process: ProcessKey, access: u32) -> Result<Self, ProcessError> {
-        // With the right to wait where it is granted. A process may refuse
-        // that one right and still grant the rest.
-        let handle = match Self::open(process.pid, access | PROCESS_SYNCHRONIZE) {
-            Err(ProcessError::Denied) => Self::open(process.pid, access)?,
-            opened => opened?,
-        };
-        if handle.created()? != process.created || !handle.is_running()? {
+    /// Opens whatever process has `pid` to be looked at: with the right to
+    /// query it, and with the right to wait on it where that is granted. A
+    /// process may refuse that one right and still grant the other.
+    fn to_look_at(pid: u32) -> Result<Self, ProcessError> {
+        match Self::open(pid, PROCESS_SYNCHRONIZE) {
+            Err(ProcessError::Denied) => Self::open(pid, 0),
+            opened => opened,
+        }
+    }
+
+    /// Opens `process`, and only that process, to be looked at: not one
+    /// that has exited, and not a later one with the same id.
+    ///
+    /// Nothing is asked of it but to be looked at, so a process that has
+    /// the id now is told from the one that was meant whatever else it
+    /// would refuse. One that refuses this too is not told from it, and
+    /// the answer is that Windows denied access.
+    fn of(process: ProcessKey) -> Result<Self, ProcessError> {
+        let handle = Self::to_look_at(process.pid)?;
+        if !handle.is(process)? || !handle.is_running()? {
             return Err(ProcessError::Gone);
         }
         Ok(handle)
+    }
+
+    /// Whether this is `process` and not another that has or had its id.
+    fn is(&self, process: ProcessKey) -> Result<bool, ProcessError> {
+        Ok(self.created()? == process.created)
     }
 
     fn read(&self, property: Property) -> Result<Value, ProcessError> {
@@ -628,6 +694,212 @@ mod tests {
         );
         // The real process was not touched.
         assert_eq!(System.read(target.key, Property::Priority), Ok(before));
+    }
+
+    /// Lets everyone look at a process and wait for it, and nobody change
+    /// it: what a service that runs as the system is to an administrator.
+    const LOOKED_AT_ONLY: &str = "D:P(A;;0x101000;;;WD)";
+
+    /// The same without the right to wait, which a process may refuse
+    /// while it grants the other.
+    const LOOKED_AT_NOT_WAITED_FOR: &str = "D:P(A;;0x1000;;;WD)";
+
+    /// Lets nobody do anything with a process.
+    const CLOSED: &str = "D:P";
+
+    /// Puts the access list `sddl` describes on a process this test
+    /// started, in place of the one it had. The handle the test holds was
+    /// opened before that and keeps its rights, so the process is still
+    /// ended with the test.
+    fn protect(target: &Target, sddl: &str) {
+        use std::os::windows::io::AsRawHandle as _;
+
+        use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            SE_KERNEL_OBJECT, SetSecurityInfo,
+        };
+        use windows_sys::Win32::Security::{
+            ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        };
+
+        let sddl: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: the text is terminated, and the third argument is where
+        // the function leaves the descriptor it allocated.
+        let converted = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &raw mut descriptor,
+                null_mut(),
+            )
+        };
+        assert_ne!(converted, 0);
+        let (mut present, mut defaulted) = (0, 0);
+        let mut list: *mut ACL = null_mut();
+        // SAFETY: the descriptor was just made, and the other three are
+        // valid for a write.
+        let found = unsafe {
+            GetSecurityDescriptorDacl(
+                descriptor,
+                &raw mut present,
+                &raw mut list,
+                &raw mut defaulted,
+            )
+        };
+        assert!(found != 0 && present != 0 && !list.is_null());
+        // SAFETY: the handle is the one the process was started with, which
+        // may change its protection, and the list lies in the descriptor,
+        // which is still allocated. No owner, group or auditing is passed,
+        // as the third argument says.
+        let set = unsafe {
+            SetSecurityInfo(
+                target.child.as_raw_handle(),
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                list,
+                null(),
+            )
+        };
+        // SAFETY: the descriptor came from a function that documents
+        // `LocalFree` as the way to release it, and is released once.
+        unsafe { LocalFree(descriptor) };
+        assert_eq!(set, ERROR_SUCCESS);
+    }
+
+    /// A process that may be looked at and not changed, as `sddl` has it;
+    /// `None` where this test program is let in regardless. That is so
+    /// with the privilege to debug programs enabled, which a program
+    /// started from an elevated PowerShell has: no process refuses it
+    /// anything, and there is nothing to try this on.
+    fn guarded(sddl: &str) -> Option<Target> {
+        let target = Target::start();
+        protect(&target, sddl);
+        for property in Property::ALL {
+            match Handle::open(target.key.pid, right_to_set(property)) {
+                Err(ProcessError::Denied) => {}
+                Ok(_) => return None,
+                Err(other) => panic!("{other}"),
+            }
+        }
+        Some(target)
+    }
+
+    /// The process that had the id of `target` before, as a record of it
+    /// would name it.
+    fn earlier(target: &Target) -> ProcessKey {
+        ProcessKey {
+            created: target.key.created - 1,
+            ..target.key
+        }
+    }
+
+    #[test]
+    fn a_process_whose_id_went_to_one_that_may_not_be_changed_is_gone() {
+        for sddl in [LOOKED_AT_ONLY, LOOKED_AT_NOT_WAITED_FOR] {
+            let Some(target) = guarded(sddl) else {
+                return;
+            };
+            let gone = earlier(&target);
+            let none = Value::cpu_sets([]);
+            let normal = Value::Priority(PriorityClass::Normal);
+
+            assert_eq!(
+                System.read(gone, Property::CpuSets),
+                Err(ProcessError::Gone)
+            );
+            for value in [&none, &normal] {
+                assert_eq!(System.write(gone, value), Err(ProcessError::Gone));
+                assert_eq!(
+                    System.replace(gone, &[value], value),
+                    Err(ProcessError::Gone)
+                );
+            }
+
+            // The process that has the id now is there, and is the one
+            // that refuses. What it has is not this test's to say: a
+            // corelane that runs on the machine may have placed it.
+            assert!(System.read(target.key, Property::CpuSets).is_ok());
+            for value in [&none, &normal] {
+                assert_eq!(System.write(target.key, value), Err(ProcessError::Denied));
+                assert_eq!(
+                    System.replace(target.key, &[value], value),
+                    Err(ProcessError::Denied)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_process_that_exited_is_gone_although_it_may_not_be_changed() {
+        for sddl in [LOOKED_AT_ONLY, LOOKED_AT_NOT_WAITED_FOR] {
+            let Some(mut target) = guarded(sddl) else {
+                return;
+            };
+            let none = Value::cpu_sets([]);
+            assert_eq!(System.write(target.key, &none), Err(ProcessError::Denied));
+
+            // The handle the test holds keeps the id from passing on.
+            target.finish();
+            assert_eq!(System.write(target.key, &none), Err(ProcessError::Gone));
+            assert_eq!(
+                System.replace(target.key, &[&none], &none),
+                Err(ProcessError::Gone)
+            );
+        }
+    }
+
+    #[test]
+    fn a_change_that_fails_on_a_process_that_has_exited_says_it_is_gone() {
+        let mut target = Target::start();
+        // Opened without the right to change anything, which is how a
+        // change is made to fail here.
+        let process = Changeable {
+            known: Handle::of(target.key).unwrap(),
+            writer: Handle::open(target.key.pid, 0).unwrap(),
+        };
+        let none = Value::cpu_sets([]);
+        let normal = Value::Priority(PriorityClass::Normal);
+        for value in [&none, &normal] {
+            assert_eq!(process.write(value), Err(ProcessError::Denied));
+        }
+
+        target.finish();
+        for value in [&none, &normal] {
+            assert_eq!(process.write(value), Err(ProcessError::Gone));
+        }
+    }
+
+    #[test]
+    fn a_process_that_may_not_be_looked_at_is_not_known_to_be_gone() {
+        let target = Target::start();
+        protect(&target, CLOSED);
+        if Handle::open(target.key.pid, 0).is_ok() {
+            // Let in regardless: see `guarded`.
+            return;
+        }
+        let none = Value::cpu_sets([]);
+        // Not even its start time is given out, so there is no telling
+        // whether it is the process that was meant or a later one with its
+        // id. Calling it gone would be a guess, and what was changed on a
+        // process that is still there would never be put back.
+        for process in [target.key, earlier(&target)] {
+            assert_eq!(
+                System.read(process, Property::CpuSets),
+                Err(ProcessError::Denied)
+            );
+            assert_eq!(System.write(process, &none), Err(ProcessError::Denied));
+            assert_eq!(
+                System.replace(process, &[&none], &none),
+                Err(ProcessError::Denied)
+            );
+        }
+        assert_eq!(System.key(target.key.pid), Err(ProcessError::Denied));
+        assert_eq!(System.details(target.key.pid), Err(ProcessError::Denied));
     }
 
     #[test]

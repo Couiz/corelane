@@ -2,7 +2,9 @@
 //!
 //! The TOML parser produces a tree with the position of every key and value.
 //! Walking that tree by hand, instead of deserialising into the model, keeps
-//! positions for every message and lets one pass report all problems.
+//! positions for every message and lets one pass report what is wrong with
+//! every key and value, not only with the first. What it holds back is a
+//! problem that another one may be the cause of: see [`Walker::root`].
 
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
@@ -58,7 +60,11 @@ pub(super) fn parse(text: &str) -> Result<Config, Vec<ConfigError>> {
             }
             Err(error) => {
                 let at = error.span().map_or(0, |span| span.start);
-                walker.error(at, Kind::Syntax(error.message().to_owned()));
+                let kind = Kind::Syntax {
+                    message: error.message().to_owned(),
+                    after_backslash: follows_backslash_in_quotes(text, at),
+                };
+                walker.error(at, kind);
             }
         }
     }
@@ -131,6 +137,120 @@ impl<'t> Locator<'t> {
         self.offset = offset;
         (self.line, self.column)
     }
+}
+
+/// Whether `offset` lies in a double-quoted string of a TOML text, after a
+/// backslash of that string.
+///
+/// TOML reads a backslash in double quotes as the start of an escape, so a
+/// Windows path written there stops being valid at the first backslash that
+/// starts none, or at the end of the line when its last one swallows the
+/// closing quotation mark. Which of those the TOML parser complains about,
+/// and in which words, is its own affair and may change with its version, so
+/// this goes by the text. It divides the text into the pieces TOML is made
+/// of, as the language defines them, until it comes to the one `offset` is
+/// in: a quotation mark in a comment or between apostrophes opens nothing.
+fn follows_backslash_in_quotes(text: &str, offset: usize) -> bool {
+    /// What ends a word that is not in quotes. Quotation marks do not.
+    const BREAKS: &[u8] = b".=,[]{} \t#\r\n";
+
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while let Some(first) = bytes.get(start)
+        && start <= offset
+    {
+        let rest = &bytes[start..];
+        let length = match first {
+            b'"' => {
+                let (length, closed) = double_quoted(rest);
+                let end = start + length;
+                // A string that is not closed is found wanting where it
+                // breaks off, one past its last byte.
+                if offset < end || (offset == end && !closed) {
+                    return bytes[start..offset].contains(&b'\\');
+                }
+                length
+            }
+            b'\'' => single_quoted(rest),
+            b'#' => rest
+                .iter()
+                .position(|byte| matches!(byte, b'\r' | b'\n'))
+                .unwrap_or(rest.len()),
+            _ if BREAKS.contains(first) => 1,
+            _ => rest
+                .iter()
+                .position(|byte| BREAKS.contains(byte))
+                .unwrap_or(rest.len()),
+        };
+        start += length;
+    }
+    false
+}
+
+/// The length of the string that `text` begins with, which opens with one
+/// quotation mark or with three, and whether the string is closed.
+///
+/// One that opens with a single mark ends with the line at the latest. A
+/// backslash keeps a quotation mark or a backslash after it from meaning
+/// anything.
+fn double_quoted(text: &[u8]) -> (usize, bool) {
+    const THREE: &[u8] = b"\"\"\"";
+
+    let lines = text.starts_with(THREE);
+    let mut at = if lines { THREE.len() } else { 1 };
+    while let Some(byte) = text.get(at) {
+        match byte {
+            b'\\' if matches!(text.get(at + 1), Some(b'\\' | b'"')) => at += 2,
+            b'"' if !lines => return (at + 1, true),
+            b'"' if text[at..].starts_with(THREE) => {
+                return (
+                    at + THREE.len() + marks_before_the_end(&text[at..], b'"'),
+                    true,
+                );
+            }
+            b'\n' if !lines => return (at, false),
+            _ => at += 1,
+        }
+    }
+    (text.len(), false)
+}
+
+/// The length of the string that `text` begins with, which opens with one
+/// apostrophe or with three. Nothing between apostrophes means anything
+/// but the apostrophes that close the string.
+fn single_quoted(text: &[u8]) -> usize {
+    const THREE: &[u8] = b"'''";
+
+    if text.starts_with(THREE) {
+        let body = &text[THREE.len()..];
+        return match body.windows(THREE.len()).position(|bytes| bytes == THREE) {
+            Some(at) => {
+                let closing = THREE.len() + at;
+                closing + THREE.len() + marks_before_the_end(&text[closing..], b'\'')
+            }
+            None => text.len(),
+        };
+    }
+    match text
+        .iter()
+        .skip(1)
+        .position(|byte| matches!(byte, b'\'' | b'\n'))
+    {
+        Some(at) if text[at + 1] == b'\'' => at + 2,
+        Some(at) => at + 1,
+        None => text.len(),
+    }
+}
+
+/// A string of several lines may end with one or two of its quotes right
+/// before the three that close it. `text` begins with the first three in a
+/// row; this is how many more belong to the string.
+fn marks_before_the_end(text: &[u8], mark: u8) -> usize {
+    text.iter()
+        .skip(3)
+        .take(2)
+        .take_while(|byte| **byte == mark)
+        .count()
 }
 
 /// The TOML type of a value, as a phrase.
@@ -267,12 +387,13 @@ impl Walker<'_> {
             self.error(value.span().start, Kind::NoCores);
             return None;
         }
+        // As with the rules of a file, what is within the limit is checked
+        // all the same, so that it is not found wanting one run later.
         if let Some(extra) = items.get(MAX_FALLBACKS) {
             self.error(extra.span().start, Kind::TooManyFallbacks);
-            return None;
         }
-        let mut groups = Vec::with_capacity(items.len());
-        for item in items {
+        let mut groups = Vec::with_capacity(items.len().min(MAX_FALLBACKS));
+        for item in items.into_iter().take(MAX_FALLBACKS) {
             let Some(text) = self.string(item, "cores", CORES) else {
                 continue;
             };
@@ -324,8 +445,13 @@ impl Walker<'_> {
         let matcher = match (name, path) {
             (Some(name), None) => self.pattern(name, "name", Matcher::name),
             (None, Some(path)) => self.pattern(path, "path", Matcher::path),
-            (Some(_), Some(_)) => {
+            (Some(name), Some(path)) => {
                 self.error(at, Kind::TwoMatchers);
+                // Which of the two stays is not for corelane to say, so
+                // what is wrong with either is said now, not once the
+                // other is gone.
+                self.pattern(name, "name", Matcher::name);
+                self.pattern(path, "path", Matcher::path);
                 None
             }
             (None, None) => {
@@ -357,7 +483,9 @@ impl Walker<'_> {
         })
     }
 
-    fn background(&mut self, value: &Value<'_>) -> Option<Background> {
+    /// Reads `[background]`. `no_game` says that every rule of the file was
+    /// read and none of them is a game.
+    fn background(&mut self, value: &Value<'_>, no_game: bool) -> Option<Background> {
         let at = value.span().start;
         let errors_before = self.errors.len();
         let DeValue::Table(table) = value.get_ref() else {
@@ -365,6 +493,7 @@ impl Walker<'_> {
             return None;
         };
         let [cores, when] = self.fields(table, Section::Background);
+        let keys_known = self.errors.len() == errors_before;
         let cores = if let Some(cores) = cores {
             self.cores(cores)
         } else {
@@ -379,6 +508,13 @@ impl Walker<'_> {
             Some(when) => self.word(when, "when"),
             None => Some(When::default()),
         };
+        // A table that waits for a game no rule marks would never do
+        // anything. That is only said where it is known what the table
+        // waits for: a key that is not known may be `when`, misspelt. What
+        // else is wrong with the table, or with the file, has no bearing.
+        if no_game && keys_known && when == Some(When::GameRunning) {
+            self.error(at, Kind::BackgroundWithoutGame);
+        }
         if self.errors.len() != errors_before {
             return None;
         }
@@ -421,8 +557,19 @@ impl Walker<'_> {
         hotkeys
     }
 
+    /// Reads the file as a whole.
+    ///
+    /// Every problem found is reported, with one exception: that
+    /// `[background]` waits for a game which no rule marks is held back
+    /// unless every rule was read. A rule that was dropped for a problem of
+    /// its own may be the game, and so may a rule under a key that is not
+    /// known here, such as `rule` misspelt. Saying "mark the games" of a file
+    /// that marks them would send its writer looking for a second mistake
+    /// where there is one.
     fn root(&mut self, table: &DeTable<'_>) -> Config {
+        let errors_before = self.errors.len();
         let [schema, rule, background, hotkeys] = self.fields(table, Section::Top);
+        let mut rules_read = self.errors.len() == errors_before;
         let mut config = Config {
             rules: Vec::new(),
             background: None,
@@ -435,19 +582,13 @@ impl Walker<'_> {
             self.schema(schema);
         }
         if let Some(rule) = rule {
+            let errors_before = self.errors.len();
             config.rules = self.rules(rule);
+            rules_read &= self.errors.len() == errors_before;
         }
         if let Some(background) = background {
-            config.background = self.background(background);
-            // Only worth saying about a file that is otherwise sound: a rule
-            // that failed to parse may be the game that is missing here.
-            let waits_for_game = config
-                .background
-                .as_ref()
-                .is_some_and(|background| background.when == When::GameRunning);
-            if waits_for_game && self.errors.is_empty() && !config.rules.iter().any(|r| r.game) {
-                self.error(background.span().start, Kind::BackgroundWithoutGame);
-            }
+            let no_game = rules_read && !config.rules.iter().any(|rule| rule.game);
+            config.background = self.background(background, no_game);
         }
         config
     }
@@ -458,7 +599,7 @@ mod tests {
     use std::fmt::Write as _;
 
     use super::*;
-    use crate::config::HotkeyError;
+    use crate::config::{HotkeyError, Named};
     use crate::topology::{Group, ParseGroupError};
 
     fn group(text: &str) -> GroupExpr {
@@ -615,21 +756,58 @@ when = "always"
     fn invalid_toml_is_reported_where_the_parser_found_it() {
         let (line, column, kind) = problem("[[rule]]\nname = game.exe\n");
         assert_eq!((line, column), (2, 8));
-        assert!(matches!(kind, Kind::Syntax(_)), "{kind:?}");
+        assert!(matches!(kind, Kind::Syntax { .. }), "{kind:?}");
 
         let (line, _, kind) = problem("[[rule]]\nname = 'a'\nname = 'b'\n");
         assert_eq!(line, 3);
-        assert_eq!(kind, Kind::Syntax("duplicate key".to_owned()));
+        assert_eq!(
+            kind,
+            Kind::Syntax {
+                message: "duplicate key".to_owned(),
+                after_backslash: false
+            }
+        );
+
+        // Nothing else is said of such a file: what the rest of it means is
+        // not known until it is TOML.
+        let (line, _, kind) = problem("schema = 2\n[[rule]]\nname = game.exe\ncores = 'nope'\n");
+        assert_eq!(line, 3);
+        assert!(matches!(kind, Kind::Syntax { .. }), "{kind:?}");
+    }
+
+    /// The message for the only problem of a rule whose second line is
+    /// `line`, which must be a problem with the TOML itself on that line.
+    fn syntax_message(line: &str) -> String {
+        let errors = Config::parse(&format!("[[rule]]\n{line}\ncores = 'all'\n")).unwrap_err();
+        assert_eq!(errors.len(), 1, "{line}: {errors:?}");
+        assert_eq!(errors[0].line, 2, "{line}");
+        assert!(matches!(errors[0].kind, Kind::Syntax { .. }), "{line}");
+        errors[0].to_string()
     }
 
     #[test]
     fn a_windows_path_in_double_quotes_gets_a_hint() {
-        let errors =
-            Config::parse("[[rule]]\npath = \"C:\\Games\\game.exe\"\ncores = 'all'\n").unwrap_err();
-        assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].line, 2);
-        let message = errors[0].to_string();
-        assert!(message.contains("single quotes"), "{message}");
+        for line in [
+            // No escape begins with `G`.
+            r#"path = "C:\Games\game.exe""#,
+            // `U`, `u` and `x` begin one, and want digits after them.
+            r#"path = "C:\Users\me\Games\**""#,
+            r#"path = "C:\utils\tool.exe""#,
+            r#"path = "C:\xampp\php\php.exe""#,
+            // The last backslash takes the closing quotation mark with it.
+            r#"path = "C:\Games\""#,
+            r#"path = "D:\""#,
+            r#"path = """C:\Games\**""""#,
+        ] {
+            let message = syntax_message(line);
+            assert!(
+                message.ends_with(
+                    "; write Windows paths in single quotes, like 'C:\\Games\\**', or with \
+                     forward slashes"
+                ),
+                "{line}: {message}"
+            );
+        }
 
         // Escapes that happen to be valid turn into control characters.
         assert_eq!(
@@ -643,6 +821,79 @@ when = "always"
                 }
             )
         );
+    }
+
+    #[test]
+    fn the_hint_about_windows_paths_is_only_given_where_a_backslash_is_at_fault() {
+        for line in [
+            // Nothing in quotes at all.
+            "name = game.exe",
+            // Double quotes without a backslash.
+            r#"name = "game.exe"#,
+            r#"name = "game.exe" cores"#,
+            // A backslash where it is only a backslash.
+            r"path = 'C:\Games\**' cores",
+            r"path = 'C:\Games\**",
+            // A path written as TOML wants it, and a mistake after it.
+            r#"path = "C:\\Games\\**" cores"#,
+            r#"path = "C:/Games/**" cores # not "C:\Games\**""#,
+        ] {
+            let message = syntax_message(line);
+            assert!(!message.contains("single quotes"), "{line}: {message}");
+        }
+    }
+
+    #[test]
+    fn what_follows_a_backslash_in_double_quotes_is_told_from_the_text() {
+        // Whether the first `^` of `marked` is at such a place, in the text
+        // without the mark.
+        let follows = |marked: &str| {
+            let offset = marked.find('^').unwrap();
+            follows_backslash_in_quotes(&marked.replacen('^', "", 1), offset)
+        };
+
+        // In double quotes, from the backslash on, the closing mark included.
+        assert!(follows(r#"path = "C:\^Games""#));
+        assert!(follows(r#"path = "C:\Games^""#));
+        assert!(!follows(r#"path = "C:^\Games""#));
+        assert!(!follows(r#"path = ^"C:\Games""#));
+        assert!(!follows(r#"path = "C:\Games"^"#));
+        assert!(!follows(r#"path = "C:\Games" ^oops"#));
+        assert!(!follows(r#"name = "game^.exe""#));
+        // A string that is not closed breaks off at the end of its line, or
+        // of the text.
+        assert!(follows("path = \"C:\\Games\\\"^\ncores = 'all'\n"));
+        assert!(follows(r#"path = "C:\Games^"#));
+        assert!(!follows("path = \"C:\\Games\\\"\n^cores = 'all'\n"));
+        assert!(!follows("path = \"C:\\Games\\\"\ncores = \"^all\"\n"));
+        // An escaped quotation mark or backslash closes nothing.
+        assert!(follows(r#"x = "a\"b^c""#));
+        assert!(!follows(r#"x = "a\\"^"#));
+        assert!(!follows(r#"x = "a\\" "b^c""#));
+
+        // Between apostrophes a backslash is a backslash and a quotation
+        // mark opens nothing.
+        assert!(!follows(r"path = 'C:\^Games'"));
+        assert!(!follows(r#"x = 'a"b\' y = ^1"#));
+        assert!(follows(r#"x = 'a"b' y = "c\^d""#));
+        assert!(!follows("x = '''a\n\"b\\''''' y = ^1"));
+        assert!(follows("x = '''a\n\"b\\''''' y = \"c\\^d\""));
+        // Neither does one in a comment, or inside a word.
+        assert!(!follows("# \"C:\\Games\nname = ^game.exe"));
+        assert!(follows("# it's \"here\npath = \"C:\\^Games\""));
+        assert!(!follows(r#"name = game"\^exe"#));
+
+        // Strings of several lines: three marks open and close them, and one
+        // or two more may come right before the end.
+        assert!(follows("x = \"\"\"\nC:\\^Games\n\"\"\""));
+        assert!(follows("x = \"\"\"a\\b \"quoted\" ^c\"\"\""));
+        assert!(!follows("x = \"\"\"a\\b\"\"\"\"\" ^c"));
+        assert!(!follows("x = \"\"\"a\\b\"\"\"\"\" y = \"^c\""));
+        assert!(follows("x = \"\"\"a\\\"\"\"^b"));
+
+        // Offsets the text does not have are nowhere.
+        assert!(!follows_backslash_in_quotes("", 0));
+        assert!(!follows_backslash_in_quotes(r#"x = "a\b""#, 99));
     }
 
     #[test]
@@ -713,6 +964,48 @@ when = "always"
         assert_eq!(
             problem("[[rule]]\nname = 'a.exe'\npath = 'C:/a.exe'\ncores = 'all'\n"),
             (1, 1, Kind::TwoMatchers)
+        );
+    }
+
+    #[test]
+    fn a_rule_with_two_matchers_has_both_of_them_checked() {
+        // Whichever is kept, it is known to be wrong before the next run.
+        assert_eq!(
+            problems("[[rule]]\nname = 'Games/a.exe'\npath = 'steamapps/**'\ncores = 'all'\n"),
+            [
+                (1, 1, Kind::TwoMatchers),
+                (
+                    2,
+                    8,
+                    Kind::Pattern {
+                        key: "name",
+                        error: PatternError::NameIsPath
+                    }
+                ),
+                (
+                    3,
+                    8,
+                    Kind::Pattern {
+                        key: "path",
+                        error: PatternError::PathNotAnchored
+                    }
+                ),
+            ]
+        );
+        assert_eq!(
+            problems("[[rule]]\nname = 'a.exe'\npath = 7\ncores = 'all'\n"),
+            [
+                (1, 1, Kind::TwoMatchers),
+                (
+                    3,
+                    8,
+                    Kind::WrongType {
+                        key: "path",
+                        expected: TEXT,
+                        found: "a whole number"
+                    }
+                ),
+            ]
         );
     }
 
@@ -843,6 +1136,30 @@ when = "always"
     }
 
     #[test]
+    fn the_groups_within_the_limit_are_checked_in_a_list_that_is_too_long() {
+        let mut groups: Vec<String> = (0..=MAX_FALLBACKS).map(|n| format!("'ccd{n}'")).collect();
+        groups[1] = "'vcache'".to_owned();
+        groups[3] = "'ccd0'".to_owned();
+        // What is past the limit is not looked at.
+        groups[MAX_FALLBACKS] = "'nope'".to_owned();
+        let kinds: Vec<Kind> = problems(&format!(
+            "[[rule]]\nname = 'a.exe'\ncores = [{}]\n",
+            groups.join(", ")
+        ))
+        .into_iter()
+        .map(|(_, _, kind)| kind)
+        .collect();
+        assert_eq!(
+            kinds,
+            [
+                Kind::Group(ParseGroupError::UnknownGroup("vcache".to_owned())),
+                Kind::RepeatedGroup("ccd0".to_owned()),
+                Kind::TooManyFallbacks,
+            ]
+        );
+    }
+
+    #[test]
     fn words_must_be_known() {
         assert_eq!(
             problem("[[rule]]\nname = 'a.exe'\ncores = 'all'\npriority = 'high'\n"),
@@ -912,15 +1229,85 @@ when = "always"
             problem("[[rule]]\nname = 'a.exe'\ncores = 'all'\n\n[background]\ncores = 'freq'\n"),
             (5, 1, Kind::BackgroundWithoutGame)
         );
-        // Not reported on top of other problems: the broken rule may be the game.
+        assert!(Config::parse("[background]\ncores = 'freq'\nwhen = 'always'\n").is_ok());
+    }
+
+    /// The lines of the problems in `text`, and whether one of them is that
+    /// `[background]` has no game to wait for.
+    fn lines_and_no_game(text: &str) -> (Vec<usize>, bool) {
+        let found = problems(text);
+        let no_game = found
+            .iter()
+            .any(|(_, _, kind)| *kind == Kind::BackgroundWithoutGame);
+        (found.iter().map(|(line, _, _)| *line).collect(), no_game)
+    }
+
+    #[test]
+    fn a_background_without_a_game_is_reported_with_problems_it_has_nothing_to_do_with() {
+        // A hotkey and the schema say nothing about which rules are games.
         assert_eq!(
             problems(
-                "[[rule]]\nname = 'a.exe'\ncores = 'nope'\ngame = true\n[background]\ncores = 'freq'\n"
-            )
-            .len(),
-            1
+                "schema = 2\n[[rule]]\nname = 'a.exe'\ncores = 'all'\n\n\
+                 [background]\ncores = 'freq'\n\n[hotkeys]\npause = 'P'\n"
+            ),
+            [
+                (1, 10, Kind::UnsupportedSchema("2".to_owned())),
+                (6, 1, Kind::BackgroundWithoutGame),
+                (
+                    10,
+                    9,
+                    Kind::Hotkey {
+                        key: "pause",
+                        error: HotkeyError::NeedsModifier
+                    }
+                ),
+            ]
         );
-        assert!(Config::parse("[background]\ncores = 'freq'\nwhen = 'always'\n").is_ok());
+        // Neither does what else is wrong with the table itself.
+        assert_eq!(
+            lines_and_no_game("[background]\ncores = 'nope'\nwhen = 'game-running'\n"),
+            (vec![1, 2], true)
+        );
+        assert_eq!(lines_and_no_game("[background]\n"), (vec![1, 1], true));
+    }
+
+    #[test]
+    fn a_background_without_a_game_is_held_back_while_a_problem_may_be_the_cause() {
+        let background = "[background]\ncores = 'freq'\n";
+        for (others, lines) in [
+            // A rule with a problem may be the game, whether or not it says so.
+            (
+                "[[rule]]\nname = 'a.exe'\ncores = 'nope'\ngame = true\n",
+                [3],
+            ),
+            (
+                "[[rule]]\nname = 'a.exe'\ncores = 'all'\ngmae = true\n",
+                [4],
+            ),
+            ("rule = 'a.exe'\n", [1]),
+            // So may a rule under a key that is `rule` misspelt.
+            (
+                "[[rules]]\nname = 'a.exe'\ncores = 'all'\ngame = true\n",
+                [1],
+            ),
+        ] {
+            let found = lines_and_no_game(&format!("{others}{background}"));
+            assert_eq!(found, (lines.to_vec(), false), "{others}");
+        }
+        // A key of the table that is not known may be `when`, and a `when`
+        // that is not a word it takes says nothing either.
+        assert_eq!(
+            lines_and_no_game("[background]\ncores = 'freq'\nwhne = 'always'\n"),
+            (vec![3], false)
+        );
+        assert_eq!(
+            lines_and_no_game("[background]\ncores = 'freq'\nwhen = 'allways'\n"),
+            (vec![3], false)
+        );
+        assert_eq!(
+            lines_and_no_game("[background]\ncores = 'freq'\nwhen = 1\n"),
+            (vec![3], false)
+        );
     }
 
     #[test]
@@ -969,7 +1356,7 @@ when = "always"
     #[test]
     fn deeply_nested_values_are_refused_not_followed() {
         let text = format!("x = {}{}\n", "[".repeat(5000), "]".repeat(5000));
-        assert!(matches!(problem(&text).2, Kind::Syntax(_)));
+        assert!(matches!(problem(&text).2, Kind::Syntax { .. }));
     }
 
     #[test]
@@ -1071,6 +1458,12 @@ when = "always"
         assert!(!message.chars().any(char::is_control), "{message:?}");
         assert!(message.starts_with("line 1, column 1: unknown key"));
 
+        // Nor does what turns the text around, or hides in it.
+        let errors = Config::parse("\"a\\u202Eb\\u200Bc\" = 1\n").unwrap_err();
+        let message = errors[0].to_string();
+        assert!(!message.contains(['\u{202e}', '\u{200b}']), "{message:?}");
+        assert!(message.contains("a\u{fffd}b\u{fffd}c"), "{message:?}");
+
         let long = format!("{} = 1\n", "k".repeat(5000));
         let message = Config::parse(&long).unwrap_err()[0].to_string();
         assert!(message.chars().count() < 500, "{}", message.len());
@@ -1149,6 +1542,50 @@ when = "always"
     }
 
     #[test]
+    fn hotkeys_that_would_never_fire_are_problems_like_any_other() {
+        assert_eq!(
+            problems(
+                "[hotkeys]\npause = 'Ctrl+Pause'\nreload = \"Ctrl+Alt+Delete\"\n\n\
+                 [[rule]]\nname = 'a.exe'\ncores = 'nope'\n"
+            ),
+            [
+                (
+                    2,
+                    9,
+                    Kind::Hotkey {
+                        key: "pause",
+                        error: HotkeyError::Break(Named::Pause)
+                    }
+                ),
+                (
+                    3,
+                    10,
+                    Kind::Hotkey {
+                        key: "reload",
+                        error: HotkeyError::Reserved
+                    }
+                ),
+                (
+                    7,
+                    9,
+                    Kind::Group(ParseGroupError::UnknownGroup("nope".to_owned()))
+                ),
+            ]
+        );
+        assert_eq!(
+            problem("[hotkeys]\nreload = 'ctrl + scrolllock'\n"),
+            (
+                2,
+                10,
+                Kind::Hotkey {
+                    key: "reload",
+                    error: HotkeyError::Break(Named::ScrollLock)
+                }
+            )
+        );
+    }
+
+    #[test]
     fn one_key_combination_does_one_thing() {
         assert_eq!(
             problem("[hotkeys]\npause = 'Ctrl+Alt+F9'\nreload = 'alt+ctrl+f9'\n"),
@@ -1185,6 +1622,12 @@ when = "always"
         assert_eq!(
             hotkeys("[hotkeys]\nstop = 'Ctrl+Alt+F9'\n"),
             "line 2, column 1: unknown key 'stop' in [hotkeys]; expected pause or reload"
+        );
+        assert_eq!(
+            hotkeys("[hotkeys]\nreload = 'Ctrl+ScrollLock'\n"),
+            "line 2, column 10: 'reload': with Ctrl held, Windows takes ScrollLock for Break and \
+             the hotkey would never fire; use ScrollLock without Ctrl, like Alt+ScrollLock, or \
+             another key, like Ctrl+Alt+F9"
         );
         let text = |source: &str| -> Vec<String> {
             Config::parse(source)

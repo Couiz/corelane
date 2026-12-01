@@ -6,9 +6,11 @@
 //! not be found out is said to be unknown, not taken for a "no".
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use corelane_core::config::Config;
+use corelane_core::datadir::{Exposed, Unprotected};
+use corelane_core::text;
 
 use crate::validate;
 
@@ -60,11 +62,35 @@ pub(crate) enum Programs {
     Missing,
 }
 
+/// What it takes before corelane uses a data directory it refuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Remedy {
+    /// Someone else was able to change it, or what is made in it: nothing
+    /// in it can be told from what they put there, so it is deleted.
+    Delete,
+    /// Someone else can read it and was never able to change it: the entry
+    /// that lets them is taken out of the access list of the directory
+    /// here, and nothing is lost.
+    TakeEntryAway(PathBuf),
+}
+
+impl Remedy {
+    /// What it takes when this is what is wrong with the directory at
+    /// `directory`, or with a file in it.
+    fn against(why: Unprotected, directory: &Path) -> Self {
+        match why {
+            Unprotected::ReadByOthers => Self::TakeEntryAway(directory.to_owned()),
+            _ => Self::Delete,
+        }
+    }
+}
+
 /// Why what corelane has on record could not be given.
 #[derive(Debug)]
 pub(crate) enum Unread {
-    /// The data directory is one corelane refuses to use; why.
-    Refused(String),
+    /// The data directory is one corelane refuses to use; why, and what it
+    /// takes before corelane does.
+    Refused(String, Remedy),
     /// The record is there and makes no sense; how.
     Damaged(String),
     /// It could not be read, which says nothing about what is in it; why.
@@ -72,26 +98,35 @@ pub(crate) enum Unread {
 }
 
 impl Unread {
-    /// Why a file of the data directory could not be read. One that was
-    /// looked at and is not out of the reach of others is refused, as the
-    /// whole directory is by a corelane that starts; anything else says
-    /// nothing about the file.
+    /// Why a file of the data directory at `directory` could not be read.
+    /// One that was looked at and is not out of the reach of others is
+    /// refused, as the whole directory is by a corelane that starts;
+    /// anything else says nothing about the file.
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub(crate) fn of(error: &std::io::Error) -> Self {
+    pub(crate) fn of(error: &std::io::Error, directory: &Path) -> Self {
         let why = error.to_string();
-        if let Some(inner) = error.get_ref()
-            && inner.is::<corelane_core::datadir::Exposed>()
+        match error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<Exposed>())
         {
-            Self::Refused(why)
-        } else {
-            Self::Unknown(why)
+            Some(exposed) => Self::Refused(why, Remedy::against(exposed.why, directory)),
+            None => Self::Unknown(why),
         }
     }
 
     /// Why, in words.
     pub(crate) fn why(&self) -> &str {
         match self {
-            Self::Refused(why) | Self::Damaged(why) | Self::Unknown(why) => why,
+            Self::Refused(why, _) | Self::Damaged(why) | Self::Unknown(why) => why,
+        }
+    }
+
+    /// What it takes before corelane uses its data directory, if this is
+    /// about a directory it refuses.
+    pub(crate) fn remedy(&self) -> Option<&Remedy> {
+        match self {
+            Self::Refused(_, remedy) => Some(remedy),
+            Self::Damaged(_) | Self::Unknown(_) => None,
         }
     }
 }
@@ -126,6 +161,10 @@ pub(crate) struct Seen {
     /// for each setting, or why that could not be read; `None` when only
     /// an administrator can tell.
     pub(crate) on_record: Option<Result<Vec<String>, Unread>>,
+    /// The file an earlier record was set aside as because it could not
+    /// be read, if there is one. What corelane had changed then is not
+    /// known, whatever `on_record` lists.
+    pub(crate) set_aside: Option<PathBuf>,
     /// The last lines of the log, oldest first, or why they could not be
     /// read.
     pub(crate) lately: Result<Vec<String>, Unread>,
@@ -144,6 +183,7 @@ impl Default for Seen {
             task: None,
             configuration: Configured::Missing(String::new()),
             on_record: None,
+            set_aside: None,
             lately: Ok(Vec::new()),
         }
     }
@@ -202,10 +242,13 @@ pub(crate) fn running(seen: &Seen) -> String {
         out.push_str("No corelane was seen running.\n");
     }
     for from in &seen.trays {
+        // Where it was started from is a path anyone may have made: it
+        // stays within its line.
         let _ = writeln!(
             out,
             "corelane-tray.exe, which puts corelane in the notification area, is running \
-             ({from})."
+             ({}).",
+            text::plain(from)
         );
     }
     for process in &seen.terminals {
@@ -232,16 +275,13 @@ pub(crate) fn rivals(seen: &Seen) -> Option<String> {
     ))
 }
 
-/// Text that is safe to write to a terminal. Names of programs and lines
-/// of the log are not corelane's own words.
-pub(crate) fn plain(text: &str) -> String {
-    text.chars()
-        .map(|character| match character {
-            '\n' => '\n',
-            other if other.is_control() => '\u{fffd}',
-            other => other,
-        })
-        .collect()
+/// What is said of a record that was set aside as `file`, after a colon.
+fn set_aside(file: &Path) -> String {
+    format!(
+        "an earlier record of its changes could not be read, and was set aside as {}. \
+         `corelane doctor` says what to do about it.",
+        file.display()
+    )
 }
 
 /// Says what was found, for a person.
@@ -263,13 +303,27 @@ pub(crate) fn report(seen: &Seen) -> String {
                 unread.why()
             );
         }
-        Some(Ok(lines)) if lines.is_empty() => {
-            out.push_str("Nothing is on record as changed by corelane and not put back.\n");
-        }
+        // A record nobody could read is no clean slate, and what a later
+        // one lists is not all there may be.
+        Some(Ok(lines)) if lines.is_empty() => match &seen.set_aside {
+            None => {
+                out.push_str("Nothing is on record as changed by corelane and not put back.\n");
+            }
+            Some(file) => {
+                let _ = writeln!(
+                    out,
+                    "What corelane has changed and not put back is not known: {}",
+                    set_aside(file)
+                );
+            }
+        },
         Some(Ok(lines)) => {
             out.push_str("On record as changed by corelane and not put back:\n\n");
             for line in lines {
                 let _ = writeln!(out, "  {line}");
+            }
+            if let Some(file) = &seen.set_aside {
+                let _ = writeln!(out, "\nThat may not be all: {}", set_aside(file));
             }
         }
     }
@@ -288,7 +342,8 @@ pub(crate) fn report(seen: &Seen) -> String {
     if let Some(rivals) = rivals(seen) {
         let _ = writeln!(out, "\n{rivals}");
     }
-    plain(&out)
+    // Names of programs and lines of the log are not corelane's own words.
+    text::plain_lines(&out)
 }
 
 /// The program people know a running executable by, if it is one that
@@ -309,12 +364,12 @@ pub(crate) use windows::look;
 mod windows {
     use corelane_core::config::{self, Config, ReadError};
     use corelane_core::datadir::{DataDir, DataDirError, Located, is_administrator};
-    use corelane_core::journal::Journal;
+    use corelane_core::journal::{self, Journal};
     use corelane_core::process::System;
     use corelane_core::text::Sighting;
     use corelane_core::{install, logfile, paths, text, topology};
 
-    use super::{Configured, Programs, Seen, Unread, rival};
+    use super::{Configured, Programs, Remedy, Seen, Unread, rival};
 
     /// How many lines of the log are shown.
     const LATELY: usize = 5;
@@ -344,14 +399,17 @@ mod windows {
         // The rest is in a directory only administrators can read.
         if seen.elevated {
             match DataDir::locate() {
-                Ok(Some(data)) => (seen.on_record, seen.lately) = records(&data),
+                Ok(Some(data)) => records(&data, &mut seen),
                 // corelane has not run here, or has been removed.
                 Ok(None) => seen.on_record = Some(Ok(Vec::new())),
                 Err(error) => {
-                    let why = error.to_string();
+                    let said = error.to_string();
                     seen.on_record = Some(Err(match error {
-                        DataDirError::Unprotected { .. } => Unread::Refused(why),
-                        _ => Unread::Unknown(why),
+                        // The directory itself: `locate` looks no further.
+                        DataDirError::Unprotected { path, why } => {
+                            Unread::Refused(said, Remedy::against(why, &path))
+                        }
+                        _ => Unread::Unknown(said),
                     }));
                 }
             }
@@ -405,40 +463,46 @@ mod windows {
         }
     }
 
-    /// What corelane keeps in its data directory: what it has on record,
-    /// and the last lines of its log.
+    /// Notes what corelane keeps in its data directory: what it has on
+    /// record, whether an earlier record was set aside, and the last lines
+    /// of its log.
     ///
     /// The directory is not kept in place while it is read, so that
     /// whoever removes corelane meanwhile can remove it; and once it is
     /// removed, anyone can make another by its name. So each file is
     /// opened in the directory that was judged and not by a path, and is
     /// read from there or not at all.
-    fn records(data: &Located) -> (Option<Result<Vec<String>, Unread>>, Lately) {
-        let on_record = on_record(data);
-        let lately =
-            logfile::tail_with(|name| data.open(name), LATELY).map_err(|error| Unread::of(&error));
+    fn records(data: &Located, seen: &mut Seen) {
+        let (on_record, set_aside) = match Journal::peek(|name| data.open(name)) {
+            Ok(found) => {
+                // The path is only what the file is called to a person.
+                let set_aside = found.set_aside.then(|| data.path().join(journal::DAMAGED));
+                (on_record(found.listed), set_aside)
+            }
+            Err(error) => (Err(Unread::of(&error, data.path())), None),
+        };
+        let lately = logfile::tail_with(|name| data.open(name), LATELY)
+            .map_err(|error| Unread::of(&error, data.path()));
         // What Windows says of a file in a directory that is gone is not
         // what went wrong.
         if (on_record.is_err() || lately.is_err()) && data.is_removed() {
             let removed = "corelane's files were removed while they were being read";
-            return (
-                Some(Err(Unread::Unknown(removed.to_owned()))),
-                Ok(Vec::new()),
-            );
+            seen.on_record = Some(Err(Unread::Unknown(removed.to_owned())));
+            return;
         }
-        (Some(on_record), lately)
+        seen.on_record = Some(on_record);
+        seen.set_aside = set_aside;
+        seen.lately = lately;
     }
-
-    /// The last lines of the log, or why they could not be read.
-    type Lately = Result<Vec<String>, Unread>;
 
     /// What the journal lists, a line for each setting: what corelane
     /// changed, or had begun to change, and has not put back. That is what
     /// corelane works from; it is not looked up on the programs
     /// themselves.
-    fn on_record(data: &Located) -> Result<Vec<String>, Unread> {
-        let changes = Journal::peek(|name| data.open(name))
-            .map_err(|error| Unread::of(&error))?
+    fn on_record(
+        listed: Result<journal::Listed, journal::FormatError>,
+    ) -> Result<Vec<String>, Unread> {
+        let changes = listed
             .map_err(|problem| Unread::Damaged(format!("the record makes no sense ({problem})")))?;
         if changes.is_empty() {
             return Ok(Vec::new());
@@ -491,24 +555,51 @@ mod tests {
     fn a_file_that_was_looked_at_and_refused_is_told_from_one_that_was_not_read() {
         use std::io;
 
-        use corelane_core::datadir::{Exposed, Unprotected};
+        let directory = Path::new(r"C:\ProgramData\corelane");
+        let exposed = |why| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                Exposed {
+                    name: "journal".to_owned(),
+                    why,
+                },
+            )
+        };
 
         // What `Located::open` gives for a file others can change, which
-        // a corelane that starts refuses the whole directory for.
-        let exposed = io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            Exposed {
-                name: "journal".to_owned(),
-                why: Unprotected::AccessList,
-            },
-        );
-        let Unread::Refused(why) = Unread::of(&exposed) else {
+        // a corelane that starts refuses the whole directory for. Nothing
+        // in that directory can be trusted after it.
+        let changed = exposed(Unprotected::AccessList);
+        let Unread::Refused(why, remedy) = Unread::of(&changed, directory) else {
             panic!("a file that was refused was taken for one that was not read");
         };
         assert!(
             why.starts_with("journal is not out of the reach of others: "),
             "{why}"
         );
+        assert_eq!(remedy, Remedy::Delete);
+
+        // A file others can only read is refused too, and takes less to
+        // put right: nobody was able to put anything in it.
+        let read = Unread::of(&exposed(Unprotected::ReadByOthers), directory);
+        assert_eq!(
+            read.remedy(),
+            Some(&Remedy::TakeEntryAway(directory.to_owned()))
+        );
+        // Whatever else is wrong with it, they were able to.
+        for why in [
+            Unprotected::Link,
+            Unprotected::NotADirectory,
+            Unprotected::Owner,
+            Unprotected::NoAccessList,
+            Unprotected::NotPassedOn,
+        ] {
+            assert_eq!(
+                Unread::of(&exposed(why), directory).remedy(),
+                Some(&Remedy::Delete),
+                "{why:?}"
+            );
+        }
 
         // Windows not letting the file be opened is of the same kind, and
         // says nothing about the file.
@@ -519,10 +610,9 @@ mod tests {
             io::Error::from(io::ErrorKind::ResourceBusy),
             io::Error::new(io::ErrorKind::PermissionDenied, "something else"),
         ] {
-            assert!(
-                matches!(Unread::of(&unread), Unread::Unknown(_)),
-                "{unread}"
-            );
+            let unread = Unread::of(&unread, directory);
+            assert!(matches!(unread, Unread::Unknown(_)), "{unread:?}");
+            assert_eq!(unread.remedy(), None);
         }
     }
 
@@ -664,6 +754,46 @@ mod tests {
             "\nWhat corelane has changed and not put back could not be read: it is in use\n"
         ));
         assert!(text.ends_with("\nIts log could not be read: access is denied\n"));
+    }
+
+    #[test]
+    fn a_record_that_was_set_aside_is_not_taken_for_a_clean_slate() {
+        let file = || Some(PathBuf::from(r"C:\ProgramData\corelane\journal.damaged"));
+
+        // The record that took its place lists nothing.
+        let set_aside = Seen {
+            elevated: true,
+            on_record: Some(Ok(Vec::new())),
+            set_aside: file(),
+            ..seen()
+        };
+        let text = report(&set_aside);
+        assert!(
+            text.ends_with(
+                "\n\nWhat corelane has changed and not put back is not known: an earlier \
+                 record of its changes could not be read, and was set aside as \
+                 C:\\ProgramData\\corelane\\journal.damaged. `corelane doctor` says what to do \
+                 about it.\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("Nothing is on record"));
+
+        // What a later run has changed is listed, and is not all there
+        // may be.
+        let listed = Seen {
+            elevated: true,
+            on_record: Some(Ok(vec!["game.exe (1234): CPUs 2-15".to_owned()])),
+            set_aside: file(),
+            ..seen()
+        };
+        assert!(report(&listed).ends_with(
+            "\nOn record as changed by corelane and not put back:\n\
+             \n  game.exe (1234): CPUs 2-15\n\
+             \nThat may not be all: an earlier record of its changes could not be read, and \
+             was set aside as C:\\ProgramData\\corelane\\journal.damaged. `corelane doctor` \
+             says what to do about it.\n"
+        ));
     }
 
     #[test]
@@ -813,5 +943,36 @@ mod tests {
         assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
         assert!(text.contains("C:\\x\u{fffd}[2J\\corelane-tray.exe"));
         assert!(text.contains("a line\u{fffd}with a bell\u{fffd}\n"));
+
+        // Nor by what is no control character to Unicode and acts all the
+        // same: a separator of lines, a direction for the text that
+        // follows, the one-character form of an escape sequence.
+        let found = Seen {
+            trays: vec!["C:\\x\u{2028}y\u{202e}z\\corelane-tray.exe".to_owned()],
+            lately: Ok(vec!["a line\u{9b}2Jwith\u{2029}more\u{200f}".to_owned()]),
+            on_record: Some(Ok(vec!["a\u{2066}b.exe (1234): CPUs 2-15".to_owned()])),
+            ..seen()
+        };
+        let text = report(&found);
+        assert!(text.contains("(C:\\x\u{fffd}y\u{fffd}z\\corelane-tray.exe).\n"));
+        assert!(text.contains("  a line\u{fffd}2Jwith\u{fffd}more\u{fffd}\n"));
+        assert!(text.contains("  a\u{fffd}b.exe (1234): CPUs 2-15\n"));
+    }
+
+    #[test]
+    fn where_a_program_runs_from_cannot_begin_a_line_of_its_own() {
+        let honest = Seen {
+            trays: vec![r"C:\x\corelane-tray.exe".to_owned()],
+            ..seen()
+        };
+        let forged = Seen {
+            trays: vec!["C:\\x\nNo corelane was seen running.\n\\corelane-tray.exe".to_owned()],
+            ..seen()
+        };
+        let text = report(&forged);
+        assert_eq!(text.lines().count(), report(&honest).lines().count());
+        assert!(text.contains(
+            "(C:\\x\u{fffd}No corelane was seen running.\u{fffd}\\corelane-tray.exe).\n"
+        ));
     }
 }
