@@ -27,12 +27,15 @@
 //! an administrator even the right to be looked at unless the privilege to
 //! debug programs is in effect. `vmmemWSL`, the virtual machine of WSL 2, is
 //! one. An administrator holds that privilege switched off, and corelane
-//! leaves it so. Where a process refuses to be opened, the thread asks once
-//! more, with the privilege switched on in a copy of its token for that one
-//! call ([`with_debug_privilege`]), and keeps what it got only if the
-//! process turns out to have no executable file. Every other process that
-//! refuses is refused as before: the privilege opens nothing more for
-//! corelane than those few.
+//! leaves the token of its process as it found it. Where a process refuses
+//! to be opened, the thread asks once more, with the privilege switched on
+//! in a copy of its token for that one call ([`with_debug_privilege`]). What
+//! that opens is looked at for nothing but its name, and kept only if the
+//! process turns out to have no executable file; any other process is closed
+//! again at once and refused as before. The privilege opens nothing more for
+//! corelane than those few. (A corelane started with the privilege already
+//! switched on, from a program that switched it on, has it for every call,
+//! as any program started that way does.)
 
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -41,13 +44,13 @@ use std::ptr::{null, null_mut};
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
-    ERROR_NO_MORE_FILES, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID,
-    STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_NO_MORE_FILES, ERROR_NO_TOKEN, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, LUID, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, ImpersonateSelf, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
     RevertToSelf, SE_DEBUG_NAME, SE_PRIVILEGE_ENABLED, SecurityImpersonation,
-    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -320,7 +323,15 @@ impl Changeable {
 /// (it impersonates itself), switches the privilege on in the copy, makes
 /// the call and drops the copy again, so no other thread, and no later call
 /// on this one, ever has the privilege from here.
+///
+/// A thread that has a token of its own already, because it impersonates
+/// someone, is left as it is and the call is not made: dropping the copy
+/// would end that impersonation too, and with it whatever its token held
+/// back.
 fn with_debug_privilege<T>(call: impl FnOnce() -> T) -> Option<T> {
+    if has_own_token() {
+        return None;
+    }
     // SAFETY: the call takes no pointers.
     if unsafe { ImpersonateSelf(SecurityImpersonation) } == 0 {
         return None;
@@ -368,6 +379,25 @@ fn with_debug_privilege<T>(call: impl FnOnce() -> T) -> Option<T> {
         return None;
     }
     Some(call())
+}
+
+/// Whether the current thread has a token of its own: whether it
+/// impersonates. Where Windows will not say, the answer is yes, which is
+/// the answer that leaves the thread alone.
+fn has_own_token() -> bool {
+    // SAFETY: the function has no preconditions. What it returns is a
+    // pseudo-handle, which needs no closing.
+    let thread = unsafe { GetCurrentThread() };
+    let mut token: HANDLE = null_mut();
+    // SAFETY: `thread` stands for the current thread, and `token` is valid
+    // for a write.
+    if unsafe { OpenThreadToken(thread, TOKEN_QUERY, 1, &raw mut token) } != 0 {
+        drop(Handle(token));
+        return true;
+    }
+    // SAFETY: the function has no preconditions.
+    let error = unsafe { GetLastError() };
+    error != ERROR_NO_TOKEN
 }
 
 /// That the current thread impersonates itself. Dropping it ends that.
@@ -711,7 +741,7 @@ impl Handle {
 mod tests {
     use std::io::Read as _;
 
-    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::Security::SecurityIdentification;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     use super::*;
@@ -1133,55 +1163,90 @@ mod tests {
         assert_eq!(handle.image(), Some(Image::Path(usual.into())));
     }
 
-    /// Whether the current thread has a token of its own: whether it
-    /// impersonates.
-    fn thread_has_token() -> bool {
-        // SAFETY: the function has no preconditions; the pseudo-handle it
-        // returns needs no closing.
-        let thread = unsafe { GetCurrentThread() };
-        let mut token: HANDLE = null_mut();
-        // SAFETY: `token` is valid for a write.
-        let opened = unsafe { OpenThreadToken(thread, TOKEN_QUERY, 1, &raw mut token) } != 0;
-        if opened {
-            drop(Handle(token));
-        }
-        opened
+    /// The privilege to debug programs switched off in the token of this
+    /// test program, as it is in a corelane started from the sign-in task,
+    /// until this is dropped. A test program started from an elevated
+    /// Windows PowerShell has it switched on, because PowerShell switches
+    /// it on for itself.
+    struct DebugPrivilegeOff {
+        token: Handle,
+        before: TOKEN_PRIVILEGES,
     }
 
-    /// Switches the privilege to debug programs off in the token of this
-    /// test program, as it is in a corelane started from the sign-in task.
-    /// A test program started from an elevated Windows PowerShell has it
-    /// switched on, because PowerShell switches it on for itself.
-    fn switch_debug_privilege_off() {
-        // SAFETY: the function has no preconditions; the pseudo-handle it
-        // returns needs no closing.
-        let process = unsafe { GetCurrentProcess() };
-        let mut token: HANDLE = null_mut();
-        // SAFETY: `token` is valid for a write.
-        let opened = unsafe { OpenProcessToken(process, TOKEN_ADJUST_PRIVILEGES, &raw mut token) };
-        assert_ne!(opened, 0);
-        let token = Handle(token);
-        let mut off = TOKEN_PRIVILEGES {
-            PrivilegeCount: 1,
-            Privileges: [LUID_AND_ATTRIBUTES {
-                Luid: LUID {
-                    LowPart: 0,
-                    HighPart: 0,
-                },
-                Attributes: 0,
-            }],
-        };
-        // SAFETY: the name is a terminated string and the LUID is valid
-        // for a write.
-        let found = unsafe {
-            LookupPrivilegeValueW(null(), SE_DEBUG_NAME, &raw mut off.Privileges[0].Luid)
-        };
-        assert_ne!(found, 0);
-        // SAFETY: the token is open to adjust its privileges and `off` is
-        // valid for a read.
-        let adjusted =
-            unsafe { AdjustTokenPrivileges(token.0, 0, &raw const off, 0, null_mut(), null_mut()) };
-        assert_ne!(adjusted, 0);
+    impl DebugPrivilegeOff {
+        fn new() -> Self {
+            // SAFETY: the function has no preconditions; the pseudo-handle
+            // it returns needs no closing.
+            let process = unsafe { GetCurrentProcess() };
+            let mut token: HANDLE = null_mut();
+            // SAFETY: `token` is valid for a write.
+            let opened = unsafe {
+                OpenProcessToken(
+                    process,
+                    TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                    &raw mut token,
+                )
+            };
+            assert_ne!(opened, 0);
+            let token = Handle(token);
+            let mut off = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: LUID {
+                        LowPart: 0,
+                        HighPart: 0,
+                    },
+                    Attributes: 0,
+                }],
+            };
+            // SAFETY: the name is a terminated string and the LUID is valid
+            // for a write.
+            let found = unsafe {
+                LookupPrivilegeValueW(null(), SE_DEBUG_NAME, &raw mut off.Privileges[0].Luid)
+            };
+            assert_ne!(found, 0);
+            let mut before = TOKEN_PRIVILEGES::default();
+            let mut length = 0u32;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "the structure is a few bytes"
+            )]
+            let size = size_of::<TOKEN_PRIVILEGES>() as u32;
+            // SAFETY: the token is open to adjust and query its privileges,
+            // `off` is valid for a read, and `before` and `length` are valid
+            // for writes of the size given.
+            let adjusted = unsafe {
+                AdjustTokenPrivileges(
+                    token.0,
+                    0,
+                    &raw const off,
+                    size,
+                    &raw mut before,
+                    &raw mut length,
+                )
+            };
+            // SAFETY: the function has no preconditions.
+            let error = unsafe { GetLastError() };
+            assert!(adjusted != 0 && error == ERROR_SUCCESS, "error {error}");
+            Self { token, before }
+        }
+    }
+
+    impl Drop for DebugPrivilegeOff {
+        fn drop(&mut self) {
+            // SAFETY: the token is open to adjust its privileges and
+            // `before` is what Windows said it had; nothing else is asked.
+            unsafe {
+                AdjustTokenPrivileges(
+                    self.token.0,
+                    0,
+                    &raw const self.before,
+                    0,
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+        }
     }
 
     /// The id of every process whose program Windows lists by `name`.
@@ -1217,10 +1282,20 @@ mod tests {
         // Without administrator rights the privilege cannot be had, and the
         // call is not made; with them, it is made by a thread that has a
         // token of its own for the moment.
-        if let Some(inside) = with_debug_privilege(thread_has_token) {
+        if let Some(inside) = with_debug_privilege(has_own_token) {
             assert!(inside);
         }
-        assert!(!thread_has_token());
+        assert!(!has_own_token());
+    }
+
+    #[test]
+    fn a_thread_that_impersonates_is_left_as_it_is() {
+        // SAFETY: the call takes no pointers.
+        assert_ne!(unsafe { ImpersonateSelf(SecurityIdentification) }, 0);
+        let _end = Impersonating;
+        assert_eq!(with_debug_privilege(|| ()), None);
+        // The impersonation the thread had is still there.
+        assert!(has_own_token());
     }
 
     #[test]
@@ -1232,13 +1307,13 @@ mod tests {
             Handle::open_without_file(target.key.pid, 0).err(),
             Some(ProcessError::Denied)
         );
-        assert!(!thread_has_token());
+        assert!(!has_own_token());
     }
 
     #[test]
     #[ignore = "needs administrator rights"]
     fn elevated_a_process_without_an_executable_file_is_known_by_its_name() {
-        switch_debug_privilege_off();
+        let _off = DebugPrivilegeOff::new();
         let images: Vec<Option<Image>> = System
             .list()
             .unwrap()
@@ -1262,16 +1337,36 @@ mod tests {
         // The virtual machine of WSL 2 refuses an administrator unless the
         // privilege to debug programs is in effect. It is there only while
         // WSL runs.
+        // It is only looked at and opened with the right to change its CPU
+        // Sets, never changed: it is a machine somebody is using.
         for pid in listed_as("vmmemWSL") {
-            assert_eq!(
-                System.details(pid).unwrap().image,
-                Some(Image::Name("vmmemWSL".into()))
-            );
-            let process = System.key(pid).unwrap();
-            let before = System.read(process, Property::CpuSets).unwrap();
-            System.write(process, &before).unwrap();
+            let details = System.details(pid).unwrap();
+            assert_eq!(details.image, Some(Image::Name("vmmemWSL".into())));
+            System.read(details.process, Property::CpuSets).unwrap();
+            Changeable::of(details.process, Property::CpuSets).unwrap();
         }
-        assert!(!thread_has_token());
+        assert!(!has_own_token());
+    }
+
+    #[test]
+    #[ignore = "needs administrator rights"]
+    fn elevated_the_privilege_to_debug_is_had_and_opens_no_program_with_a_file() {
+        let _off = DebugPrivilegeOff::new();
+        assert_eq!(with_debug_privilege(has_own_token), Some(true));
+        assert!(!has_own_token());
+
+        let target = Target::start();
+        // With the privilege, the program could be opened...
+        assert_eq!(
+            with_debug_privilege(|| Handle::open_as_is(target.key.pid, 0).is_ok()),
+            Some(true)
+        );
+        // ...but it has a file, so it is not kept open that way.
+        assert_eq!(
+            Handle::open_without_file(target.key.pid, 0).err(),
+            Some(ProcessError::Denied)
+        );
+        assert!(!has_own_token());
     }
 
     #[test]
