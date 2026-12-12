@@ -10,7 +10,7 @@ use super::*;
 use crate::apply::{Applied, Release, Released};
 use crate::engine::Source;
 use crate::journal::Change;
-use crate::process::{PriorityClass, ProcessKey, Property, Value};
+use crate::process::{Image, PriorityClass, ProcessKey, Property, Value};
 use crate::testing::{Target, TempDir, another_priority};
 use crate::topology::testing::ryzen_9950x3d;
 
@@ -102,6 +102,13 @@ struct World {
 impl World {
     /// Starts an ordinary program of the user and lists it as running.
     fn start(&self, pid: u32, name: &str) -> Facts {
+        let image = Image::Path(format!(r"C:\Programs\{name}").into());
+        self.start_as(pid, Some(image), SESSION)
+    }
+
+    /// Starts a process that Windows calls `image`, in `session`, and
+    /// lists it as running.
+    fn start_as(&self, pid: u32, image: Option<Image>, session: u32) -> Facts {
         let facts = Facts {
             process: ProcessKey {
                 pid,
@@ -109,12 +116,21 @@ impl World {
             },
             sequence: Some(u64::from(pid)),
             parent: None,
-            image: Some(format!(r"C:\Programs\{name}")),
-            session: Some(SESSION),
+            image,
+            session: Some(session),
         };
         self.fake.start(facts.process);
         self.running.lock().unwrap().push(facts.clone());
         facts
+    }
+
+    /// Has Windows call a process that is listed as running `image` from
+    /// now on.
+    fn name(&self, process: ProcessKey, image: &Image) {
+        let mut running = self.running.lock().unwrap();
+        if let Some(facts) = running.iter_mut().find(|facts| facts.process == process) {
+            facts.image = Some(image.clone());
+        }
     }
 
     /// Ends a program without a report of it.
@@ -708,7 +724,7 @@ fn every_running_process_is_described_by_itself() {
         .find(|facts| facts.process == target.key)
         .unwrap();
     assert_eq!(child.parent, Some(own));
-    assert!(child.image.is_some());
+    assert!(matches!(child.image, Some(Image::Path(_))));
     assert_eq!(child.session, session_of(own));
 }
 
@@ -726,7 +742,7 @@ fn a_reported_start_is_matched_with_the_process_that_has_the_id() {
     let facts = facts_of(reported, Some(7)).unwrap();
     assert_eq!(facts.process, target.key);
     assert_eq!(facts.parent, Some(own));
-    assert!(facts.image.is_some());
+    assert!(matches!(facts.image, Some(Image::Path(_))));
     assert_eq!(facts.session, session_of(own));
 
     // A report without a creation time is about whoever has the id now.
@@ -1278,4 +1294,52 @@ fn nothing_is_said_to_apply_while_paused() {
         assert_eq!(world.fake.cores(browser.process), sets("freq"));
     })
     .ended_well();
+}
+
+#[test]
+fn a_process_without_an_executable_file_is_placed_once_it_is_listed_by_its_name() {
+    // A rule for the virtual machine of WSL 2, and a background that
+    // applies at all times.
+    let with_machine = "[[rule]]\nname = \"vmmemWSL\"\ncores = \"ccd1\"\n\n\
+                        [background]\ncores = \"freq\"\nwhen = \"always\"\n";
+    let world = World::default();
+    let browser = world.start(100, "browser.exe");
+    // Windows has no name yet for the first, which runs where the services
+    // do. No rule is for the second, which is in the engine's own session.
+    let machine = world.start_as(500, None, 0);
+    let registry = world.start_as(600, Some(Image::Name("Registry".into())), SESSION);
+
+    pumping(&world, Duration::from_millis(50), |inbox, reports| {
+        wait_for(reports, ready);
+        let config = Config::parse(with_machine).unwrap();
+        inbox.send(Input::Reload(Box::new(config))).unwrap();
+        wait_for(reports, |report| {
+            is(report, |report| matches!(report, Report::Reloaded))
+        });
+
+        // The next look at every process finds it with its name, and with
+        // that the rule that is for it.
+        world.name(machine.process, &Image::Name("vmmemWSL".into()));
+        let (image, source) = wait_for(reports, |report| match report {
+            Report::Notice(Notice::Placed {
+                process,
+                image,
+                source,
+                ..
+            }) if *process == machine.process => Some((image.clone(), *source)),
+            _ => None,
+        });
+        assert_eq!(image, Some(Image::Name("vmmemWSL".into())));
+        assert_eq!(source, Source::Rule { line: 1 });
+        assert_eq!(world.fake.cores(machine.process), sets("ccd1"));
+        // The background, which applies at all times now, has moved the
+        // program and not the other process without an executable file.
+        assert_eq!(world.fake.cores(browser.process), sets("freq"));
+        assert_eq!(world.fake.cores(registry.process), Value::cpu_sets([]));
+    })
+    .ended_well();
+
+    // A stop puts it back like any program.
+    assert_eq!(world.fake.cores(machine.process), Value::cpu_sets([]));
+    assert_eq!(world.fake.cores(browser.process), Value::cpu_sets([]));
 }

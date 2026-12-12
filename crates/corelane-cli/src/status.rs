@@ -365,7 +365,7 @@ mod windows {
     use corelane_core::config::{self, Config, ReadError};
     use corelane_core::datadir::{DataDir, DataDirError, Located, is_administrator};
     use corelane_core::journal::{self, Journal};
-    use corelane_core::process::System;
+    use corelane_core::process::{Image, System};
     use corelane_core::text::Sighting;
     use corelane_core::{install, logfile, paths, text, topology};
 
@@ -420,11 +420,14 @@ mod windows {
     /// Notes which of the processes that run are corelane's, or of a
     /// program that does what corelane does. A process that cannot be
     /// looked at is none of them as far as this can tell: they are
-    /// programs of the same account, which can be.
+    /// programs of the same account, which can be. Nor is a process that
+    /// has no executable file, whatever Windows calls it: corelane and
+    /// its like are programs in files.
     fn running(processes: &[u32], seen: &mut Seen) {
         let this = std::process::id();
         for &pid in processes {
-            let Some(image) = System.details(pid).ok().and_then(|details| details.image) else {
+            let image = System.details(pid).ok().and_then(|details| details.image);
+            let Some(Image::Path(image)) = image else {
                 continue;
             };
             let name = image
@@ -433,7 +436,7 @@ mod windows {
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             match name.as_str() {
-                "corelane-tray.exe" => seen.trays.push(image),
+                "corelane-tray.exe" => seen.trays.push(image.to_string()),
                 "corelane.exe" if pid != this => seen.terminals.push(pid),
                 other => {
                     if let Some(rival) = rival(other)
@@ -520,7 +523,7 @@ mod windows {
                     .ok()
                     .filter(|details| details.process == *process);
                 let seen = match &details {
-                    Some(details) => Sighting::Running(details.image.as_deref()),
+                    Some(details) => Sighting::Running(details.image.as_ref()),
                     None => Sighting::NotSeen,
                 };
                 text::on_record(*process, seen, change, &topology)

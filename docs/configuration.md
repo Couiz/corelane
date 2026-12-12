@@ -31,7 +31,7 @@ to bottom, and the first one that matches a program decides where it runs.
 
 | Key        | Value | Meaning |
 | ---------- | ----- | ------- |
-| `name`     | text  | The file name of the executable, such as `"game.exe"`. |
+| `name`     | text  | The file name of the executable, such as `"game.exe"`, or the name of a [program that has none](#programs-without-an-executable-file). |
 | `path`     | text  | The full path of the executable, such as `"**/steamapps/common/**"`. |
 | `cores`    | text or a list of text | The [core group](#cores) to run on. Required. |
 | `game`     | `true` or `false` | Whether the program is a game. Default `false`. |
@@ -44,6 +44,9 @@ A rule has either `name` or `path`, never both.
 Compared with the file name of the executable, whatever folder it is in.
 `?` stands for one character and `*` for any number of characters, so
 `"shooter*.exe"` matches `shooter-win64.exe`.
+
+A [program without an executable file](#programs-without-an-executable-file)
+is compared by the name Windows has for it.
 
 ### `path`
 
@@ -64,6 +67,9 @@ path = 'C:\Games\**'
 path = "C:/Games/**"
 ```
 
+A [program without an executable file](#programs-without-an-executable-file)
+has no path, and `path` never matches it.
+
 ### Letter case
 
 `name` and `path` ignore case one character at a time, and never more loosely
@@ -71,6 +77,52 @@ than Windows does when it compares file names: `game.exe` matches `GAME.EXE`
 and `żółw.exe` matches `ŻÓŁW.EXE`, but `ß` does not match `SS`. A few Greek
 letters with an iota subscript are compared more strictly than Windows
 compares them, and match only in the case they are written in.
+
+### Programs without an executable file
+
+Windows creates a few processes itself, with no executable file behind them,
+and knows each only by a name. One of them is `vmmemWSL`, the virtual machine
+of WSL 2: whatever runs inside WSL shows up as its processor time. A `name`
+rule matches such a process by the name Windows has for it:
+
+```toml
+# The process of the WSL 2 virtual machine.
+[[rule]]
+name = "vmmemWSL"
+cores = ["freq", "e-cores"]
+```
+
+This rule sets the CPU Sets of the virtual machine's process, as a whole:
+corelane cannot place single Linux programs. Measured once, on a Ryzen 9
+9950X3D with WSL kept busy on every virtual processor, the work inside WSL
+ran on the CPUs the rule gave. Those are what Windows prefers, not a promise:
+it [may still use others](#cpu-sets-not-affinity-masks) when it has to. Like
+every rule, it
+[changes nothing](#groups-a-processor-does-not-have) on a processor that has
+none of its groups, and then writes nothing to the log either:
+`corelane validate` shows which processors the rule comes to on yours.
+
+- The name is compared like a file name, with the same wildcards and the same
+  rules for [letter case](#letter-case). It has no `.exe` at its end, so
+  write none. A pattern such as `"vmmem*"` matches these names as well.
+- Write the name as Windows reports it. For `vmmemWSL` that is the name in
+  the Details tab of Task Manager.
+- `path` never matches such a process, because it has no path.
+- [`[background]`](#background) never moves one, whatever session it is in.
+  Only a rule of its own places it, or the rule of a [game](#game) that
+  started it.
+
+Such a rule works like any other: what it changes is written to the log, and
+put back when corelane pauses or stops. When the configuration is reloaded
+without the rule, the next rule that matches the process applies to it, and
+what no rule asks for any more is put back.
+
+Windows does not let every one of these processes be changed. On Windows 11,
+`vmmemWSL` accepts [CPU Sets](#cpu-sets-not-affinity-masks). `Registry` and
+`MemCompression`, which Task Manager lists as "Memory Compression", have
+names but refuse the change, and corelane says in its log that it could not
+set their cores. `System` and `Secure System` have no name corelane can read,
+so no rule can match them.
 
 ### `game`
 
@@ -153,6 +205,8 @@ do more harm than good:
   audio engine;
 - anti-cheat services, game launchers and their helpers, and the companions
   and overlays of graphics drivers, by their file names;
+- [programs without an executable file](#programs-without-an-executable-file),
+  such as the virtual machine of WSL 2, whatever session they are in;
 - programs Windows will not let corelane look at or change.
 
 A rule still applies to them, as far as Windows lets corelane look at and

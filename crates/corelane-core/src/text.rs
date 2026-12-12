@@ -10,7 +10,7 @@ use std::path::Path;
 use crate::apply::{Applied, ApplyError, Release, Released};
 use crate::config::{ConfigError, ConfigErrorKind, ReadError};
 use crate::engine::{Notice, Source};
-use crate::process::{ProcessError, ProcessKey, Property, Value};
+use crate::process::{Image, ProcessError, ProcessKey, Property, Value};
 use crate::topology::{LogicalProcessor, Topology};
 
 /// Writes processor numbers compactly, for example `0-3,8,10`.
@@ -148,16 +148,20 @@ pub fn plain_lines(text: &str) -> String {
 }
 
 /// What a process is called in a line: the file name of its executable and
-/// its id, or its id alone when the executable is not known.
+/// its id, or its id alone when the executable is not known. A process
+/// that has no executable file is called by the name Windows knows it by,
+/// which is all of it: nothing is cut off as a folder would be.
 ///
-/// The name is whatever the file was called by whoever put it there, and
-/// the line goes to a terminal with administrator rights, to the log and
-/// to a window: it is shown as [`plain`] text.
-fn program(process: ProcessKey, image: Option<&str>) -> String {
-    let name = image
-        .and_then(|image| image.rsplit(['\\', '/']).next())
-        .filter(|name| !name.is_empty());
-    match name {
+/// The name is whatever the file was called by whoever put it there, or
+/// whatever Windows calls a process it made itself, and the line goes to a
+/// terminal with administrator rights, to the log and to a window: either
+/// is shown as [`plain`] text.
+fn program(process: ProcessKey, image: Option<&Image>) -> String {
+    let name = image.and_then(|image| match image {
+        Image::Path(path) => path.rsplit(['\\', '/']).next(),
+        Image::Name(name) => Some(name.as_ref()),
+    });
+    match name.filter(|name| !name.is_empty()) {
         Some(name) => format!("{} ({})", plain(name), process.pid),
         None => process.to_string(),
     }
@@ -196,8 +200,9 @@ fn value(value: &Value, topology: &Topology) -> String {
 /// What was seen of a process that corelane has on record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sighting<'a> {
-    /// It is running; its executable, if that could be read.
-    Running(Option<&'a str>),
+    /// It is running; what Windows calls the program it runs, if that
+    /// could be read.
+    Running(Option<&'a Image>),
     /// No process was seen that is the one on record: it has exited, or
     /// could not be looked at.
     NotSeen,
@@ -270,7 +275,7 @@ pub fn notice(notice: &Notice, topology: &Topology) -> Option<String> {
             value: what,
             outcome,
         } => {
-            let who = program(*process, image.as_deref());
+            let who = program(*process, image.as_ref());
             let what = value(what, topology);
             match outcome {
                 Ok(Applied::Changed) => Some(format!("{who}: {what} ({})", source(*why))),
@@ -287,11 +292,7 @@ pub fn notice(notice: &Notice, topology: &Topology) -> Option<String> {
         Notice::Released {
             release: released,
             image,
-        } => release(
-            released,
-            &program(released.process, image.as_deref()),
-            false,
-        ),
+        } => release(released, &program(released.process, image.as_ref()), false),
         Notice::BackgroundOn => Some("[background] applies from now on".to_owned()),
         Notice::BackgroundOff => Some("[background] no longer applies".to_owned()),
     }
@@ -382,8 +383,6 @@ fn total(errors: &[ConfigError]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use crate::config::Config;
     use crate::process::PriorityClass;
     use crate::topology::testing::CAPTURED_RYZEN_9950X3D;
@@ -411,9 +410,19 @@ mod tests {
         )
     }
 
+    /// The program whose executable is at `path`.
+    fn at(path: &str) -> Image {
+        Image::Path(path.into())
+    }
+
+    /// A process without an executable file, which Windows knows by `name`.
+    fn named(name: &str) -> Image {
+        Image::Name(name.into())
+    }
+
     fn placed(
         topology: &Topology,
-        image: Option<&str>,
+        image: Option<Image>,
         source: Source,
         value: Value,
         outcome: Result<Applied, ApplyError>,
@@ -421,7 +430,7 @@ mod tests {
         notice(
             &Notice::Placed {
                 process: process(1234),
-                image: image.map(Arc::from),
+                image,
                 source,
                 value,
                 outcome,
@@ -436,7 +445,7 @@ mod tests {
         assert_eq!(
             placed(
                 &topology,
-                Some(r"C:\Games\Shooter\game.exe"),
+                Some(at(r"C:\Games\Shooter\game.exe")),
                 Source::Rule { line: 12 },
                 cpus(&topology, 0, 15),
                 Ok(Applied::Changed)
@@ -447,7 +456,7 @@ mod tests {
         assert_eq!(
             placed(
                 &topology,
-                Some("D:/Games/helper.exe"),
+                Some(at("D:/Games/helper.exe")),
                 Source::Game { line: 12 },
                 Value::Priority(PriorityClass::AboveNormal),
                 Ok(Applied::Changed)
@@ -572,7 +581,7 @@ mod tests {
         ] {
             let line = placed(
                 &topology,
-                Some(image),
+                Some(at(image)),
                 Source::Background,
                 Value::Priority(PriorityClass::Idle),
                 Ok(Applied::Changed),
@@ -583,7 +592,7 @@ mod tests {
         }
         // The same name wherever a program is named: when it is put back,
         // and in what is on record.
-        let image = "C:\\Games\\a\u{1b}b.exe";
+        let image = at("C:\\Games\\a\u{1b}b.exe");
         let released = notice(
             &Notice::Released {
                 release: Release {
@@ -591,7 +600,7 @@ mod tests {
                     property: Property::Priority,
                     outcome: Ok(Released::Restored),
                 },
-                image: Some(Arc::from(image)),
+                image: Some(image.clone()),
             },
             &topology,
         );
@@ -603,11 +612,74 @@ mod tests {
         assert_eq!(
             on_record(
                 process(77),
-                Sighting::Running(Some(image)),
+                Sighting::Running(Some(&image)),
                 &change,
                 &topology
             ),
             "a\u{fffd}b.exe (77): priority idle"
+        );
+    }
+
+    #[test]
+    fn the_name_of_a_process_without_a_file_cannot_take_over_what_shows_it() {
+        let topology = topology();
+        // Windows makes these processes and names them, and still the name
+        // is not corelane's own words: it is shown like a file name.
+        let image = named("vmmem\u{1b}[2J\nWSL\u{202e}");
+        let shown = "vmmem\u{fffd}[2J\u{fffd}WSL\u{fffd}";
+
+        let line = placed(
+            &topology,
+            Some(image.clone()),
+            Source::Rule { line: 3 },
+            Value::Priority(PriorityClass::Idle),
+            Ok(Applied::Changed),
+        )
+        .unwrap();
+        assert_eq!(
+            line,
+            format!("{shown} (1234): priority idle (rule on line 3)")
+        );
+        assert!(!line.chars().any(acts), "{line:?}");
+
+        let refused = placed(
+            &topology,
+            Some(image.clone()),
+            Source::Rule { line: 3 },
+            Value::Priority(PriorityClass::Idle),
+            Err(ApplyError::Process(ProcessError::Denied)),
+        )
+        .unwrap();
+        assert!(refused.starts_with(&format!("{shown} (1234): could not set")));
+        assert!(!refused.chars().any(acts), "{refused:?}");
+
+        let released = notice(
+            &Notice::Released {
+                release: Release {
+                    process: process(77),
+                    property: Property::Priority,
+                    outcome: Ok(Released::Restored),
+                },
+                image: Some(image.clone()),
+            },
+            &topology,
+        );
+        assert_eq!(
+            released.unwrap(),
+            format!("{shown} (77): priority put back")
+        );
+        let change = crate::journal::Change::new(
+            Value::Priority(PriorityClass::Normal),
+            Value::Priority(PriorityClass::Idle),
+        );
+        assert_eq!(
+            on_record(
+                process(77),
+                Sighting::Running(Some(&image)),
+                &change,
+                &topology
+            ),
+            format!("{shown} (77): priority idle")
         );
     }
 
@@ -622,7 +694,7 @@ mod tests {
             assert_eq!(
                 placed(
                     &topology,
-                    Some("game.exe"),
+                    Some(at("game.exe")),
                     Source::Background,
                     cpus(&topology, 0, 3),
                     outcome
@@ -639,7 +711,7 @@ mod tests {
         assert_eq!(
             placed(
                 &topology,
-                Some("game.exe"),
+                Some(at("game.exe")),
                 Source::Rule { line: 3 },
                 cpus(&topology, 0, 3),
                 Err(ApplyError::Process(ProcessError::Denied))
@@ -648,6 +720,65 @@ mod tests {
             "game.exe (1234): could not set CPUs 0-3 (rule on line 3): Windows denied access to \
              the process"
         );
+    }
+
+    #[test]
+    fn a_process_without_an_executable_file_is_called_by_its_name() {
+        let topology = topology();
+        assert_eq!(
+            placed(
+                &topology,
+                Some(named("vmmemWSL")),
+                Source::Rule { line: 3 },
+                cpus(&topology, 16, 31),
+                Ok(Applied::Changed)
+            )
+            .unwrap(),
+            "vmmemWSL (1234): CPUs 16-31 (rule on line 3)"
+        );
+        // One a rule names that Windows does not let anybody change.
+        assert_eq!(
+            placed(
+                &topology,
+                Some(named("Registry")),
+                Source::Rule { line: 3 },
+                cpus(&topology, 16, 31),
+                Err(ApplyError::Process(ProcessError::Denied))
+            )
+            .unwrap(),
+            "Registry (1234): could not set CPUs 16-31 (rule on line 3): Windows denied access \
+             to the process"
+        );
+
+        // Putting back names it the same way.
+        let put_back = Notice::Released {
+            release: Release {
+                process: process(1234),
+                property: Property::CpuSets,
+                outcome: Ok(Released::Restored),
+            },
+            image: Some(named("vmmemWSL")),
+        };
+        assert_eq!(
+            notice(&put_back, &topology).unwrap(),
+            "vmmemWSL (1234): cores put back"
+        );
+    }
+
+    #[test]
+    fn a_process_is_called_by_its_id_alone_when_nothing_names_it() {
+        assert_eq!(
+            program(process(8), Some(&at(r"C:\Program Files\Tool\tool.exe"))),
+            "tool.exe (8)"
+        );
+        assert_eq!(
+            program(process(8), Some(&named("MemCompression"))),
+            "MemCompression (8)"
+        );
+        assert_eq!(program(process(8), None), "process 8");
+        // A path that ends in no file and a name that is empty say nothing.
+        assert_eq!(program(process(8), Some(&at(r"C:\Tools\"))), "process 8");
+        assert_eq!(program(process(8), Some(&named(""))), "process 8");
     }
 
     #[test]
@@ -674,7 +805,7 @@ mod tests {
                         property: Property::CpuSets,
                         outcome,
                     },
-                    image: Some(Arc::from(r"C:\Apps\browser.exe")),
+                    image: Some(at(r"C:\Apps\browser.exe")),
                 },
                 &topology,
             )
@@ -836,10 +967,22 @@ mod tests {
 
         let topology = topology();
         let cores = Change::new(Value::cpu_sets([]), cpus(&topology, 2, 15));
-        let running = Sighting::Running(Some(r"C:\Games\game.exe"));
+        let game = at(r"C:\Games\game.exe");
+        let running = Sighting::Running(Some(&game));
         assert_eq!(
             on_record(process(1234), running, &cores, &topology),
             "game.exe (1234): CPUs 2-15"
+        );
+        // Running, and without an executable file: called by its name.
+        let machine = named("vmmemWSL");
+        assert_eq!(
+            on_record(
+                process(1234),
+                Sighting::Running(Some(&machine)),
+                &cores,
+                &topology
+            ),
+            "vmmemWSL (1234): CPUs 2-15"
         );
         // Running, but its executable could not be read.
         assert_eq!(
@@ -863,7 +1006,7 @@ mod tests {
         assert_eq!(
             on_record(
                 process(1234),
-                Sighting::Running(Some("game.exe")),
+                Sighting::Running(Some(&game)),
                 &replacing,
                 &topology
             ),
