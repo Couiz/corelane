@@ -93,9 +93,11 @@ cores = ["freq", "e-cores"]
 ```
 
 This rule sets the CPU Sets of the virtual machine's process, as a whole:
-corelane cannot place single Linux programs. That Windows then keeps the
-work inside WSL on those CPUs follows from how CPU Sets work but has not been
-measured. Like every rule, it
+corelane cannot place single Linux programs. Measured once, on a Ryzen 9
+9950X3D with WSL kept busy on every virtual processor, the work inside WSL
+ran on the CPUs the rule gave. Those are what Windows prefers, not a promise:
+it [may still use others](#cpu-sets-not-affinity-masks) when it has to. Like
+every rule, it
 [changes nothing](#groups-a-processor-does-not-have) on a processor that has
 none of its groups, and then writes nothing to the log either:
 `corelane validate` shows which processors the rule comes to on yours.

@@ -23,7 +23,7 @@ Then check the file with `.\corelane validate`.
 
 Windows makes a few processes itself, with no file behind them, such as `vmmemWSL`, the virtual machine of WSL 2. Give one a `name` rule, written as the **Details** tab of Task Manager shows it and without `.exe`: `name = "vmmemWSL"`. A `path` rule never matches such a process, and `[background]` never moves one ([more](configuration.md#programs-without-an-executable-file)).
 
-A line with `could not set` in recent activity means the change was not made, and the reason is at the end of the line. For `Registry` and `MemCompression` it is that Windows refuses the change whoever asks. There is a line for each value that could not be set, and corelane does not ask again for the same one while it runs, only once more after a pause.
+A line with `could not set` in recent activity means the change was not made, and the reason is at the end of the line. For `Registry` and `MemCompression` it is that Windows refuses the change whoever asks. There is a line for each value that could not be set, and corelane does not ask again for the same one while it runs. It asks once more after a pause, and after a reload that asked for another value in between.
 
 ### A rule does nothing on this processor
 
