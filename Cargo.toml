@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
@@ -16,8 +16,8 @@ repository = "https://github.com/Couiz/corelane"
 publish = false
 
 [workspace.dependencies]
-corelane-core = { path = "crates/corelane-core", version = "0.1.1" }
-corelane-test-support = { path = "crates/corelane-test-support", version = "0.1.1" }
+corelane-core = { path = "crates/corelane-core", version = "0.1.2" }
+corelane-test-support = { path = "crates/corelane-test-support", version = "0.1.2" }
 # Only the parser: corelane walks the parsed document itself, so it needs no
 # serialisation framework.
 toml = { version = "1.2.1", default-features = false, features = ["parse"] }
