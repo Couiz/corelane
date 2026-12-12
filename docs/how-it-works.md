@@ -63,6 +63,7 @@ What keeps those rights from reaching further:
 - **What you open from the menu.** Edit configuration starts your editor without corelane's rights. Where that cannot be had, the file is not opened, and corelane says where it is.
 - **Your configuration** is read as untrusted text. Nothing in it is run: all it can do is place programs on cores, set a priority and claim hotkeys ([more](configuration.md#sharing-a-configuration)).
 - **Other programs** are opened with the narrowest rights that do the job, which is also what anti-cheat software is least likely to object to.
+- **The privilege to debug programs**, which an administrator holds switched off, is left as corelane finds it: corelane never switches it on for itself. A few processes Windows makes without an executable file, such as `vmmemWSL` for WSL 2, refuse to be opened without it. When a process refuses, corelane asks once more with the privilege on for that one call, on one thread, and only with the narrow rights it asked for the first time. If the process then turns out to have an executable file, corelane closes it again at once without reading or changing anything else, and it stays refused. Only a process without a file is kept open that way.
 
 ## Where its files are
 
