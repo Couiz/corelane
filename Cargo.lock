@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "corelane-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "corelane-core",
  "corelane-test-support",
@@ -12,7 +12,7 @@ dependencies = [
 
 [[package]]
 name = "corelane-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "toml",
  "windows-sys",
@@ -20,14 +20,14 @@ dependencies = [
 
 [[package]]
 name = "corelane-test-support"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "windows-sys",
 ]
 
 [[package]]
 name = "corelane-tray"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "corelane-core",
  "corelane-test-support",
