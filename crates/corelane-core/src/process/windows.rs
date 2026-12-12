@@ -421,8 +421,10 @@ struct Handle(HANDLE);
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        // SAFETY: the handle came from `OpenProcess`, is owned by this value
-        // and is closed exactly once.
+        // SAFETY: the handle came from a Windows call that hands out a handle
+        // to be closed with `CloseHandle` (`OpenProcess`, a process
+        // snapshot, `OpenThreadToken`, `OpenProcessToken`), is owned by this
+        // value and is closed exactly once.
         unsafe { CloseHandle(self.0) };
     }
 }
@@ -740,6 +742,8 @@ impl Handle {
 #[cfg(test)]
 mod tests {
     use std::io::Read as _;
+
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use windows_sys::Win32::Security::SecurityIdentification;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -1168,13 +1172,26 @@ mod tests {
     /// until this is dropped. A test program started from an elevated
     /// Windows PowerShell has it switched on, because PowerShell switches
     /// it on for itself.
+    ///
+    /// The token is the whole test program's, and tests run side by side,
+    /// so one guard at a time holds [`PRIVILEGE_SWITCHED`] from switching
+    /// to putting back.
     struct DebugPrivilegeOff {
         token: Handle,
         before: TOKEN_PRIVILEGES,
+        _alone: MutexGuard<'static, ()>,
     }
+
+    /// Held for as long as a test has the privilege switched off.
+    static PRIVILEGE_SWITCHED: Mutex<()> = Mutex::new(());
 
     impl DebugPrivilegeOff {
         fn new() -> Self {
+            // A test that failed while holding it leaves nothing behind to
+            // guard: its guard put the privilege back while unwinding.
+            let alone = PRIVILEGE_SWITCHED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             // SAFETY: the function has no preconditions; the pseudo-handle
             // it returns needs no closing.
             let process = unsafe { GetCurrentProcess() };
@@ -1228,7 +1245,11 @@ mod tests {
             // SAFETY: the function has no preconditions.
             let error = unsafe { GetLastError() };
             assert!(adjusted != 0 && error == ERROR_SUCCESS, "error {error}");
-            Self { token, before }
+            Self {
+                token,
+                before,
+                _alone: alone,
+            }
         }
     }
 
@@ -1236,7 +1257,7 @@ mod tests {
         fn drop(&mut self) {
             // SAFETY: the token is open to adjust its privileges and
             // `before` is what Windows said it had; nothing else is asked.
-            unsafe {
+            let restored = unsafe {
                 AdjustTokenPrivileges(
                     self.token.0,
                     0,
@@ -1246,6 +1267,17 @@ mod tests {
                     null_mut(),
                 )
             };
+            // SAFETY: the function has no preconditions.
+            let error = unsafe { GetLastError() };
+            if restored == 0 || error != ERROR_SUCCESS {
+                // A second panic while unwinding would abort the run and
+                // hide the first; then it is only said.
+                if std::thread::panicking() {
+                    eprintln!("the privilege to debug was not put back: error {error}");
+                } else {
+                    panic!("the privilege to debug was not put back: error {error}");
+                }
+            }
         }
     }
 
