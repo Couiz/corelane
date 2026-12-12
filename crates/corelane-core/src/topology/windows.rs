@@ -13,7 +13,9 @@ use windows_sys::Win32::System::SystemInformation::{
     SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
 
-use super::{CpuSetId, GROUP_SIZE, L3Cache, LogicalProcessor, Topology, TopologyError};
+use super::{
+    CpuSetId, CpuSetState, GROUP_SIZE, L3Cache, LogicalProcessor, Topology, TopologyError,
+};
 
 /// How often a query is repeated when what it reads changes underneath it
 /// (processors can be added while the system runs).
@@ -233,19 +235,19 @@ impl RecordBuffer {
 const CPU_SETS: &str = "CPU Set information";
 const CACHES: &str = "cache information";
 
-/// The CPU Sets of the logical processors that Windows has parked: it
-/// keeps work off them for as long as it can do with the others. Which
-/// those are changes from one moment to the next; this is how it was when
-/// Windows was asked.
+/// How every CPU Set stands: whether Windows has it parked, and the
+/// scheduling class Windows gives it. Both change from one moment to the
+/// next. They come out of one answer, so that what is said of the one and
+/// of the other is how it was at the same moment: when Windows was asked.
 ///
 /// # Errors
 ///
 /// Returns an error when Windows would not say, or said something that
 /// makes no sense.
-pub fn parked() -> Result<Vec<CpuSetId>, DetectError> {
+pub fn cpu_set_states() -> Result<Vec<CpuSetState>, DetectError> {
     let buffer = cpu_set_buffer()?;
     let size_offset = offset_of!(SYSTEM_CPU_SET_INFORMATION, Size);
-    parse_parked(&buffer.records(CPU_SETS, size_offset)?)
+    parse_states(&buffer.records(CPU_SETS, size_offset)?)
 }
 
 /// Reads what Windows says about its CPU Sets.
@@ -270,12 +272,12 @@ fn read_cpu_sets() -> Result<Vec<LogicalProcessor>, DetectError> {
     parse_cpu_sets(&buffer.records(CPU_SETS, size_offset)?)
 }
 
-/// Picks the CPU Sets that are parked out of CPU Set records.
-fn parse_parked(records: &[&[u8]]) -> Result<Vec<CpuSetId>, DetectError> {
+/// Reads out of CPU Set records how each CPU Set stands.
+fn parse_states(records: &[&[u8]]) -> Result<Vec<CpuSetState>, DetectError> {
     let malformed = || DetectError::Malformed(CPU_SETS);
     let type_offset = offset_of!(SYSTEM_CPU_SET_INFORMATION, Type);
 
-    let mut parked = Vec::new();
+    let mut states = Vec::new();
     for record in records {
         // As in `parse_cpu_sets`: the type first.
         let kind: i32 = read_at(record, type_offset).ok_or_else(malformed)?;
@@ -288,11 +290,16 @@ fn parse_parked(records: &[&[u8]]) -> Result<Vec<CpuSetId>, DetectError> {
         let set = unsafe { info.Anonymous.CpuSet };
         // SAFETY: both variants of this union are one byte of flags.
         let flags = unsafe { set.Anonymous1.AllFlags };
-        if u32::from(flags) & SYSTEM_CPU_SET_INFORMATION_PARKED != 0 {
-            parked.push(CpuSetId(set.Id));
-        }
+        // SAFETY: both variants of this union are integers that begin at
+        // its first byte, which is the class.
+        let scheduling_class = unsafe { set.Anonymous2.SchedulingClass };
+        states.push(CpuSetState {
+            id: CpuSetId(set.Id),
+            parked: u32::from(flags) & SYSTEM_CPU_SET_INFORMATION_PARKED != 0,
+            scheduling_class,
+        });
     }
-    Ok(parked)
+    Ok(states)
 }
 
 /// Turns CPU Set records into logical processors.
@@ -563,9 +570,15 @@ mod tests {
     }
 
     #[test]
-    fn picks_the_cpu_sets_that_are_parked() {
-        let flags = offset_of!(SYSTEM_CPU_SET_INFORMATION, Anonymous)
-            + offset_of!(SYSTEM_CPU_SET_INFORMATION_0_0, Anonymous1);
+    fn reads_how_each_cpu_set_stands() {
+        let set = offset_of!(SYSTEM_CPU_SET_INFORMATION, Anonymous);
+        let flags = set + offset_of!(SYSTEM_CPU_SET_INFORMATION_0_0, Anonymous1);
+        let class = set + offset_of!(SYSTEM_CPU_SET_INFORMATION_0_0, Anonymous2);
+        let state = |id, parked, scheduling_class| CpuSetState {
+            id: CpuSetId(id),
+            parked,
+            scheduling_class,
+        };
         let mut records = [
             cpu_set_record(KNOWN, CpuSetInformation, 256, 0, 0),
             cpu_set_record(KNOWN, CpuSetInformation, 257, 1, 0),
@@ -573,7 +586,14 @@ mod tests {
             // Of a type that is not known: skipped, whatever it holds.
             cpu_set_record(KNOWN, 7, 259, 3, 1),
         ];
-        assert_eq!(parse_parked(&slices(&records)), Ok(vec![]));
+        assert_eq!(
+            parse_states(&slices(&records)),
+            Ok(vec![
+                state(256, false, 0),
+                state(257, false, 0),
+                state(258, false, 0)
+            ])
+        );
 
         // Parked, and parked along with flags that say other things.
         records[1][flags] = 0b0001;
@@ -581,15 +601,38 @@ mod tests {
         // Not parked, with every other flag set.
         records[0][flags] = 0b1111_1110;
         records[3][flags] = 0b0001;
+        // The class is the first byte of its four, whatever the rest hold.
+        records[0][class] = 14;
+        records[1][class] = 7;
+        put(&mut records[2], class, &[0, 0xff, 0xff, 0xff]);
+        records[3][class] = 9;
         assert_eq!(
-            parse_parked(&slices(&records)),
-            Ok(vec![CpuSetId(257), CpuSetId(258)])
+            parse_states(&slices(&records)),
+            Ok(vec![
+                state(256, false, 14),
+                state(257, true, 7),
+                state(258, true, 0)
+            ])
         );
 
-        // Asking this machine works, and names CPU Sets it has.
-        let topology = detect().unwrap();
-        for id in parked().unwrap() {
-            assert!(topology.processors().iter().any(|p| p.id == id), "{id:?}");
+        // A record too short for what it claims to be is not read.
+        let mut short = vec![0; 16];
+        put(&mut short, 0, &16u32.to_le_bytes());
+        put(&mut short, 4, &CpuSetInformation.to_le_bytes());
+        assert_eq!(
+            parse_states(&[&short]),
+            Err(DetectError::Malformed(CPU_SETS))
+        );
+
+        // Asking this machine works, and says of each CPU Set how it
+        // stands, once. That it is about the same CPUs as a processor read
+        // at another moment is not asked of it here: processors can be
+        // added in between.
+        let states = cpu_set_states().unwrap();
+        assert_ne!(states, []);
+        for state in &states {
+            let same = states.iter().filter(|other| other.id == state.id);
+            assert_eq!(same.count(), 1, "{:?}", state.id);
         }
     }
 

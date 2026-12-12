@@ -150,10 +150,15 @@ const DOCTOR_USAGE: &str = "\
 Look for what keeps corelane from doing its work.
 
 Looks at the processor, your configuration, whether a corelane is running
-and what `corelane install` put in place, at Game Mode and what else on this
-machine parks cores, and at other programs that may set cores. From an
-elevated terminal it also looks at what corelane has on record as changed
-and not put back.
+and what `corelane install` put in place, and at other programs that may set
+cores. From an elevated terminal it also looks at what corelane has on
+record as changed and not put back.
+
+It looks as well at what else on this machine has a say in where programs
+run: Game Mode, the service AMD installs for processors with 3D V-Cache,
+what Windows' power configuration says of core parking, and the CPUs that
+are parked. On a processor with `cache` and `freq` cores it also shows the
+scheduling classes Windows gave each of the two.
 
 Then it lists what needs putting right and what is worth knowing, each with
 what to do about it. It only looks: nothing is changed, and it gives no
