@@ -477,7 +477,11 @@ impl Icon {
     /// The icon for a glyph, `size` pixels wide and high. If Windows will
     /// not make it, the icon every program without one gets.
     fn new(glyph: Glyph, size: i32) -> Self {
-        let image = icon::image(glyph, u32::try_from(size).unwrap_or(16));
+        let image = icon::image(
+            &icon::Picture::of_glyph(glyph),
+            u32::try_from(size).unwrap_or(16),
+            &crate::palette::Appearance::default().icon(),
+        );
         let length = u32::try_from(image.len()).unwrap_or(0);
         // SAFETY: `image` is valid for `length` bytes, and is an icon
         // image in the format version 3, which the fourth argument says.

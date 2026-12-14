@@ -1,4 +1,4 @@
-//! One theme for the taskbar and the core map. Colours are 0xRRGGBB.
+//! One theme for the taskbar and the core map. Colours are `0xRR_GG_BB`.
 
 /// A colour without an alpha channel.
 pub type Colour = u32;
@@ -79,19 +79,19 @@ impl Appearance {
             IconPalette::Contrast(c)
         } else if self.light {
             IconPalette::Normal {
-                load: [0x748195, 0x576578],
-                alert: [0x8a2800, 0x601a00],
-                game: 0x00090c,
-                pause: 0x3a424e,
-                stop: 0xb51e33,
+                load: [0x74_81_95, 0x57_65_78],
+                alert: [0x8a_28_00, 0x60_1a_00],
+                game: 0x00_09_0c,
+                pause: 0x3a_42_4e,
+                stop: 0xb5_1e_33,
             }
         } else {
             IconPalette::Normal {
-                load: [0x657589, 0x8292a7],
-                alert: [0xff9958, 0xffcb85],
-                game: 0xfffff0,
-                pause: 0xe7eaef,
-                stop: 0xff7c72,
+                load: [0x65_75_89, 0x82_92_a7],
+                alert: [0xff_99_58, 0xff_cb_85],
+                game: 0xff_ff_f0,
+                pause: 0xe7_ea_ef,
+                stop: 0xff_7c_72,
             }
         }
     }
@@ -120,32 +120,32 @@ impl Appearance {
             }
         } else if self.light {
             Palette {
-                panel: 0xeeeeee,
-                fg: 0x171717,
-                dim: 0x455367,
-                ok: 0x004331,
-                warn: 0x8a3300,
-                stop: 0xb51e33,
-                slate: 0x576a8b,
-                load: 0x50647c,
-                track: 0xd2d7dd,
-                hover: 0xe3e3e3,
-                edge: 0xcecece,
+                panel: 0xee_ee_ee,
+                fg: 0x17_17_17,
+                dim: 0x45_53_67,
+                ok: 0x00_43_31,
+                warn: 0x8a_33_00,
+                stop: 0xb5_1e_33,
+                slate: 0x57_6a_8b,
+                load: 0x50_64_7c,
+                track: 0xd2_d7_dd,
+                hover: 0xe3_e3_e3,
+                edge: 0xce_ce_ce,
                 highlight: None,
             }
         } else {
             Palette {
-                panel: 0x1c1c1c,
-                fg: 0xfafafa,
-                dim: 0xb5c3d6,
-                ok: 0x70e6bc,
-                warn: 0xffb277,
-                stop: 0xff7c72,
-                slate: 0x8295b4,
-                load: 0x94a9c2,
-                track: 0x34383d,
-                hover: 0x292929,
-                edge: 0x3e3e3e,
+                panel: 0x1c_1c_1c,
+                fg: 0xfa_fa_fa,
+                dim: 0xb5_c3_d6,
+                ok: 0x70_e6_bc,
+                warn: 0xff_b2_77,
+                stop: 0xff_7c_72,
+                slate: 0x82_95_b4,
+                load: 0x94_a9_c2,
+                track: 0x34_38_3d,
+                hover: 0x29_29_29,
+                edge: 0x3e_3e_3e,
                 highlight: None,
             }
         }
@@ -160,8 +160,8 @@ pub(crate) fn bgra(rgb: Colour, alpha: u8) -> [u8; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn luminance(c: Colour) -> f64 {
-        let [b, g, r, _] = bgra(c, 255);
+    fn luminance(rgb: Colour) -> f64 {
+        let [b, g, r, _] = bgra(rgb, 255);
         let linear = |channel| {
             let v = f64::from(channel) / 255.;
             if v <= 0.04045 {
@@ -186,7 +186,7 @@ mod tests {
                 light,
                 contrast: None,
             };
-            let p = theme.panel();
+            let panel = theme.panel();
             let IconPalette::Normal {
                 load: [a, b],
                 alert: [c, d],
@@ -198,23 +198,23 @@ mod tests {
                 unreachable!()
             };
             for (colour, hundredths) in [a, b, c, d, game, pause, stop].into_iter().zip(expected) {
-                assert!((ratio(colour, p.panel) * 100. - f64::from(hundredths)).abs() < 0.5);
+                assert!((ratio(colour, panel.panel) * 100. - f64::from(hundredths)).abs() < 0.5);
             }
             assert!(ratio(a, b) >= 1.48);
             for load in [a, b] {
-                assert!(ratio(load, game) >= 3.14);
-                assert!((ratio(load, p.hover) * 100.).round() >= minimum * 100.);
+                assert!(ratio(load, game) * 100. >= 314.);
+                assert!((ratio(load, panel.hover) * 100.).round() >= minimum * 100.);
             }
             for alert in [c, d] {
                 for other in [a, b, game] {
                     assert!(ratio(alert, other) >= 1.47);
                 }
             }
-            for ink in [p.ok, p.slate, p.warn] {
-                assert!(ratio(ink, p.panel) >= 4.7);
+            for ink in [panel.ok, panel.slate, panel.warn] {
+                assert!(ratio(ink, panel.panel) >= 4.7);
             }
-            assert!(ratio(p.ok, p.slate) >= 1.98);
-            assert!(ratio(p.load, p.track) >= 4.1);
+            assert!(ratio(panel.ok, panel.slate) >= 1.98);
+            assert!(ratio(panel.load, panel.track) >= 4.1);
         }
     }
 }
