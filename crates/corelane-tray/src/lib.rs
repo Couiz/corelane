@@ -13,6 +13,7 @@
 mod app;
 pub mod icon;
 pub mod model;
+pub mod palette;
 pub mod wide;
 
 #[cfg(windows)]
