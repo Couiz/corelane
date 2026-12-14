@@ -78,6 +78,29 @@ pub enum Stripe {
     Missing,
 }
 
+/// Sort and group only in the icon, leaving the map in physical order.
+pub fn picture(scene: &crate::scene::Scene) -> Picture {
+    let row = |b: &crate::scene::Bank| Row {
+        cores: b.cores.iter().map(|c| (c.load, c.siblings)).collect(),
+        alert: b.alert,
+        past: b.past,
+    };
+    let rows = match scene.banks.as_slice() {
+        [first, second] => Rows::Two {
+            upper: row(first),
+            lower: row(second),
+        },
+        [all] => Rows::One(row(all)),
+        _ => return Picture::of_glyph(Glyph::of(&scene.status)),
+    };
+    let stripe = scene.playing.then(|| {
+        scene
+            .share
+            .map_or(Stripe::Missing, |s| Stripe::Share { on: s.on, of: s.of })
+    });
+    Picture::Bars(Bars { rows, stripe })
+}
+
 type Pixel = [u8; 4];
 
 struct Ink {

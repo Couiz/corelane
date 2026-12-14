@@ -1,0 +1,542 @@
+//! One view of the latest sample for the icon, its tip and the core map.
+
+use crate::model::{self, Status};
+use crate::palette::Appearance;
+use corelane_core::meter::{
+    Alert, Assignment, CoreReading, Finding, GameReading, Monitor, Past, Reading, Share, Split, Why,
+};
+use std::time::{Duration, Instant};
+
+/// Meter state copied while holding the lock.
+#[derive(Clone, Debug, Default)]
+pub struct BenchView {
+    /// Last interval, if one was available.
+    pub reading: Option<Reading>,
+    /// Debounced verdict and earlier alerts.
+    pub monitor: Monitor,
+    /// Taskbar and system colours.
+    pub appearance: Appearance,
+}
+
+/// Which process class a mark belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    /// A game and its children.
+    Game,
+    /// Programs managed on the other bank.
+    Apps,
+}
+
+/// One row of permissions, in physical core order.
+#[derive(Clone, Debug)]
+pub struct Mark {
+    /// Which symbol to use.
+    pub owner: Owner,
+    /// Whether these are unexpected defaults.
+    pub extra: bool,
+    /// Which cells to light.
+    pub cells: Vec<bool>,
+}
+
+impl Mark {
+    /// Caption beside the marks.
+    pub fn label(&self) -> &'static str {
+        if self.extra { "Extra" } else { "Assigned" }
+    }
+}
+
+/// One row of loads and the marks under it.
+#[derive(Clone, Debug)]
+pub struct Bank {
+    /// Name of this group.
+    pub name: &'static str,
+    /// Load and parking in physical order.
+    pub cores: Vec<CoreReading>,
+    /// Whether the live alert concerns this group.
+    pub alert: bool,
+    /// Whether to show detached dashes.
+    pub past: bool,
+    /// Assigned first, extra second.
+    pub marks: Vec<Mark>,
+}
+
+/// Text for a resolved alert.
+#[derive(Clone, Debug)]
+pub struct Review {
+    /// Bank number.
+    pub bank: usize,
+    /// Local time.
+    pub time: String,
+    /// Short description.
+    pub issue: String,
+    /// Time and game for the expanded row.
+    pub heading: String,
+    /// What the counters showed.
+    pub proof: String,
+    /// Whether the alert still belongs in the tooltip.
+    pub unread: bool,
+}
+
+/// All the data to display for one frame.
+#[derive(Clone, Debug)]
+pub struct Scene {
+    /// Status for the static looks.
+    pub status: Status,
+    /// Theme of both surfaces.
+    pub appearance: Appearance,
+    /// First line.
+    pub title: String,
+    /// Reason for stopping or for showing only one bank.
+    pub subtitle: Option<String>,
+    /// Tooltip and window verdict.
+    pub verdict: Option<String>,
+    /// Which badge to show.
+    pub finding: Finding,
+    /// Live alert with the time qualifier, if needed.
+    pub note: Option<String>,
+    /// Caption of the app symbol.
+    pub tag: Option<&'static str>,
+    /// Whether a game is running, even if time is missing.
+    pub playing: bool,
+    /// What part of the stripe to fill.
+    pub share: Option<Share>,
+    /// Upper then lower, or all.
+    pub banks: Vec<Bank>,
+    /// Resolved alerts in bank order.
+    pub history: Vec<Review>,
+    /// Bank of the last resolved alert.
+    pub latest: Option<usize>,
+}
+
+fn issue(alert: &Alert) -> String {
+    match alert {
+        Alert::Parked { .. } => "Other cores parked".into(),
+        Alert::Spill { .. } => "Game on other cores".into(),
+        Alert::Contention { source, .. } => format!(
+            "{} on game cores",
+            source.as_deref().unwrap_or("Other work")
+        ),
+    }
+}
+
+fn proof(alert: &Alert) -> String {
+    match alert {
+        Alert::Parked { cores: 1 } => "1 other core was parked.".into(),
+        Alert::Parked { cores } => format!("{cores} other cores were parked."),
+        Alert::Spill { percent } => {
+            format!("At least {percent}% of game CPU time ran on other cores.")
+        }
+        Alert::Contention { source, percent } => format!(
+            "{} used at least {percent}% of busy time on game cores.",
+            source.as_deref().unwrap_or("Other work")
+        ),
+    }
+}
+
+fn review(bank: usize, past: &Past, unread: bool) -> Review {
+    let time = format!("{:02}:{:02}", past.at.hour, past.at.minute);
+    Review {
+        bank,
+        heading: format!("{time} · {}", past.game),
+        time,
+        issue: issue(&past.alert),
+        proof: proof(&past.alert),
+        unread,
+    }
+}
+
+fn marks(game: &GameReading, bank: usize, finding: &Finding) -> Vec<Mark> {
+    let mut marks = Vec::new();
+    let (own, other, owner, visitor) = if bank == 0 {
+        (&game.game_sets, &game.app_sets, Owner::Game, Owner::Apps)
+    } else {
+        (&game.app_sets, &game.game_sets, Owner::Apps, Owner::Game)
+    };
+    if let Assignment::Known { assigned, .. } = own {
+        marks.push(Mark {
+            owner,
+            extra: false,
+            cells: assigned.clone(),
+        });
+    }
+    if matches!(
+        (bank, finding),
+        (0, Finding::Alert(Alert::Contention { .. })) | (1, Finding::Alert(Alert::Spill { .. }))
+    ) && let Assignment::Known { extra, .. } = other
+        && extra.contains(&true)
+    {
+        marks.push(Mark {
+            owner: visitor,
+            extra: true,
+            cells: extra.clone(),
+        });
+    }
+    marks
+}
+
+impl Scene {
+    /// Accessible window title.
+    pub fn summary(&self) -> String {
+        self.verdict
+            .as_ref()
+            .or(self.subtitle.as_ref())
+            .map_or_else(
+                || self.title.clone(),
+                |text| format!("{} · {text}", self.title),
+            )
+    }
+
+    fn game(&mut self, game: &GameReading, monitor: &Monitor, upper: &str, split: bool) {
+        self.playing = true;
+        self.title = game.title();
+        if !split {
+            self.subtitle = Some("No split needed".into());
+            return;
+        }
+        self.tag = (game.app_sets != Assignment::Absent).then_some("Managed apps");
+        self.finding = match monitor.shown() {
+            Finding::None => Finding::Unclear(Why::Inconclusive),
+            Finding::Kept
+                if !matches!(game.game_sets, Assignment::Known { .. })
+                    || game.app_sets == Assignment::Unknown
+                    || game.g.is_none() =>
+            {
+                Finding::Unclear(Why::Inconclusive)
+            }
+            other => other.clone(),
+        };
+        self.verdict = Some(match &self.finding {
+            Finding::Kept => format!("At least 90% of game CPU time on {upper}"),
+            Finding::Alert(alert) => {
+                let text = issue(alert);
+                self.note = Some(if self.history.is_empty() {
+                    text.clone()
+                } else {
+                    format!("Now · {text}")
+                });
+                text
+            }
+            Finding::Unclear(Why::GameUnrestricted) => "Game unrestricted".into(),
+            Finding::Unclear(Why::AppsUnknown) => "App assignments unknown".into(),
+            Finding::Unclear(Why::Inconclusive) | Finding::None => "Placement unclear".into(),
+        });
+    }
+}
+
+/// Composes a frame, discarding measurements more than three seconds old.
+pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
+    let title = match status {
+        Status::Starting => "Starting",
+        Status::Paused => "Paused",
+        Status::Stopped(_) => "Stopped",
+        Status::Running => "Running",
+    };
+    let mut scene = Scene {
+        status: status.clone(),
+        appearance: bench.appearance,
+        title: title.into(),
+        subtitle: match status {
+            Status::Stopped(why) => why.lines().next().map(corelane_core::text::plain),
+            _ => None,
+        },
+        verdict: None,
+        finding: Finding::None,
+        note: None,
+        tag: None,
+        playing: false,
+        share: None,
+        banks: Vec::new(),
+        history: Vec::new(),
+        latest: None,
+    };
+    if *status != Status::Running {
+        return scene;
+    }
+    let monitor = &bench.monitor;
+    scene.latest = monitor.latest();
+    scene.history = (0..2)
+        .filter_map(|i| Some(review(i, monitor.past(i)?, monitor.unreviewed(i))))
+        .collect();
+    let Some(reading) = bench
+        .reading
+        .as_ref()
+        .filter(|r| now.saturating_duration_since(r.taken) <= Duration::from_secs(3))
+    else {
+        return scene;
+    };
+    let (upper, lower) = match reading.split {
+        Some(Split::Cache) => ("Game cores", "Other cores"),
+        Some(Split::Hybrid) => ("P cores", "E cores"),
+        None => ("All cores", ""),
+    };
+    if let Some(game) = &reading.game {
+        scene.share = reading.share();
+        scene.game(game, monitor, upper, reading.split.is_some());
+    } else {
+        "No game".clone_into(&mut scene.title);
+    }
+    for (i, (name, cores)) in [(upper, &reading.upper), (lower, &reading.lower)]
+        .into_iter()
+        .enumerate()
+    {
+        if name.is_empty() {
+            continue;
+        }
+        scene.banks.push(Bank {
+            name,
+            cores: cores.clone(),
+            alert: matches!(&scene.finding,Finding::Alert(a) if a.bank()==i),
+            past: monitor.unreviewed(i),
+            marks: reading
+                .game
+                .as_ref()
+                .filter(|_| reading.split.is_some())
+                .map(|g| marks(g, i, &scene.finding))
+                .unwrap_or_default(),
+        });
+    }
+    scene
+}
+
+/// The shell field is cut at a UTF-16 character boundary by [`crate::wide::field`].
+pub fn tooltip(scene: &Scene) -> String {
+    if scene.status != Status::Running {
+        return model::tooltip(&scene.status);
+    }
+    let mut tip = format!("corelane: {}", scene.title);
+    if let Some(text) = &scene.verdict {
+        tip.push_str(" · ");
+        tip.push_str(text);
+    }
+    for past in scene.history.iter().filter(|p| p.unread) {
+        tip.push_str(" · ");
+        tip.push_str(&past.time);
+        tip.push_str(" · ");
+        tip.push_str(&past.issue);
+    }
+    tip
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::icon::{self, Bars, Picture, Rows, Stripe};
+    use crate::wide::field;
+    use corelane_core::meter::{Bounds, Clock, Load};
+
+    pub(crate) fn reading() -> Reading {
+        let known = Assignment::Known {
+            assigned: vec![true; 8],
+            extra: vec![false; 8],
+            offenders: vec![],
+        };
+        let bank = vec![
+            CoreReading {
+                load: Load { busy: 1, total: 2 },
+                siblings: 2,
+                parked: false
+            };
+            8
+        ];
+        Reading {
+            taken: Instant::now(),
+            split: Some(Split::Cache),
+            upper: bank.clone(),
+            lower: bank,
+            game: Some(GameReading {
+                name: "Game".into(),
+                more: 0,
+                g: Some(100),
+                x: None,
+                a: Bounds { min: 100, max: 100 },
+                b: Bounds { min: 5, max: 5 },
+                inconsistent: false,
+                game_sets: known.clone(),
+                app_sets: known,
+            }),
+        }
+    }
+
+    pub(crate) fn take(bench: &mut BenchView, r: Reading) {
+        for _ in 0..3 {
+            bench.monitor.take(&r, Clock { hour: 8, minute: 5 });
+        }
+        bench.reading = Some(r);
+    }
+
+    pub(crate) fn frame(r: Reading) -> Scene {
+        let mut bench = BenchView::default();
+        take(&mut bench, r);
+        compose(&Status::Running, &bench, Instant::now())
+    }
+
+    #[test]
+    fn static_states_and_old_readings() {
+        let r = reading();
+        let now = r.taken + Duration::from_secs(4);
+        let bench = BenchView {
+            reading: Some(r),
+            ..Default::default()
+        };
+        for (status, title, picture) in [
+            (Status::Starting, "Starting", Picture::Lanes),
+            (Status::Paused, "Paused", Picture::Pause),
+            (
+                Status::Stopped("Bad file\nMore".into()),
+                "Stopped · Bad file",
+                Picture::Stop,
+            ),
+            (Status::Running, "Running", Picture::Lanes),
+        ] {
+            let scene = compose(&status, &bench, now);
+            assert_eq!(scene.summary(), title);
+            assert_eq!(icon::picture(&scene), picture);
+            if status == Status::Running {
+                assert_eq!(tooltip(&scene), "corelane: Running");
+            } else {
+                assert_eq!(tooltip(&scene), model::tooltip(&status));
+            }
+        }
+    }
+
+    #[test]
+    fn playing_on_two_banks_or_one_and_then_leaving() {
+        let mut r = reading();
+        let scene = frame(r.clone());
+        assert_eq!(scene.tag, Some("Managed apps"));
+        assert_eq!(
+            scene.summary(),
+            "Game · At least 90% of game CPU time on Game cores"
+        );
+        assert_eq!(scene.banks.last().unwrap().name, "Other cores");
+        assert_eq!(
+            scene.banks.first().unwrap().marks.first().unwrap().label(),
+            "Assigned"
+        );
+        assert!(matches!(
+            icon::picture(&scene),
+            Picture::Bars(Bars {
+                stripe: Some(Stripe::Share { on: 95, of: 100 }),
+                ..
+            })
+        ));
+        r.split = Some(Split::Hybrid);
+        r.game.as_mut().unwrap().more = 1;
+        let scene = frame(r.clone());
+        assert_eq!(scene.banks.last().unwrap().name, "E cores");
+        assert_eq!(
+            tooltip(&scene),
+            "corelane: Game +1 · At least 90% of game CPU time on P cores"
+        );
+        r.split = None;
+        let scene = frame(r.clone());
+        assert_eq!(scene.summary(), "Game +1 · No split needed");
+        assert_eq!(scene.banks.first().unwrap().name, "All cores");
+        assert!(matches!(
+            icon::picture(&scene),
+            Picture::Bars(Bars {
+                rows: Rows::One(_),
+                ..
+            })
+        ));
+        r.game = None;
+        let scene = frame(r);
+        assert_eq!(scene.summary(), "No game");
+        assert!(matches!(
+            icon::picture(&scene),
+            Picture::Bars(Bars { stripe: None, .. })
+        ));
+    }
+
+    #[test]
+    fn uncertain_placement_hides_only_affected_rows() {
+        let mut r = reading();
+        r.game.as_mut().unwrap().app_sets = Assignment::Unknown;
+        let scene = frame(r.clone());
+        assert_eq!(scene.summary(), "Game · App assignments unknown");
+        assert_eq!(scene.banks.last().unwrap().marks.len(), 0);
+        assert_eq!(scene.banks.first().unwrap().marks.len(), 1);
+        r.game.as_mut().unwrap().game_sets = Assignment::Unrestricted;
+        assert_eq!(frame(r.clone()).summary(), "Game · Game unrestricted");
+        r.game.as_mut().unwrap().g = None;
+        let scene = frame(r);
+        assert_eq!(scene.summary(), "Game · Placement unclear");
+        assert!(matches!(
+            icon::picture(&scene),
+            Picture::Bars(Bars {
+                stripe: Some(Stripe::Missing),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn alerts_are_live_then_in_history_then_reviewed() {
+        let mut bench = BenchView::default();
+        let mut r = reading();
+        r.game.as_mut().unwrap().a = Bounds { min: 80, max: 80 };
+        take(&mut bench, r);
+        let show = |b: &BenchView| compose(&Status::Running, b, Instant::now());
+        let scene = show(&bench);
+        assert_eq!(scene.note.as_deref(), Some("Game on other cores"));
+        assert!(scene.banks.last().unwrap().alert);
+        let mut r = reading();
+        r.game.as_mut().unwrap().a = Bounds { min: 150, max: 150 };
+        take(&mut bench, r);
+        let scene = show(&bench);
+        assert_eq!(
+            scene.note.as_deref(),
+            Some("Now · Other work on game cores")
+        );
+        assert_eq!(
+            tooltip(&scene),
+            "corelane: Game · Other work on game cores · 08:05 · Game on other cores"
+        );
+        assert_eq!(
+            scene.history.first().unwrap().proof,
+            "At least 20% of game CPU time ran on other cores."
+        );
+        let mut r = reading();
+        r.game = None;
+        take(&mut bench, r);
+        let mut scene = show(&bench);
+        assert_eq!(
+            tooltip(&scene),
+            "corelane: No game · 08:05 · Other work on game cores · 08:05 · Game on other cores"
+        );
+        let past = scene.history.first().unwrap();
+        assert_eq!(past.heading, "08:05 · Game");
+        assert_eq!(
+            past.proof,
+            "Other work used at least 33% of busy time on game cores."
+        );
+        scene.title = "x".repeat(90);
+        let tip = field::<128>(&tooltip(&scene));
+        assert_eq!(tip.iter().position(|v| *v == 0), Some(127));
+        bench.monitor.review();
+        assert_eq!(tooltip(&show(&bench)), "corelane: No game");
+        assert!(show(&bench).banks.iter().all(|b| !b.past));
+    }
+
+    #[test]
+    fn proof_names_only_proven_work_and_counts_parked_cores() {
+        let alert = Alert::Contention {
+            source: Some("Render".into()),
+            percent: 21,
+        };
+        assert_eq!(issue(&alert), "Render on game cores");
+        assert_eq!(
+            proof(&alert),
+            "Render used at least 21% of busy time on game cores."
+        );
+        assert_eq!(issue(&Alert::Parked { cores: 1 }), "Other cores parked");
+        assert_eq!(
+            proof(&Alert::Parked { cores: 1 }),
+            "1 other core was parked."
+        );
+        assert_eq!(
+            proof(&Alert::Parked { cores: 4 }),
+            "4 other cores were parked."
+        );
+    }
+}
