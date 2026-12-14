@@ -168,6 +168,15 @@ impl<P: Processes> Applier<P> {
         &self.journal
     }
 
+    /// Reads the value the process has now.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason the process could not be read.
+    pub fn current(&self, process: ProcessKey, property: Property) -> Result<Value, ProcessError> {
+        self.processes.read(process, property)
+    }
+
     /// Gives each process the value asked for, and returns what came of each
     /// request, in the order they were given.
     ///

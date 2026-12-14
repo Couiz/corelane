@@ -324,6 +324,7 @@ pub fn report(report: &crate::run::Report, topology: &Topology) -> Option<String
         Report::Paused => Some("paused: everything is put back".to_owned()),
         Report::Resumed => Some("going on: looking at every process".to_owned()),
         Report::Reloaded => Some("the configuration was read again".to_owned()),
+        Report::Roster(_) | Report::Reasserted(_) => None,
         Report::Notice(what) => notice(what, topology),
     }
 }

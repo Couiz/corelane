@@ -43,6 +43,7 @@ const BELOW: Value = Value::Priority(PriorityClass::BelowNormal);
 /// Processes that exist only in memory.
 #[derive(Default)]
 struct Fake {
+    ignore_writes: Cell<bool>,
     values: RefCell<BTreeMap<(ProcessKey, Property), Value>>,
     /// Ids of processes that refuse every change.
     refusing: RefCell<BTreeSet<u32>>,
@@ -101,7 +102,9 @@ impl Processes for Fake {
             self.refuse_next.set(self.refuse_next.get() - 1);
             return Err(ProcessError::Denied);
         }
-        *slot = value.clone();
+        if !self.ignore_writes.get() {
+            *slot = value.clone();
+        }
         Ok(())
     }
 }
@@ -3870,4 +3873,136 @@ cores = "freq"
         ]
     );
     assert_eq!(machine.cores(510), anywhere());
+}
+
+#[test]
+fn roster_follows_the_game_and_the_background_switch() {
+    let machine = Machine::new("roster");
+    let mut engine = machine.engine();
+    for facts in [
+        program(10, "render.exe"),
+        program(11, "steam.exe"),
+        program(12, "voice.exe"),
+        program(OWN, "own.exe"),
+        Facts {
+            image: Some(at(r"C:\Windows\service.exe")),
+            ..program(13, "service.exe")
+        },
+    ] {
+        run(&machine, &mut engine, facts);
+    }
+    assert_eq!(engine.roster(), Roster::default());
+    run(&machine, &mut engine, program(14, "encoder.exe"));
+    let encoder = engine.roster().apps.pop().unwrap();
+    assert_eq!(encoder.process, key(14));
+    assert_eq!(
+        encoder.target.clone().map(Value::CpuSets),
+        Some(sets("freq:no-smt"))
+    );
+    assert_eq!(encoder.root, None);
+    let game = program(20, "game.exe");
+    run(&machine, &mut engine, game.clone());
+    run(
+        &machine,
+        &mut engine,
+        child_of(20, program(21, "helper.exe")),
+    );
+    let roster = engine.roster();
+    assert_eq!(roster.games.len(), 2);
+    for (member, pid) in roster.games.into_iter().zip([20, 21]) {
+        assert_eq!(member.process, key(pid));
+        assert_eq!(member.sequence, Some(u64::from(pid)));
+        assert_eq!(member.root, game.image);
+        assert_eq!(member.target.map(Value::CpuSets), Some(sets("cache")));
+    }
+    let [app, rule] = roster.apps.as_slice() else {
+        panic!("expected both apps")
+    };
+    assert_eq!(rule, &encoder);
+    assert_eq!(app.process, key(10));
+    assert_eq!(app.target.clone().map(Value::CpuSets), Some(sets("freq")));
+    engine.release().unwrap();
+    assert_eq!(engine.roster(), Roster::default());
+}
+
+#[test]
+fn roster_keeps_inactive_games_but_skips_missing_processes() {
+    let machine = Machine::new("roster-inactive");
+    let mut engine = machine.engine_with(CONFIG, &ryzen_9800x3d());
+    run(&machine, &mut engine, program(20, "game.exe"));
+    assert_eq!(engine.roster().games.pop().unwrap().target, None);
+    machine.fake.closed.borrow_mut().insert(20);
+    engine.sync(Vec::new()).unwrap();
+    assert_eq!(engine.known(), 1);
+    assert_eq!(engine.roster(), Roster::default());
+}
+
+#[test]
+fn placing_again_puts_back_the_intervening_change_at_stop() {
+    let machine = Machine::new("place-again");
+    let mut engine = machine.engine();
+    run(&machine, &mut engine, program(10, "game.exe"));
+    run(&machine, &mut engine, program(11, "render.exe"));
+    run(&machine, &mut engine, program(12, "voice.exe"));
+    machine.fake.set(11, sets("cache"));
+    let (notices, answers) = engine.reassert(&[key(90), key(11), key(12)]).unwrap();
+    assert!(matches!(
+        notices.as_slice(),
+        [Notice::Placed {
+            source: Source::Background,
+            outcome: Ok(Applied::Changed),
+            ..
+        }]
+    ));
+    assert_eq!(
+        answers.iter().map(|r| r.outcome).collect::<Vec<_>>(),
+        [
+            Reassertion::NoTarget,
+            Reassertion::Verified,
+            Reassertion::NoTarget
+        ]
+    );
+    assert_eq!(machine.cores(11), sets("freq"));
+    let (notices, answers) = engine.reassert(&[key(11)]).unwrap();
+    assert!(matches!(
+        notices.as_slice(),
+        [Notice::Placed {
+            outcome: Ok(Applied::Kept),
+            ..
+        }]
+    ));
+    assert_eq!(answers.first().unwrap().outcome, Reassertion::Verified);
+    engine.stop().unwrap();
+    assert_eq!(machine.cores(11), sets("cache"));
+}
+
+#[test]
+fn placing_again_checks_the_write_and_forgets_the_departed() {
+    let machine = Machine::new("check-again");
+    let mut engine = machine.engine();
+    run(&machine, &mut engine, program(10, "game.exe"));
+    machine.fake.set(10, sets("freq"));
+    machine.fake.refuse_next.set(1);
+    let mut ask = || {
+        engine
+            .reassert(&[key(10)])
+            .unwrap()
+            .1
+            .pop()
+            .unwrap()
+            .outcome
+    };
+    assert_eq!(
+        ask(),
+        Reassertion::Failed(ApplyError::Process(ProcessError::Denied))
+    );
+    machine.fake.ignore_writes.set(true);
+    assert_eq!(ask(), Reassertion::Differs);
+    machine.fake.exit(10);
+    assert_eq!(
+        ask(),
+        Reassertion::Failed(ApplyError::Process(ProcessError::Gone))
+    );
+    assert_eq!(engine.known(), 0);
+    assert!(!engine.background_applies());
 }
