@@ -8,3 +8,7 @@ mod map;
 pub use map::{Bank, Core, CoreMap, Split};
 mod times;
 pub use times::{Bounds, CpuTimes, Load};
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{MeterError, processor_times};
