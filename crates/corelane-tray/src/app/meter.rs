@@ -195,8 +195,11 @@ fn run(shared: &Shared) {
         let mut changed = bench.view.appearance != appearance;
         bench.view.appearance = appearance;
         let failure = bench.view.expire(finished);
-        // A pause, a new engine, a newer roster or a repair can overtake a sample.
-        if !bench.reset && !bench.poke && bench.mode == mode && bench.roster == roster {
+        // A pause, a new engine or a repair can overtake a sample. A newer
+        // roster does not: a game that starts or ends changes it several
+        // times a second, and dropping those samples left the map without
+        // cores. The next sample, a second later, has the newer roster.
+        if !bench.reset && !bench.poke && bench.mode == mode {
             changed |= reading.is_some() || bench.view.reading.is_some();
             if let Some(r) = &reading {
                 bench.view.monitor.take(r, now);
