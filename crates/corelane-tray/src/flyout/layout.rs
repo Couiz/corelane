@@ -1,7 +1,7 @@
 use super::{Action, Display, Glyph, Pattern, Rect, Shape, Style, Target, Text};
 use crate::model::Status;
 use crate::palette::{Colour, Palette};
-use crate::scene::{Bank, Mark, Owner, Scene};
+use crate::scene::{Bank, Mark, Owner, Repair, Scene};
 use corelane_core::meter::{Alert, Finding};
 
 /// Measures the same font that will draw the text.
@@ -422,9 +422,17 @@ impl Builder<'_> {
                 Owner::Game => Glyph::Controller,
             };
             self.glyph(glyph, colour, self.px(15), center, 18);
+            let width = right - self.px(23) - left;
+            // Shorten the name, not the end, so the button still says what
+            // it does and where to.
+            let mut label = repair.label.clone();
+            let mut name = repair.name.clone();
+            while self.width(&label, Style::Bold) > width && name.pop().is_some() {
+                label = Repair::text(repair.owner, &format!("{name}…"));
+            }
             self.text(
-                &repair.label,
-                Rect::new(left, row.y, right - self.px(23) - left, row.h),
+                &label,
+                Rect::new(left, row.y, width, row.h),
                 Style::Bold,
                 colour,
             );
@@ -787,5 +795,27 @@ mod tests {
                     .any(|t| t.value == format!("Not confirmed: {why}"))
             );
         }
+    }
+
+    #[test]
+    fn a_long_name_gives_way_before_where_the_repair_goes() {
+        use crate::scene::tests::contention;
+        let mut bench = BenchView::default();
+        for _ in 0..3 {
+            take(&mut bench, contention(1));
+        }
+        let mut scene = scene::compose(&Status::Running, &bench, Instant::now());
+        let repair = scene.repair.as_mut().unwrap();
+        repair.name = "a-very-long-background-program".into();
+        repair.label = Repair::text(repair.owner, &repair.name);
+        let shown = panel(&scene);
+        let label = shown
+            .texts
+            .iter()
+            .find(|t| t.value.starts_with("Move "))
+            .unwrap();
+        assert!(label.value.ends_with("… to other cores"), "{}", label.value);
+        assert!(label.value.len() < "Move a-very-long-background-program to other cores".len());
+        assert!(i32::try_from(label.value.chars().count()).unwrap() * 7 <= label.rect.w);
     }
 }

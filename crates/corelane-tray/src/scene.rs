@@ -120,29 +120,39 @@ pub struct Repair {
     pub owner: Owner,
     /// Button text.
     pub label: String,
+    /// The program named in the text, which gives way first when the text
+    /// is too long.
+    pub name: String,
     /// Only the processes responsible for the extra marks.
     pub offenders: Vec<ProcessKey>,
     /// False while an answer is outstanding.
     pub enabled: bool,
 }
 
+impl Repair {
+    /// The button text for a program name, whole or shortened.
+    pub fn text(owner: Owner, name: &str) -> String {
+        match owner {
+            Owner::Apps => format!("Move {name} to other cores"),
+            Owner::Game => format!("Keep {name} on game cores"),
+        }
+    }
+}
+
 fn repair(scene: &Scene, game: &GameReading, fix: &Fix) -> Option<Repair> {
-    let (owner, label, sets) = match &scene.finding {
-        Finding::Alert(Alert::Contention { .. }) => (
-            Owner::Apps,
-            format!("Move {} to other cores", game.app_sets.source()?),
-            &game.app_sets,
-        ),
-        Finding::Alert(Alert::Spill { .. }) if !game.game_sets.offenders().is_empty() => (
-            Owner::Game,
-            format!("Keep {} on game cores", scene.title),
-            &game.game_sets,
-        ),
+    let (owner, name, sets) = match &scene.finding {
+        Finding::Alert(Alert::Contention { .. }) => {
+            (Owner::Apps, game.app_sets.source()?, &game.app_sets)
+        }
+        Finding::Alert(Alert::Spill { .. }) if !game.game_sets.offenders().is_empty() => {
+            (Owner::Game, scene.title.clone(), &game.game_sets)
+        }
         _ => return None,
     };
     Some(Repair {
         owner,
-        label,
+        label: Repair::text(owner, &name),
+        name,
         offenders: sets.offenders().iter().map(|o| o.process).collect(),
         enabled: !matches!(fix, Fix::Asked { .. }),
     })
