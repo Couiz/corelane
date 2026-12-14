@@ -3,16 +3,18 @@
 //! Only the counter reads need Windows. The same snapshots can be played
 //! back here without running a game or changing any process.
 
+mod judge;
 mod map;
-
-pub use map::{Bank, Core, CoreMap, Split};
+mod sample;
 mod times;
-pub use times::{Bounds, CpuTimes, Load};
+mod track;
 #[cfg(windows)]
 mod windows;
+
+pub use judge::{Alert, Finding, Share, Why, judge};
+pub use map::{Bank, Core, CoreMap, Split};
+pub use sample::{Assignment, CoreReading, GameReading, Offender, Reading, Sampler, Tick};
+pub use times::{Bounds, CpuTimes, Load};
+pub use track::{Clock, Monitor, Past};
 #[cfg(windows)]
 pub use windows::{MeterError, processor_times};
-mod sample;
-pub use sample::{Assignment, CoreReading, GameReading, Offender, Reading, Sampler, Tick};
-mod judge;
-pub use judge::{Alert, Finding, Share, Why, judge};
