@@ -6,3 +6,5 @@
 mod map;
 
 pub use map::{Bank, Core, CoreMap, Split};
+mod times;
+pub use times::{Bounds, CpuTimes, Load};
