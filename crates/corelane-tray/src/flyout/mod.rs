@@ -3,9 +3,13 @@
 
 mod draw;
 mod glyph;
+mod layout;
+mod place;
 
 pub use draw::{Pattern, Shape, paint};
 pub use glyph::Glyph;
+pub use layout::{Interaction, Measure, layout, scale};
+pub use place::{Toggle, place};
 
 use crate::palette::Colour;
 
@@ -112,8 +116,6 @@ pub struct Display {
     /// In tab order.
     pub targets: Vec<Target>,
 }
-mod layout;
-pub use layout::{Interaction, Measure, layout, scale};
 
 impl Display {
     /// The enabled row under the pointer.
@@ -135,5 +137,3 @@ impl Display {
         iter.next().or_else(|| actions.first().copied())
     }
 }
-mod place;
-pub use place::{Toggle, place};
