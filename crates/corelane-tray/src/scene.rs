@@ -218,6 +218,7 @@ impl Scene {
             }
             Finding::Unclear(Why::GameUnrestricted) => "Game unrestricted".into(),
             Finding::Unclear(Why::AppsUnknown) => "App assignments unknown".into(),
+            Finding::Unclear(Why::OthersBusy) => "Other cores too busy to tell".into(),
             Finding::Unclear(Why::Inconclusive) | Finding::None => "Placement unclear".into(),
         });
     }
