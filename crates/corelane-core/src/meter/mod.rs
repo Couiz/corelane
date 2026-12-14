@@ -12,3 +12,5 @@ pub use times::{Bounds, CpuTimes, Load};
 mod windows;
 #[cfg(windows)]
 pub use windows::{MeterError, processor_times};
+mod sample;
+pub use sample::{Assignment, CoreReading, GameReading, Offender, Reading, Sampler, Tick};
