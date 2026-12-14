@@ -3871,3 +3871,65 @@ cores = "freq"
     );
     assert_eq!(machine.cores(510), anywhere());
 }
+
+#[test]
+fn roster_follows_the_game_and_the_background_switch() {
+    let machine = Machine::new("roster");
+    let mut engine = machine.engine();
+    for facts in [
+        program(10, "render.exe"),
+        program(11, "steam.exe"),
+        program(12, "voice.exe"),
+        program(OWN, "own.exe"),
+        Facts {
+            image: Some(at(r"C:\Windows\service.exe")),
+            ..program(13, "service.exe")
+        },
+    ] {
+        run(&machine, &mut engine, facts);
+    }
+    assert_eq!(engine.roster(), Roster::default());
+    run(&machine, &mut engine, program(14, "encoder.exe"));
+    let encoder = engine.roster().apps.pop().unwrap();
+    assert_eq!(encoder.process, key(14));
+    assert_eq!(
+        encoder.target.clone().map(Value::CpuSets),
+        Some(sets("freq:no-smt"))
+    );
+    assert_eq!(encoder.root, None);
+    let game = program(20, "game.exe");
+    run(&machine, &mut engine, game.clone());
+    run(
+        &machine,
+        &mut engine,
+        child_of(20, program(21, "helper.exe")),
+    );
+    let roster = engine.roster();
+    assert_eq!(roster.games.len(), 2);
+    for (member, pid) in roster.games.into_iter().zip([20, 21]) {
+        assert_eq!(member.process, key(pid));
+        assert_eq!(member.sequence, Some(u64::from(pid)));
+        assert_eq!(member.root, game.image);
+        assert_eq!(member.target.map(Value::CpuSets), Some(sets("cache")));
+    }
+    let [app, rule] = roster.apps.as_slice() else {
+        panic!("expected both apps")
+    };
+    assert_eq!(rule, &encoder);
+    assert_eq!(app.process, key(10));
+    assert_eq!(app.target.clone().map(Value::CpuSets), Some(sets("freq")));
+    engine.release().unwrap();
+    assert_eq!(engine.roster(), Roster::default());
+}
+
+#[test]
+fn roster_keeps_inactive_games_but_skips_missing_processes() {
+    let machine = Machine::new("roster-inactive");
+    let mut engine = machine.engine_with(CONFIG, &ryzen_9800x3d());
+    run(&machine, &mut engine, program(20, "game.exe"));
+    assert_eq!(engine.roster().games.pop().unwrap().target, None);
+    machine.fake.closed.borrow_mut().insert(20);
+    engine.sync(Vec::new()).unwrap();
+    assert_eq!(engine.known(), 1);
+    assert_eq!(engine.roster(), Roster::default());
+}

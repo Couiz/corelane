@@ -58,7 +58,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::apply::{Applied, Applier, ApplyError, Release, Released};
 use crate::config::{Config, Matcher, PatternError, Placement, Priority, When};
 use crate::journal::{Change, JournalError};
-use crate::process::{Image, ProcessError, ProcessKey, Processes, Property, Value};
+use crate::process::{CpuSetIds, Image, ProcessError, ProcessKey, Processes, Property, Value};
 use crate::topology::{Group, GroupExpr, Topology};
 
 /// File names of programs `[background]` never moves, whatever folder they
@@ -227,6 +227,30 @@ fn values(placement: &Placement<'_>, priority: Option<Priority>) -> Vec<Value> {
         .into_iter()
         .chain(priority.map(|priority| Value::Priority(priority.into())))
         .collect()
+}
+
+/// A process counted as part of a game or placed on cores by the engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    /// The process, including when it was created.
+    pub process: ProcessKey,
+    /// What Windows calls the program.
+    pub image: Option<Image>,
+    /// Its place in the order of creation, when known.
+    pub sequence: Option<u64>,
+    /// The game it belongs to, including the game itself.
+    pub root: Option<Image>,
+    /// The CPU Sets asked for by the configuration in force.
+    pub target: Option<CpuSetIds>,
+}
+
+/// Who is playing and who else has a CPU Set assignment.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Roster {
+    /// Games and the processes they brought along, even without a target.
+    pub games: Vec<Member>,
+    /// Other processes the engine wants on particular cores.
+    pub apps: Vec<Member>,
 }
 
 /// What the engine is told about a process.
@@ -613,6 +637,46 @@ impl<P: Processes> Engine<P> {
     #[must_use]
     pub fn background_applies(&self) -> bool {
         self.background_on
+    }
+
+    /// Lists the games and managed programs last known to be running.
+    pub fn roster(&self) -> Roster {
+        let mut roster = Roster::default();
+        for (&process, tracked) in &self.known {
+            if tracked.unaccounted {
+                continue;
+            }
+            let target =
+                match self
+                    .setup
+                    .wanted(tracked.role, Property::CpuSets, self.background_on)
+                {
+                    Some((Value::CpuSets(ids), _)) => Some(ids.clone()),
+                    _ => None,
+                };
+            let game = self.setup.game_rule(tracked.role).is_some();
+            if !game && target.is_none() {
+                continue;
+            }
+            let root = match tracked.role {
+                Role::GameChild(_) => self.lineage.get(&process).cloned(),
+                Role::Rule(_) if game => tracked.image.clone(),
+                _ => None,
+            };
+            let members = if game {
+                &mut roster.games
+            } else {
+                &mut roster.apps
+            };
+            members.push(Member {
+                process,
+                image: tracked.image.clone(),
+                sequence: tracked.sequence,
+                root,
+                target,
+            });
+        }
+        roster
     }
 
     /// Takes note of a process that started, and places it.
