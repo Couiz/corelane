@@ -41,9 +41,9 @@ use windows_sys::core::BOOL;
 use crate::apply::Applier;
 use crate::config::{Config, PatternError};
 use crate::datadir::{DataDir, DataDirError};
-use crate::engine::{Engine, Facts, Host, Notice, Setup};
+use crate::engine::{Engine, Facts, Host, Notice, Reasserted, Roster, Setup};
 use crate::journal::{FormatError, Journal, JournalError};
-use crate::process::{Details, ProcessError, Processes, System, session_of};
+use crate::process::{Details, ProcessError, ProcessKey, Processes, System, session_of};
 use crate::topology::{self, DetectError};
 use crate::watch::{ProcessEvent, Subject, WatchError, Watcher};
 
@@ -87,6 +87,7 @@ enum Input {
     Resume,
     /// A new configuration is to take the place of the one in use.
     Reload(Box<Config>),
+    Reassert(Vec<ProcessKey>),
 }
 
 /// Whether serving has ended, for those who wait for it.
@@ -186,6 +187,13 @@ impl Remote {
         self.ask(Input::Reload(Box::new(config)))
     }
 
+    /// Asks the engine to place these processes again. The answer comes
+    /// in a [`Report::Reasserted`] if the request was taken.
+    #[must_use]
+    pub fn reassert(&self, processes: Vec<ProcessKey>) -> bool {
+        self.ask(Input::Reassert(processes))
+    }
+
     /// Puts a request where the engine will find it, and returns whether
     /// it could: not when a stop was asked for or serving has ended, since
     /// nobody would read it, and not when the engine is too far behind
@@ -255,6 +263,10 @@ pub enum Report {
     Reloaded,
     /// The engine did something.
     Notice(Notice),
+    /// The games and managed programs changed.
+    Roster(Roster),
+    /// Answers in request order, or none while paused.
+    Reasserted(Vec<Reasserted>),
 }
 
 /// Why the engine could not serve, or stopped serving.
@@ -546,6 +558,7 @@ fn start_and_serve(
         Pace {
             look_again: LOOK_AGAIN,
             lost_again: LOST_AGAIN,
+            roster_apart: Duration::from_millis(200),
         },
         &prepare,
         report,
@@ -764,6 +777,48 @@ struct Pace {
     /// How long it goes by reports alone after it did so because reports
     /// were lost, before it does so again for that reason.
     lost_again: Duration,
+    /// The least time between two different rosters.
+    roster_apart: Duration,
+}
+
+struct Publication {
+    last: Option<(Instant, Roster)>,
+    pending: bool,
+}
+
+impl Publication {
+    fn new() -> Self {
+        Self {
+            last: None,
+            pending: true,
+        }
+    }
+
+    /// Publishes a change when due, or shortens the wait so it cannot
+    /// be lost if the next process report takes a long time to come.
+    fn wait<P: Processes>(
+        &mut self,
+        engine: &Engine<P>,
+        report: &mut impl FnMut(Report),
+        apart: Duration,
+        wait: Duration,
+    ) -> Duration {
+        if self.pending {
+            if let Some((at, _)) = &self.last {
+                let left = apart.saturating_sub(at.elapsed());
+                if !left.is_zero() {
+                    return wait.min(left);
+                }
+            }
+            self.pending = false;
+            let roster = engine.roster();
+            if self.last.as_ref().is_none_or(|(_, last)| *last != roster) {
+                self.last = Some((Instant::now(), roster.clone()));
+                report(Report::Roster(roster));
+            }
+        }
+        wait
+    }
 }
 
 /// Feeds the engine until it is asked to stop.
@@ -796,6 +851,7 @@ fn pump<P: Processes>(
     report(Report::Ready {
         processes: engine.known(),
     });
+    let mut publication = Publication::new();
     let mut paused = false;
     // A configuration that came in while paused.
     let mut waiting: Option<Setup> = None;
@@ -813,7 +869,9 @@ fn pump<P: Processes>(
             look_at
         };
         let wait = next.saturating_duration_since(Instant::now());
+        let wait = publication.wait(engine, report, pace.roster_apart, wait);
         let input = inbox.receiver.recv_timeout(wait);
+        publication.pending |= input.is_ok();
         if inbox.stop.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -840,6 +898,7 @@ fn pump<P: Processes>(
                 report(Report::LostReports);
             }
             go_over(engine, surroundings, report)?;
+            publication.pending = true;
             // Counted from the end of the look. However long it took, the
             // reports get their turn before the next one.
             let now = Instant::now();
@@ -874,6 +933,16 @@ fn pump<P: Processes>(
                 }
                 go_over(engine, surroundings, report)?;
                 look_at = Instant::now() + pace.look_again;
+                continue;
+            }
+            Ok(Input::Reassert(keys)) => {
+                let (notices, results) = if paused {
+                    (Vec::new(), Vec::new())
+                } else {
+                    engine.reassert(&keys)?
+                };
+                tell(report, notices);
+                report(Report::Reasserted(results));
                 continue;
             }
             Ok(Input::Reload(config)) => {

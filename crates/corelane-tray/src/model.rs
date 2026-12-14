@@ -607,6 +607,7 @@ pub fn after(report: &corelane_core::run::Report) -> Option<Status> {
     match report {
         Report::Ready { .. } | Report::Resumed => Some(Status::Running),
         Report::Paused => Some(Status::Paused),
+        Report::Roster(_) | Report::Reasserted(_) => None,
         Report::DamagedJournal(_) | Report::LostReports | Report::Reloaded | Report::Notice(_) => {
             None
         }

@@ -262,6 +262,7 @@ fn pumping(
 ) -> Served {
     let pace = Pace {
         look_again,
+        roster_apart: Duration::from_millis(200),
         lost_again: LOST_AGAIN,
     };
     pumping_at(world, pace, test)
@@ -286,8 +287,19 @@ fn pumping_in(
     pace: Pace,
     test: impl FnOnce(&SyncSender<Input>, &Receiver<Report>),
 ) -> (Served, Vec<Report>) {
+    with_remote(dir, world, pace, |remote, reports| {
+        test(&remote.inbox, reports);
+    })
+}
+
+fn with_remote(
+    dir: &Path,
+    world: &World,
+    pace: Pace,
+    test: impl FnOnce(&Remote, &Receiver<Report>),
+) -> (Served, Vec<Report>) {
     let inbox = Inbox::new();
-    let (sender, stopper) = (inbox.sender.clone(), inbox.remote());
+    let (sender, stopper) = (inbox.remote(), inbox.remote());
     let (told, reports) = mpsc::channel();
     thread::scope(|scope| {
         let pumping = scope.spawn(move || {
@@ -440,6 +452,7 @@ fn reports_that_keep_being_lost_do_not_keep_the_engine_from_the_reports() {
     // is seen below, no second look for lost reports is behind it.
     let pace = Pace {
         look_again: Duration::from_secs(60),
+        roster_apart: Duration::from_millis(200),
         lost_again: Duration::from_secs(60),
     };
 
@@ -491,6 +504,7 @@ fn lost_reports_that_wait_their_turn_are_looked_into_without_another_report() {
     world.start(100, "game.exe");
     let pace = Pace {
         look_again: Duration::from_secs(60),
+        roster_apart: Duration::from_millis(200),
         lost_again: Duration::from_millis(300),
     };
 
@@ -585,6 +599,7 @@ fn reports_that_ended_end_serving() {
 fn unhurried() -> Pace {
     Pace {
         look_again: Duration::from_secs(60),
+        roster_apart: Duration::from_millis(200),
         lost_again: LOST_AGAIN,
     }
 }
@@ -1342,4 +1357,91 @@ fn a_process_without_an_executable_file_is_placed_once_it_is_listed_by_its_name(
     // A stop puts it back like any program.
     assert_eq!(world.fake.cores(machine.process), Value::cpu_sets([]));
     assert_eq!(world.fake.cores(browser.process), Value::cpu_sets([]));
+}
+
+fn roster(report: &Report) -> Option<Roster> {
+    if let Report::Roster(list) = report {
+        Some(list.clone())
+    } else {
+        None
+    }
+}
+
+#[test]
+fn the_roster_follows_ready_and_coalesces_starts_without_missing_the_exit() {
+    let world = World::default();
+    let game = world.start(100, "game.exe");
+    pumping(&world, LOOK_AGAIN, |inbox, reports| {
+        wait_for(reports, ready);
+        wait_for(reports, |r| {
+            roster(r).filter(|list| {
+                list.games
+                    .first()
+                    .is_some_and(|m| m.process == game.process)
+            })
+        });
+        for pid in 200..220 {
+            world.start(pid, "render.exe");
+            inbox
+                .send(Input::Event(ProcessEvent::Started {
+                    process: Subject {
+                        pid,
+                        created: Some(u64::from(pid)),
+                    },
+                    parent: None,
+                }))
+                .unwrap();
+        }
+        let mut count = 0;
+        wait_for(reports, |r| {
+            if let Report::Roster(list) = r {
+                count += 1;
+                return (list.apps.len() == 20).then_some(());
+            }
+            None
+        });
+        assert!(count < 20);
+        world.exit(&game);
+        inbox
+            .send(Input::Event(ProcessEvent::Exited {
+                process: Subject {
+                    pid: 100,
+                    created: Some(100),
+                },
+            }))
+            .unwrap();
+        wait_for(reports, |r| {
+            roster(r).filter(|list| *list == Roster::default())
+        });
+    })
+    .ended_well();
+}
+
+#[test]
+fn a_request_to_place_again_is_answered_even_while_paused() {
+    let world = World::default();
+    let game = world.start(100, "game.exe");
+    let app = world.start(101, "render.exe");
+    let dir = TempDir::new("remote-reassert");
+    with_remote(dir.path(), &world, unhurried(), |remote, reports| {
+        wait_for(reports, ready);
+        let ask = || {
+            assert!(remote.reassert(vec![game.process, app.process]));
+            wait_for(reports, |r| {
+                if let Report::Reasserted(results) = r {
+                    Some(results.iter().map(|r| r.process).collect::<Vec<_>>())
+                } else {
+                    None
+                }
+            })
+        };
+        assert_eq!(ask(), [game.process, app.process]);
+        assert!(remote.pause());
+        wait_for(reports, |r| {
+            roster(r).filter(|list| *list == Roster::default())
+        });
+        assert_eq!(ask(), []);
+    })
+    .0
+    .ended_well();
 }
