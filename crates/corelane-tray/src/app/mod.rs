@@ -18,8 +18,8 @@
 //! messages the window acts on, two get through, which the notification
 //! area needs: the icon's own message, which the taskbar sends, and the
 //! news that a taskbar was made. Neither is trusted with anything. The
-//! first can at most open the menu, whose answer is a return value and
-//! comes from the person's own keyboard and mouse; the second has the icon
+//! first can open the map or the menu. Neither accepts a command through
+//! that message. The second has the icon
 //! put in place again, once in a while however often it comes. And nothing
 //! a person opens from here runs with corelane's rights.
 //!
@@ -29,6 +29,7 @@
 //! therefore kept where the window's thread finds it by itself, and a
 //! message only wakes it: see [`Shared::wake`].
 
+mod flyout;
 mod meter;
 mod unelevated;
 
@@ -597,6 +598,7 @@ fn choose(window: HWND, entries: &[Entry], keys: &Hotkeys, x: i32, y: i32) -> Op
 struct App {
     window: HWND,
     shared: Arc<Shared>,
+    flyout: flyout::Flyout,
     icon_size: Cell<u32>,
     meter: RefCell<Option<JoinHandle<()>>>,
     /// The message Windows sends to every window when the taskbar was
@@ -678,6 +680,7 @@ impl App {
     /// Hand over a changed icon before taking any waiting notification.
     fn show(&self) {
         let scene = self.scene();
+        self.flyout.refresh(&scene);
         if !self.placed.get() {
             // SAFETY: the call takes no pointers.
             let metric = unsafe { GetSystemMetrics(SM_CXSMICON) };
@@ -1075,6 +1078,7 @@ impl App {
         if self.over.replace(true) {
             return;
         }
+        self.flyout.destroy();
         self.shared.bench().mode = meter::Mode::Stop;
         self.shared.bench_wake.notify_one();
         let remote = self.remote.borrow_mut().take();
@@ -1139,7 +1143,11 @@ impl App {
                     let [x0, x1, y0, y1, ..] = wparam.to_le_bytes();
                     let x = i32::from(i16::from_le_bytes([x0, x1]));
                     let y = i32::from(i16::from_le_bytes([y0, y1]));
-                    self.menu(x, y);
+                    if event == WM_CONTEXTMENU {
+                        self.menu(x, y);
+                    } else {
+                        self.toggle_map(x, y, event == NIN_SELECT | NINF_KEY);
+                    }
                 }
                 Some(0)
             }
@@ -1361,6 +1369,7 @@ pub fn run() -> ExitCode {
     let app = Box::into_raw(Box::new(App {
         window,
         shared: Arc::clone(&shared),
+        flyout: flyout::Flyout::default(),
         icon_size: Cell::new(16),
         meter: RefCell::new(meter::start(&shared)),
         taskbar_created,
