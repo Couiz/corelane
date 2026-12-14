@@ -112,3 +112,26 @@ pub struct Display {
     /// In tab order.
     pub targets: Vec<Target>,
 }
+mod layout;
+pub use layout::{Interaction, Measure, layout, scale};
+
+impl Display {
+    /// The enabled row under the pointer.
+    pub fn hit(&self, x: i32, y: i32) -> Option<Action> {
+        self.targets
+            .iter()
+            .find(|t| t.rect.contains(x, y))
+            .map(|t| t.action)
+    }
+
+    /// The next enabled row in tab order, wrapping at both ends.
+    pub fn tab(&self, current: Option<Action>, back: bool) -> Option<Action> {
+        let mut actions = self.targets.iter().map(|t| t.action).collect::<Vec<_>>();
+        if back {
+            actions.reverse();
+        }
+        let mut iter = actions.iter().copied();
+        let _ = iter.find(|a| Some(*a) == current);
+        iter.next().or_else(|| actions.first().copied())
+    }
+}
