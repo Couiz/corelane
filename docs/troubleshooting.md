@@ -62,6 +62,32 @@ Another program has that key combination: corelane's menu shows the hotkeys it d
 
 Hotkeys also work only for corelane in the notification area, not for `corelane run`, and only while it is running or paused: while the icon is a square, the keys are back with your other programs.
 
+## The core map
+
+### The core map says “Other cores parked”
+
+Windows parked one or more cores on the lower row. If you have an X3D processor, check [Game Mode and parked cores](how-it-works.md#game-mode-and-parked-cores). Run `corelane doctor` to check for AMD's optimizer.
+
+### The core map says “Game on other cores”
+
+At least 10% of game CPU time ran outside the upper bank. Look for **Extra** marks on the lower bank and check the game's rule and any other tool setting its cores.
+
+### The core map says “… on game cores”
+
+Other work accounts for at least 20% of busy time on the upper bank. This can happen even with a light game. A program is named only when its CPU time could not have fit on the other bank. Check its rule and any **Extra** marks. “Other work” means the counters could not identify a managed program.
+
+### The core map says “Game unrestricted”
+
+At least one game process has no target or no default CPU Sets. Run `corelane validate` to check the rule on this processor. Look in recent activity for a change Windows refused.
+
+### The core map says “Placement unclear”
+
+Wait for more samples. The game may be idle, its assignment may span both banks, or Windows may have refused a reading. The counters can also leave several placements possible. A missing check alone does not establish a problem.
+
+### The core map says “App assignments unknown”
+
+The defaults of at least one managed program could not be read. The map hides its group’s assignment marks until it has a complete reading.
+
 ## Starting and stopping
 
 ### The icon is a square
