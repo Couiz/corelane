@@ -317,6 +317,28 @@ pub enum Source {
     Background,
 }
 
+/// What came of asking once more for the configured cores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reassertion {
+    /// The process has the requested CPU Sets.
+    Verified,
+    /// The process is unknown or has no assignment now.
+    NoTarget,
+    /// The engine could not place the process.
+    Failed(ApplyError),
+    /// The process did not confirm the requested CPU Sets.
+    Differs,
+}
+
+/// The answer for one process in a request to place again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reasserted {
+    /// The process the request named.
+    pub process: ProcessKey,
+    /// What came of the request.
+    pub outcome: Reassertion,
+}
+
 /// Something the engine did, for the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Notice {
@@ -677,6 +699,75 @@ impl<P: Processes> Engine<P> {
             });
         }
         roster
+    }
+
+    /// Asks once more for each process's configured cores and reads them back.
+    /// The answers are in the order of the request.
+    ///
+    /// # Errors
+    ///
+    /// Returns a journal error if the changes could not be put on record.
+    pub fn reassert(
+        &mut self,
+        processes: &[ProcessKey],
+    ) -> Result<(Vec<Notice>, Vec<Reasserted>), JournalError> {
+        let mut results = Vec::new();
+        let mut requests = Vec::new();
+        let mut positions = Vec::new();
+        for (position, &process) in processes.iter().enumerate() {
+            results.push(Reasserted {
+                process,
+                outcome: Reassertion::NoTarget,
+            });
+            let Some(tracked) = self.known.get(&process).filter(|t| !t.unaccounted) else {
+                continue;
+            };
+            if let Some((value, source)) =
+                self.setup
+                    .wanted(tracked.role, Property::CpuSets, self.background_on)
+            {
+                positions.push(position);
+                requests.push(Request {
+                    process,
+                    value: value.clone(),
+                    source,
+                });
+            }
+        }
+        let mut notices = Vec::new();
+        let known = self.known.len();
+        self.place(requests, &mut notices)?;
+        for (index, notice) in positions.into_iter().zip(&notices) {
+            let (
+                Some(answer),
+                Notice::Placed {
+                    process,
+                    value,
+                    outcome,
+                    ..
+                },
+            ) = (results.get_mut(index), notice)
+            else {
+                continue;
+            };
+            answer.outcome = match outcome {
+                Err(error) => Reassertion::Failed(*error),
+                Ok(_) => match self.applier.current(*process, Property::CpuSets) {
+                    Ok(found) if &found == value => Reassertion::Verified,
+                    other => {
+                        if other == Err(ProcessError::Gone) {
+                            self.forget(*process);
+                        }
+                        Reassertion::Differs
+                    }
+                },
+            };
+        }
+        if self.known.len() != known {
+            // The last game may have exited during the request.
+            self.settle(false, &mut notices)?;
+        }
+        Ok((notices, results))
     }
 
     /// Takes note of a process that started, and places it.
@@ -1338,6 +1429,14 @@ impl<P: Processes> Engine<P> {
                 }
             }
         }
+        self.place(requests, notices)
+    }
+
+    fn place(
+        &mut self,
+        requests: Vec<Request>,
+        notices: &mut Vec<Notice>,
+    ) -> Result<(), JournalError> {
         if requests.is_empty() {
             return Ok(());
         }
@@ -1357,7 +1456,9 @@ impl<P: Processes> Engine<P> {
             if outcome == Err(ApplyError::Process(ProcessError::Gone)) {
                 gone.insert(process);
             } else if let Some(tracked) = self.known.get_mut(&process) {
-                let asked = &mut tracked.asked[slot(value.property())];
+                let Some(asked) = tracked.asked.get_mut(slot(value.property())) else {
+                    continue;
+                };
                 asked.value = Some(value.clone());
                 asked.refused = outcome.is_err();
             }
