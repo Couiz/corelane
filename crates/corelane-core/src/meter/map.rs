@@ -1,0 +1,176 @@
+use std::collections::BTreeMap;
+
+use crate::topology::{CpuSetId, Group, Topology};
+
+/// One physical core.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Core {
+    /// Indices into Windows' processor counters.
+    pub processors: Vec<u8>,
+    /// CPU Sets of the same siblings.
+    pub ids: Vec<CpuSetId>,
+}
+
+/// Cores shown together, in physical order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bank {
+    /// One entry per physical core.
+    pub cores: Vec<Core>,
+}
+
+impl Bank {
+    fn of(topology: &Topology, group: Group) -> Option<Self> {
+        let selection = topology.resolve(group.into()).ok()?;
+        let mut cores = BTreeMap::new();
+        for p in selection.processors() {
+            let core = cores.entry((p.group, p.core)).or_insert_with(Core::default);
+            core.processors.push(p.index);
+            core.ids.push(p.id);
+        }
+        Some(Self {
+            cores: cores.into_values().collect(),
+        })
+    }
+}
+
+/// What tells the two banks apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Split {
+    /// The upper bank has more L3 cache.
+    Cache,
+    /// P cores above E cores.
+    Hybrid,
+}
+
+/// The banks the processor has, independent of the configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreMap {
+    /// Two groups whose busy time can be compared.
+    Two {
+        /// How the groups were picked.
+        split: Split,
+        /// The game bank.
+        upper: Bank,
+        /// The other bank.
+        lower: Bank,
+    },
+    /// All cores, without a comparison.
+    One(Bank),
+}
+
+impl CoreMap {
+    /// No map when the counters do not cover the whole machine.
+    pub fn of(topology: &Topology) -> Option<Self> {
+        if topology.is_multi_group() {
+            return None;
+        }
+        for (split, first, second) in [
+            (Split::Hybrid, Group::PCores, Group::ECores),
+            (Split::Cache, Group::Cache, Group::Freq),
+        ] {
+            if let Some(upper) = Bank::of(topology, first) {
+                return Some(Self::Two {
+                    split,
+                    upper,
+                    lower: Bank::of(topology, second)?,
+                });
+            }
+        }
+        Bank::of(topology, Group::All).map(Self::One)
+    }
+
+    /// The upper (or only) bank, then the lower bank if present.
+    pub fn banks(&self) -> impl Iterator<Item = &Bank> {
+        let (first, second) = match self {
+            Self::Two { upper, lower, .. } => (upper, Some(lower)),
+            Self::One(all) => (all, None),
+        };
+        std::iter::once(first).chain(second)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::topology::testing as cpu;
+
+    fn check(topology: &Topology, kind: Option<Split>, expected: &[(usize, usize)]) {
+        let map = CoreMap::of(topology).unwrap();
+        assert_eq!(
+            match &map {
+                CoreMap::Two { split, .. } => Some(*split),
+                CoreMap::One(_) => None,
+            },
+            kind
+        );
+        assert_eq!(map.banks().count(), expected.len());
+        for (bank, &(count, siblings)) in map.banks().zip(expected) {
+            assert_eq!(bank.cores.len(), count);
+            assert!(bank.cores.iter().all(|c| c.processors.len() == siblings));
+        }
+    }
+
+    #[test]
+    fn splits_follow_the_processor() {
+        check(&cpu::ryzen_9950x3d(), Some(Split::Cache), &[(8, 2); 2]);
+        check(&cpu::ryzen_9900x3d(), Some(Split::Cache), &[(6, 2); 2]);
+        check(
+            &cpu::intel_8p_16e(),
+            Some(Split::Hybrid),
+            &[(8, 2), (16, 1)],
+        );
+        assert!(matches!(
+            CoreMap::of(&cpu::hybrid_ecores_without_l3()),
+            Some(CoreMap::Two {
+                split: Split::Hybrid,
+                ..
+            })
+        ));
+        check(&cpu::ryzen_9800x3d(), None, &[(8, 2)]);
+        for size in [32768, 98304] {
+            check(&cpu::dual_ccd(size, size), None, &[(16, 2)]);
+        }
+        assert_eq!(CoreMap::of(&cpu::two_groups()), None);
+    }
+
+    #[test]
+    fn every_processor_occurs_once_in_core_order() {
+        for topology in cpu::all().into_iter().filter(|t| !t.is_multi_group()) {
+            let map = CoreMap::of(&topology).unwrap();
+            let mut found = Vec::new();
+            for bank in map.banks() {
+                let mut last = None;
+                for core in &bank.cores {
+                    let mut number = None;
+                    for (&index, &id) in core.processors.iter().zip(&core.ids) {
+                        let p = topology
+                            .processors()
+                            .iter()
+                            .find(|p| p.index == index)
+                            .unwrap();
+                        assert_eq!(p.id, id);
+                        assert_eq!(*number.get_or_insert(p.core), p.core);
+                        found.push(id);
+                    }
+                    assert!(last < number);
+                    last = number;
+                }
+            }
+            let mut wanted: Vec<_> = topology.processors().iter().map(|p| p.id).collect();
+            found.sort_unstable();
+            wanted.sort_unstable();
+            assert_eq!(found, wanted);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a Ryzen 9 9950X3D with every core and SMT enabled"]
+    fn hardware_ryzen_9950x3d_the_core_map_is_eight_over_eight() {
+        check(
+            &crate::topology::detect().unwrap(),
+            Some(Split::Cache),
+            &[(8, 2); 2],
+        );
+    }
+}
