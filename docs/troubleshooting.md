@@ -80,6 +80,10 @@ Other work accounts for at least 20% of busy time on the upper bank. This can ha
 
 At least one game process has no target or no default CPU Sets. Run `corelane validate` to check the rule on this processor. Look in recent activity for a change Windows refused.
 
+### The core map says “Other cores too busy to tell”
+
+The game and the programs corelane moved have the cores they should, but the other cores were busy enough that the counters cannot show the game's time stayed on its own cores. Windows counts busy time per core, not per program on each core, so corelane only shows the check when it can prove it. Nothing needs to change; the check returns when the other cores are quieter.
+
 ### The core map says “Placement unclear”
 
 Wait for more samples. The game may be idle, its assignment may span both banks, or Windows may have refused a reading. The counters can also leave several placements possible. A missing check alone does not establish a problem.
