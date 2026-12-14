@@ -66,7 +66,10 @@ use windows_sys::Win32::System::Threading::{
     SetProcessDefaultCpuSets, WaitForSingleObject,
 };
 
-use super::{Image, PriorityClass, ProcessError, ProcessKey, Processes, Property, Replaced, Value};
+use super::{
+    CpuSetIds, Image, Measured, PriorityClass, ProcessError, ProcessKey, Processes, Property,
+    Replaced, Value,
+};
 
 /// Longest path Windows hands out, in UTF-16 units.
 const LONGEST_PATH: usize = 32_768;
@@ -106,6 +109,21 @@ pub fn session_of(pid: u32) -> Option<u32> {
 pub struct System;
 
 impl System {
+    /// Reads the time and cores of the process and closes it again.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason the process could not be identified or read.
+    pub fn measure(self, process: ProcessKey) -> Result<Measured, ProcessError> {
+        let handle = Handle::of(process)?;
+        let (_, kernel, user) = handle.times()?;
+        let cpu_time = kernel.checked_add(user).ok_or(ProcessError::Unsupported)?;
+        Ok(Measured {
+            cpu_time,
+            cpu_sets: CpuSetIds::new(handle.cpu_sets()?),
+        })
+    }
+
     /// Identifies the process that has `pid` right now.
     ///
     /// # Errors
@@ -525,6 +543,10 @@ impl Handle {
     }
 
     fn created(&self) -> Result<u64, ProcessError> {
+        self.times().map(|(created, _, _)| created)
+    }
+
+    fn times(&self) -> Result<(u64, u64, u64), ProcessError> {
         let empty = FILETIME {
             dwLowDateTime: 0,
             dwHighDateTime: 0,
@@ -544,7 +566,9 @@ impl Handle {
         if ok == 0 {
             return Err(last_error());
         }
-        Ok(u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
+        let ticks =
+            |time: FILETIME| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
+        Ok((ticks(created), ticks(kernel), ticks(user)))
     }
 
     /// The id of the process that started this one, as Windows keeps it
@@ -781,6 +805,20 @@ mod tests {
         assert_eq!(System.read(target.key, Property::CpuSets), Ok(some));
         assert_eq!(System.write(target.key, &none), Ok(()));
         assert_eq!(System.read(target.key, Property::CpuSets), Ok(none));
+    }
+
+    #[test]
+    fn measurement_follows_the_process_and_its_cores() {
+        let mut target = Target::start();
+        let first = System.measure(target.key).unwrap();
+        assert_eq!(first.cpu_sets, CpuSetIds::default());
+        let some = some_cpu_sets();
+        System.write(target.key, &some).unwrap();
+        let next = System.measure(target.key).unwrap();
+        assert_eq!(Value::CpuSets(next.cpu_sets), some);
+        assert!(next.cpu_time >= first.cpu_time);
+        target.finish();
+        assert_eq!(System.measure(target.key), Err(ProcessError::Gone));
     }
 
     #[test]

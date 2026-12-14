@@ -96,4 +96,37 @@ mod tests {
             assert!(load.busy <= load.total);
         }
     }
+
+    #[test]
+    fn a_busy_process_fits_inside_the_processor_counters() {
+        use crate::process::System;
+        use std::time::Instant;
+
+        if topology::detect().unwrap().is_multi_group() {
+            return;
+        }
+        let key = System.key(std::process::id()).unwrap();
+        let before = processor_times().unwrap();
+        let first = System.measure(key).unwrap().cpu_time;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(300) {
+            std::hint::spin_loop();
+        }
+        let elapsed = System
+            .measure(key)
+            .unwrap()
+            .cpu_time
+            .checked_sub(first)
+            .unwrap();
+        let after = processor_times().unwrap();
+        let allowance = 156_250_u64.saturating_mul(u64::try_from(before.len()).unwrap());
+        let busy = before.into_iter().zip(after).fold(0_u64, |sum, (a, b)| {
+            sum.saturating_add(b.since(a).unwrap().busy)
+        });
+        assert!(elapsed >= 2_000_000, "process time {elapsed}");
+        assert!(
+            elapsed <= busy.saturating_add(allowance),
+            "{elapsed} exceeds {busy} plus {allowance}"
+        );
+    }
 }

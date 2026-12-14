@@ -219,6 +219,15 @@ impl From<Priority> for PriorityClass {
     }
 }
 
+/// A process's CPU time and default CPU Sets from the same handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Measured {
+    /// Kernel and user time together, in 100 ns units.
+    pub cpu_time: u64,
+    /// Default CPU Sets at readback.
+    pub cpu_sets: CpuSetIds,
+}
+
 /// Why a process could not be read or changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessError {
