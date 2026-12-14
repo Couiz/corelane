@@ -190,11 +190,16 @@ fn run(shared: &Shared) {
             (None, _) => None,
         };
         let now = clock();
+        let finished = Instant::now();
         let mut bench = shared.bench();
         let mut changed = bench.view.appearance != appearance;
         bench.view.appearance = appearance;
-        // A pause, a new engine or a newer roster overtook the sample.
-        if !bench.reset && bench.mode == mode && bench.roster == roster {
+        let failure = bench.view.expire(finished);
+        // A pause, a new engine or a repair can overtake a sample. A newer
+        // roster does not: a game that starts or ends changes it several
+        // times a second, and dropping those samples left the map without
+        // cores. The next sample, a second later, has the newer roster.
+        if !bench.reset && !bench.poke && bench.mode == mode {
             changed |= reading.is_some() || bench.view.reading.is_some();
             if let Some(r) = &reading {
                 bench.view.monitor.take(r, now);
@@ -202,7 +207,10 @@ fn run(shared: &Shared) {
             bench.view.reading = reading;
         }
         drop(bench);
-        if changed {
+        if let Some(why) = failure {
+            shared.say(&format!("Not confirmed: {why}"));
+        }
+        if changed || failure.is_some() {
             shared.wake();
         }
     }
