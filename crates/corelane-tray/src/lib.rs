@@ -11,6 +11,7 @@
 
 #[cfg(windows)]
 mod app;
+pub mod flyout;
 pub mod icon;
 pub mod model;
 pub mod palette;
