@@ -42,7 +42,7 @@ use windows_sys::core::w;
 
 use super::{App, ICON};
 use crate::flyout::{self, Action, Display, Interaction, Measure, Rect, Style, Toggle, scale};
-use crate::scene::Scene;
+use crate::scene::{Repair, Scene};
 use crate::wide::wide;
 
 const WM_MOUSELEAVE: u32 = 0x02a3;
@@ -375,6 +375,7 @@ struct Frame {
     bounds: Rect,
     dpi: u32,
     summary: String,
+    repair: Option<Repair>,
 }
 
 #[derive(Default)]
@@ -446,6 +447,7 @@ impl Flyout {
                 bounds,
                 dpi,
                 summary: scene.summary(),
+                repair: scene.repair.clone(),
             },
             true,
         )?;
@@ -513,7 +515,7 @@ impl Flyout {
         input.hover = input
             .hover
             .filter(|a| display.targets.iter().any(|t| t.action == *a));
-        if scene.history.is_empty() {
+        if scene.history.is_empty() || scene.repair.is_some() {
             input.expanded = false;
         }
         self.input.set(input);
@@ -537,6 +539,7 @@ impl Flyout {
                 bounds,
                 dpi,
                 summary: scene.summary(),
+                repair: scene.repair.clone(),
             },
             false,
         );
@@ -628,25 +631,44 @@ impl App {
             self.flyout.toggle.set(toggle);
         }
         self.flyout.clear();
-        self.shared.bench().view.monitor.dismiss();
+        self.shared.bench().view.dismiss();
         if !self.over.get() {
             self.show();
         }
+    }
+
+    fn repair(&self, button: &Repair) {
+        let remote = self.remote.try_borrow().ok().and_then(|r| r.clone());
+        let now = Instant::now();
+        // Mark it pending before sending. The serving thread can answer
+        // before this thread gets back from reassert.
+        let ready = {
+            let mut bench = self.shared.bench();
+            bench.mode == super::meter::Mode::Running && bench.view.begin(button, now)
+        };
+        if ready && !remote.is_some_and(|r| r.reassert(button.offenders.clone())) {
+            let why = self.shared.bench().view.refused();
+            self.shared.say(&format!("Not confirmed: {why}"));
+        }
+        self.show();
     }
 
     fn activate(&self, action: Option<Action>) {
         let Some(action) = action else {
             return;
         };
-        if !self
-            .flyout
-            .current()
-            .is_some_and(|f| f.display.targets.iter().any(|t| t.action == action))
-        {
+        let Some(frame) = self.flyout.current() else {
+            return;
+        };
+        if !frame.display.targets.iter().any(|t| t.action == action) {
             return;
         }
         match action {
-            Action::Fix => {}
+            Action::Fix => {
+                if let Some(button) = &frame.repair {
+                    self.repair(button);
+                }
+            }
             Action::Review => {
                 let mut input = self.flyout.input.get();
                 input.expanded = !input.expanded;
