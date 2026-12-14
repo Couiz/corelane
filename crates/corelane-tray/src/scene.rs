@@ -5,6 +5,7 @@ use crate::palette::Appearance;
 use corelane_core::meter::{
     Alert, Assignment, CoreReading, Finding, GameReading, Monitor, Past, Reading, Share, Split, Why,
 };
+use corelane_core::process::ProcessKey;
 use std::time::{Duration, Instant};
 
 /// Meter state copied while holding the lock.
@@ -16,6 +17,58 @@ pub struct BenchView {
     pub monitor: Monitor,
     /// Taskbar and system colours.
     pub appearance: Appearance,
+    /// Last request to place again.
+    pub fix: Fix,
+}
+
+/// A request stays pending until the engine has checked the result.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Fix {
+    /// Ready to ask.
+    #[default]
+    Idle,
+    /// Waiting for readback.
+    Asked {
+        /// When the button was pressed.
+        since: Instant,
+    },
+    /// The reason the change was not confirmed.
+    Failed(String),
+}
+
+/// The single repair offered for a live alert.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repair {
+    /// Whose defaults are wrong.
+    pub owner: Owner,
+    /// Button text.
+    pub label: String,
+    /// Only the processes responsible for the extra marks.
+    pub offenders: Vec<ProcessKey>,
+    /// False while an answer is outstanding.
+    pub enabled: bool,
+}
+
+fn repair(scene: &Scene, game: &GameReading, fix: &Fix) -> Option<Repair> {
+    let (owner, label, sets) = match &scene.finding {
+        Finding::Alert(Alert::Contention { .. }) => (
+            Owner::Apps,
+            format!("Move {} to other cores", game.app_sets.source()?),
+            &game.app_sets,
+        ),
+        Finding::Alert(Alert::Spill { .. }) if !game.game_sets.offenders().is_empty() => (
+            Owner::Game,
+            format!("Keep {} on game cores", scene.title),
+            &game.game_sets,
+        ),
+        _ => return None,
+    };
+    Some(Repair {
+        owner,
+        label,
+        offenders: sets.offenders().iter().map(|o| o.process).collect(),
+        enabled: !matches!(fix, Fix::Asked { .. }),
+    })
 }
 
 /// Which process class a mark belongs to.
@@ -94,6 +147,10 @@ pub struct Scene {
     pub finding: Finding,
     /// Live alert with the time qualifier, if needed.
     pub note: Option<String>,
+    /// Button in place of the live note.
+    pub repair: Option<Repair>,
+    /// An unsuccessful request, even if its process exited.
+    pub failure: Option<String>,
     /// Caption of the app symbol.
     pub tag: Option<&'static str>,
     /// Whether a game is running, even if time is missing.
@@ -243,6 +300,8 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
         verdict: None,
         finding: Finding::None,
         note: None,
+        repair: None,
+        failure: None,
         tag: None,
         playing: false,
         share: None,
@@ -273,8 +332,15 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
     if let Some(game) = &reading.game {
         scene.share = reading.share();
         scene.game(game, monitor, upper, reading.split.is_some());
+        scene.repair = repair(&scene, game, &bench.fix);
+        if scene.repair.is_some() {
+            scene.note = None;
+        }
     } else {
         "No game".clone_into(&mut scene.title);
+    }
+    if let Fix::Failed(why) = &bench.fix {
+        scene.failure = Some(format!("Not confirmed: {why}"));
     }
     for (i, (name, cores)) in [(upper, &reading.upper), (lower, &reading.lower)]
         .into_iter()
@@ -539,5 +605,52 @@ pub(crate) mod tests {
             proof(&Alert::Parked { cores: 4 }),
             "4 other cores were parked."
         );
+    }
+
+    pub(crate) fn contention(count: u32) -> Reading {
+        let mut r = reading();
+        let game = r.game.as_mut().unwrap();
+        game.a = Bounds { min: 150, max: 150 };
+        game.app_sets = Assignment::Known {
+            assigned: vec![true; 8],
+            extra: vec![count > 0; 8],
+            offenders: (1..=count)
+                .map(|pid| corelane_core::meter::Offender {
+                    process: ProcessKey {
+                        pid,
+                        created: u64::from(pid),
+                    },
+                    name: "Render".into(),
+                })
+                .collect(),
+        };
+        r
+    }
+
+    #[test]
+    fn only_a_matching_live_alert_can_offer_a_repair() {
+        let one = frame(contention(1)).repair.unwrap();
+        assert_eq!(one.label, "Move Render to other cores");
+        assert_eq!(one.owner, Owner::Apps);
+        assert_eq!(one.offenders, [ProcessKey { pid: 1, created: 1 }]);
+        assert_eq!(
+            frame(contention(2)).repair.unwrap().label,
+            "Move 2 apps to other cores"
+        );
+        assert_eq!(frame(contention(0)).repair, None);
+        let mut r = contention(1);
+        r.game.as_mut().unwrap().a = Bounds { min: 100, max: 100 };
+        assert_eq!(frame(r.clone()).repair, None);
+        let game = r.game.as_mut().unwrap();
+        game.a = Bounds { min: 75, max: 75 };
+        game.b.max = 30;
+        assert_eq!(frame(r.clone()).repair, None);
+        let game = r.game.as_mut().unwrap();
+        std::mem::swap(&mut game.app_sets, &mut game.game_sets);
+        let scene = frame(r.clone());
+        assert_eq!(scene.note, None);
+        assert_eq!(scene.repair.unwrap().label, "Keep Game on game cores");
+        r.lower.first_mut().unwrap().parked = true;
+        assert_eq!(frame(r).repair, None);
     }
 }

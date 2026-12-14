@@ -646,6 +646,7 @@ impl App {
             return;
         }
         match action {
+            Action::Fix => {}
             Action::Review => {
                 let mut input = self.flyout.input.get();
                 input.expanded = !input.expanded;
