@@ -109,6 +109,8 @@ Changes that are still on record, because a corelane was ended without the chanc
 
 Left-click the icon to open the core map. The bars show total load in physical core order. A pause mark means every logical processor on that core is parked. The controller stands for the game and its children, the overlapping windows for managed apps. **Assigned** shows where Windows allows them to run by default. **Extra** stripes show unexpected defaults on the other bank. Both marks show permission, never execution.
 
+When an alert and the **Extra** marks agree, **Move** or **Keep** asks corelane to apply the configured cores again to the programs with those marks. It checks what Windows reports back, then measures again. If it cannot confirm the change, the map and recent activity say why. The change is [undone like any other](how-it-works.md#undo).
+
 Open a timed alert to see the evidence and clear its detached dashes. The most recent alert on each bank stays available after the game closes, until you review it and close the map or exit corelane. Use Tab or Shift+Tab to move, Enter or Space to select, and Escape to close.
 
 Right-click the icon for the menu. Its first line shows the version and the state.

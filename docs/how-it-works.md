@@ -23,9 +23,11 @@ Windows tells corelane the moment a program starts or exits. It takes a few mega
 
 Reports of starts and exits can get lost, and Windows does not always say so. So corelane does not rely on them alone: it looks over every running program when it starts, when it sees that reports came faster than it could take them, and every 30 seconds in any case.
 
-While running, the tray icon reads the busy time of each processor once a second. While a game runs it also reads processor time and default CPU Sets for the game, its children and the programs it manages on the other cores. It closes each process after reading it and saves none of these measurements to disk.
+While running, the tray icon reads the busy time of each processor once a second. While a game runs it also reads processor time and default CPU Sets for the game, its children and the programs it manages on the other cores. It closes each process handle after reading the counters and saves none of these measurements to disk.
 
 It asks for each setting once. If you or another tool then give a program other cores, corelane does not fight over it.
+
+You can ask again with **Move** or **Keep** on the core map. corelane checks that each process is still the same one, looks up the cores the configuration asks for now, then applies them and reads them back. It records the change like any other. If another tool gave the program different cores, those are the ones corelane will put back. The next measurements show the minimum share of game CPU time that ran on the game cores.
 
 ## Undo
 
@@ -33,7 +35,7 @@ Every change follows three rules:
 
 1. **Write down, then change.** Before a program is touched, a record on disk says what it had and what it is about to get. If corelane dies at any moment, the record names everything it could have left behind.
 2. **Put back only what is still corelane's.** A setting is put back only if the program still has exactly what corelane gave it. If you or another program changed it since, it stays as it is.
-3. **Remember the original.** When corelane changes a setting it had already changed, after a reload for example, what is put back in the end is still what the program had before the first change.
+3. **Remember the original.** When corelane changes its own setting again, after a reload for example, it still remembers what the program had before the first change. If another tool changed the setting in between, its value becomes the new starting point.
 
 Everything is put back when you pause or exit, press Ctrl+C in `corelane run`, close its terminal, sign out or shut down, as far as Windows lets it: the limits are below. For the last three, Windows gives a program only a few seconds, and what is not put back by then stays on record. Background programs get their cores back when the last game is gone. A reload changes only what differs between the old configuration and the new one.
 
