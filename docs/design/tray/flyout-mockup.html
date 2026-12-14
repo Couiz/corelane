@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Core map</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:720px;padding:18px 10px 32px;color:var(--foreground,#606d7a);font:14px/1.4 "Segoe UI",system-ui,sans-serif}
+h1,h2,p{margin:0}
+h1{font-size:21px;font-weight:600;letter-spacing:-.4px}
+.intro,.count{color:var(--muted-foreground,#788291);font-size:13px;font-weight:400}
+h2{display:flex;align-items:baseline;gap:8px;justify-content:space-between;font-size:14px;font-weight:600;margin:20px 0 7px}
+.count{white-space:nowrap;font-variant-numeric:tabular-nums}
+.pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,328px),1fr));gap:10px;align-items:start}
+.scene{--panel:#1c1c1c;--fg:#fafafa;--dim:#b5c3d6;--ok:#70e6bc;--warn:#ffb277;--stop:#ff7c72;--slate:#8295b4;--load:#94a9c2;--track:#34383d;--hover:#292929;--edge:#ffffff26;--base:#13283d;--blue:#32669f;--sky:#6999cc;--shade:#101d31;color:var(--fg);border-radius:8px;overflow:hidden;isolation:isolate;position:relative;background:var(--base);container-type:inline-size}
+.light{--panel:#eee;--fg:#171717;--dim:#455367;--ok:#004331;--warn:#8a3300;--stop:#b51e33;--slate:#576a8b;--load:#50647c;--track:#d2d7dd;--hover:#e3e3e3;--edge:#0002;--base:#dae8f7;--blue:#6fa6e7;--sky:#f1fcff;--shade:#5184cc}
+.desk{position:relative;display:flex;justify-content:center;align-items:flex-end;padding:22px 8px 10px;background:linear-gradient(112deg,var(--shade) -60%,transparent 60%),
+radial-gradient(ellipse 75% 175% at 108% -48%,transparent 60%,var(--sky) 60.5%,var(--blue) 62%,var(--shade) 74%,transparent 74.4%),
+radial-gradient(ellipse 99% 180% at -5% 140%,var(--shade) 20%,var(--blue) 53%,var(--sky) 54%,transparent 54.6%),
+radial-gradient(ellipse 75% 200% at 18% -115%,var(--shade) 40%,var(--blue) 81%,var(--sky) 81.5%,transparent 82%)}
+.popup{width:min(312px,100%);background:var(--panel);border-radius:10px;box-shadow:0 6px 21px #0004,0 2px 6px #0002,inset 0 0 0 1px var(--edge);outline:none;overflow-wrap:anywhere;font-size:13px}
+
+.hero,.identity,.tag,.mark,.caption,.notice{display:flex;align-items:center}
+.hero{padding:11px 15px;gap:8px;justify-content:space-between;flex-wrap:wrap}
+.identity{gap:8px;font-size:18px;font-weight:600;letter-spacing:-.3px;line-height:1.2}
+.identity>svg{width:28px;color:var(--ink);flex:none}
+.verdict{display:flex}.identity .badge{width:19px;margin-left:-2px;color:var(--tone)}
+.tag{gap:5px;color:var(--slate);font-size:12px;font-weight:500}
+.tag svg{width:18px}
+.hero small{display:block;color:var(--dim);font-size:13px;font-weight:400;letter-spacing:0;margin-top:3px}
+.hero.solo{padding-block:19px}
+.bank{border-top:1px solid var(--edge);padding:10px 15px}
+.caption,.mark{display:grid;grid-template-columns:90px minmax(0,1fr);column-gap:10px}
+.caption{font-size:13px;font-weight:600;letter-spacing:-.2px}
+.mark{margin-top:4px;color:var(--ink);font-size:12px;font-weight:500;line-height:18px}
+.mark span{display:flex;align-items:center;justify-content:space-between}
+.mark svg{width:19px}
+.game{--ink:var(--ok)}
+.apps{--ink:var(--slate)}
+.wrong{--ink:var(--warn)}
+.cells{display:flex;gap:4px;position:relative}
+.cells.many{gap:2px}
+.cells i{flex:1;min-width:0;position:relative}
+.loads{height:39px}
+.loads i{background:var(--track);border-radius:3px;overflow:hidden}
+.loads i:before{content:"";position:absolute;inset:auto 0 0;height:var(--busy);background:var(--load)}
+.loads i.park{display:grid;place-items:center;color:var(--warn);background:transparent;outline:1px dashed currentColor;outline-offset:-1px}
+.park svg{width:14px;max-width:100%}
+.marks i{height:8px;border-radius:2px}
+.marks .yes{background:var(--ink)}
+.wrong .yes{background:repeating-linear-gradient(130deg,var(--warn) 0 2px,transparent 2px 5px);outline:1px solid var(--warn);outline-offset:-1px}
+.concern .caption{color:var(--warn)}
+.concern .loads:after{content:"";position:absolute;inset:auto 0 -4px;border-bottom:2px dashed var(--warn)}
+.concern .caption{margin-bottom:8px}
+.notice{padding:0 15px 11px;font-size:13px;gap:6px;color:var(--dim)}
+.notice svg{width:17px}
+button{color:inherit;font:inherit;background:transparent;border:0;padding:0;cursor:pointer}
+button:focus-visible{outline:2px solid currentColor;outline-offset:-3px}
+button:hover,.toggle[aria-expanded=true]{background:var(--hover)}
+.recent,.fix,.note{display:flex;align-items:center;width:100%;padding:8px 15px;gap:8px;color:var(--warn);min-height:42px;border-top:1px solid var(--edge);font-size:13px;font-weight:600;text-align:left}
+.recent{font-size:12px;font-weight:500;color:var(--dim)}.recent svg{color:var(--warn)}.recent:last-of-type,.fix{border-radius:0 0 10px 10px}
+.recent svg,.note svg,.fix svg{width:18px;flex-shrink:0}
+.recent .angle,.fix .angle{margin-left:auto;width:15px}
+.recent[aria-expanded=true] .angle{transform:rotate(180deg)}
+time{font-weight:400;color:var(--fg);font-variant-numeric:tabular-nums}
+.proof{padding:0 16px 13px;font-size:13px;line-height:1.45}
+.proof p+p{margin-top:7px}
+.bar{position:relative;display:flex;align-items:center;justify-content:center;height:48px;background:var(--panel);box-shadow:inset 0 1px var(--edge);font-size:12px}
+.toggle{width:28px;height:36px;border-radius:4px;display:grid;place-items:center}
+.toggle canvas{display:block;width:16px;height:16px;image-rendering:pixelated}
+.up{width:15px;position:absolute;right:calc(50% + 21px)}
+.system{position:absolute;left:calc(50% + 24px);display:flex;gap:7px;align-items:center}
+.system svg{width:16px}
+.clock{position:absolute;right:12px;text-align:right;font-size:11.5px;font-variant-numeric:tabular-nums;line-height:1.35}
+
+@container(max-width:312px){.power{display:none}.bank,.hero{padding-inline:10px}.caption,.mark{column-gap:7px;grid-template-columns:90px minmax(0,1fr)}.cells{gap:2px}.tag{font-size:11px}}
+@container(max-width:270px){.system{display:none}.caption,.mark{grid-template-columns:68px minmax(0,1fr)}.mark{font-size:11px}.mark svg{width:14px}.cells{gap:1px}.recent,.fix,.note{flex-wrap:wrap}}
+@container(max-width:210px){.clock{display:none}.caption,.mark{display:block}.mark span{justify-content:flex-start;gap:4px}.cells{margin-top:5px}}
+[hidden]{display:none!important}
+@media(forced-colors:active){
+.scene{--panel:Canvas;--fg:CanvasText;--ok:CanvasText;--dim:CanvasText;--warn:CanvasText;--stop:CanvasText;--slate:CanvasText;--edge:CanvasText;--hover:Canvas;--base:Canvas;--track:Canvas;--load:CanvasText;forced-color-adjust:none}
+.loads i:nth-child(even):before{background:repeating-conic-gradient(CanvasText 0 25%,Canvas 0 50%) 0 0/4px 4px}.apps .marks .yes{background:repeating-linear-gradient(0deg,CanvasText 0 2px,Canvas 2px 4px)}.popup,.bar{border:1px solid CanvasText}.desk{background:Canvas}.loads i{outline:1px dotted CanvasText;outline-offset:-1px}
+button:focus-visible,button:hover{outline:2px solid Highlight;outline-offset:-3px}
+}
+</style>
+<h1>Core map</h1>
+<p class="intro">Bars show total load. Stripes mark extra assignments. Try a fix or open a past alert.</p>
+<main></main>
+<script>
+const $=s=>document.querySelector(s);
+const svg=(body,view="0 0 24 24")=>'<svg aria-hidden="true" viewBox="'+view+'" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'+body+'</svg>';
+const path=d=>'<path d="'+d+'"/>';
+const back=svg(path("M3 5v6h6M3.3 11a9 9 0 1 1 2.4 7.1M12 7v5l3 2"));
+const angle=svg(path("M5 9l7 7 7-7")).replace('<svg','<svg class="angle"');
+const barLeft=svg(path("M5 15l7-7 7 7")).replace('<svg','<svg class="up"');
+const barRight='<div class="system">'+svg(path('M2 9a15 15 0 0 1 20 0M5 12.5a10.5 10.5 0 0 1 14 0M8.2 16a5.6 5.6 0 0 1 7.6 0M12 19h.1'))+svg(path('M3 9h4l5-4v14l-5-4H3zM15 9a4 4 0 0 1 0 6M18 6a8 8 0 0 1 0 12'))+svg('<rect x="1" y="6.5" width="19" height="11" rx="2.5"/><rect x="4" y="9.5" width="11" height="5" rx=".7" fill="currentColor" stroke="none"/>'+path("M23 11v2")).replace('<svg','<svg class="power"')+'</div><div class="clock">21:18<br>14/12/2026</div>';
+const windows=svg('<rect x="2" y="3" width="15" height="13" rx="2"/>'+path("M2 7h15M7 19v.5A1.5 1.5 0 0 0 8.5 21h12a1.5 1.5 0 0 0 1.5-1.5V9a2 2 0 0 0-2-2"));
+const controller=svg(path("M7 5Q4 5 3 10L1.5 16Q1 19 3.5 19Q5 19 8 15H16Q19 19 20.5 19Q23 19 22.5 16L21 10Q20 5 17 5ZM6 10h4M8 8v4M15 11h.2M18 9h.2"));
+const arrow=svg(path("M4 12h16M14 6l6 6-6 6")).replace('<svg','<svg class="angle"');
+const alertIcon=svg(path("M12 3 1.5 21h21ZM12 10v4m0 3h.01"));
+// One second of busy time in hundredths. Each physical core has two siblings except E cores.
+const good={a:[142,86,129,117,91,136,107,128],b:[2,23,3,7,5,35,3,6],g:900};
+const spill={a:[103,66,121,84,92,114,78,102],b:[48,75,84,63,45,65,56,44],g:1000,hit:1,extra:[1,2,3,5]};
+const shared={a:[161,113,179,128,171,122,147,99],b:[13,35,18,9,25,11,30,19],g:760,x:400,hit:0,extra:[0,1]};
+const unknown={...shared,extra:[],x:null};
+const idle={a:[5,9,27,6,19,45,4,2],b:[18,1,7,0,9,6,55,27]};
+
+const parked={...good,b:[26,10,19,23,0,0,0,0],parked:[4,5,6,7],hit:1};
+const uncertain={a:[96,127,110,93,76,88,102,108],b:[80,45,49,99,44,47,63,53],g:790};
+const cases=[
+ ['In game','good',good],
+ ['An app on game cores','shared',shared],
+ ['Back from fullscreen','good',good,[spill]],
+ ['Game spilling over','spill',spill],
+ ['Parked cores','parked',parked],
+ ['No game','idle',idle],
+ ['In game','good',{a:[127,111,131,82,119,124],b:[12,5,10,7,9,3],g:680}],
+ ['In game','good',{...good,b:[5,4,12,2,4,3,1,3,2,0,6,3,3,22,3,4],hybrid:true}],
+ ['One group','single',{a:good.a,g:772}],
+ ['Uncertain execution','unclear',uncertain],
+ ['Unreadable app defaults','unclear',{...good,missing:'apps'}],
+ ['Unrestricted game','unclear',{...uncertain,missing:'game'}],
+ ['Earlier spill and live contention','shared',unknown,[spill]],
+ ['Game closed','idle',idle,[shared]],
+ ['Paused','paused',idle],
+ ['Stopped','stopped',idle]
+];
+const sum=a=>a.reduce((x,y)=>x+y,0);
+const on=d=>Math.max(0,d.g-sum(d.b));
+const percent=(n,d)=>Math.floor(100*n/d)+'%';
+const forced=matchMedia('(forced-colors: active)');
+function tray(canvas,d,k,old,light){
+ const ctx=canvas.getContext('2d'),hc=forced.matches;
+ const ink=getComputedStyle(canvas).color,paper=getComputedStyle(canvas.closest('.scene')).backgroundColor;
+ const c=hc?Array(7).fill(ink):light?['#748195','#576578','#8a2800','#601a00','#00090c','#3a424e','#b51e33']:['#657589','#8292a7','#ff9958','#ffcb85','#fffff0','#e7eaef','#ff7c72'];
+ const block=(x,y,w,h,color)=>{ctx.fillStyle=color;ctx.fillRect(x,y,w,h)};
+ ctx.clearRect(0,0,16,16);
+ if(hc)block(0,0,16,16,paper);
+ if(k==='paused'){block(2,2,4,12,c[5]);block(10,2,4,12,c[5]);return}
+ if(k==='stopped'){block(3,3,10,10,c[6]);return}
+ const single=!d.b, height=single?13:d.g?6:7;
+ [d.a,d.b].forEach((data,r)=>{
+  if(!data)return;
+  const pair=data.length===16;
+  const cols=pair?Array.from({length:8},(_,i)=>data[2*i]+data[2*i+1]):[...data];
+  cols.sort((a,b)=>b-a);
+  const x0=8-cols.length,alert=d.hit===r,past=old.some(item=>item.hit===r),base=r?16-height:height-1;
+  cols.forEach((v,i)=>{
+   const x=x0+i*2,n=Math.round(v/200*(height-1-(past?3:0))),color=c[(alert?2:0)+i%2];
+   if(past&&i%2===0)block(x,r?14:0,2,2,c[2]);
+   if(!alert||i%2===0)block(x,base,2,1,color);
+   for(let j=1;j<=n;j++)for(let dx=0;dx<2;dx++){
+    if(hc&&(alert||i%2)&&(j+dx)%2)continue;
+    block(x+dx,base+(r?j:-j),1,1,color);
+   }
+  });
+ });
+ if(d.g){
+  const n=Math.floor(16*(single?d.g/sum(d.a):on(d)/d.g)),y=single?14:7;
+  block(0,y,n,2,c[4]);
+  for(let x=n;x<16;x++)block(x,y+x%2,1,1,c[4]);
+ }
+}
+
+const ok=svg('<circle cx="12" cy="12" r="11" fill="currentColor" stroke="none"/><g stroke="var(--panel)" stroke-width="2.4">'+path('M6.5 12l3.5 3.5 7.5-8')+'</g>');
+const pause=svg(path("M8 5v14M16 5v14").replace('<path','<path stroke-width="4"'));
+const stop=svg('<rect x="4" y="4" width="16" height="16" fill="currentColor" rx="1"/>');
+const unclear=svg('<circle cx="12" cy="12" r="10"/>'+path("M9 9a3 3 0 1 1 5 2.2Q12 12 12 14m0 3h.01"));
+const badge=icon=>icon.replace('<svg','<svg class="badge"');
+const nameOf=(d,r)=>!d.b?'All cores':d.hybrid?['P cores','E cores'][r]:['Game cores','Other cores'][r];
+const loads=(d,r)=>(r?d.b:d.a).map(v=>Math.round(v/(r&&d.hybrid?1:2))+'%');
+const loadLabel=(d,r)=>nameOf(d,r)+' · Total load · '+loads(d,r).map((v,i)=>r&&d.parked?.includes(i)?'Parked':v).join(', ');
+function matrix(d){
+ return (d.b?[d.a,d.b]:[d.a]).map((row,r)=>{
+  const size=row.length>8?' many':'',problem=d.hit===r;
+  const assignment=(kind,unexpected=false)=>{
+   if(!d.g||!d.b||d.missing===kind)return '';
+   const owner=kind==='game'?'Hades':'Managed apps',icon=kind==='game'?controller:windows;
+   const indexes=row.map((v,i)=>!unexpected||d.extra.includes(i)?i+1:null);
+   const desc=owner+' · '+(unexpected?'Unexpected assignment':'Assigned')+' · '+nameOf(d,r)+' · '+indexes.filter(Boolean).join(', ');
+   return '<div class="mark '+(unexpected?'wrong':kind)+'" role="img" aria-label="'+desc+'" title="'+desc+'"><span>'+(unexpected?'Extra':'Assigned')+icon+'</span><div class="cells marks'+size+'">'+indexes.map(i=>'<i class="'+(i?'yes':'')+'"></i>').join('')+'</div></div>';
+  };
+  return '<div class="bank '+(problem?'concern':'')+'"><div class="caption"><span>'+nameOf(d,r)+'</span><div role="img" class="cells loads'+size+'" aria-label="'+loadLabel(d,r)+'" title="Total load">'+loads(d,r).map((v,i)=>r&&d.parked?.includes(i)?'<i class="park" title="Parked">'+pause+'</i>':'<i style="--busy:'+v+'"></i>').join('')+'</div></div>'+
+   assignment(r?'apps':'game')+(problem&&d.extra?.length?assignment(r?'game':'apps',true):'')+'</div>';
+ }).join('');
+}
+const issue=d=>d.parked?'Other cores parked':d.hit===1?'Game on other cores':d.x?'Render on game cores':'Other work on game cores';
+function evidence(d){
+ if(d.parked)return 'Four other cores were parked.';
+ if(d.hit===1)return 'At least '+percent(d.g-sum(d.a),d.g)+' of game CPU time ran on other cores.';
+ const part=d.x?d.x-sum(d.b):sum(d.a)-d.g;
+ return (d.x?'Render':'Other work')+' used at least '+percent(part,sum(d.a))+' of busy time on game cores.';
+}
+// Vary adjacent meters together without changing either bank total or any proof.
+const still=matchMedia('(prefers-reduced-motion: reduce)');
+let tick=0;
+function sample(d){
+ function vary(row,limit){
+  return row.map((v,i)=>{
+   const j=i-i%2;
+   const shift=Math.round(Math.sin(tick*1.7+j*2.15)*Math.min(limit*.16,row[j],row[j+1],limit-row[j],limit-row[j+1]));
+   return v+(i%2?shift:-shift);
+  });
+ }
+ return {...d,a:vary(d.a,200),b:d.b&&d.hit!==1?vary(d.b,d.hybrid?100:200):d.b};
+}
+let selected;
+function scene(initial,data,history=[],light,index){
+ let d=data,k=initial,pending=history,seen=false;
+ const root=document.createElement('div'),id='panel'+index+Number(light);
+ root.className='scene'+(light?' light':'');
+ root.innerHTML='<div class="desk"><div class="popup" tabindex="-1" role="dialog" id="'+id+'"></div></div><div class="bar">'+barLeft+'<button class="toggle" aria-expanded="true" aria-controls="'+id+'" aria-label="Toggle flyout"><canvas width="16" height="16"></canvas></button>'+barRight+'</div>';
+ const find=s=>root.querySelector(s),popup=find('.popup'),toggle=find('.toggle'),desk=find('.desk');
+ function draw(){
+  const live=still.matches?d:sample(d);
+  tray(find('canvas'),live,k,seen?[]:pending,light);
+  if(!popup.hidden)popup.querySelectorAll('.loads').forEach((bank,r)=>{
+   const values=loads(live,r);
+   bank.querySelectorAll('i').forEach((meter,i)=>meter.style.setProperty('--busy',values[i]));
+   bank.setAttribute('aria-label',loadLabel(live,r));
+  });
+  toggle.title=popup.getAttribute('aria-label')+(!seen?pending.map(h=>' · '+(h.at||'21:06')+' · '+issue(h)).join(''):'');
+ }
+
+ function paint(){
+  const solo=['paused','stopped'].includes(k),past=pending.length>0,live=d.hit!=null;
+  const title={idle:'No game',paused:'Paused',stopped:'Stopped'}[k]||'Hades';
+  const sub=k==='stopped'?'Invalid configuration':k==='single'?'No split needed':'';
+  const state=d.missing==='apps'?'App assignments unknown':d.missing==='game'?'Game unrestricted':k==='unclear'?'Placement unclear':'';
+  const tone=live?'warn':k==='good'?'ok':k==='stopped'?'stop':'dim';
+  const label=k==='good'?'At least 90% of game CPU time on '+nameOf(d,0):live?issue(d):state||sub;
+  const symbol=solo?(k==='paused'?pause:stop):controller;
+  const feedback=live?alertIcon:k==='good'?ok:k==='unclear'?unclear:'';
+  popup.setAttribute('aria-label',[title,label].filter(Boolean).join(' · '));
+  popup.innerHTML='<div class="hero '+(solo?'solo':'')+'" style="--ink:var(--'+(d.g&&d.b?'ok':tone)+');--tone:var(--'+tone+')"><div class="identity">'+symbol+'<div>'+title+(sub?'<small>'+sub+'</small>':'')+'</div>'+(feedback?'<span class="verdict" title="'+label+'">'+badge(feedback)+'</span>':'')+'</div>'+
+    (d.g&&d.b?'<div class="tag">'+windows+'Managed apps</div>':'')+'</div>'+
+    (state?'<div class="notice">'+state+'</div>':'')+(solo?'':matrix(d));
+  if(live&&d.extra?.length){
+   const fix=d.x?'Move Render to other cores':'Keep Hades on game cores';
+   popup.insertAdjacentHTML('beforeend','<button class="fix">'+(d.x?windows:controller)+fix+arrow+'</button>');
+   find('.fix').onclick=()=>{
+    pending=[{...d,at:'21:18'},...pending.filter(h=>h.hit!==d.hit)];seen=false;k='good';d=good;paint();popup.focus({preventScroll:true});
+   };
+  }else if(live){
+   popup.insertAdjacentHTML('beforeend','<div class="note">'+(d.parked?pause:alertIcon)+(past?'Now · ':'')+issue(d)+'</div>');
+  }
+  if(past){
+   const btn=find('.fix')?'div':'button';
+   const detail=pending.map(h=>'<p><b>'+(h.at||'21:06')+' · Hades</b> · '+evidence(h)+'</p>').join('');
+   popup.insertAdjacentHTML('beforeend','<'+btn+' class="recent" '+(btn==='button'?'aria-expanded="false" aria-controls="'+id+'detail"':'')+'>'+back+'<time>'+(pending[0].at||'21:06')+'</time> '+issue(pending[0])+(btn==='button'?angle:'')+'</'+btn+'><div class="proof" id="'+id+'detail" hidden>'+detail+'</div>');
+   const review=find('button.recent'),proof=find('.proof');
+   if(review)review.onclick=()=>{
+    proof.hidden=!proof.hidden;review.setAttribute('aria-expanded',String(!proof.hidden));
+    seen=true;draw();
+   };
+  }
+  draw();
+ }
+ const close=()=>{
+  if(popup.hidden)return;
+  const proof=find('.proof');if(proof)proof.hidden=true;
+  desk.style.minHeight=desk.offsetHeight+'px';
+  popup.hidden=true;toggle.setAttribute('aria-expanded','false');
+  if(seen){pending=[];seen=false;draw()}
+ };
+ toggle.onclick=()=>{
+  if(!popup.hidden){close();return}
+  desk.style.minHeight='';popup.hidden=false;toggle.setAttribute('aria-expanded','true');paint();popup.focus({preventScroll:true});
+ };
+ // The gallery leaves untouched specimens open. Dismiss the selected flyout anywhere.
+ document.addEventListener('pointerdown',e=>{
+  if(selected===root&&!root.contains(e.target))close();
+ },true);
+ root.addEventListener('focusin',()=>{selected=root});
+ root.addEventListener('pointerdown',e=>{
+  selected=root;
+  if(!popup.contains(e.target)&&!toggle.contains(e.target))close();
+ });
+ root.addEventListener('keydown',e=>{if(e.key==='Escape'){close();toggle.focus({preventScroll:true})}});
+ forced.addEventListener('change',draw);
+ return {root,paint,draw};
+}
+const redraw=[];
+cases.forEach(([name,k,d,past],i)=>{
+ const s=document.createElement('section'),top=d.hybrid?'8P + 16E':d.b?d.a.length+' + '+d.b.length:'8 cores';
+ s.innerHTML='<h2>'+name+'<span class="count">'+top+'</span></h2><div class="pair"></div>';
+ $('main').append(s);
+ for(const light of [false,true]){
+  const item=scene(k,d,past,light,i);
+  s.lastElementChild.append(item.root);item.paint();redraw.push(item.draw);
+ }
+});
+setInterval(()=>{
+ if(document.hidden||still.matches)return;
+ tick++;redraw.forEach(draw=>draw());
+},1000);
+still.addEventListener('change',()=>redraw.forEach(draw=>draw()));
+</script>
+</html>
