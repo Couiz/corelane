@@ -209,6 +209,7 @@ impl Shared {
     /// Changes the status and tells the window, without waiting for it.
     fn set(&self, status: Status) {
         let running = status == Status::Running;
+        let now = meter::clock();
         self.board().set(status);
         {
             let mut bench = self.bench();
@@ -221,7 +222,7 @@ impl Shared {
             }
             if !running {
                 bench.reset = true;
-                bench.view.reading = None;
+                bench.view.rest(now);
             }
         }
         self.poke();
@@ -739,7 +740,8 @@ impl App {
             else {
                 return;
             };
-            notice.uFlags = NIF_INFO;
+            // Any change without this flag has Windows stop showing the tip.
+            notice.uFlags = NIF_INFO | NIF_SHOWTIP;
             match &step {
                 // A notification with nothing in it takes back the one
                 // that waits to be shown.
