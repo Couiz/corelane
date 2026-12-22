@@ -2,19 +2,31 @@
 
 use crate::model::{self, Status};
 use crate::palette::Appearance;
+use crate::spectrum::{Level, Spectrum};
 use corelane_core::engine::{Reasserted, Reassertion};
 use corelane_core::meter::{
-    Alert, Assignment, Clock, CoreReading, Finding, GameReading, Monitor, Past, Reading, Share,
-    Split, Why,
+    Alert, Assignment, Clock, CoreReading, Finding, GameReading, Load, Monitor, Past, Reading,
+    Share, Split, Why,
 };
 use corelane_core::process::ProcessKey;
 use std::time::{Duration, Instant};
+
+/// A quick look at the cores for the moving bars, between two readings.
+#[derive(Clone, Debug)]
+pub struct Pulse {
+    /// When it was taken.
+    pub taken: Instant,
+    /// Load bank by bank, in physical order.
+    pub loads: Vec<Vec<Load>>,
+}
 
 /// Meter state copied while holding the lock.
 #[derive(Clone, Debug, Default)]
 pub struct BenchView {
     /// Last interval, if one was available.
     pub reading: Option<Reading>,
+    /// Newer loads, only while the core map is open.
+    pub pulse: Option<Pulse>,
     /// Debounced verdict and earlier alerts.
     pub monitor: Monitor,
     /// Taskbar and system colours.
@@ -163,6 +175,7 @@ impl BenchView {
     /// taken for live when measuring starts again.
     pub fn rest(&mut self, now: Clock) {
         self.reading = None;
+        self.pulse = None;
         self.monitor.fixed(now);
     }
 }
@@ -201,6 +214,8 @@ pub struct Bank {
     pub name: &'static str,
     /// Load and parking in physical order.
     pub cores: Vec<CoreReading>,
+    /// The bars of these cores, the same on both surfaces.
+    pub levels: Vec<Level>,
     /// Whether the live alert concerns this group.
     pub alert: bool,
     /// Whether to show detached dashes.
@@ -339,6 +354,29 @@ impl Scene {
             )
     }
 
+    /// Puts the bars in motion, for the icon and the core map alike. Loads
+    /// newer than the reading are used while they last.
+    pub fn animate(&mut self, spectrum: &mut Spectrum, pulse: Option<&Pulse>, now: Instant) {
+        let fresh = pulse.filter(|p| {
+            now.saturating_duration_since(p.taken) <= Duration::from_millis(500)
+                && p.loads.len() == self.banks.len()
+                && p.loads
+                    .iter()
+                    .zip(&self.banks)
+                    .all(|(loads, bank)| loads.len() == bank.cores.len())
+        });
+        let loads = fresh.map_or_else(
+            || {
+                let loads = |b: &Bank| b.cores.iter().map(|c| c.load).collect();
+                self.banks.iter().map(loads).collect()
+            },
+            |p| p.loads.clone(),
+        );
+        for (bank, levels) in self.banks.iter_mut().zip(spectrum.follow(&loads, now)) {
+            bank.levels = levels;
+        }
+    }
+
     fn game(&mut self, game: &GameReading, monitor: &Monitor, upper: &str, split: bool) {
         self.playing = true;
         self.title = game.title();
@@ -448,6 +486,7 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
         scene.banks.push(Bank {
             name,
             cores: cores.clone(),
+            levels: cores.iter().map(|c| Level::of(c.load)).collect(),
             alert: matches!(&scene.finding,Finding::Alert(a) if a.bank()==i),
             past: monitor.unreviewed(i),
             marks: reading
@@ -679,6 +718,43 @@ pub(crate) mod tests {
         bench.monitor.review();
         assert_eq!(tooltip(&show(&bench)), "corelane: No game");
         assert!(show(&bench).banks.iter().all(|b| !b.past));
+    }
+
+    #[test]
+    fn both_surfaces_move_with_the_newest_loads() {
+        let bench = BenchView {
+            reading: Some(reading()),
+            ..BenchView::default()
+        };
+        let start = bench.reading.as_ref().unwrap().taken;
+        let mut spectrum = Spectrum::default();
+        let mut show = |pulse: Option<&Pulse>, ms| {
+            let now = start + Duration::from_millis(ms);
+            let mut scene = compose(&Status::Running, &bench, now);
+            scene.animate(&mut spectrum, pulse, now);
+            let levels: Vec<_> = scene.banks.iter().map(|b| b.levels.clone()).collect();
+            let Picture::Bars(Bars {
+                rows: Rows::Two { upper, lower },
+                ..
+            }) = icon::picture(&scene)
+            else {
+                unreachable!()
+            };
+            assert_eq!([upper.cores, lower.cores].as_slice(), levels);
+            *levels.first().unwrap().last().unwrap()
+        };
+        assert_eq!(show(None, 0).bar, 8);
+        let mut pulse = Pulse {
+            taken: start + Duration::from_millis(100),
+            loads: vec![vec![Load { busy: 1, total: 1 }; 8]; 2],
+        };
+        assert_eq!(show(Some(&pulse), 100), Level { bar: 15, cap: 16 });
+        // An old one gives way to the reading, and so does one for a
+        // different processor.
+        assert_eq!(show(Some(&pulse), 1500).bar, 8);
+        pulse.taken = start + Duration::from_millis(1600);
+        pulse.loads.pop();
+        assert_eq!(show(Some(&pulse), 1600).bar, 8);
     }
 
     #[test]

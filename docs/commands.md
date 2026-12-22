@@ -100,14 +100,14 @@ Changes that are still on record, because a corelane was ended without the chanc
 | Icon | Meaning |
 | ---- | ------- |
 | Three horizontal bars | Starting, or waiting for a fresh reading. |
-| Columns | Total core load, busiest first. The upper row is the cache or P cores, the lower row the other cores. Similar cores share a single row. |
+| Bars | Total load of each core, in the same order and colours as on the core map. The upper row is the cache or P cores, the lower row the other cores. Similar cores share a single row. On a small icon, neighbours share a bar when there are more than eight cores in a row. |
 | Stripe | A game is running. The solid part shows the minimum share of game CPU time on the upper cores. With one row it shows the game's share of busy time. A checkerboard fills the remainder. Diagonal ticks mean game time is unavailable. |
 | Dashed baseline | A live alert on that row. Rest the pointer on the icon to read it. |
 | Detached dashes | An earlier alert on that row. |
 | Two upright bars | Paused: everything is put back, and nothing is placed until you resume. |
 | A square | Not running. The menu says why. |
 
-Left-click the icon to open the core map. The bars show total load in physical core order. A pause mark means every logical processor on that core is parked. The controller stands for the game and its children, the overlapping windows for managed apps. **Assigned** shows where Windows allows them to run by default. **Extra** stripes show unexpected defaults on the other bank. Both marks show permission, never execution.
+Left-click the icon to open the core map. The bars show total load in physical core order, the way Winamp's spectrum analyser showed music: green at the bottom, red at the top, with a grey cap that hangs in the air for a moment after a bar drops. While the map is open, its bars and those of the icon move together, about 30 times a second. While it is closed, the icon changes once a second and has no caps. If animation effects are off in Windows, the bars never move faster than that. During a live alert, the bars of that row turn orange. A pause mark means every logical processor on that core is parked. The controller stands for the game and its children, the overlapping windows for managed apps. **Assigned** shows where Windows allows them to run by default. **Extra** stripes show unexpected defaults on the other bank. Both marks show permission, never execution.
 
 When an alert and the **Extra** marks agree, **Move** or **Keep** asks corelane to apply the configured cores again to the programs with those marks. It checks what Windows reports back, then measures again. If it cannot confirm the change, the map and recent activity say why. The change is [undone like any other](how-it-works.md#undo).
 

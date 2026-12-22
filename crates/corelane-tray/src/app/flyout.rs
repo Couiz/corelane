@@ -19,9 +19,9 @@ use windows_sys::Win32::Graphics::Gdi::{
     CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET,
     DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_NOCLIP,
     DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW,
-    EndPaint, FW_NORMAL, FW_SEMIBOLD, GetMonitorInfoW, HBITMAP, HDC, HFONT, InvalidateRect,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    SRCCOPY, ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    EndPaint, FW_NORMAL, FW_SEMIBOLD, GdiFlush, GetMonitorInfoW, HBITMAP, HDC, HFONT,
+    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, OUT_DEFAULT_PRECIS,
+    PAINTSTRUCT, SRCCOPY, ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -32,11 +32,12 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetCursorPos,
-    GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, RegisterClassExW, SW_HIDE,
-    SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
-    WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW, RegisterClassExW,
+    SW_HIDE, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WA_INACTIVE,
+    WM_ACTIVATE, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_sys::core::w;
 
@@ -46,6 +47,11 @@ use crate::scene::{Repair, Scene};
 use crate::wide::wide;
 
 const WM_MOUSELEAVE: u32 = 0x02a3;
+/// The timer of the moving bars.
+const MOTION: usize = 1;
+/// It comes round twice a frame, in milliseconds. Windows is not exact
+/// enough to be asked for every frame just once.
+const MOTION_EVERY: u32 = 16;
 
 fn bytes<T>() -> u32 {
     u32::try_from(size_of::<T>()).unwrap_or_default()
@@ -208,8 +214,8 @@ struct Buffer {
     // Drop the DC before the selected bitmap.
     dc: Dc,
     _bitmap: Bitmap,
-    #[cfg(test)]
-    bits: *const [u8; 4],
+    bits: *mut [u8; 4],
+    length: usize,
 }
 
 impl Buffer {
@@ -269,9 +275,24 @@ impl Buffer {
         Some(Self {
             dc,
             _bitmap: bitmap,
-            #[cfg(test)]
             bits: bits.cast(),
+            length: pixels.len(),
         })
+    }
+
+    /// Paints parts without text again. The display must have the size the
+    /// buffer was made for.
+    fn repaint(&self, display: &Display, parts: &[Rect]) {
+        // SAFETY: completes GDI's own drawing on this thread before the
+        // bits are written.
+        unsafe { GdiFlush() };
+        // SAFETY: the bitmap lives as long as the buffer and has exactly
+        // this many pixels. Only this thread has it, GDI is done with it,
+        // and nothing else refers to its bits during this call.
+        let pixels = unsafe { std::slice::from_raw_parts_mut(self.bits, self.length) };
+        for part in parts {
+            flyout::repaint(display, *part, pixels);
+        }
     }
 }
 
@@ -370,7 +391,7 @@ fn create() -> Option<HWND> {
 
 struct Frame {
     display: Display,
-    buffer: Buffer,
+    buffer: Rc<Buffer>,
     fonts: Rc<Fonts>,
     anchor: Rect,
     work: Rect,
@@ -389,6 +410,10 @@ pub(super) struct Flyout {
 }
 
 impl Flyout {
+    pub(super) fn is_open(&self) -> bool {
+        self.current().is_some()
+    }
+
     fn current(&self) -> Option<Rc<Frame>> {
         self.frame.try_borrow().ok()?.clone()
     }
@@ -437,7 +462,7 @@ impl Flyout {
             });
             display = flyout::layout(&scene, dpi, self.input.get(), fonts.as_ref());
         }
-        let buffer = Buffer::new(&display, &fonts)?;
+        let buffer = Rc::new(Buffer::new(&display, &fonts)?);
         let gap = scale(12, dpi);
         let bounds = flyout::place(anchor, work, (display.width, display.height), gap, gap);
         self.present(
@@ -454,6 +479,11 @@ impl Flyout {
             },
             true,
         )?;
+        if !scene.appearance.still {
+            // SAFETY: the popup is this thread's own, and no function is
+            // passed.
+            unsafe { SetTimer(hwnd, MOTION, MOTION_EVERY, None) };
+        }
         // SAFETY: the popup belongs to this thread and takes the keyboard.
         unsafe { SetForegroundWindow(hwnd) };
         // SAFETY: the window is still owned by this thread.
@@ -522,7 +552,15 @@ impl Flyout {
             input.expanded = false;
         }
         self.input.set(input);
-        let Some(buffer) = Buffer::new(&display, &old.fonts) else {
+        let summary = scene.summary();
+        if let Some(parts) = display.damage(&old.display)
+            && summary == old.summary
+            && scene.repair == old.repair
+        {
+            self.touch(&old, display, &parts);
+            return;
+        }
+        let Some(buffer) = Buffer::new(&display, &old.fonts).map(Rc::new) else {
             return;
         };
         let gap = scale(12, dpi);
@@ -537,16 +575,41 @@ impl Flyout {
                 work: old.work,
                 bounds,
                 dpi,
-                summary: scene.summary(),
+                summary,
                 repair: scene.repair.clone(),
             },
             false,
         );
     }
 
+    /// Shows a frame in which only bars moved, in the same bitmap.
+    fn touch(&self, old: &Frame, display: Display, parts: &[Rect]) {
+        if parts.is_empty() {
+            return;
+        }
+        old.buffer.repaint(&display, parts);
+        let replaced = self.frame.replace(Some(Rc::new(Frame {
+            display,
+            buffer: Rc::clone(&old.buffer),
+            fonts: Rc::clone(&old.fonts),
+            summary: old.summary.clone(),
+            repair: old.repair.clone(),
+            ..*old
+        })));
+        drop(replaced);
+        for part in parts {
+            let area = native(*part);
+            // SAFETY: the rectangle outlives the call.
+            unsafe { InvalidateRect(self.window.get(), &raw const area, 0) };
+        }
+    }
+
     fn clear(&self) {
         if self.frame.take().is_some() {
             self.input.set(Interaction::default());
+            // SAFETY: the call takes no pointers. Without such a timer it
+            // fails and does no harm.
+            unsafe { KillTimer(self.window.get(), MOTION) };
             // SAFETY: this popup is reused until shutdown.
             unsafe { ShowWindow(self.window.get(), SW_HIDE) };
         }
@@ -715,6 +778,7 @@ impl App {
         };
         match message {
             WM_PAINT => popup.paint(),
+            WM_TIMER if wparam == MOTION => self.frame(),
             WM_ERASEBKGND => return Some(1),
             WM_ACTIVATE if wparam & 0xffff == WA_INACTIVE as usize => self.hide_map(true),
             WM_DPICHANGED | WM_DISPLAYCHANGE => self.hide_map(false),
@@ -776,7 +840,6 @@ unsafe extern "system" fn procedure(
 mod tests {
     use super::*;
     use crate::flyout::Text;
-    use windows_sys::Win32::Graphics::Gdi::GdiFlush;
     use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 
     #[test]

@@ -3,6 +3,18 @@
 /// A colour without an alpha channel.
 pub type Colour = u32;
 
+/// The rows of Winamp's own spectrum analyser, lowest first.
+const CLASSIC: [Colour; 16] = [
+    0x18_84_08, 0x29_94_00, 0x31_9c_08, 0x39_b5_10, 0x32_be_10, 0x29_ce_10, 0x94_de_21, 0xbd_de_29,
+    0xd6_b5_21, 0xde_a5_18, 0xc6_7b_08, 0xd6_73_00, 0xd6_66_00, 0xd6_5a_00, 0xce_29_10, 0xef_31_10,
+];
+
+/// The same, dark enough for a light taskbar.
+const DARKER: [Colour; 16] = [
+    0x18_84_08, 0x28_91_00, 0x2e_91_07, 0x2e_91_0d, 0x26_90_0c, 0x1d_92_0b, 0x5c_8a_14, 0x71_85_19,
+    0x92_7b_17, 0xa0_77_11, 0xb2_6f_07, 0xbe_66_00, 0xc9_60_00, 0xd2_58_00, 0xce_29_10, 0xef_31_10,
+];
+
 /// The three system colours used in a contrast theme.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Contrast {
@@ -21,6 +33,8 @@ pub struct Appearance {
     pub light: bool,
     /// System colours when high contrast is on.
     pub contrast: Option<Contrast>,
+    /// Animations are switched off in Windows.
+    pub still: bool,
 }
 
 /// Colours of the small icon.
@@ -28,10 +42,12 @@ pub struct Appearance {
 pub enum IconPalette {
     /// Transparent background.
     Normal {
-        /// Alternating load columns.
-        load: [Colour; 2],
-        /// Alternating columns of a live alert.
-        alert: [Colour; 2],
+        /// Rows of a bar, lowest first.
+        load: [Colour; 16],
+        /// Falling caps.
+        cap: Colour,
+        /// The bars of a live alert.
+        alert: Colour,
         /// Game stripe.
         game: Colour,
         /// Pause and lanes.
@@ -60,10 +76,16 @@ pub struct Palette {
     pub stop: Colour,
     /// Managed app marks.
     pub slate: Colour,
-    /// Filled part of a bar.
-    pub load: Colour,
-    /// Empty part of a bar.
-    pub track: Colour,
+    /// Rows of a bar, lowest first.
+    pub load: [Colour; 16],
+    /// Falling caps.
+    pub cap: Colour,
+    /// The bars of a live alert.
+    pub alert: Colour,
+    /// The display behind the bars.
+    pub screen: Colour,
+    /// The dots on the display.
+    pub dots: Colour,
     /// Row under the pointer.
     pub hover: Colour,
     /// Borders.
@@ -79,16 +101,18 @@ impl Appearance {
             IconPalette::Contrast(c)
         } else if self.light {
             IconPalette::Normal {
-                load: [0x74_81_95, 0x57_65_78],
-                alert: [0x8a_28_00, 0x60_1a_00],
+                load: DARKER,
+                cap: 0x60_60_60,
+                alert: 0x8a_28_00,
                 game: 0x00_09_0c,
                 pause: 0x3a_42_4e,
                 stop: 0xb5_1e_33,
             }
         } else {
             IconPalette::Normal {
-                load: [0x65_75_89, 0x82_92_a7],
-                alert: [0xff_99_58, 0xff_cb_85],
+                load: CLASSIC,
+                cap: 0x96_96_96,
+                alert: 0xff_99_58,
                 game: 0xff_ff_f0,
                 pause: 0xe7_ea_ef,
                 stop: 0xff_7c_72,
@@ -112,8 +136,11 @@ impl Appearance {
                 warn: text,
                 stop: text,
                 slate: text,
-                load: text,
-                track: canvas,
+                load: [text; 16],
+                cap: text,
+                alert: text,
+                screen: canvas,
+                dots: canvas,
                 hover: canvas,
                 edge: text,
                 highlight: Some(highlight),
@@ -127,8 +154,11 @@ impl Appearance {
                 warn: 0x8a_33_00,
                 stop: 0xb5_1e_33,
                 slate: 0x57_6a_8b,
-                load: 0x50_64_7c,
-                track: 0xd2_d7_dd,
+                load: CLASSIC,
+                cap: 0x96_96_96,
+                alert: 0xff_99_58,
+                screen: 0,
+                dots: 0x18_21_29,
                 hover: 0xe3_e3_e3,
                 edge: 0xce_ce_ce,
                 highlight: None,
@@ -142,8 +172,11 @@ impl Appearance {
                 warn: 0xff_b2_77,
                 stop: 0xff_7c_72,
                 slate: 0x82_95_b4,
-                load: 0x94_a9_c2,
-                track: 0x34_38_3d,
+                load: CLASSIC,
+                cap: 0x96_96_96,
+                alert: 0xff_99_58,
+                screen: 0,
+                dots: 0x18_21_29,
                 hover: 0x29_29_29,
                 edge: 0x3e_3e_3e,
                 highlight: None,
@@ -178,18 +211,19 @@ mod tests {
     }
     #[test]
     fn contrast_on_both_taskbars_and_panels() {
-        for (light, expected, minimum) in [
-            (false, [362, 537, 807, 1147, 1689, 1413, 680], 3.09),
-            (true, [340, 512, 759, 1100, 1733, 875, 566], 3.08),
+        for (light, expected) in [
+            (false, [576, 807, 1689, 1413, 680]),
+            (true, [542, 759, 1733, 875, 566]),
         ] {
             let theme = Appearance {
                 light,
-                contrast: None,
+                ..Appearance::default()
             };
             let panel = theme.panel();
             let IconPalette::Normal {
-                load: [a, b],
-                alert: [c, d],
+                load,
+                cap,
+                alert,
                 game,
                 pause,
                 stop,
@@ -197,24 +231,26 @@ mod tests {
             else {
                 unreachable!()
             };
-            for (colour, hundredths) in [a, b, c, d, game, pause, stop].into_iter().zip(expected) {
+            for (colour, hundredths) in [cap, alert, game, pause, stop].into_iter().zip(expected) {
                 assert!((ratio(colour, panel.panel) * 100. - f64::from(hundredths)).abs() < 0.5);
             }
-            assert!(ratio(a, b) >= 1.48);
-            for load in [a, b] {
-                assert!(ratio(load, game) * 100. >= 314.);
-                assert!((ratio(load, panel.hover) * 100.).round() >= minimum * 100.);
+            for row in load {
+                assert!(ratio(row, panel.panel) >= 3.2);
+                assert!(ratio(row, panel.hover) >= 2.7);
+                assert!(ratio(row, game) >= 1.5);
             }
-            for alert in [c, d] {
-                for other in [a, b, game] {
-                    assert!(ratio(alert, other) >= 1.47);
-                }
+            // An alert changes the lowest row, which is always there.
+            let [lowest, ..] = load;
+            for other in [lowest, game] {
+                assert!(ratio(alert, other) >= 1.8);
+            }
+            for row in panel.load.into_iter().chain([panel.cap, panel.alert]) {
+                assert!(ratio(row, panel.screen) >= 3.9);
             }
             for ink in [panel.ok, panel.slate, panel.warn] {
                 assert!(ratio(ink, panel.panel) >= 4.7);
             }
             assert!(ratio(panel.ok, panel.slate) >= 1.98);
-            assert!(ratio(panel.load, panel.track) >= 4.1);
         }
     }
 }

@@ -1,16 +1,21 @@
 use super::glyph::Path;
 use super::{Display, Glyph, Rect};
 use crate::palette::{Colour, bgra};
+use crate::spectrum::{Level, ROWS};
 
 /// How to fill a shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pattern {
     /// Plain ink.
     Solid,
-    /// Load from the bottom, optionally stippled.
-    Load {
-        /// Filled height.
-        height: i32,
+    /// The dotted display behind the bars.
+    Screen,
+    /// A bar of rows from the bottom and the cap above it.
+    Bar {
+        /// What is lit.
+        level: Level,
+        /// Ink for each row, lowest first. The shape's own is for the cap.
+        rows: [Colour; 16],
         /// Width of each checker, or zero for solid.
         check: i32,
     },
@@ -32,7 +37,7 @@ pub enum Pattern {
 }
 
 /// A single coloured shape.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape {
     /// Bounds and clipping rectangle.
     pub rect: Rect,
@@ -120,9 +125,12 @@ impl Shape {
         let scale = f64::from(self.dpi.max(1)) / 96.;
         let coverage = (distance + 0.5).clamp(0., 1.);
         let on = match self.pattern {
-            Pattern::Load { height, check } => {
-                y >= h.saturating_sub(height) && (check <= 0 || (x / check) % 2 == (y / check) % 2)
+            // One dot for every second row, as far apart across as down.
+            Pattern::Screen => {
+                let row = (h / i32::from(ROWS)).max(1);
+                x % (2 * row) < row.div_euclid(3).max(1) && (h - 1 - y) % (2 * row) == row / 2
             }
+            Pattern::Bar { check, .. } => check <= 0 || (x / check) % 2 == (y / check) % 2,
             Pattern::Extra => {
                 let phase = ((dx * 0.766 + dy * 0.643) / scale).rem_euclid(5.);
                 let stripe = (1. - (phase - 1.).abs()) * scale + 0.5;
@@ -142,14 +150,34 @@ impl Shape {
         if on { coverage } else { 0. }
     }
 
-    fn draw(self, display: &Display, out: &mut [Pixel]) {
+    /// The ink of this line, or none where a bar is dark.
+    fn ink(&self, y: i32) -> Option<Colour> {
+        let Pattern::Bar { level, rows, .. } = self.pattern else {
+            return Some(self.colour);
+        };
+        let up = self.rect.h.saturating_sub(1).saturating_sub(y);
+        let row = up.saturating_mul(ROWS.into()) / self.rect.h.max(1);
+        let row = u8::try_from(row).ok()?;
+        if row < level.bar {
+            rows.get(usize::from(row)).copied()
+        } else {
+            (row + 1 == level.cap).then_some(self.colour)
+        }
+    }
+
+    fn draw(self, display: &Display, clip: Rect, out: &mut [Pixel]) {
         let bounds = self.rect;
         let path = match self.pattern {
             Pattern::Glyph(g) => Some((g, g.path())),
             _ => None,
         };
-        for y in bounds.y.max(0)..bounds.bottom().min(display.height) {
-            for x in bounds.x.max(0)..bounds.right().min(display.width) {
+        let clip = clip.within(Rect::new(0, 0, display.width, display.height));
+        let area = bounds.within(clip);
+        for y in area.y..area.bottom() {
+            let Some(ink) = self.ink(y.saturating_sub(bounds.y)) else {
+                continue;
+            };
+            for x in area.x..area.right() {
                 let Some(pixel) =
                     out.get_mut(usize::try_from(y * display.width + x).unwrap_or_default())
                 else {
@@ -160,17 +188,9 @@ impl Shape {
                     let center = |v, extent| f64::from(v) + 0.5 - f64::from(extent) / 2.;
                     let point = (center(dx, bounds.w), center(dy, bounds.h));
                     let scale = f64::from(bounds.h.max(1)) / 24.;
-                    glyph(
-                        pixel,
-                        *symbol,
-                        strokes,
-                        point,
-                        scale,
-                        self.colour,
-                        display.panel,
-                    );
+                    glyph(pixel, *symbol, strokes, point, scale, ink, display.panel);
                 } else {
-                    blend(pixel, self.colour, self.coverage(dx, dy));
+                    blend(pixel, ink, self.coverage(dx, dy));
                 }
             }
         }
@@ -186,10 +206,26 @@ pub fn paint(display: &Display) -> Vec<[u8; 4]> {
         bgra(display.panel, 255);
         usize::try_from(display.width * display.height).unwrap_or_default()
     ];
-    for shape in &display.shapes {
-        shape.draw(display, &mut pixels);
-    }
+    repaint(
+        display,
+        Rect::new(0, 0, display.width, display.height),
+        &mut pixels,
+    );
     pixels
+}
+
+/// Paint one part of the picture again, over what was there.
+pub fn repaint(display: &Display, part: Rect, pixels: &mut [[u8; 4]]) {
+    let panel = Shape {
+        rect: Rect::new(0, 0, display.width, display.height),
+        radius: 0,
+        colour: display.panel,
+        pattern: Pattern::Solid,
+        dpi: 96,
+    };
+    for shape in std::iter::once(&panel).chain(&display.shapes) {
+        shape.draw(display, part, pixels);
+    }
 }
 
 #[cfg(test)]
@@ -210,17 +246,92 @@ mod tests {
         })
     }
     #[test]
-    fn rounded_load_is_clipped_and_blended() {
-        let pixels = render(Pattern::Load {
-            height: 10,
-            check: 0,
-        });
+    fn rounded_corners_are_clipped_and_blended() {
+        let pixels = render(Pattern::Solid);
         let pixel = |x: usize, y: usize| *pixels.get(24 * y + x).unwrap();
-        assert_eq!(pixel(5, 11), bgra(0, 255));
         assert_eq!(pixel(5, 12), bgra(0xff_ff_ff, 255));
         assert_eq!(pixel(4, 22), bgra(0, 255));
-        let [red, ..] = pixel(3, 21);
+        let [red, ..] = pixel(2, 20);
         assert!(red > 0 && red < 255);
+    }
+
+    fn bars(levels: [Level; 2]) -> Display {
+        let shape = |rect, pattern| Shape {
+            rect,
+            radius: 0,
+            colour: 0xff_ff_ff,
+            pattern,
+            dpi: 96,
+        };
+        let mut rows = [0; 16];
+        for (i, row) in (1..).zip(&mut rows) {
+            *row = i;
+        }
+        let bar = |x, level| {
+            let pattern = Pattern::Bar {
+                level,
+                rows,
+                check: 0,
+            };
+            shape(Rect::new(x, 2, 8, 48), pattern)
+        };
+        let [a, b] = levels;
+        Display {
+            width: 24,
+            height: 52,
+            panel: 0x20_20_20,
+            shapes: vec![
+                shape(Rect::new(2, 2, 20, 48), Pattern::Screen),
+                bar(2, a),
+                bar(12, b),
+            ],
+            ..Display::default()
+        }
+    }
+
+    #[test]
+    fn a_bar_has_a_colour_for_each_row_and_a_cap_above_a_gap() {
+        let pixels = paint(&bars([
+            Level { bar: 15, cap: 16 },
+            Level { bar: 2, cap: 5 },
+        ]));
+        let pixel = |x: usize, y: usize| *pixels.get(24 * y + x).unwrap();
+        for up in 0..45 {
+            let row = u32::try_from(up / 3).unwrap() + 1;
+            assert_eq!(pixel(9, 49 - up), bgra(row, 255));
+        }
+        for up in 45..48 {
+            assert_eq!(pixel(9, 49 - up), bgra(0xff_ff_ff, 255));
+        }
+        for up in 0..48 {
+            let expected = match up {
+                0..3 => 1,
+                3..6 => 2,
+                12..15 => 0xff_ff_ff,
+                _ => 0x20_20_20,
+            };
+            assert_eq!(pixel(16, 49 - up), bgra(expected, 255));
+        }
+    }
+
+    #[test]
+    fn a_part_painted_again_is_the_same_as_the_whole() {
+        let levels = [Level { bar: 9, cap: 12 }, Level { bar: 3, cap: 0 }];
+        let old = bars(levels);
+        let [kept, _] = levels;
+        let new = bars([kept, Level { bar: 1, cap: 7 }]);
+        assert_eq!(new.damage(&new), Some(vec![]));
+        assert_eq!(new.damage(&old), Some(vec![Rect::new(12, 2, 8, 48)]));
+        let mut pixels = paint(&old);
+        for part in new.damage(&old).unwrap() {
+            repaint(&new, part, &mut pixels);
+        }
+        assert_eq!(pixels, paint(&new));
+        let moved = Display {
+            panel: 1,
+            ..bars(levels)
+        };
+        assert_eq!(moved.damage(&old), None);
     }
 
     #[test]

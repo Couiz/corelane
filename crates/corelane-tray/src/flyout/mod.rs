@@ -6,7 +6,7 @@ mod glyph;
 mod layout;
 mod place;
 
-pub use draw::{Pattern, Shape, paint};
+pub use draw::{Pattern, Shape, paint, repaint};
 pub use glyph::Glyph;
 pub use layout::{Interaction, Measure, layout, scale};
 pub use place::{Toggle, place};
@@ -39,6 +39,14 @@ impl Rect {
     pub fn bottom(self) -> i32 {
         self.y.saturating_add(self.h)
     }
+    /// The part of this box inside another.
+    #[must_use]
+    pub fn within(self, other: Self) -> Self {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        let w = self.right().min(other.right()).saturating_sub(x);
+        let h = self.bottom().min(other.bottom()).saturating_sub(y);
+        Self::new(x, y, w.max(0), h.max(0))
+    }
     /// Whether this point is inside the box.
     pub fn contains(self, x: i32, y: i32) -> bool {
         (self.x..self.right()).contains(&x) && (self.y..self.bottom()).contains(&y)
@@ -70,7 +78,7 @@ impl Style {
 }
 
 /// A run of text clipped to its box.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Text {
     /// What to draw.
     pub value: String,
@@ -120,6 +128,25 @@ pub struct Display {
 }
 
 impl Display {
+    /// What to paint again when only bars moved since another picture, or
+    /// nothing if more than that changed.
+    pub fn damage(&self, old: &Self) -> Option<Vec<Rect>> {
+        let same = (self.width, self.height, self.panel) == (old.width, old.height, old.panel)
+            && self.shapes.len() == old.shapes.len()
+            && self.texts == old.texts
+            && self.targets == old.targets;
+        if !same {
+            return None;
+        }
+        let bar = |s: &Shape| matches!(s.pattern, Pattern::Bar { .. });
+        self.shapes
+            .iter()
+            .zip(&old.shapes)
+            .filter(|(new, old)| new != old)
+            .map(|(new, old)| (new.rect == old.rect && bar(new) && bar(old)).then_some(new.rect))
+            .collect()
+    }
+
     /// The enabled row under the pointer.
     pub fn hit(&self, x: i32, y: i32) -> Option<Action> {
         self.targets

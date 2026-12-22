@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use corelane_core::engine::Roster;
-use corelane_core::meter::{Clock, CoreMap, Reading, Sampler, Tick, processor_times};
+use corelane_core::meter::{Clock, CoreMap, CpuTimes, Reading, Sampler, Tick, processor_times};
 use corelane_core::process::System;
 use corelane_core::topology;
 use windows_sys::Win32::Foundation::SYSTEMTIME;
@@ -17,12 +17,17 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
-use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SystemParametersInfoW,
+};
 use windows_sys::core::w;
 
 use super::Shared;
 use crate::palette::{Appearance, Colour, Contrast};
-use crate::scene::BenchView;
+use crate::scene::{BenchView, Pulse};
+
+/// How often the cores are looked at for the moving bars.
+const BEAT: Duration = Duration::from_millis(100);
 
 fn colour(index: SYS_COLOR_INDEX) -> Colour {
     // SAFETY: the index is a system colour, no pointers are passed.
@@ -64,9 +69,15 @@ impl Appearance {
             text: colour(COLOR_WINDOWTEXT),
             highlight: colour(COLOR_HIGHLIGHT),
         });
+        let mut moving = 1i32;
+        // SAFETY: the output holds a BOOL, which this setting is.
+        let ok = unsafe {
+            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut moving).cast(), 0)
+        };
         Self {
             light: result == 0 && light != 0,
             contrast,
+            still: ok != 0 && moving == 0,
         }
     }
 }
@@ -89,6 +100,14 @@ pub(super) enum Mode {
     Stop,
 }
 
+/// What the bars on the screen are doing.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Bars {
+    #[default]
+    Still,
+    Moving,
+}
+
 #[derive(Default)]
 pub(super) struct Bench {
     pub(super) view: BenchView,
@@ -100,6 +119,8 @@ pub(super) struct Bench {
     pub(super) poke: bool,
     /// The sample being taken is from before something it has to show.
     pub(super) stale: bool,
+    /// Whether to look at the cores between two samples.
+    pub(super) bars: Bars,
 }
 
 impl Bench {
@@ -114,6 +135,11 @@ impl Bench {
     pub(super) fn overtake(&mut self) {
         self.stale = true;
         self.poke = true;
+    }
+
+    /// Whether quick looks have a use now.
+    fn beats(&self) -> bool {
+        self.bars == Bars::Moving && self.mode == Mode::Running && !self.reset
     }
 
     /// Whether a sample begun in this mode still stands. A pause, a new
@@ -136,7 +162,9 @@ impl Shared {
         self.bench_wake.notify_one();
     }
 
-    fn wait(&self, last: Option<Instant>) -> MutexGuard<'_, Bench> {
+    /// Waits for the next sample, or for a quick look in between. Returns
+    /// whether it is the sample's turn.
+    fn wait(&self, last: Option<Instant>, beat: Option<Instant>) -> (MutexGuard<'_, Bench>, bool) {
         let mut bench = self.bench();
         while bench.mode != Mode::Stop {
             let Some(last) = last else {
@@ -149,17 +177,50 @@ impl Shared {
             } else {
                 Duration::from_secs(5)
             };
-            let left = interval.saturating_sub(last.elapsed());
+            let mut left = interval.saturating_sub(last.elapsed());
             if left.is_zero() {
                 break;
+            }
+            if bench.beats() {
+                let next = beat.map_or(Duration::ZERO, |b| BEAT.saturating_sub(b.elapsed()));
+                if next.is_zero() {
+                    return (bench, false);
+                }
+                left = left.min(next);
             }
             (bench, _) = self
                 .bench_wake
                 .wait_timeout(bench, left)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        bench
+        (bench, true)
     }
+
+    /// Takes a quick look at the cores. The window finds it by itself when
+    /// it draws the next frame. If it cannot be had, the bars follow the
+    /// samples, and those say what is wrong.
+    fn beat(&self, map: Option<&CoreMap>, glance: &mut Option<Glance>) {
+        let taken = Instant::now();
+        let times = processor_times().ok();
+        let next = times.map(|times| Glance { taken, times });
+        // After a break there is nothing recent to compare with.
+        let earlier = std::mem::replace(glance, next)
+            .filter(|g| taken.saturating_duration_since(g.taken) < 4 * BEAT);
+        let loads = map
+            .zip(earlier)
+            .zip(glance.as_ref())
+            .and_then(|((map, old), new)| map.loads(&old.times, &new.times));
+        let mut bench = self.bench();
+        if bench.beats() {
+            bench.view.pulse = loads.map(|loads| Pulse { taken, loads });
+        }
+    }
+}
+
+/// The counters as they were at the last quick look.
+struct Glance {
+    taken: Instant,
+    times: Vec<CpuTimes>,
 }
 
 fn measure(sampler: &mut Sampler, roster: &Roster, poke: bool) -> Result<Option<Reading>, String> {
@@ -181,14 +242,24 @@ fn run(shared: &Shared) {
     let mut sampler = None;
     let mut last = None;
     let mut problem = None;
+    let mut map = None;
+    let mut glance: Option<Glance> = None;
+    let mut beat = None;
     loop {
-        let mut bench = shared.wait(last);
+        let (mut bench, sample) = shared.wait(last, beat);
         if bench.mode == Mode::Stop {
             return;
         }
+        if !sample {
+            drop(bench);
+            beat = Some(Instant::now());
+            shared.beat(map.as_ref(), &mut glance);
+            continue;
+        }
         let poke = bench.begin();
         if std::mem::take(&mut bench.reset) {
-            sampler = bench.map.clone().map(Sampler::new);
+            map.clone_from(&bench.map);
+            sampler = map.clone().map(Sampler::new);
         }
         let mode = bench.mode;
         let roster = bench.roster.clone();
@@ -278,6 +349,22 @@ mod tests {
         bench.reset = true;
         assert!(!bench.keeps(Mode::Running));
         assert!(!bench.begin());
+    }
+
+    #[test]
+    fn quick_looks_are_for_moving_bars_only() {
+        let mut bench = Bench {
+            mode: Mode::Running,
+            ..Bench::default()
+        };
+        assert!(!bench.beats());
+        bench.bars = Bars::Moving;
+        assert!(bench.beats());
+        bench.reset = true;
+        assert!(!bench.beats());
+        bench.reset = false;
+        bench.mode = Mode::Idle;
+        assert!(!bench.beats());
     }
 
     #[test]

@@ -1,10 +1,10 @@
-//! The notification icon. Columns are grouped before they are sorted.
-//! The core map keeps the original order.
+//! The notification icon: the bars of the core map, in the same order and
+//! at the same height, on as many pixels as there are.
 
 use crate::model::Glyph;
 pub use crate::palette::IconPalette;
 use crate::palette::{Colour, bgra};
-use corelane_core::meter::Load;
+use crate::spectrum::{Level, ROWS};
 
 /// What is drawn on the taskbar.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,14 +39,14 @@ pub struct Bars {
     pub stripe: Option<Stripe>,
 }
 
-/// One tall row or two facing rows.
+/// One tall row or two rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rows {
     /// Two banks.
     Two {
-        /// Bars grow up.
+        /// Game cores.
         upper: Row,
-        /// Bars grow down.
+        /// The other cores.
         lower: Row,
     },
     /// No split.
@@ -56,8 +56,8 @@ pub enum Rows {
 /// One bank before grouping.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Row {
-    /// Load summed over siblings, and their count, in physical order.
-    pub cores: Vec<(Load, u8)>,
+    /// One bar for each core, in physical order.
+    pub cores: Vec<Level>,
     /// Break the baseline.
     pub alert: bool,
     /// Leave room for detached dashes.
@@ -78,10 +78,10 @@ pub enum Stripe {
     Missing,
 }
 
-/// Sort and group only in the icon, leaving the map in physical order.
+/// What the scene looks like on the taskbar.
 pub fn picture(scene: &crate::scene::Scene) -> Picture {
     let row = |b: &crate::scene::Bank| Row {
-        cores: b.cores.iter().map(|c| (c.load, c.siblings)).collect(),
+        cores: b.levels.clone(),
         alert: b.alert,
         past: b.past,
     };
@@ -105,8 +105,9 @@ type Pixel = [u8; 4];
 
 struct Ink {
     background: Pixel,
-    load: [Colour; 2],
-    alert: [Colour; 2],
+    load: [Colour; 16],
+    cap: Colour,
+    alert: Colour,
     game: Colour,
     pause: Colour,
     stop: Colour,
@@ -118,6 +119,7 @@ impl From<&IconPalette> for Ink {
         match *p {
             IconPalette::Normal {
                 load,
+                cap,
                 alert,
                 game,
                 pause,
@@ -125,6 +127,7 @@ impl From<&IconPalette> for Ink {
             } => Self {
                 background: [0; 4],
                 load,
+                cap,
                 alert,
                 game,
                 pause,
@@ -133,8 +136,9 @@ impl From<&IconPalette> for Ink {
             },
             IconPalette::Contrast(c) => Self {
                 background: bgra(c.canvas, 255),
-                load: [c.text; 2],
-                alert: [c.text; 2],
+                load: [c.text; 16],
+                cap: c.text,
+                alert: c.text,
                 game: c.text,
                 pause: c.text,
                 stop: c.text,
@@ -144,28 +148,22 @@ impl From<&IconPalette> for Ink {
     }
 }
 
-fn bins(row: &Row, limit: usize) -> Vec<Load> {
+/// Neighbours share a bar when there are more cores than columns.
+fn bins(row: &Row, limit: usize) -> Vec<Level> {
     let n = row.cores.len();
     if n == 0 || limit == 0 {
         return Vec::new();
     }
     let count = n.div_ceil(n.div_ceil(limit));
-    let mut cores = row.cores.iter();
-    let mut bins = Vec::new();
-    for i in 0..count {
-        let length = n / count + usize::from(i < n % count);
-        let load = cores
-            .by_ref()
-            .take(length)
-            .try_fold(Load::default(), |sum, (load, _)| sum.combine(*load));
-        bins.push(load.unwrap_or_default());
-    }
-    bins.sort_by(|a, b| {
-        let weight =
-            |x: &Load, y: &Load| u128::from(x.busy.min(x.total)) * u128::from(y.total.max(1));
-        weight(b, a).cmp(&weight(a, b))
-    });
-    bins
+    let mut rest = row.cores.as_slice();
+    (0..count)
+        .map(|i| {
+            let length = n / count + usize::from(i < n % count);
+            let (bin, others) = rest.split_at(length.min(rest.len()));
+            rest = others;
+            Level::mean(bin)
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -225,33 +223,55 @@ impl Raster<'_> {
         let count = u32::try_from(bins.len()).unwrap_or_default();
         let width = side.checked_div(count).unwrap_or_default();
         let start = (side - count * width) / 2;
-        let y = |from_top| if lower { side - 1 - from_top } else { from_top };
         let alert = !single && row.alert;
         let past = !single && row.past;
         let reserve = if past { 3 * unit } else { 0 };
-        let [even, odd] = if alert { self.ink.alert } else { self.ink.load };
-        let [warn, _] = self.ink.alert;
-        for (index, load) in (0..count).zip(bins) {
-            let colour = if index % 2 == 0 { even } else { odd };
-            let bar = load.pixels(height - unit - reserve);
+        let room = height - reserve;
+        // Bars grow up on both banks, as they do in the core map. What is
+        // reserved lies at the outer edge of the icon.
+        let (floor, edge) = if lower {
+            (side - reserve, side - 2 * unit)
+        } else {
+            (height, 0)
+        };
+        let y = |up: u32| floor - 1 - up;
+        // The pixel that shows a row of the display, counted from one.
+        let pixel = |row: u8| (u32::from(row) * room).div_ceil(ROWS.into());
+        for (index, level) in (0..count).zip(bins) {
             let left = start + index * width;
+            let bar = pixel(level.bar).max(unit);
             for x in left..left + width {
                 let on = ((x - start) / dash).is_multiple_of(2);
                 if past && on {
-                    for j in 0..2 * unit {
-                        self.dot(x, y(j), warn);
+                    for down in 0..2 * unit {
+                        self.dot(x, edge + down, self.ink.alert);
                     }
                 }
-                if !alert || on {
-                    for j in height - unit..height {
-                        self.dot(x, y(j), if alert { warn } else { colour });
+                if alert && on {
+                    for up in 0..unit {
+                        self.dot(x, y(up), self.ink.alert);
                     }
                 }
-                let stipple = self.ink.contrast && (alert || index % 2 == 1);
-                for j in height - unit - bar..height - unit {
-                    if !stipple || (x / unit + y(j) / unit).is_multiple_of(2) {
-                        self.dot(x, y(j), colour);
+                // The last pixel is the gap to the next bar.
+                if width > 1 && x + 1 == left + width {
+                    continue;
+                }
+                for up in if alert { unit } else { 0 }..bar {
+                    // Never the colour of a row the core map leaves dark.
+                    let middle = ((2 * up + 1) * u32::from(ROWS) / (2 * room))
+                        .min(u32::from(level.bar).saturating_sub(1));
+                    let colour = match self.ink.load.get(middle as usize) {
+                        Some(row) if !alert => *row,
+                        _ => self.ink.alert,
+                    };
+                    let checkered = self.ink.contrast && alert;
+                    if !checkered || (x / unit + y(up) / unit).is_multiple_of(2) {
+                        self.dot(x, y(up), colour);
                     }
+                }
+                let cap = pixel(level.cap);
+                for up in bar.max(cap.saturating_sub(unit))..cap {
+                    self.dot(x, y(up), self.ink.cap);
                 }
             }
         }
@@ -418,9 +438,9 @@ mod tests {
     fn dark() -> IconPalette {
         Appearance::default().icon()
     }
-    fn row(n: usize, busy: u64) -> Row {
+    fn row(n: usize, bar: u8) -> Row {
         Row {
-            cores: vec![(Load { busy, total: 100 }, 2); n],
+            cores: vec![Level { bar, cap: 0 }; n],
             ..Row::default()
         }
     }
@@ -456,52 +476,71 @@ mod tests {
     }
 
     #[test]
-    fn balanced_bins_are_stable_and_busiest_first() {
-        let mut r = row(16, 50);
+    fn balanced_bins_keep_the_order_of_the_cores() {
+        let level = |bar| Level { bar, cap: 0 };
+        let mut r = row(16, 8);
         assert_eq!(bins(&r, 8).len(), 8);
         assert_eq!(bins(&r, 16).len(), 16);
-        r.cores = vec![
-            (Load { busy: 1, total: 2 }, 1),
-            (Load { busy: 2, total: 4 }, 2),
-            (Load { busy: 3, total: 4 }, 2),
-        ];
-        assert_eq!(
-            bins(&r, 8).iter().map(|l| l.busy).collect::<Vec<_>>(),
-            [3, 1, 2]
-        );
-        assert_eq!(
-            bins(&row(13, 50), 8)
-                .iter()
-                .map(|l| l.total)
-                .collect::<Vec<_>>(),
-            [200, 200, 200, 200, 200, 200, 100]
-        );
-        let frame = pixels(&bars(&row(8, 100), None), 16, &dark());
+        r.cores = [3, 9, 1, 15].map(level).to_vec();
+        assert_eq!(bins(&r, 8), r.cores);
+        assert_eq!(bins(&r, 2), [level(6), level(8)]);
+        assert_eq!(bins(&row(13, 8), 8).len(), 7);
+        assert_eq!(bins(&Row::default(), 8), []);
+    }
+
+    #[test]
+    fn bars_are_apart_and_coloured_from_the_bottom_on_both_banks() {
+        let p = pixels(&bars(&row(8, 15), None), 16, &dark());
+        let IconPalette::Normal { load, .. } = dark() else {
+            unreachable!()
+        };
         for x in 0..16 {
-            assert_eq!(
-                at(&frame, 16, x, 0),
-                bgra(if x % 4 < 2 { 0x65_75_89 } else { 0x82_92_a7 }, 255)
-            );
+            for (up, row) in [1, 3, 5, 8, 10, 12, 14].into_iter().enumerate() {
+                let up = u32::try_from(up).unwrap();
+                let expected = if x % 2 == 0 {
+                    bgra(*load.get(row).unwrap(), 255)
+                } else {
+                    [0; 4]
+                };
+                assert_eq!(at(&p, 16, x, 6 - up), expected);
+                assert_eq!(at(&p, 16, x, 15 - up), expected);
+            }
         }
+    }
+
+    #[test]
+    fn a_cap_floats_above_its_bar_and_hides_behind_it() {
+        let mut r = row(8, 1);
+        r.cores.fill(Level { bar: 1, cap: 12 });
+        let p = pixels(&bars(&r, None), 16, &dark());
+        let cap = bgra(0x96_96_96, 255);
+        for floor in [6, 15] {
+            assert!(lit(&p, 16, 0, floor));
+            assert_eq!(at(&p, 16, 0, floor - 5), cap);
+            assert_eq!((0..7).filter(|up| lit(&p, 16, 0, floor - up)).count(), 2);
+        }
+        r.cores.fill(Level { bar: 8, cap: 9 });
+        let p = pixels(&bars(&r, None), 16, &dark());
+        assert!(!p.contains(&cap));
     }
 
     const FULL: Stripe = Stripe::Share { on: 1, of: 1 };
 
     #[test]
     fn stripe_stays_within_columns_and_floors_the_share() {
-        let p = pixels(&bars(&row(6, 0), Some(FULL)), 16, &dark());
+        let p = pixels(&bars(&row(6, 1), Some(FULL)), 16, &dark());
         for x in 0..16 {
             assert_eq!(lit(&p, 16, x, 7), (2..14).contains(&x));
         }
         let p = pixels(
-            &bars(&row(8, 0), Some(Stripe::Share { on: 159, of: 160 })),
+            &bars(&row(8, 1), Some(Stripe::Share { on: 159, of: 160 })),
             16,
             &dark(),
         );
         assert!(lit(&p, 16, 13, 7));
         assert!(!lit(&p, 16, 15, 7));
         assert!(lit(&p, 16, 15, 8));
-        let p = pixels(&bars(&row(8, 0), Some(Stripe::Missing)), 16, &dark());
+        let p = pixels(&bars(&row(8, 1), Some(Stripe::Missing)), 16, &dark());
         for x in 0..16 {
             assert_eq!(lit(&p, 16, x, 7), x % 4 == 0);
         }
@@ -510,14 +549,15 @@ mod tests {
     #[test]
     fn bar_heights_and_detached_and_live_dashes() {
         for (s, u, d) in [(16, 1, 2), (20, 1, 2), (24, 1, 3), (32, 2, 4)] {
-            for busy in [0, 50, 100] {
-                let r = row(8, busy);
+            for bar in [1, 8, 15] {
+                let r = row(8, bar);
+                let high = |h: u32| (u32::from(bar) * h).div_ceil(16).max(u);
+                let first = (s % 8) / 2;
                 for (stripe, h) in [(None, s / 2 - u), (Some(FULL), s / 2 - 2 * u)] {
                     let p = pixels(&bars(&r, stripe), s, &dark());
-                    let expected = u + Load { busy, total: 100 }.pixels(h - u);
-                    for y in 0..h {
-                        assert_eq!(lit(&p, s, 2, y), y >= h - expected);
-                        assert_eq!(lit(&p, s, 2, s - y - 1), y >= h - expected);
+                    for up in 0..h {
+                        assert_eq!(lit(&p, s, first, h - 1 - up), up < high(h));
+                        assert_eq!(lit(&p, s, first, s - 1 - up), up < high(h));
                     }
                 }
                 let single = Picture::Bars(Bars {
@@ -526,24 +566,33 @@ mod tests {
                 });
                 let p = pixels(&single, s, &dark());
                 let h = s - 3 * u;
-                assert_eq!(
-                    (0..h).filter(|y| lit(&p, s, 2, *y)).count(),
-                    (u + Load { busy, total: 100 }.pixels(h - u)) as usize
-                );
+                let count = (0..h).filter(|y| lit(&p, s, first, *y)).count();
+                assert_eq!(count, high(h) as usize);
             }
             let r = Row {
                 past: true,
                 alert: true,
-                ..row(8, 100)
+                ..row(8, 15)
             };
             let p = pixels(&bars(&r, None), s, &dark());
             let start = (s % 8) / 2;
+            let h = s / 2 - u;
             for x in start..s - start {
-                assert_eq!(lit(&p, s, x, s / 2 - u - 1), ((x - start) / d) % 2 == 0);
-                assert_eq!(lit(&p, s, x, 0), ((x - start) / d) % 2 == 0);
-                assert!(!lit(&p, s, x, 2 * u));
-                assert!(lit(&p, s, x, 3 * u));
+                let on = ((x - start) / d) % 2 == 0;
+                // The gap to the next bar, which only dashes cross.
+                let gap = (x - start) % (s / 8) == s / 8 - 1;
+                // Upper bank, then the lower one with its floor raised.
+                for (edge, apart, floor) in
+                    [(0, 2 * u, h - 1), (s - 1, s - 1 - 2 * u, s - 1 - 3 * u)]
+                {
+                    assert_eq!(lit(&p, s, x, edge), on);
+                    assert!(!lit(&p, s, x, apart));
+                    assert_eq!(lit(&p, s, x, floor), on);
+                    assert_eq!(lit(&p, s, x, floor - u), !gap);
+                }
             }
+            let warn = bgra(0xff_99_58, 255);
+            assert!(p.iter().all(|c| *c == warn || *c == [0; 4]));
         }
     }
 
@@ -570,7 +619,7 @@ mod tests {
                 }
             }
         }
-        let picture = bars(&row(8, 50), Some(FULL));
+        let picture = bars(&row(8, 8), Some(FULL));
         let small = pixels(&picture, 20, &dark());
         let big = pixels(&picture, 40, &dark());
         for y in 0..40 {

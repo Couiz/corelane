@@ -2,6 +2,7 @@ use super::{Action, Display, Glyph, Pattern, Rect, Shape, Style, Target, Text};
 use crate::model::Status;
 use crate::palette::{Colour, Palette};
 use crate::scene::{Bank, Mark, Owner, Repair, Scene};
+use crate::spectrum::ROWS;
 use corelane_core::meter::{Alert, Finding};
 
 /// Measures the same font that will draw the text.
@@ -249,7 +250,8 @@ impl Builder<'_> {
     fn bank(&mut self, bank: &Bank) {
         self.edge();
         self.y += self.px(1) + self.px(10);
-        let height = self.px(39);
+        // Every row of the display is as high as the next.
+        let height = self.px(3) * i32::from(ROWS);
         let name = if bank.alert {
             self.theme.warn
         } else {
@@ -262,17 +264,26 @@ impl Builder<'_> {
             name,
         );
         let contrast = self.theme.highlight.is_some();
-        for (i, (cell, core)) in self
-            .cells(bank.cores.len(), height)
-            .into_iter()
-            .zip(&bank.cores)
-            .enumerate()
-        {
+        let cells = self.cells(bank.levels.len(), height);
+        let screen = Rect::new(self.px(111), self.y, self.px(190), height);
+        self.shape(screen, 0, self.theme.screen, Pattern::Solid);
+        self.shape(screen, 0, self.theme.dots, Pattern::Screen);
+        let rows = if bank.alert {
+            [self.theme.alert; 16]
+        } else {
+            self.theme.load
+        };
+        let check = if contrast && bank.alert {
+            self.px(2)
+        } else {
+            0
+        };
+        for (cell, (core, &level)) in cells.into_iter().zip(bank.cores.iter().zip(&bank.levels)) {
             if core.parked {
                 self.shape(
                     cell,
                     3,
-                    self.theme.warn,
+                    self.theme.alert,
                     Pattern::Outline {
                         width: self.px(1),
                         dash: self.px(3),
@@ -286,28 +297,13 @@ impl Builder<'_> {
                     width,
                     size,
                 );
-                self.shape(symbol, 0, self.theme.warn, Pattern::Glyph(Glyph::Pause));
+                self.shape(symbol, 0, self.theme.alert, Pattern::Glyph(Glyph::Pause));
             } else {
-                self.shape(cell, 3, self.theme.track, Pattern::Solid);
-                let fill = core.load.pixels(u32::try_from(height).unwrap_or_default());
-                let check = if contrast && i % 2 == 1 {
-                    self.px(2)
-                } else {
-                    0
-                };
-                self.shape(
-                    cell,
-                    3,
-                    self.theme.load,
-                    Pattern::Load {
-                        height: i32::try_from(fill).unwrap_or_default(),
-                        check,
-                    },
-                );
+                self.shape(cell, 0, self.theme.cap, Pattern::Bar { level, rows, check });
                 if contrast {
                     self.shape(
                         cell,
-                        3,
+                        0,
                         self.theme.fg,
                         Pattern::Outline {
                             width: self.px(1),
@@ -573,7 +569,7 @@ mod tests {
         display
             .shapes
             .iter()
-            .filter(|s| matches!(s.pattern, Pattern::Load { .. }))
+            .filter(|s| matches!(s.pattern, Pattern::Bar { .. }))
             .map(|s| s.rect)
             .collect()
     }
@@ -582,9 +578,9 @@ mod tests {
     fn heights_and_dpi_follow_the_contents() {
         let scene = frame(reading());
         let normal = panel(&scene);
-        assert_eq!((normal.width, normal.height), (312, 216));
+        assert_eq!((normal.width, normal.height), (312, 234));
         let double = layout(&scene, 192, Interaction::default(), &Fixed(192));
-        assert_eq!((double.width, double.height), (624, 432));
+        assert_eq!((double.width, double.height), (624, 468));
         for (a, b) in normal.texts.iter().zip(&double.texts) {
             assert_eq!(a.value, b.value);
             assert_eq!(b.rect.h, 2 * a.rect.h);
@@ -594,12 +590,12 @@ mod tests {
         }
         let mut r = reading();
         r.game = None;
-        assert_eq!(panel(&frame(r.clone())).height, 170);
+        assert_eq!(panel(&frame(r.clone())).height, 188);
         r.split = None;
-        assert_eq!(panel(&frame(r)).height, 110);
+        assert_eq!(panel(&frame(r)).height, 119);
         let mut r = reading();
         r.split = None;
-        assert_eq!(panel(&frame(r)).height, 125);
+        assert_eq!(panel(&frame(r)).height, 134);
         for (status, height) in [
             (Status::Starting, 60),
             (Status::Paused, 66),
@@ -630,10 +626,10 @@ mod tests {
             display
                 .shapes
                 .iter()
-                .any(|s| matches!(s.pattern, Pattern::Load { height: 20, .. }))
+                .any(|s| matches!(s.pattern, Pattern::Bar { level, .. } if level.bar == 8))
         );
         let pixels = paint(&display);
-        assert_eq!(pixels.get(112 * 312 + 124), Some(&bgra(display.panel, 255)));
+        assert_eq!(pixels.get(121 * 312 + 124), Some(&bgra(display.panel, 255)));
         let mut r = reading();
         r.lower.extend(r.upper.clone());
         r.upper.first_mut().unwrap().parked = true;
@@ -670,7 +666,19 @@ mod tests {
         let mut bench = BenchView::default();
         take(&mut bench, r);
         let live = panel(&scene::compose(&Status::Running, &bench, Instant::now()));
-        assert_eq!(live.height, 289);
+        let inks = |display: &Display| {
+            let ink = |s: &Shape| match s.pattern {
+                Pattern::Bar { rows, .. } => Some(rows),
+                _ => None,
+            };
+            display.shapes.iter().filter_map(ink).collect::<Vec<_>>()
+        };
+        let theme = crate::palette::Appearance::default().panel();
+        assert_eq!(
+            inks(&live),
+            [[theme.load; 8], [[theme.alert; 16]; 8]].concat()
+        );
+        assert_eq!(live.height, 307);
         assert_eq!(
             live.shapes
                 .iter()
@@ -691,7 +699,7 @@ mod tests {
         let closed = panel(&scene);
         assert_eq!(closed.tab(None, false), Some(Action::Review));
         assert_eq!(closed.tab(Some(Action::Review), true), Some(Action::Review));
-        assert_eq!(closed.hit(20, 230), Some(Action::Review));
+        assert_eq!(closed.hit(20, 248), Some(Action::Review));
         let open = layout(
             &scene,
             96,
@@ -734,12 +742,16 @@ mod tests {
         assert!(title.rect.right() <= badge.rect.x);
         assert!(badge.rect.right() < tag.rect.x);
         assert!(display.shapes.iter().any(|s| s.pattern == Pattern::Hatch));
-        assert!(
-            display
-                .shapes
-                .iter()
-                .any(|s| matches!(s.pattern, Pattern::Load { check: 2, .. }))
-        );
+        let checks = |display: &Display| {
+            let check = |s: &Shape| match s.pattern {
+                Pattern::Bar { check, .. } => Some(check),
+                _ => None,
+            };
+            display.shapes.iter().filter_map(check).collect::<Vec<_>>()
+        };
+        assert_eq!(checks(&display), [0; 16]);
+        scene.banks.last_mut().unwrap().alert = true;
+        assert_eq!(checks(&panel(&scene)), [[0; 8], [2; 8]].concat());
     }
 
     #[test]
