@@ -17,11 +17,11 @@ use windows_sys::Win32::Graphics::Dwm::{
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, EndPaint, FW_NORMAL, FW_SEMIBOLD,
-    GetMonitorInfoW, HBITMAP, HDC, HFONT, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, ScreenToClient, SelectObject,
-    SetBkMode, SetTextColor, TRANSPARENT,
+    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_END_ELLIPSIS, DT_NOCLIP, DT_NOPREFIX,
+    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, EndPaint,
+    FW_NORMAL, FW_SEMIBOLD, GetMonitorInfoW, HBITMAP, HDC, HFONT, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    SRCCOPY, ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -162,16 +162,15 @@ impl Fonts {
             Style::Body => &self.body,
             Style::Small => &self.small,
         };
+        // Centring is for drawing only: asked to centre while it measures,
+        // Windows answers with half the height. A line may be taller than
+        // its box, which has room around it, and must not lose its tails.
         let flags = DT_NOPREFIX
-            | if wrap {
-                DT_WORDBREAK
-            } else {
-                DT_SINGLELINE | DT_VCENTER
-            }
-            | if measure {
-                DT_CALCRECT
-            } else {
-                DT_END_ELLIPSIS
+            | match (wrap, measure) {
+                (true, true) => DT_WORDBREAK | DT_CALCRECT,
+                (true, false) => DT_WORDBREAK | DT_END_ELLIPSIS,
+                (false, true) => DT_SINGLELINE | DT_CALCRECT,
+                (false, false) => DT_SINGLELINE | DT_VCENTER | DT_NOCLIP | DT_END_ELLIPSIS,
             };
         let value = wide(text);
         let mut area = native(bounds);
@@ -795,6 +794,51 @@ mod tests {
             }
             assert!(ink > 0);
         }
+    }
+
+    #[test]
+    fn a_line_is_as_tall_alone_as_it_is_wrapped() {
+        for dpi in [96, 144, 192] {
+            let fonts = Fonts::new(dpi).unwrap();
+            for style in [Style::Title, Style::Bold, Style::Body, Style::Small] {
+                let (_, alone) = fonts.size("Ag", style, None);
+                assert_eq!(alone, fonts.size("Ag", style, Some(1000)).1);
+                assert!(alone >= scale(style.height(), dpi));
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_taller_than_its_box_keeps_its_tails() {
+        let rows = |height: i32| {
+            let fonts = Fonts::new(96).unwrap();
+            let (width, line) = fonts.size("g", Style::Title, None);
+            let display = Display {
+                width: width + 4,
+                height: line + 20,
+                texts: vec![Text {
+                    rect: Rect::new(2, 10 + (line - height) / 2, width, height),
+                    value: "g".into(),
+                    style: Style::Title,
+                    colour: 0xff_ff_ff,
+                    wrap: false,
+                }],
+                ..Display::default()
+            };
+            let buffer = Buffer::new(&display, &fonts).unwrap();
+            // SAFETY: complete GDI work on this thread before reading the bits.
+            unsafe { GdiFlush() };
+            let length = usize::try_from(display.width * display.height).unwrap();
+            // SAFETY: the live bitmap has exactly length pixels of four bytes.
+            let pixels = unsafe { std::slice::from_raw_parts(buffer.bits, length) };
+            pixels
+                .chunks_exact(usize::try_from(display.width).unwrap())
+                .filter(|row| row.iter().any(|&[b, g, r, _]| b | g | r != 0))
+                .count()
+        };
+        let line = Fonts::new(96).unwrap().size("g", Style::Title, None).1;
+        assert!(rows(line) > 0);
+        assert_eq!(rows(line), rows(line - 8));
     }
 
     #[test]
