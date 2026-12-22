@@ -440,7 +440,7 @@ fn serve(config: Config, topology: &Topology, inbox: &Inbox, shared: &Shared) ->
                 let failure = {
                     let mut bench = shared.bench();
                     // Discard any sample taken before this readback.
-                    bench.poke = true;
+                    bench.overtake();
                     bench.view.answer(&results, now)
                 };
                 shared.bench_wake.notify_one();
