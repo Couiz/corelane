@@ -7,7 +7,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use corelane_core::engine::Roster;
-use corelane_core::meter::{Clock, CoreMap, CpuTimes, Reading, Sampler, Tick, processor_times};
+use corelane_core::meter::{
+    Clock, CoreMap, CpuTimes, Load, Reading, Sampler, Tick, processor_times,
+};
 use corelane_core::process::System;
 use corelane_core::topology;
 use windows_sys::Win32::Foundation::SYSTEMTIME;
@@ -17,9 +19,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SystemParametersInfoW,
-};
+use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
 use windows_sys::core::w;
 
 use super::Shared;
@@ -69,15 +69,9 @@ impl Appearance {
             text: colour(COLOR_WINDOWTEXT),
             highlight: colour(COLOR_HIGHLIGHT),
         });
-        let mut moving = 1i32;
-        // SAFETY: the output holds a BOOL, which this setting is.
-        let ok = unsafe {
-            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut moving).cast(), 0)
-        };
         Self {
             light: result == 0 && light != 0,
             contrast,
-            still: ok != 0 && moving == 0,
         }
     }
 }
@@ -197,30 +191,50 @@ impl Shared {
     }
 
     /// Takes a quick look at the cores. The window finds it by itself when
-    /// it draws the next frame. If it cannot be had, the bars follow the
-    /// samples, and those say what is wrong.
-    fn beat(&self, map: Option<&CoreMap>, glance: &mut Option<Glance>) {
+    /// it draws the next frame. While none can be had, the last one stands
+    /// for half a second and then the bars follow the samples, which say
+    /// what is wrong.
+    fn beat(&self, map: &CoreMap, glance: &mut Option<Glance>) {
         let taken = Instant::now();
-        let times = processor_times().ok();
-        let next = times.map(|times| Glance { taken, times });
-        // After a break there is nothing recent to compare with.
-        let earlier = std::mem::replace(glance, next)
-            .filter(|g| taken.saturating_duration_since(g.taken) < 4 * BEAT);
-        let loads = map
-            .zip(earlier)
-            .zip(glance.as_ref())
-            .and_then(|((map, old), new)| map.loads(&old.times, &new.times));
+        let Ok(times) = processor_times() else {
+            return;
+        };
+        let Some(loads) = Glance::look(glance, map, taken, times) else {
+            return;
+        };
         let mut bench = self.bench();
         if bench.beats() {
-            bench.view.pulse = loads.map(|loads| Pulse { taken, loads });
+            bench.view.pulse = Some(Pulse { taken, loads });
         }
     }
 }
 
-/// The counters as they were at the last quick look.
+/// The counters as they were at a quick look.
 struct Glance {
     taken: Instant,
     times: Vec<CpuTimes>,
+}
+
+impl Glance {
+    /// Compares the counters with the last ones and keeps them for the next
+    /// look. Windows now and then takes a few ticks of idle time back. Such
+    /// counters are passed over: the next look compares with the ones
+    /// before, unless those are too old by then.
+    fn look(
+        last: &mut Option<Self>,
+        map: &CoreMap,
+        taken: Instant,
+        times: Vec<CpuTimes>,
+    ) -> Option<Vec<Vec<Load>>> {
+        let recent = last
+            .as_ref()
+            .filter(|g| taken.saturating_duration_since(g.taken) < 4 * BEAT);
+        let loads = recent.and_then(|g| map.loads(&g.times, &times));
+        if recent.is_none() || loads.is_some() {
+            *last = Some(Self { taken, times });
+        }
+        loads
+    }
 }
 
 fn measure(sampler: &mut Sampler, roster: &Roster, poke: bool) -> Result<Option<Reading>, String> {
@@ -253,7 +267,9 @@ fn run(shared: &Shared) {
         if !sample {
             drop(bench);
             beat = Some(Instant::now());
-            shared.beat(map.as_ref(), &mut glance);
+            if let Some(map) = &map {
+                shared.beat(map, &mut glance);
+            }
             continue;
         }
         let poke = bench.begin();
@@ -365,6 +381,39 @@ mod tests {
         bench.reset = false;
         bench.mode = Mode::Idle;
         assert!(!bench.beats());
+    }
+
+    #[test]
+    fn a_counter_that_goes_back_costs_one_look_and_no_more() {
+        use corelane_core::meter::{Bank, Core};
+        let core = Core {
+            processors: vec![0],
+            ..Core::default()
+        };
+        let map = CoreMap::One(Bank { cores: vec![core] });
+        let start = Instant::now();
+        let mut last = None;
+        let mut look = |beat, idle, user| {
+            let times = CpuTimes {
+                idle,
+                kernel: idle,
+                user,
+            };
+            Glance::look(&mut last, &map, start + BEAT * beat, vec![times])
+        };
+        let load = |busy, total| Some(vec![vec![Load { busy, total }]]);
+        assert_eq!(look(0, 100, 0), None);
+        assert_eq!(look(1, 150, 50), load(50, 100));
+        assert_eq!(look(2, 140, 60), None);
+        // Compared with the look before the bad one.
+        assert_eq!(look(3, 200, 100), load(50, 100));
+        // After a break the counters only start again.
+        assert_eq!(look(7, 600, 100), None);
+        assert_eq!(look(8, 600, 200), load(100, 100));
+        // Counters that stay behind are taken as they are in the end.
+        assert_eq!(look(9, 0, 200), None);
+        assert_eq!(look(12, 0, 300), None);
+        assert_eq!(look(13, 0, 400), load(100, 100));
     }
 
     #[test]

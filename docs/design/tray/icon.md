@@ -6,7 +6,7 @@ V-Cache or P cores above, frequency or E below. Each column averages busy time a
 
 The bars are Winamp's classic spectrum analyser. Sixteen rows, one color each (viscolor.txt of the base skin). A bar jumps up at once, stops at row 15 and falls 12/16 row per 33 ms frame. Its cap sits one row above, starts to fall at 3/256 row per frame and speeds up by 10% per frame. The lowest row is always lit. An icon pixel shows every row it covers.
 
-Bars move only while the flyout is open: loads every 100 ms, frames every 33 ms, both surfaces in one pass. Otherwise, and with Windows animations off, the icon shows the one-second sample at rest, without caps, so nothing animates behind a game.
+Bars move only while the flyout is open: loads every 100 ms, frames every 33 ms, both surfaces in one pass. They are a live meter, not a transition, so they also move when Windows animations are off. Otherwise the icon shows the one-second sample at rest, without caps, so nothing animates behind a game.
 
 | Pixels | Width for 8 / 6 | Row height desktop / game | Stripe | Pause pillar | Stop square |
 |---|---|---|---|---|---|

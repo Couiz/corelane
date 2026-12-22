@@ -697,7 +697,7 @@ impl App {
         let open = self.flyout.is_open();
         let (view, live) = {
             let mut bench = self.shared.bench();
-            let bars = if open && !bench.view.appearance.still {
+            let bars = if open {
                 meter::Bars::Moving
             } else {
                 meter::Bars::Still

@@ -522,6 +522,7 @@ pub fn tooltip(scene: &Scene) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::flyout::{self, Interaction, Measure, Pattern, Style};
     use crate::icon::{self, Bars, Picture, Rows, Stripe};
     use crate::wide::field;
     use corelane_core::meter::{Bounds, Load};
@@ -720,6 +721,13 @@ pub(crate) mod tests {
         assert!(show(&bench).banks.iter().all(|b| !b.past));
     }
 
+    struct NoText;
+    impl Measure for NoText {
+        fn size(&self, _: &str, _: Style, _: Option<i32>) -> (i32, i32) {
+            (0, 0)
+        }
+    }
+
     #[test]
     fn both_surfaces_move_with_the_newest_loads() {
         let bench = BenchView {
@@ -741,6 +749,16 @@ pub(crate) mod tests {
                 unreachable!()
             };
             assert_eq!([upper.cores, lower.cores].as_slice(), levels);
+            let map = flyout::layout(&scene, 96, Interaction::default(), &NoText);
+            let bars: Vec<_> = map
+                .shapes
+                .iter()
+                .filter_map(|s| match s.pattern {
+                    Pattern::Bar { level, .. } => Some(level),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(bars, levels.concat());
             *levels.first().unwrap().last().unwrap()
         };
         assert_eq!(show(None, 0).bar, 8);

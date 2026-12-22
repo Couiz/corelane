@@ -479,11 +479,8 @@ impl Flyout {
             },
             true,
         )?;
-        if !scene.appearance.still {
-            // SAFETY: the popup is this thread's own, and no function is
-            // passed.
-            unsafe { SetTimer(hwnd, MOTION, MOTION_EVERY, None) };
-        }
+        // SAFETY: the popup is this thread's own, and no function is passed.
+        unsafe { SetTimer(hwnd, MOTION, MOTION_EVERY, None) };
         // SAFETY: the popup belongs to this thread and takes the keyboard.
         unsafe { SetForegroundWindow(hwnd) };
         // SAFETY: the window is still owned by this thread.

@@ -33,8 +33,6 @@ pub struct Appearance {
     pub light: bool,
     /// System colours when high contrast is on.
     pub contrast: Option<Contrast>,
-    /// Animations are switched off in Windows.
-    pub still: bool,
 }
 
 /// Colours of the small icon.
