@@ -29,6 +29,7 @@
 //! therefore kept where the window's thread finds it by itself, and a
 //! message only wakes it: see [`Shared::wake`].
 
+mod meter;
 mod unelevated;
 
 use std::cell::{Cell, RefCell};
@@ -37,7 +38,7 @@ use std::process::ExitCode;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -71,11 +72,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_QUERYENDSESSION, WM_TIMER, WNDCLASSEXW,
 };
 
-use crate::icon;
 use crate::model::{
-    self, Action, Board, Entry, Glyph, Notice, Parting, Press, Registrar, Status, Step, Throttle,
+    self, Action, Board, Entry, Notice, Parting, Press, Registrar, Status, Step, Throttle,
 };
 use crate::wide::{field, wide};
+use crate::{icon, scene};
 
 /// Name of the window's class. Another program with administrator rights
 /// can find the window by it and close it, which is how this one is asked
@@ -182,6 +183,8 @@ impl Write for HeldLog {
 /// What the threads share.
 struct Shared {
     board: Mutex<Board>,
+    bench: Mutex<meter::Bench>,
+    bench_wake: Condvar,
     /// The log, until the last line was said.
     log: Mutex<Option<Lines>>,
     /// The window to wake when something changes; null before there is
@@ -204,7 +207,24 @@ impl Shared {
 
     /// Changes the status and tells the window, without waiting for it.
     fn set(&self, status: Status) {
+        let running = status == Status::Running;
+        let now = meter::clock();
         self.board().set(status);
+        {
+            let mut bench = self.bench();
+            if bench.mode != meter::Mode::Stop {
+                bench.mode = if running {
+                    meter::Mode::Running
+                } else {
+                    meter::Mode::Idle
+                };
+            }
+            if !running {
+                bench.reset = true;
+                bench.view.rest(now);
+            }
+        }
+        self.poke();
         self.wake();
     }
 
@@ -408,6 +428,11 @@ fn serve(config: Config, topology: &Topology, inbox: &Inbox, shared: &Shared) ->
         if let Some(status) = model::after(&report) {
             shared.set(status);
         }
+        if let run::Report::Roster(roster) = report {
+            shared.bench().roster = roster;
+            shared.poke();
+            shared.wake();
+        }
     });
     for error in &served.errors {
         shared.say(&format!("error: {error}"));
@@ -474,10 +499,10 @@ struct Icon {
 }
 
 impl Icon {
-    /// The icon for a glyph, `size` pixels wide and high. If Windows will
-    /// not make it, the icon every program without one gets.
-    fn new(glyph: Glyph, size: i32) -> Self {
-        let image = icon::image(glyph, u32::try_from(size).unwrap_or(16));
+    /// If Windows cannot make the icon, use its application icon.
+    fn new(pixels: &[[u8; 4]], width: u32) -> Self {
+        let image = icon::resource(pixels, width);
+        let size = i32::try_from(width).unwrap_or(16);
         let length = u32::try_from(image.len()).unwrap_or(0);
         // SAFETY: `image` is valid for `length` bytes, and is an icon
         // image in the format version 3, which the fourth argument says.
@@ -514,29 +539,12 @@ impl Drop for Icon {
     }
 }
 
-/// The icon in each of its looks.
-struct Icons {
-    lanes: Icon,
-    pause: Icon,
-    stop: Icon,
-}
-
-impl Icons {
-    fn new(size: i32) -> Self {
-        Self {
-            lanes: Icon::new(Glyph::Lanes, size),
-            pause: Icon::new(Glyph::Pause, size),
-            stop: Icon::new(Glyph::Stop, size),
-        }
-    }
-
-    fn of(&self, glyph: Glyph) -> HICON {
-        match glyph {
-            Glyph::Lanes => self.lanes.handle,
-            Glyph::Pause => self.pause.handle,
-            Glyph::Stop => self.stop.handle,
-        }
-    }
+/// Keep the handle alive until the shell has taken its replacement.
+struct Shown {
+    status: Status,
+    pixels: Vec<[u8; 4]>,
+    tip: String,
+    icon: Icon,
 }
 
 /// Shows a menu at a place on the screen and returns what was chosen.
@@ -590,7 +598,8 @@ fn choose(window: HWND, entries: &[Entry], keys: &Hotkeys, x: i32, y: i32) -> Op
 struct App {
     window: HWND,
     shared: Arc<Shared>,
-    icons: Icons,
+    icon_size: Cell<u32>,
+    meter: RefCell<Option<JoinHandle<()>>>,
     /// The message Windows sends to every window when the taskbar was
     /// made anew, and every icon with it is gone.
     taskbar_created: u32,
@@ -616,7 +625,7 @@ struct App {
     /// send, from having the icon put in place again each time.
     remakes: Cell<Throttle>,
     /// The status the icon shows.
-    shown: RefCell<Option<Status>>,
+    shown: RefCell<Option<Shown>>,
     /// Whether a menu or a message is open. Another menu is not opened
     /// then: Windows shows one at a time.
     busy: Cell<bool>,
@@ -628,15 +637,15 @@ struct App {
 
 impl App {
     /// What Windows is told about the icon.
-    fn notice(&self, status: &Status) -> NOTIFYICONDATAW {
+    fn notice(&self, handle: HICON, tip: &str) -> NOTIFYICONDATAW {
         NOTIFYICONDATAW {
             cbSize: u32::try_from(size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
             hWnd: self.window,
             uID: ICON,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
             uCallbackMessage: CALLBACK,
-            hIcon: self.icons.of(Glyph::of(status)),
-            szTip: field(&model::tooltip(status)),
+            hIcon: handle,
+            szTip: field(tip),
             ..NOTIFYICONDATAW::default()
         }
     }
@@ -661,66 +670,93 @@ impl App {
         unsafe { Shell_NotifyIconW(NIM_SETVERSION, &raw const *notice) != 0 }
     }
 
-    /// Makes the icon show the status as it is now, putting the icon in
-    /// place first if it is not there, and says so if corelane stopped.
-    fn show(&self) {
+    fn scene(&self) -> scene::Scene {
         let status = self.shared.status();
-        let mut notice = self.notice(&status);
+        let view = self.shared.bench().view.clone();
+        scene::compose(&status, &view, Instant::now())
+    }
+
+    /// Hand over a changed icon before taking any waiting notification.
+    fn show(&self) {
+        let scene = self.scene();
         if !self.placed.get() {
-            if !Self::place(&mut notice) {
-                // There may be no taskbar yet, or it is busy. Windows says
-                // when a taskbar is made, but not when it is no longer
-                // busy.
-                // SAFETY: the call takes no pointers.
-                unsafe { SetTimer(self.window, RETRY, RETRY_EVERY, None) };
-                return;
-            }
             // SAFETY: the call takes no pointers.
-            unsafe { KillTimer(self.window, RETRY) };
-            self.placed.set(true);
-            *self.shown.borrow_mut() = Some(status.clone());
+            let metric = unsafe { GetSystemMetrics(SM_CXSMICON) };
+            self.icon_size.set(
+                u32::try_from(metric)
+                    .ok()
+                    .filter(|n| (1..=1024).contains(n))
+                    .unwrap_or(16),
+            );
         }
-        // That it stopped is said when it happens: nobody looks at an icon
-        // to find out. What there is to say is taken only now that there
-        // is an icon to say it with.
-        let mut changed = self.shown.replace(Some(status.clone())).as_ref() != Some(&status);
-        loop {
-            let step = self.shared.board().step();
-            if step.is_none() && !changed {
+        let size = self.icon_size.get();
+        let pixels = icon::pixels(&icon::picture(&scene), size, &scene.appearance.icon());
+        let tip = scene::tooltip(&scene);
+        let same = self.placed.get()
+            && self
+                .shown
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| s.pixels == pixels && s.tip == tip);
+        if !same {
+            let icon = Icon::new(&pixels, size);
+            let mut notice = self.notice(icon.handle, &tip);
+            let ok = if self.placed.get() {
+                // SAFETY: notice and its icon are alive throughout the call.
+                unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const notice) != 0 }
+            } else {
+                Self::place(&mut notice)
+            };
+            if !ok {
+                self.lost();
                 return;
             }
-            let mut notice = self.notice(&status);
+            if !self.placed.replace(true) {
+                // SAFETY: the call takes no pointers.
+                unsafe { KillTimer(self.window, RETRY) };
+            }
+            let old = self.shown.replace(Some(Shown {
+                status: scene.status,
+                pixels,
+                tip,
+                icon,
+            }));
+            drop(old);
+        } else if let Some(shown) = self.shown.borrow_mut().as_mut() {
+            shown.status = scene.status;
+        }
+        loop {
+            let Some(step) = self.shared.board().step() else {
+                return;
+            };
+            let Some(mut notice) = self
+                .shown
+                .borrow()
+                .as_ref()
+                .map(|s| self.notice(s.icon.handle, &s.tip))
+            else {
+                return;
+            };
+            // Any change without this flag has Windows stop showing the tip.
+            notice.uFlags = NIF_INFO | NIF_SHOWTIP;
             match &step {
                 // A notification with nothing in it takes back the one
                 // that waits to be shown.
-                Some(Step::Withdraw) => notice.uFlags |= NIF_INFO,
-                Some(Step::Tell(news)) => {
+                Step::Withdraw => {}
+                Step::Tell(news) => {
                     let (title, text) = match news {
                         Notice::Stopped(why) => ("corelane is not running", why),
                         Notice::Note(text) => ("corelane", text),
                     };
-                    notice.uFlags |= NIF_INFO;
                     notice.szInfoTitle = field(title);
                     notice.szInfo = field(text);
                     notice.dwInfoFlags = NIIF_WARNING;
                 }
-                None => {}
             }
-            // SAFETY: `notice` is valid for the call.
+            // SAFETY: the notification fields are valid for the call.
             if unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const notice) } == 0 {
-                // The taskbar is gone and the icon with it, or the taskbar
-                // is too busy to answer and the icon is still there. What
-                // was to be done is done when there is an icon again,
-                // whichever it is.
-                if let Some(step) = &step {
-                    self.shared.board().failed(step);
-                }
+                self.shared.board().failed(&step);
                 self.lost();
-                return;
-            }
-            // The icon and its tip went along with whatever was said.
-            changed = false;
-            if step.is_none() {
                 return;
             }
         }
@@ -732,7 +768,7 @@ impl App {
     fn lost(&self) {
         self.placed.set(false);
         // What it showed is not what is there now.
-        *self.shown.borrow_mut() = None;
+        drop(self.shown.take());
         self.shared.board().unsent();
         // SAFETY: the call takes no pointers.
         unsafe { SetTimer(self.window, RETRY, RETRY_EVERY, None) };
@@ -740,7 +776,7 @@ impl App {
 
     fn remove_icon(&self) {
         if self.placed.replace(false) {
-            let notice = self.notice(&Status::Starting);
+            let notice = self.notice(null_mut(), "");
             // SAFETY: `notice` is valid for the call.
             unsafe { Shell_NotifyIconW(NIM_DELETE, &raw const notice) };
         }
@@ -990,6 +1026,13 @@ impl App {
         if let Some(thread) = self.serving.borrow_mut().take() {
             let _ = thread.join();
         }
+        let map = corelane_core::meter::CoreMap::of(&topology);
+        {
+            let mut bench = self.shared.bench();
+            bench.map = map;
+            bench.roster = corelane_core::engine::Roster::default();
+            bench.reset = true;
+        }
         let inbox = Inbox::new();
         let remote = inbox.remote();
         let shared = Arc::clone(&self.shared);
@@ -1034,6 +1077,8 @@ impl App {
         if self.over.replace(true) {
             return;
         }
+        self.shared.bench().mode = meter::Mode::Stop;
+        self.shared.bench_wake.notify_one();
         let remote = self.remote.borrow_mut().take();
         let mut parting = match remote {
             Some(remote) if !remote.stop_and_wait(patience) => Parting::Unfinished,
@@ -1052,6 +1097,9 @@ impl App {
                 });
                 parting = Parting::ended(all_back);
             }
+        }
+        if let Some(thread) = self.meter.take() {
+            let _ = thread.join();
         }
         self.parting.set(parting);
         if let Some(words) = parting.last_words() {
@@ -1285,6 +1333,8 @@ pub fn run() -> ExitCode {
     };
     let shared = Arc::new(Shared {
         board: Mutex::new(Board::new()),
+        bench: Mutex::default(),
+        bench_wake: Condvar::new(),
         log: Mutex::new(Some(log)),
         window: AtomicPtr::new(null_mut()),
         news: AtomicBool::new(false),
@@ -1309,13 +1359,12 @@ pub fn run() -> ExitCode {
     // nothing and only has the icon put back.
     // SAFETY: the window is valid, and no details are asked for.
     unsafe { ChangeWindowMessageFilterEx(window, taskbar_created, MSGFLT_ALLOW, null_mut()) };
-    // SAFETY: the call takes no pointers.
-    let size = unsafe { GetSystemMetrics(SM_CXSMICON) };
 
     let app = Box::into_raw(Box::new(App {
         window,
         shared: Arc::clone(&shared),
-        icons: Icons::new(size),
+        icon_size: Cell::new(16),
+        meter: RefCell::new(meter::start(&shared)),
         taskbar_created,
         remote: RefCell::new(None),
         serving: RefCell::new(None),

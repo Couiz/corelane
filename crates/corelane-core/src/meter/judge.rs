@@ -66,6 +66,9 @@ pub enum Why {
     AppsUnknown,
     /// The placement or time could not be established.
     Inconclusive,
+    /// Everything is where it should be, but the other cores were busy
+    /// enough that the game's time cannot be shown to have stayed apart.
+    OthersBusy,
 }
 
 /// What one interval proves.
@@ -133,13 +136,14 @@ pub fn judge(reading: &Reading) -> Finding {
         return Finding::Unclear(Why::AppsUnknown);
     }
     let kept = g.saturating_sub(game.b.max);
-    if 10 * u128::from(kept) >= 9 * u128::from(g)
-        && matches_bank(&game.game_sets)
-        && (game.app_sets == Assignment::Absent || matches_bank(&game.app_sets))
-    {
+    let placed = matches_bank(&game.game_sets)
+        && (game.app_sets == Assignment::Absent || matches_bank(&game.app_sets));
+    if !placed {
+        Finding::Unclear(Why::Inconclusive)
+    } else if 10 * u128::from(kept) >= 9 * u128::from(g) {
         Finding::Kept
     } else {
-        Finding::Unclear(Why::Inconclusive)
+        Finding::Unclear(Why::OthersBusy)
     }
 }
 
@@ -244,12 +248,12 @@ mod tests {
             &[80, 45, 49, 99, 44, 47, 63, 53],
             790,
         );
-        assert_eq!(judge(&uncertain), Finding::Unclear(Why::Inconclusive));
+        assert_eq!(judge(&uncertain), Finding::Unclear(Why::OthersBusy));
     }
 
     #[test]
     fn thresholds_include_equality_and_use_the_conservative_end() {
-        let unclear = Finding::Unclear(Why::Inconclusive);
+        let unclear = Finding::Unclear(Why::OthersBusy);
         let check = |a, b, g| judge(&interval(a, b, Some(g)));
         assert_eq!(
             check(90, 20, 100),
