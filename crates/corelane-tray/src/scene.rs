@@ -3,7 +3,8 @@
 use crate::model::{self, Status};
 use crate::palette::Appearance;
 use corelane_core::meter::{
-    Alert, Assignment, CoreReading, Finding, GameReading, Monitor, Past, Reading, Share, Split, Why,
+    Alert, Assignment, Clock, CoreReading, Finding, GameReading, Monitor, Past, Reading, Share,
+    Split, Why,
 };
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,15 @@ pub struct BenchView {
     pub monitor: Monitor,
     /// Taskbar and system colours.
     pub appearance: Appearance,
+}
+
+impl BenchView {
+    /// Nothing is measured any more: what was live ended now, and is not
+    /// taken for live when measuring starts again.
+    pub fn rest(&mut self, now: Clock) {
+        self.reading = None;
+        self.monitor.fixed(now);
+    }
 }
 
 /// Which process class a mark belongs to.
@@ -323,7 +333,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::icon::{self, Bars, Picture, Rows, Stripe};
     use crate::wide::field;
-    use corelane_core::meter::{Bounds, Clock, Load};
+    use corelane_core::meter::{Bounds, Load};
 
     pub(crate) fn reading() -> Reading {
         let known = Assignment::Known {
@@ -517,6 +527,28 @@ pub(crate) mod tests {
         bench.monitor.review();
         assert_eq!(tooltip(&show(&bench)), "corelane: No game");
         assert!(show(&bench).banks.iter().all(|b| !b.past));
+    }
+
+    #[test]
+    fn a_pause_ends_the_live_alert_at_that_time() {
+        let mut bench = BenchView::default();
+        let mut r = reading();
+        r.game.as_mut().unwrap().a = Bounds { min: 80, max: 80 };
+        take(&mut bench, r);
+        bench.rest(Clock { hour: 9, minute: 0 });
+        let later = Clock {
+            hour: 15,
+            minute: 0,
+        };
+        let healthy = reading();
+        bench.monitor.take(&healthy, later);
+        bench.reading = Some(healthy);
+        let scene = compose(&Status::Running, &bench, Instant::now());
+        assert!(!matches!(scene.finding, Finding::Alert(_)));
+        assert!(scene.banks.iter().all(|b| !b.alert));
+        let past = scene.history.first().unwrap();
+        assert_eq!(past.heading, "09:00 · Game");
+        assert!(past.unread);
     }
 
     #[test]
