@@ -96,7 +96,34 @@ pub(super) struct Bench {
     pub(super) map: Option<CoreMap>,
     pub(super) mode: Mode,
     pub(super) reset: bool,
+    /// Sample again soon.
     pub(super) poke: bool,
+    /// The sample being taken is from before something it has to show.
+    pub(super) stale: bool,
+}
+
+impl Bench {
+    /// Starts a pass with what is known now. Returns whether it was asked
+    /// for.
+    fn begin(&mut self) -> bool {
+        self.stale = false;
+        std::mem::take(&mut self.poke)
+    }
+
+    /// Has the sample being taken thrown away and another taken soon.
+    pub(super) fn overtake(&mut self) {
+        self.stale = true;
+        self.poke = true;
+    }
+
+    /// Whether a sample begun in this mode still stands. A pause, a new
+    /// engine or a repair can overtake it. A newer roster only asks for
+    /// the next one: a game that starts or ends changes the roster several
+    /// times a second, and dropping those samples left the map without
+    /// cores.
+    fn keeps(&self, mode: Mode) -> bool {
+        !self.reset && !self.stale && self.mode == mode
+    }
 }
 
 impl Shared {
@@ -159,7 +186,7 @@ fn run(shared: &Shared) {
         if bench.mode == Mode::Stop {
             return;
         }
-        let poke = std::mem::take(&mut bench.poke);
+        let poke = bench.begin();
         if std::mem::take(&mut bench.reset) {
             sampler = bench.map.clone().map(Sampler::new);
         }
@@ -190,11 +217,12 @@ fn run(shared: &Shared) {
             (None, _) => None,
         };
         let now = clock();
+        let finished = Instant::now();
         let mut bench = shared.bench();
         let mut changed = bench.view.appearance != appearance;
         bench.view.appearance = appearance;
-        // A pause, a new engine or a newer roster overtook the sample.
-        if !bench.reset && bench.mode == mode && bench.roster == roster {
+        let failure = bench.view.expire(finished);
+        if bench.keeps(mode) {
             changed |= reading.is_some() || bench.view.reading.is_some();
             if let Some(r) = &reading {
                 bench.view.monitor.take(r, now);
@@ -202,7 +230,10 @@ fn run(shared: &Shared) {
             bench.view.reading = reading;
         }
         drop(bench);
-        if changed {
+        if let Some(why) = failure {
+            shared.say(&format!("Not confirmed: {why}"));
+        }
+        if changed || failure.is_some() {
             shared.wake();
         }
     }
@@ -225,6 +256,30 @@ pub(super) fn start(shared: &Arc<Shared>) -> Option<JoinHandle<()>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_roster_keeps_the_sample_and_a_repair_does_not() {
+        let mut bench = Bench {
+            mode: Mode::Running,
+            poke: true,
+            ..Bench::default()
+        };
+        assert!(bench.begin());
+        // What a new roster does.
+        bench.roster = Roster::default();
+        bench.poke = true;
+        assert!(bench.keeps(Mode::Running));
+        // What the answer to a repair does.
+        bench.overtake();
+        assert!(!bench.keeps(Mode::Running));
+        assert!(bench.begin());
+        assert!(bench.keeps(Mode::Running));
+        assert!(!bench.keeps(Mode::Idle));
+        bench.reset = true;
+        assert!(!bench.keeps(Mode::Running));
+        assert!(!bench.begin());
+    }
+
     #[test]
     fn the_taskbar_theme_and_local_time_can_be_read() {
         let _ = Appearance::probe();
