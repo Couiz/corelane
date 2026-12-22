@@ -8,7 +8,12 @@ use crate::spectrum::{Level, ROWS};
 pub enum Pattern {
     /// Plain ink.
     Solid,
-    /// The dotted display behind the bars.
+    /// Brushed metal, from the shape's ink at the sides to this in the
+    /// middle.
+    Metal(Colour),
+    /// Lettering made of pixels.
+    Caption(&'static str),
+    /// The dots of a display.
     Screen,
     /// A bar of rows from the bottom and the cap above it.
     Bar {
@@ -103,7 +108,14 @@ fn glyph(
             blend(pixel, ink, 0.5 + distance * scale);
             return;
         }
+        Glyph::Play => {
+            // Distance to the three sides, the slanted ones 7 across 9 down.
+            let slant = ((20. - x) * 8. - (y - 12.).abs() * 14.) / 260_f64.sqrt();
+            blend(pixel, ink, 0.5 + slant.min(x - 6.) * scale);
+            return;
+        }
         Glyph::Pause => 2.,
+        Glyph::Close | Glyph::Lanes => 1.8,
         _ => 0.9,
     };
     let colour = if symbol == Glyph::Ok { panel } else { ink };
@@ -127,7 +139,7 @@ impl Shape {
         let on = match self.pattern {
             // One dot for every second row, as far apart across as down.
             Pattern::Screen => {
-                let row = (h / i32::from(ROWS)).max(1);
+                let row = super::scale(3, self.dpi).max(1);
                 x % (2 * row) < row.div_euclid(3).max(1) && (h - 1 - y) % (2 * row) == row / 2
             }
             Pattern::Bar { check, .. } => check <= 0 || (x / check) % 2 == (y / check) % 2,
@@ -145,13 +157,27 @@ impl Shape {
                 }
                 return coverage * (f64::from(width) + 0.5 - distance).clamp(0., 1.);
             }
-            Pattern::Solid | Pattern::Glyph(_) => true,
+            Pattern::Caption(text) => {
+                let pixel = super::scale(1, self.dpi).max(1);
+                super::pixel::lit(text, x / pixel, y / pixel)
+            }
+            Pattern::Solid | Pattern::Metal(_) | Pattern::Glyph(_) => true,
         };
         if on { coverage } else { 0. }
     }
 
-    /// The ink of this line, or none where a bar is dark.
-    fn ink(&self, y: i32) -> Option<Colour> {
+    /// The ink at a point, or none where a bar is dark.
+    fn ink(&self, x: i32, y: i32) -> Option<Colour> {
+        if let Pattern::Metal(middle) = self.pattern {
+            let wide = self.rect.w.max(1);
+            let near = wide - (2 * x - wide).abs();
+            let mut mixed = self.colour.to_le_bytes();
+            for (channel, middle) in mixed.iter_mut().zip(middle.to_le_bytes()) {
+                let (from, to) = (i32::from(*channel), i32::from(middle));
+                *channel = u8::try_from(from + (to - from) * near / wide).unwrap_or_default();
+            }
+            return Some(Colour::from_le_bytes(mixed));
+        }
         let Pattern::Bar { level, rows, .. } = self.pattern else {
             return Some(self.colour);
         };
@@ -174,10 +200,11 @@ impl Shape {
         let clip = clip.within(Rect::new(0, 0, display.width, display.height));
         let area = bounds.within(clip);
         for y in area.y..area.bottom() {
-            let Some(ink) = self.ink(y.saturating_sub(bounds.y)) else {
-                continue;
-            };
             for x in area.x..area.right() {
+                let Some(ink) = self.ink(x.saturating_sub(bounds.x), y.saturating_sub(bounds.y))
+                else {
+                    continue;
+                };
                 let Some(pixel) =
                     out.get_mut(usize::try_from(y * display.width + x).unwrap_or_default())
                 else {
@@ -348,6 +375,9 @@ mod tests {
             Glyph::Chevron(true),
             Glyph::Chevron(false),
             Glyph::Arrow,
+            Glyph::Play,
+            Glyph::Close,
+            Glyph::Lanes,
         ] {
             let frame = render(Pattern::Glyph(icon));
             let ink = frame

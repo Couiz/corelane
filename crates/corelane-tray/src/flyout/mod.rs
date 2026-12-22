@@ -4,6 +4,7 @@
 mod draw;
 mod glyph;
 mod layout;
+mod pixel;
 mod place;
 
 pub use draw::{Pattern, Shape, paint, repaint};
@@ -70,7 +71,7 @@ impl Style {
     /// Height in device-independent pixels.
     pub fn height(self) -> i32 {
         match self {
-            Self::Title => 18,
+            Self::Title => 15,
             Self::Bold | Self::Body => 13,
             Self::Small => 12,
         }
@@ -99,6 +100,8 @@ pub enum Action {
     Fix,
     /// Expand or collapse the proof.
     Review,
+    /// Shut the core map.
+    Close,
 }
 
 /// A keyboard and mouse target.

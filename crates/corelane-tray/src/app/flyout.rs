@@ -11,11 +11,11 @@ use windows_sys::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
     DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
+    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt,
     CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET,
     DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_NOCLIP,
     DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW,
@@ -114,9 +114,9 @@ impl Font {
                 DEFAULT_CHARSET.into(),
                 OUT_DEFAULT_PRECIS.into(),
                 CLIP_DEFAULT_PRECIS.into(),
-                CLEARTYPE_QUALITY.into(),
+                ANTIALIASED_QUALITY.into(),
                 DEFAULT_PITCH.into(),
-                w!("Segoe UI"),
+                w!("Arial"),
             )
         };
         if font.is_null() {
@@ -329,7 +329,8 @@ fn cursor() -> Option<POINT> {
     (ok != 0).then_some(point)
 }
 
-fn corners(hwnd: HWND) -> bool {
+/// Has Windows leave the frame alone: it is drawn here, and is square.
+fn corners(hwnd: HWND) {
     let set = |attribute: i32, value: u32| {
         // SAFETY: both attributes below take a four-byte value.
         unsafe {
@@ -338,12 +339,14 @@ fn corners(hwnd: HWND) -> bool {
                 attribute.cast_unsigned(),
                 (&raw const value).cast(),
                 bytes::<u32>(),
-            ) >= 0
-        }
+            )
+        };
     };
-    let rounded = set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.cast_unsigned());
+    set(
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWMWCP_DONOTROUND.cast_unsigned(),
+    );
     set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
-    rounded
 }
 
 fn create() -> Option<HWND> {
@@ -448,10 +451,8 @@ impl Flyout {
         // SAFETY: this is the popup just moved.
         let dpi = unsafe { GetDpiForWindow(hwnd) }.clamp(48, 768);
         let fonts = Rc::new(Fonts::new(dpi)?);
-        self.input.set(Interaction {
-            rounded: corners(hwnd),
-            ..Default::default()
-        });
+        corners(hwnd);
+        self.input.set(Interaction::default());
         let scene = app.scene();
         let mut display = flyout::layout(&scene, dpi, self.input.get(), fonts.as_ref());
         if keyboard {
@@ -723,6 +724,7 @@ impl App {
             return;
         }
         match action {
+            Action::Close => self.hide_map(false),
             Action::Fix => {
                 if let Some(button) = &frame.repair {
                     self.repair(button);

@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use corelane_core::config::{self, Config, Hotkey, Hotkeys, Modifiers, ReadError};
 use corelane_core::datadir::DataDir;
@@ -709,6 +709,7 @@ impl App {
         };
         let now = Instant::now();
         let mut scene = scene::compose(&status, &view, now);
+        scene.time(SystemTime::now());
         let mut spectrum = self.spectrum.borrow_mut();
         // The bars only move while the core map is open. The rest of the
         // time a game may be running, and the icon changes once a second.

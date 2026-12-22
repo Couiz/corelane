@@ -107,11 +107,17 @@ Changes that are still on record, because a corelane was ended without the chanc
 | Two upright bars | Paused: everything is put back, and nothing is placed until you resume. |
 | A square | Not running. The menu says why. |
 
-Left-click the icon to open the core map. The bars show total load in physical core order, the way Winamp's spectrum analyser showed music: green at the bottom, red at the top, with a grey cap that hangs in the air for a moment after a bar drops. While the map is open, its bars and those of the icon move together, about 30 times a second. While it is closed, the icon changes once a second and has no caps. During a live alert, the bars of that row turn orange, or dark brown in the icon on a light taskbar. A pause mark means every logical processor on that core is parked. The controller stands for the game and its children, the overlapping windows for managed apps. **Assigned** shows where Windows allows them to run by default. **Extra** stripes show unexpected defaults on the other bank. Both marks show permission, never execution.
+Left-click the icon to open the core map. It is laid out like a classic music player, as a stack of small windows:
+
+- **CORELANE** shows the running game where a player has the song, and how long the game has been running where it has the time: minutes and seconds, and hours and minutes from an hour on. The number below is the minimum share of game CPU time on the game cores. With a single group it is the game's minimum share of busy time. **KEPT** lights when at least 90% of game CPU time stayed on the game cores, and gives way to **ALERT** or **UNCLEAR** when it did not or cannot be told. **GAME** and **APPS** light while a game and managed apps are running.
+- **GAME CORES** and **OTHER CORES**, or whatever the groups of your processor are, show the mean load of the group in the last second as a number, and the load of each core as a bar.
+- **ALERTS** appears when there is something to tell or to repair.
+
+The bars show total load in physical core order, the way Winamp's spectrum analyser showed music: green at the bottom, red at the top, with a grey cap that hangs in the air for a moment after a bar drops. While the map is open, its bars and those of the icon move together, about 30 times a second. While it is closed, the icon changes once a second and has no caps. During a live alert, the bars of that row turn orange, or dark brown in the icon on a light taskbar. A pause mark means every logical processor on that core is parked. The controller stands for the game and its children, the overlapping windows for managed apps. **Assigned** shows where Windows allows them to run by default. **Extra** stripes show unexpected defaults on the other bank. Both marks show permission, never execution.
 
 When an alert and the **Extra** marks agree, **Move** or **Keep** asks corelane to apply the configured cores again to the programs with those marks. It checks what Windows reports back, then measures again. If it cannot confirm the change, the map and recent activity say why. The change is [undone like any other](how-it-works.md#undo).
 
-Open a timed alert to see the evidence and clear its detached dashes. The most recent alert on each bank stays available after the game closes, until you review it and close the map or exit corelane. Use Tab or Shift+Tab to move, Enter or Space to select, and Escape to close.
+Open a timed alert to see the evidence and clear its detached dashes. The most recent alert on each bank stays available after the game closes, until you review it and close the map or exit corelane. Use Tab or Shift+Tab to move, Enter or Space to select, and Escape or the cross in the corner to close.
 
 Right-click the icon for the menu. Its first line shows the version and the state.
 

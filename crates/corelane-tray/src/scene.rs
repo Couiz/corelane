@@ -9,7 +9,7 @@ use corelane_core::meter::{
     Share, Split, Why,
 };
 use corelane_core::process::ProcessKey;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// A quick look at the cores for the moving bars, between two readings.
 #[derive(Clone, Debug)]
@@ -266,6 +266,10 @@ pub struct Scene {
     pub tag: Option<&'static str>,
     /// Whether a game is running, even if time is missing.
     pub playing: bool,
+    /// When the game was started, as [`GameReading::since`] counts.
+    pub since: u64,
+    /// How long it has been running, once [`Scene::time`] was told.
+    pub played: Option<Duration>,
     /// What part of the stripe to fill.
     pub share: Option<Share>,
     /// Upper then lower, or all.
@@ -354,6 +358,20 @@ impl Scene {
             )
     }
 
+    /// Works out how long the game has been running.
+    pub fn time(&mut self, now: SystemTime) {
+        // From 1601, where Windows starts to count, to 1970.
+        const EPOCH: Duration = Duration::from_hours(134_774 * 24);
+        self.played = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()
+            .filter(|_| self.playing)
+            .and_then(|now| {
+                let seconds = self.since / 10_000_000;
+                (now + EPOCH).checked_sub(Duration::from_secs(seconds))
+            });
+    }
+
     /// Puts the bars in motion, for the icon and the core map alike. Loads
     /// newer than the reading are used while they last.
     pub fn animate(&mut self, spectrum: &mut Spectrum, pulse: Option<&Pulse>, now: Instant) {
@@ -379,6 +397,7 @@ impl Scene {
 
     fn game(&mut self, game: &GameReading, monitor: &Monitor, upper: &str, split: bool) {
         self.playing = true;
+        self.since = game.since;
         self.title = game.title();
         if !split {
             self.subtitle = Some("No split needed".into());
@@ -438,6 +457,8 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
         failure: None,
         tag: None,
         playing: false,
+        since: 0,
+        played: None,
         share: None,
         banks: Vec::new(),
         history: Vec::new(),
@@ -549,6 +570,7 @@ pub(crate) mod tests {
             game: Some(GameReading {
                 name: "Game".into(),
                 more: 0,
+                since: 0,
                 g: Some(100),
                 x: None,
                 a: Bounds { min: 100, max: 100 },
@@ -719,6 +741,23 @@ pub(crate) mod tests {
         bench.monitor.review();
         assert_eq!(tooltip(&show(&bench)), "corelane: No game");
         assert!(show(&bench).banks.iter().all(|b| !b.past));
+    }
+
+    #[test]
+    fn a_game_has_been_running_since_it_was_started() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let mut r = reading();
+        r.game.as_mut().unwrap().since = (11_644_473_600 + 1_000_000 - 111) * 10_000_000;
+        let mut scene = frame(r.clone());
+        scene.time(now);
+        assert_eq!(scene.played, Some(Duration::from_secs(111)));
+        // A clock that was put back does not count below zero.
+        scene.time(now - Duration::from_secs(500));
+        assert_eq!(scene.played, None);
+        r.game = None;
+        let mut scene = frame(r);
+        scene.time(now);
+        assert_eq!(scene.played, None);
     }
 
     struct NoText;

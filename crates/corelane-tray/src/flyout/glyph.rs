@@ -13,6 +13,8 @@ pub enum Glyph {
     Ok,
     /// Question mark in a ring.
     Unclear,
+    /// Filled triangle.
+    Play,
     /// Two pillars.
     Pause,
     /// Filled square.
@@ -23,6 +25,10 @@ pub enum Glyph {
     Chevron(bool),
     /// Restore the assignment.
     Arrow,
+    /// Shut the window.
+    Close,
+    /// Three lanes, the mark of corelane.
+    Lanes,
 }
 
 type Point = (f64, f64);
@@ -141,7 +147,16 @@ impl Glyph {
                     p.line(&[(x, 5.), (x, 19.)]);
                 }
             }
-            Self::Stop => {}
+            Self::Stop | Self::Play => {}
+            Self::Close => {
+                p.line(&[(5., 5.), (19., 19.)]);
+                p.line(&[(19., 5.), (5., 19.)]);
+            }
+            Self::Lanes => {
+                for y in [5., 12., 19.] {
+                    p.line(&[(3., y), (21., y)]);
+                }
+            }
             Self::Back => {
                 p.line(&[(3., 5.), (3., 11.), (9., 11.)]);
                 p.arc((12.2, 11.9), 9., 186., 496.);
