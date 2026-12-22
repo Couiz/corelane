@@ -17,9 +17,9 @@ use windows_sys::Win32::Graphics::Dwm::{
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_END_ELLIPSIS, DT_NOCLIP, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    FW_NORMAL, FW_SEMIBOLD, GetMonitorInfoW, HBITMAP, HDC, HFONT, InvalidateRect,
+    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_NOCLIP,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW,
+    EndPaint, FW_NORMAL, FW_SEMIBOLD, GetMonitorInfoW, HBITMAP, HDC, HFONT, InvalidateRect,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
     SRCCOPY, ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
@@ -165,10 +165,12 @@ impl Fonts {
         // Centring is for drawing only: asked to centre while it measures,
         // Windows answers with half the height. A line may be taller than
         // its box, which has room around it, and must not lose its tails.
+        // A path has no spaces: only the way an edit control breaks lines
+        // keeps the end of one that is wider than the box.
         let flags = DT_NOPREFIX
             | match (wrap, measure) {
-                (true, true) => DT_WORDBREAK | DT_CALCRECT,
-                (true, false) => DT_WORDBREAK | DT_END_ELLIPSIS,
+                (true, true) => DT_WORDBREAK | DT_EDITCONTROL | DT_CALCRECT,
+                (true, false) => DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
                 (false, true) => DT_SINGLELINE | DT_CALCRECT,
                 (false, false) => DT_SINGLELINE | DT_VCENTER | DT_NOCLIP | DT_END_ELLIPSIS,
             };
@@ -370,6 +372,7 @@ struct Frame {
     display: Display,
     buffer: Buffer,
     fonts: Rc<Fonts>,
+    anchor: Rect,
     work: Rect,
     bounds: Rect,
     dpi: u32,
@@ -441,6 +444,7 @@ impl Flyout {
                 display,
                 buffer,
                 fonts,
+                anchor,
                 work,
                 bounds,
                 dpi,
@@ -519,19 +523,15 @@ impl Flyout {
         let Some(buffer) = Buffer::new(&display, &old.fonts) else {
             return;
         };
-        let anchor = Rect::new(old.bounds.x, old.bounds.bottom(), old.bounds.w, 0);
-        let bounds = flyout::place(
-            anchor,
-            old.work,
-            (display.width, display.height),
-            0,
-            scale(12, dpi),
-        );
+        let gap = scale(12, dpi);
+        let size = (display.width, display.height);
+        let bounds = flyout::place(old.anchor, old.work, size, gap, gap);
         let _ = self.present(
             Frame {
                 display,
                 buffer,
                 fonts: Rc::clone(&old.fonts),
+                anchor: old.anchor,
                 work: old.work,
                 bounds,
                 dpi,
@@ -806,6 +806,16 @@ mod tests {
                 assert!(alone >= scale(style.height(), dpi));
             }
         }
+    }
+
+    #[test]
+    fn a_path_wider_than_the_box_goes_on_in_the_next_line() {
+        let fonts = Fonts::new(96).unwrap();
+        let path = r"C:\Users\Somebody\AppData\Roaming\corelane\config.toml";
+        let (whole, line) = fonts.size(path, Style::Body, None);
+        let (width, height) = fonts.size(path, Style::Body, Some(whole * 2 / 3));
+        assert!(width <= whole * 2 / 3);
+        assert_eq!(height, 2 * line);
     }
 
     #[test]

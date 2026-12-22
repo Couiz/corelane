@@ -23,21 +23,31 @@ pub fn place(anchor: Rect, work: Rect, size: (i32, i32), gap: i32, margin: i32) 
 }
 
 /// The mouse-down on the icon can hide the window before the shell
-/// reports the corresponding mouse-up.
+/// reports the corresponding mouse-up. Enter on the icon can be reported
+/// twice.
 #[derive(Default, Debug, Clone, Copy)]
-pub struct Toggle(Option<Instant>);
+pub struct Toggle {
+    closed: Option<Instant>,
+    key: Option<Instant>,
+}
 
 impl Toggle {
     /// Remember a deactivation over the icon only.
     pub fn deactivated(&mut self, over_icon: bool, now: Instant) {
-        self.0 = over_icon.then_some(now);
+        self.closed = over_icon.then_some(now);
     }
 
     /// Whether a select should toggle the window.
     pub fn select(&mut self, keyboard: bool, now: Instant) -> bool {
-        let closed = self.0.take();
-        keyboard
-            || closed.is_none_or(|at| now.saturating_duration_since(at) > Duration::from_secs(1))
+        let after = |at: Option<Instant>, wait| {
+            at.is_none_or(|at| now.saturating_duration_since(at) > Duration::from_millis(wait))
+        };
+        let closed = self.closed.take();
+        if keyboard {
+            after(self.key.replace(now), 200)
+        } else {
+            after(closed, 1000)
+        }
     }
 }
 
@@ -69,5 +79,29 @@ mod tests {
         assert!(toggle.select(true, now));
         toggle.deactivated(false, now);
         assert!(toggle.select(false, now));
+    }
+
+    #[test]
+    fn enter_reported_twice_counts_once() {
+        let mut toggle = Toggle::default();
+        let now = Instant::now();
+        assert!(toggle.select(true, now));
+        assert!(!toggle.select(true, now + Duration::from_millis(1)));
+        assert!(toggle.select(true, now + Duration::from_millis(500)));
+        assert!(toggle.select(false, now + Duration::from_millis(501)));
+    }
+
+    #[test]
+    fn a_change_of_height_moves_only_the_edge_away_from_the_taskbar() {
+        let sizes = |icon, work| {
+            [258, 328, 258].map(|height| {
+                let r = place(icon, work, (312, height), 12, 12);
+                (r.y, r.bottom())
+            })
+        };
+        let bottom = sizes(Rect::new(1700, 1050, 24, 24), Rect::new(0, 0, 1920, 1040));
+        assert_eq!(bottom, [(770, 1028), (700, 1028), (770, 1028)]);
+        let top = sizes(Rect::new(1700, 8, 24, 24), Rect::new(0, 40, 1920, 1040));
+        assert_eq!(top, [(52, 310), (52, 380), (52, 310)]);
     }
 }
