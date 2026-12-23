@@ -727,9 +727,10 @@ impl App {
         if self.over.get() || !self.spectrum.borrow().due(now) {
             return;
         }
-        if self.placed.get() {
+        if self.placed.get() && !self.flyout.is_over_game() {
             self.show();
         } else {
+            // Nobody sees the icon behind a game: once a second will do.
             // Putting a lost icon back is left to its own timer.
             self.flyout.refresh(&self.scene());
         }

@@ -9,7 +9,7 @@ mod place;
 pub use draw::{Pattern, Shape, paint, repaint};
 pub use layout::{Interaction, Measure, layout, scale};
 pub use pixel::Sign;
-pub use place::{Toggle, place};
+pub use place::{Toggle, drag, place, stay};
 
 use crate::palette::Colour;
 
@@ -97,6 +97,8 @@ pub enum Action {
     Open,
     /// Read the configuration again.
     Reload,
+    /// Keep the core map on the screen, or let it close again.
+    Pin,
     /// Show or hide the banks.
     Cores,
     /// Show or hide the alerts.

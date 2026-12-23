@@ -31,7 +31,9 @@ Keep latest resolved alert per bank through exit. GetLocalTime HH:mm and “Game
 
 Tray states supply “No game”, “Paused”, “Stopped” with reason. Single group gets “All cores”, “No split needed”.
 
-Keys do only what the menu does in the same state: ▶ Resume or Start, ⏸ Pause or Resume, ⏏ Edit, RELOAD. CORES and ALERTS hide windows until the tray ends. No seek bar, volume, stop, previous or next: they would do nothing.
+Keys do only what the menu does in the same state: ▶ Resume or Start, ⏸ Pause or Resume, ⏏ Edit, RELOAD. CORES and ALERTS hide windows until the tray ends. PIN is always on top, which Winamp has as the A beside its clock. No seek bar, volume, stop, previous or next: they would do nothing.
+
+Pinned: stays on deactivation, kept in place until the tray ends, pulled by anything that is no key, drawn to screen and work-area edges within 10 px, clamped to the monitor, growing away from the nearer edge. Never takes the keyboard. While a process of a running game is in front it is raised four times a second, lets clicks through (WS_EX_TRANSPARENT) and leaves the icon at one change a second. Nothing is injected into the game or read from it.
 
 Click/Select above Shell_NotifyIconGetRect, work-area clamped. Tab, Enter/Space, Escape/outside dismissal. Keep native right-click. Cut timelines and diagnostic sheets.
 

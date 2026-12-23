@@ -38,6 +38,7 @@ const LOAD: &str = "LOAD";
 const HOURS: &str = "H";
 const CPU: &str = "CPU";
 const RELOAD: &str = "RELOAD";
+const PIN: &str = "PIN";
 const CORES: &str = "CORES";
 const NO_ALERTS: &str = "No alerts";
 const PERCENT: &str = "%";
@@ -67,6 +68,7 @@ pub trait Measure {
 
 /// Local state of the open window.
 #[derive(Clone, Copy, Debug, Default)]
+#[allow(clippy::struct_excessive_bools)] // Each is a switch of its own.
 pub struct Interaction {
     /// What is under the pointer.
     pub hover: Option<Action>,
@@ -76,6 +78,8 @@ pub struct Interaction {
     pub expanded: bool,
     /// How many letters a long title has moved on.
     pub scroll: usize,
+    /// Whether the window stays when something else is clicked.
+    pub pinned: bool,
     /// Whether the banks are hidden.
     pub hide_cores: bool,
     /// Whether the alerts are hidden.
@@ -84,10 +88,11 @@ pub struct Interaction {
 
 impl Interaction {
     /// The state for the next time the window opens: what was hidden stays
-    /// hidden.
+    /// hidden, and what was pinned stays pinned.
     #[must_use]
     pub fn fresh(self) -> Self {
         Self {
+            pinned: self.pinned,
             hide_cores: self.hide_cores,
             hide_alerts: self.hide_alerts,
             ..Self::default()
@@ -714,12 +719,18 @@ impl Builder<'_> {
             _ => self.off(),
         };
         let cores = lamp(self.input.hide_cores, false);
+        let pin = if self.input.pinned {
+            self.theme.led
+        } else {
+            self.off()
+        };
         let alerts = lamp(self.input.hide_alerts, waiting);
         let mut right = self.px(RIGHT);
         let first = self.keys.len();
         for (name, action, lamp, works, after) in [
             (ALERTS, Action::Alerts, Some(alerts), shown, 1),
-            (CORES, Action::Cores, Some(cores), shown, 6),
+            (CORES, Action::Cores, Some(cores), shown, 1),
+            (PIN, Action::Pin, Some(pin), true, 6),
             (RELOAD, Action::Reload, None, !stopped, 0),
         ] {
             let before = self.px(if lamp.is_some() { 12 } else { 6 });
@@ -1292,14 +1303,18 @@ mod tests {
         r.split = None;
         assert_eq!(panel(&frame(r)).height, 262);
         let (play, pause, open) = (Action::Play, Action::Pause, Action::Open);
-        let (reload, close) = (Action::Reload, Action::Close);
+        let (reload, pin, close) = (Action::Reload, Action::Pin, Action::Close);
         for (status, height, wanted) in [
-            (Status::Starting, 98, vec![pause, open, reload, close]),
-            (Status::Paused, 98, vec![play, pause, open, reload, close]),
+            (Status::Starting, 98, vec![pause, open, reload, pin, close]),
+            (
+                Status::Paused,
+                98,
+                vec![play, pause, open, reload, pin, close],
+            ),
             (
                 Status::Stopped("Problem".into()),
                 116,
-                vec![play, open, close],
+                vec![play, open, pin, close],
             ),
         ] {
             let solo = panel(&scene::compose(
@@ -1543,10 +1558,12 @@ mod tests {
         // The keys stay, in the order they are seen, and the cross is last.
         let actions: Vec<_> = least.targets.iter().map(|t| t.action).collect();
         let (reload, cores, alerts) = (Action::Reload, Action::Cores, Action::Alerts);
+        let pin = Action::Pin;
         let wanted = [
             Action::Pause,
             Action::Open,
             reload,
+            pin,
             cores,
             alerts,
             Action::Close,
@@ -1561,6 +1578,44 @@ mod tests {
         assert_eq!(lamps(&hidden, theme.warn), 1);
         assert!(!hidden.targets.iter().any(|t| t.action == Action::Fix));
         assert_eq!(lamps(&show(&scene, true, false), theme.warn), 0);
+    }
+
+    #[test]
+    fn the_pin_has_a_lamp_and_works_whatever_the_state() {
+        let scenes = [
+            frame(reading()),
+            scene::compose(
+                &Status::Stopped("why".into()),
+                &BenchView::default(),
+                Instant::now(),
+            ),
+        ];
+        for scene in scenes {
+            let show = |pinned| {
+                let input = Interaction {
+                    pinned,
+                    ..Interaction::default()
+                };
+                assert_eq!(input.fresh().pinned, pinned);
+                layout(&scene, 96, input, &Fixed(96))
+            };
+            let (loose, pinned) = (show(false), show(true));
+            assert_eq!(loose.targets, pinned.targets);
+            let key = pinned.targets.iter().find(|t| t.action == Action::Pin);
+            let key = key.unwrap().rect;
+            let changed: Vec<_> = pinned
+                .shapes
+                .iter()
+                .zip(&loose.shapes)
+                .filter(|(a, b)| a != b)
+                .collect();
+            // Only the lamp on the key.
+            let [(lamp, _)] = changed.as_slice() else {
+                panic!("{changed:?}");
+            };
+            assert_eq!(lamp.colour, scene.appearance.panel().led);
+            assert_eq!(lamp.rect.within(key), lamp.rect);
+        }
     }
 
     #[test]
@@ -1676,7 +1731,8 @@ mod tests {
     fn the_lettering_has_every_caption() {
         for text in [
             ASSIGNED, EXTRA_APPS, EXTRA_GAME, GAME, APPS, KEPT, ALERT, UNCLEAR, LOAD, HOURS, CPU,
-            RELOAD, CORES, ALERTS, PERCENT, AT_LEAST, ON_GAME, ON_P, OF_BUSY, AGAIN, NO_ALERTS,
+            RELOAD, PIN, CORES, ALERTS, PERCENT, AT_LEAST, ON_GAME, ON_P, OF_BUSY, AGAIN,
+            NO_ALERTS,
         ] {
             assert!(pixel::width(text, pixel::metal).is_some(), "{text}");
         }
