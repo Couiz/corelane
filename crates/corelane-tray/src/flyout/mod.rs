@@ -89,6 +89,18 @@ pub enum Action {
     Fix,
     /// Expand or collapse the proof.
     Review,
+    /// Go on after a pause, or start again.
+    Play,
+    /// Put everything back for a while.
+    Pause,
+    /// Open the configuration.
+    Open,
+    /// Read the configuration again.
+    Reload,
+    /// Show or hide the banks.
+    Cores,
+    /// Show or hide the alerts.
+    Alerts,
     /// Shut the core map.
     Close,
 }
@@ -103,7 +115,7 @@ pub struct Target {
 }
 
 /// Everything to draw, already scaled.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Display {
     /// Client width.
     pub width: i32,

@@ -2,23 +2,26 @@
 
 | Window | Contents |
 |---|---|
-| CORELANE | State sign and time since the oldest game started (mm:ss, h:mm from an hour), game or state as the song title, floored minimum share after “≥”, glowing words KEPT/ALERT/UNCLEAR, GAME, APPS, reason if any |
-| One per bank | Mean load in digits, bars, Assigned and Extra marks |
-| ALERTS | Repair as a silver button with a green lamp, live alert, earlier alerts as a list with the time on the right |
+| CORELANE | State sign and time since the oldest game started (mm:ss, h:mm from an hour), game or state as the song title, floored minimum share after “≥”, glowing words kept/alert/unclear, game, apps, all bars once more under the clock, keys, reason if any |
+| One per bank | Mean load in digits, bars with a gold scale, numbers of the cores, Assigned and Extra marks |
+| ALERTS | “No alerts”, or repair as a silver button with a green lamp, live alert, earlier alerts as a list with the time on the right |
 
 | Part | Measure in pixels of the skin |
 |---|---|
 | Window | Dark edge, light inside it, and a line engraved around the contents 5 px in. Metal is lit from the middle both ways, with a 4×4 ordered grain |
 | Title bar | Smooth capitals 6 high with 1.85 stems, stripes 7 high with dark edges and rounded ends, thin load sign, dull gold cross on a dark plate |
-| Lettering | 4×6 with single strokes, capitals only. Text with other letters, wrapped notices and the list use Arial 11 |
-| Clock | Digits 9×13, one-pixel strokes, 12 apart, no unlit segments |
+| Lettering | 4×6 with single strokes, capitals only on displays and keys, small letters on the metal. Text with other letters, wrapped notices and the list use Arial 11 |
+| Clock | Digits 9×13, one-pixel strokes, 12 apart, no unlit segments, “H” for the colon from an hour on |
+| Small bars | Three pixels and a gap, 16 rows of one, a bar's room between banks, narrower for more than 17 cores |
+| Keys | 23×18 with outlined signs, switches 14 high with a lamp. Held down: darker, sunk, sign one pixel lower. Grey lettering when they do nothing |
+| Core numbers | First logical processor, as in Task Manager and the configuration. Assigned ones glow (a box in contrast themes). Blocks where they do not fit |
 | Load | The same digits twice as large, a one only as wide as it looks |
 | Display | Dots every 2 px, blue dotted scale left of and under the bars, bars three quarters of their pitch |
 | Long title | Moves on by a letter every 200 ms while the flyout is open, “***” before it starts again |
 
 Match the tray: the same bars at the same moment ([motion](icon.md#tray)), on a black display with #181829 dots, 48 px high in rows of 3. “Game cores” above “Other cores” (“P cores”/“E cores” on hybrids). GetSystemCpuSetInformation maps siblings. Bars show “Total load”, exact mean sibling busy fraction from NtQuerySystemInformation(SystemProcessorPerformanceInformation) deltas: 100 ms while the flyout is open, falling as [the icon specification](icon.md#tray) says. Verdicts always use one-second deltas. Pause marks replace idle bars where every sibling reports Parked. “Other cores parked” explains the lower alert.
 
-The controller identifies “Hades” including children. Overlapping windows identify “Managed apps” only. “Assigned” blocks show each group’s exact union of GetProcessDefaultCpuSets at readback, one block per physical core with any selected sibling. “Extra” stripes flag unexpected defaults. These indicate permission, never execution. Hide affected rows and withhold checks for “App assignments unknown” or “Game unrestricted”.
+The controller identifies “Hades” including children. Overlapping windows identify “Managed apps” only. “Assigned” numbers show each group’s exact union of GetProcessDefaultCpuSets at readback, one per physical core with any selected sibling. “Extra” stripes flag unexpected defaults. These indicate permission, never execution. Hide affected rows and withhold checks for “App assignments unknown” or “Game unrestricted”.
 
 Align GetProcessTimes game G and app X with upper/lower busy totals A/B. Widen bounds for skew. KEPT requires matching assignments (cache/freq or p-cores/e-cores), G>0 and G−B≥90% G. ALERT and the dashed bank flag G−A≥10% G (spill), A−G≥20% A (contention), or parking. “Placement unclear” covers inconclusive, missing, inconsistent or zero-game samples. The tray floors max(0,G−B)/G to pixels.
 
@@ -27,6 +30,8 @@ Align GetProcessTimes game G and app X with upper/lower busy totals A/B. Widen b
 Keep latest resolved alert per bank through exit. GetLocalTime HH:mm and “Game on other cores” or “{Render|Other work} on game cores” distinguish past from live “Now”. Repair takes priority. Otherwise expanding clears detached dashes and shows floored minima alongside live cores. “At least N% of game CPU time ran on other cores.” uses (G−A)/G. “{source} used at least N% of busy time on game cores.” uses (X−B)/A for proven Render, otherwise (A−G)/A.
 
 Tray states supply “No game”, “Paused”, “Stopped” with reason. Single group gets “All cores”, “No split needed”.
+
+Keys do only what the menu does in the same state: ▶ Resume or Start, ⏸ Pause or Resume, ⏏ Edit, RELOAD. CORES and ALERTS hide windows until the tray ends. No seek bar, volume, stop, previous or next: they would do nothing.
 
 Click/Select above Shell_NotifyIconGetRect, work-area clamped. Tab, Enter/Space, Escape/outside dismissal. Keep native right-click. Cut timelines and diagnostic sheets.
 

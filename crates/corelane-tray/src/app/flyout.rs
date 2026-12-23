@@ -43,6 +43,7 @@ use windows_sys::core::w;
 
 use super::{App, ICON};
 use crate::flyout::{self, Action, Display, Interaction, Measure, Rect, Style, Toggle, scale};
+use crate::model::{self, Status};
 use crate::scene::{Repair, Scene};
 use crate::wide::wide;
 
@@ -449,7 +450,7 @@ impl Flyout {
         let dpi = unsafe { GetDpiForWindow(hwnd) }.clamp(48, 768);
         let fonts = Rc::new(Fonts::new(dpi)?);
         corners(hwnd);
-        self.input.set(Interaction::default());
+        self.input.set(self.input.get().fresh());
         self.opened.set(Some(Instant::now()));
         let scene = app.scene();
         let mut display = flyout::layout(&scene, dpi, self.input.get(), fonts.as_ref());
@@ -607,7 +608,7 @@ impl Flyout {
 
     fn clear(&self) {
         if self.frame.take().is_some() {
-            self.input.set(Interaction::default());
+            self.input.set(self.input.get().fresh());
             // SAFETY: the call takes no pointers. Without such a timer it
             // fails and does no harm.
             unsafe { KillTimer(self.window.get(), MOTION) };
@@ -661,6 +662,20 @@ impl Flyout {
             self.input.set(input);
             self.refresh(&app.scene());
         }
+    }
+}
+
+/// What a key of the main window asks for, as the menu of the icon does.
+fn wanted(key: Action, status: &Status) -> Option<model::Action> {
+    match (key, status) {
+        (Action::Play, Status::Stopped(_)) => Some(model::Action::Start),
+        (Action::Play | Action::Pause, Status::Paused) => Some(model::Action::Resume),
+        (Action::Pause, Status::Starting | Status::Running) => Some(model::Action::Pause),
+        (Action::Open, _) => Some(model::Action::Edit),
+        (Action::Reload, Status::Starting | Status::Running | Status::Paused) => {
+            Some(model::Action::Reload)
+        }
+        _ => None,
     }
 }
 
@@ -728,6 +743,23 @@ impl App {
         }
         match action {
             Action::Close => self.hide_map(false),
+            Action::Play | Action::Pause | Action::Open | Action::Reload => {
+                // The status may have changed since the key was drawn.
+                let status = self.shared.status();
+                if let Some(wanted) = wanted(action, &status) {
+                    self.act(wanted, &status, super::By::Menu);
+                }
+            }
+            Action::Cores | Action::Alerts => {
+                let mut input = self.flyout.input.get();
+                if action == Action::Cores {
+                    input.hide_cores = !input.hide_cores;
+                } else {
+                    input.hide_alerts = !input.hide_alerts;
+                }
+                self.flyout.input.set(input);
+                self.flyout.refresh(&self.scene());
+            }
             Action::Fix => {
                 if let Some(button) = &frame.repair {
                     self.repair(button);
@@ -937,6 +969,32 @@ mod tests {
         let line = Fonts::new(96).unwrap().size("g", Style::Bold, None).1;
         assert!(rows(line) > 0);
         assert_eq!(rows(line), rows(line - 8));
+    }
+
+    #[test]
+    fn keys_ask_only_for_what_the_menu_offers() {
+        let stopped = Status::Stopped("why".into());
+        for status in [Status::Starting, Status::Running, Status::Paused, stopped] {
+            let offered = model::menu(&status);
+            for key in [Action::Play, Action::Pause, Action::Open, Action::Reload] {
+                if let Some(action) = wanted(key, &status) {
+                    assert!(
+                        offered.contains(&model::Entry::Item(action)),
+                        "{key:?} {status:?}"
+                    );
+                }
+            }
+            assert_eq!(wanted(Action::Close, &status), None);
+        }
+        assert_eq!(wanted(Action::Play, &Status::Running), None);
+        assert_eq!(
+            wanted(Action::Pause, &Status::Running),
+            Some(model::Action::Pause)
+        );
+        assert_eq!(
+            wanted(Action::Play, &Status::Paused),
+            Some(model::Action::Resume)
+        );
     }
 
     #[test]

@@ -89,6 +89,10 @@ pub struct Palette {
     pub slate: Colour,
     /// Rows of a bar, lowest first.
     pub load: [Colour; 16],
+    /// The figures of the scale.
+    pub scale: Colour,
+    /// The number of a core that is not assigned.
+    pub unlit: Colour,
     /// Falling caps.
     pub cap: Colour,
     /// The bars of a live alert.
@@ -157,6 +161,8 @@ impl Appearance {
                 ok: text,
                 slate: text,
                 load: [text; 16],
+                scale: text,
+                unlit: text,
                 cap: text,
                 alert: text,
                 screen: canvas,
@@ -182,6 +188,8 @@ impl Appearance {
             ok: 0x00_e2_00,
             slate: 0x5c_8f_ff,
             load: CLASSIC,
+            scale: 0xd8_a8_18,
+            unlit: 0x6e_6e_84,
             cap: 0x96_96_96,
             alert: 0xff_99_58,
             screen: 0,
@@ -257,6 +265,8 @@ mod tests {
                 assert!(ratio(ink, panel.screen) >= 7.);
             }
             assert!(ratio(panel.slate, panel.screen) >= 6.);
+            assert!(ratio(panel.scale, panel.screen) >= 6.);
+            assert!(ratio(panel.unlit, panel.screen) >= 4.);
             for metal in panel.metal {
                 assert!(ratio(panel.fg, metal) >= 7.);
                 assert!(ratio(panel.warn, metal) >= 4.5);

@@ -554,19 +554,19 @@ pub(crate) mod tests {
             extra: vec![false; 8],
             offenders: vec![],
         };
-        let bank = vec![
-            CoreReading {
+        let bank = |first: u8| {
+            (0..8).map(move |i| CoreReading {
+                cpu: first + 2 * i,
                 load: Load { busy: 1, total: 2 },
                 siblings: 2,
-                parked: false
-            };
-            8
-        ];
+                parked: false,
+            })
+        };
         Reading {
             taken: Instant::now(),
             split: Some(Split::Cache),
-            upper: bank.clone(),
-            lower: bank,
+            upper: bank(0).collect(),
+            lower: bank(16).collect(),
             game: Some(GameReading {
                 name: "Game".into(),
                 more: 0,
@@ -797,7 +797,8 @@ pub(crate) mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(bars, levels.concat());
+            // Once under the clock and once in the windows of the banks.
+            assert_eq!(bars, [levels.concat(), levels.concat()].concat());
             *levels.first().unwrap().last().unwrap()
         };
         assert_eq!(show(None, 0).bar, 8);

@@ -1,6 +1,6 @@
 //! The lettering and the signs of the panel, drawn pixel by pixel for it.
 
-/// Height of the lettering in pixels of the skin.
+/// Height of a capital in pixels of the skin.
 pub(super) const HEIGHT: i32 = 6;
 
 type Rows = &'static str;
@@ -72,6 +72,37 @@ fn small(c: char) -> Option<Rows> {
     })
 }
 
+/// Small letters for the metal, where the tails go two rows further down.
+fn lower(c: char) -> Option<Rows> {
+    Some(match c {
+        'a' => ".... .... .### #..# #..# .###",
+        'b' => "#... #... ###. #..# #..# ###.",
+        'c' => "... ... .## #.. #.. .##",
+        'd' => "...# ...# .### #..# #..# .###",
+        'e' => ".... .... .##. #.## ##.. .##.",
+        'f' => ".## #.. ### #.. #.. #..",
+        'g' => ".... .... .### #..# #..# .### ...# .##.",
+        'i' => "# . # # # #",
+        'k' => "#... #... #.#. ##.. #.#. #..#",
+        'l' => "# # # # # #",
+        'm' => "..... ..... ####. #.#.# #.#.# #.#.#",
+        'n' => ".... .... ###. #..# #..# #..#",
+        'o' => ".... .... .##. #..# #..# .##.",
+        'p' => ".... .... ###. #..# #..# ###. #... #...",
+        'r' => "... ... #.# ##. #.. #..",
+        's' => "... ... .## #.. ..# ##.",
+        't' => "#.. #.. ### #.. #.. .##",
+        'u' => ".... .... #..# #..# #..# .###",
+        'y' => ".... .... #..# #..# #..# .### ...# .##.",
+        _ => return None,
+    })
+}
+
+/// The rows of a letter on the metal.
+pub(super) fn metal(c: char) -> Option<Rows> {
+    lower(c).or_else(|| rows(c))
+}
+
 /// The rows of a letter. Capitals stand for small letters.
 pub(super) fn rows(c: char) -> Option<Rows> {
     small(c.to_ascii_uppercase())
@@ -83,11 +114,16 @@ pub(super) fn across(rows: Rows) -> i32 {
     i32::try_from(row.len()).unwrap_or_default()
 }
 
+/// How high rows are.
+pub(super) fn down(rows: Rows) -> i32 {
+    i32::try_from(rows.split(' ').count()).unwrap_or_default()
+}
+
 /// How wide a text is in pixels of the skin, or none if a letter is missing.
-pub(super) fn width(text: &str) -> Option<i32> {
+pub(super) fn width(text: &str, letter: fn(char) -> Option<Rows>) -> Option<i32> {
     let mut sum = 0;
     for c in text.chars() {
-        sum += across(rows(c)?) + 1;
+        sum += across(letter(c)?) + 1;
     }
     Some(sum.max(1) - 1)
 }
@@ -120,6 +156,12 @@ pub enum Sign {
     Down,
     /// Unfolded.
     Up,
+    /// On the key that goes on.
+    Go,
+    /// On the key that pauses.
+    Rest,
+    /// On the key that opens the configuration.
+    Eject,
 }
 
 impl Sign {
@@ -133,14 +175,22 @@ impl Sign {
             Self::Parked => "##.## ##.## ##.## ##.## ##.## ##.## ##.##",
             Self::Stop => "######## ######## ######## ######## ######## ######## ######## ########",
             Self::Down => "#.....# .#...#. ..#.#.. ...#...",
+            Self::Go => {
+                "#........ ###...... #.###.... #...###.. #.....### #...###.. #.###.... ###...... #........"
+            }
+            Self::Rest => {
+                "###..### #.#..#.# #.#..#.# #.#..#.# #.#..#.# #.#..#.# #.#..#.# #.#..#.# ###..###"
+            }
+            Self::Eject => {
+                ".....#..... ....#.#.... ...#...#... ..#.....#.. .#.......#. ########### ........... ########### #.........# ###########"
+            }
             Self::Up => "...#... ..#.#.. .#...#. #.....#",
         }
     }
 
     pub(super) fn size(self) -> (i32, i32) {
         let rows = self.rows();
-        let high = i32::try_from(rows.split(' ').count()).unwrap_or_default();
-        (across(rows), high)
+        (across(rows), down(rows))
     }
 }
 
@@ -257,8 +307,19 @@ mod tests {
                 assert_eq!((other, c), ('0', 'O'));
             }
         }
-        assert!(rows('ż').is_none() && width("aż").is_none());
-        assert_eq!(width("Tie"), Some(5 + 1 + 3 + 1 + 4));
+        assert!(rows('ż').is_none() && width("aż", rows).is_none());
+        assert_eq!(width("Tie", rows), Some(5 + 1 + 3 + 1 + 4));
+        assert_eq!(width("Tie", metal), Some(5 + 1 + 1 + 1 + 4));
+        for c in 'a'..='z' {
+            let Some(rows) = lower(c) else { continue };
+            // Only tails go below the line.
+            let high = if "gpy".contains(c) { 8 } else { 6 };
+            assert_eq!(rows.split(' ').count(), high, "{c}");
+            assert!(
+                rows.split(' ')
+                    .all(|row| i32::try_from(row.len()) == Ok(across(rows)))
+            );
+        }
     }
 
     #[test]
@@ -271,6 +332,9 @@ mod tests {
             Sign::Stop,
             Sign::Down,
             Sign::Up,
+            Sign::Go,
+            Sign::Rest,
+            Sign::Eject,
         ] {
             let wide = usize::try_from(sign.size().0).unwrap();
             assert!(sign.rows().split(' ').all(|row| row.len() == wide));
