@@ -29,7 +29,7 @@ Align GetProcessTimes game G and app X with upper/lower busy totals A/B. Widen b
 
 Keep latest resolved alert per bank through exit. GetLocalTime HH:mm and “Game on other cores” or “{Render|Other work} on game cores” distinguish past from live “Now”. Repair takes priority. Otherwise expanding clears detached dashes and shows floored minima alongside live cores. “At least N% of game CPU time ran on other cores.” uses (G−A)/G. “{source} used at least N% of busy time on game cores.” uses (X−B)/A for proven Render, otherwise (A−G)/A.
 
-Tray states supply “No game”, “Paused”, “Stopped” with reason. Single group gets “All cores”, “No split needed”.
+Tray states supply “No game”, “Paused”, “Stopped” with reason. “Paused” keeps the bars and the history, without game, share, marks or verdict: nothing is placed, so nothing is judged. The icon keeps its pause pillars. Single group gets “All cores”, “No split needed”.
 
 Keys do only what the menu does in the same state: ▶ Resume or Start, ⏸ Pause or Resume, ⏏ Edit, RELOAD. CORES and ALERTS hide windows until the tray ends. PIN is always on top, which Winamp has as the A beside its clock. No seek bar, volume, stop, previous or next: they would do nothing.
 

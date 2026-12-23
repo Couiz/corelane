@@ -178,6 +178,12 @@ impl BenchView {
         self.pulse = None;
         self.monitor.fixed(now);
     }
+
+    /// Nothing is placed any more, so nothing is judged: what was live
+    /// ended now. The cores are still measured.
+    pub fn pause(&mut self, now: Clock) {
+        self.monitor.fixed(now);
+    }
 }
 
 /// Which process class a mark belongs to.
@@ -464,7 +470,10 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
         history: Vec::new(),
         latest: None,
     };
-    if *status != Status::Running {
+    let running = *status == Status::Running;
+    // During a pause only the cores are shown. Nothing is placed, so there
+    // is nothing to say about a game.
+    if !running && *status != Status::Paused {
         return scene;
     }
     let monitor = &bench.monitor;
@@ -484,17 +493,20 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
         Some(Split::Hybrid) => ("P cores", "E cores"),
         None => ("All cores", ""),
     };
-    if let Some(game) = &reading.game {
+    let game = reading.game.as_ref().filter(|_| running);
+    if let Some(game) = game {
         scene.share = reading.share();
         scene.game(game, monitor, upper, reading.split.is_some());
         scene.repair = repair(&scene, game, &bench.fix);
         if scene.repair.is_some() {
             scene.note = None;
         }
-    } else {
+    } else if running {
         "No game".clone_into(&mut scene.title);
     }
-    if let Fix::Failed(why) = &bench.fix {
+    if let Fix::Failed(why) = &bench.fix
+        && running
+    {
         scene.failure = Some(format!("Not confirmed: {why}"));
     }
     for (i, (name, cores)) in [(upper, &reading.upper), (lower, &reading.lower)]
@@ -510,9 +522,7 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
             levels: cores.iter().map(|c| Level::of(c.load)).collect(),
             alert: matches!(&scene.finding,Finding::Alert(a) if a.bank()==i),
             past: monitor.unreviewed(i),
-            marks: reading
-                .game
-                .as_ref()
+            marks: game
                 .filter(|_| reading.split.is_some())
                 .map(|g| marks(g, i, &scene.finding))
                 .unwrap_or_default(),
@@ -758,6 +768,33 @@ pub(crate) mod tests {
         let mut scene = frame(r);
         scene.time(now);
         assert_eq!(scene.played, None);
+    }
+
+    #[test]
+    fn a_pause_shows_the_cores_and_nothing_about_the_game() {
+        let mut bench = BenchView::default();
+        let mut r = reading();
+        r.game.as_mut().unwrap().a = Bounds { min: 80, max: 80 };
+        take(&mut bench, r);
+        bench.pause(Clock { hour: 9, minute: 0 });
+        let mut scene = compose(&Status::Paused, &bench, Instant::now());
+        assert_eq!(scene.summary(), "Paused");
+        assert!(!scene.playing && scene.share.is_none() && scene.tag.is_none());
+        assert_eq!(scene.finding, Finding::None);
+        assert!(scene.repair.is_none() && scene.note.is_none());
+        assert_eq!(scene.banks.len(), 2);
+        assert!(scene.banks.iter().all(|b| b.marks.is_empty() && !b.alert));
+        assert_eq!(scene.history.first().unwrap().heading, "09:00 · Game");
+        // The bars go on moving, and the icon still says that it is paused.
+        let pulse = Pulse {
+            taken: Instant::now(),
+            loads: vec![vec![Load { busy: 1, total: 1 }; 8]; 2],
+        };
+        scene.animate(&mut Spectrum::default(), Some(&pulse), pulse.taken);
+        let full = Level { bar: 15, cap: 16 };
+        assert!(scene.banks.iter().all(|b| b.levels.contains(&full)));
+        assert_eq!(icon::picture(&scene), Picture::Pause);
+        assert_eq!(tooltip(&scene), model::tooltip(&Status::Paused));
     }
 
     struct NoText;
