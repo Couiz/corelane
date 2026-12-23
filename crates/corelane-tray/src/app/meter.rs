@@ -144,6 +144,23 @@ impl Bench {
     fn keeps(&self, mode: Mode) -> bool {
         !self.reset && !self.stale && self.mode == mode
     }
+
+    /// Shows what a pass found. One without a result, because the counters
+    /// disagreed or have only just started, leaves the last reading, which
+    /// is shown until it is too old. A failed one takes it away. Returns
+    /// whether there is something to draw.
+    fn settle(&mut self, found: Result<Option<Reading>, ()>, now: Clock) -> bool {
+        let had = self.view.reading.is_some();
+        match found {
+            Ok(Some(reading)) => {
+                self.view.monitor.take(&reading, now);
+                self.view.reading = Some(reading);
+            }
+            Ok(None) => {}
+            Err(()) => self.view.reading = None,
+        }
+        had || self.view.reading.is_some()
+    }
 }
 
 impl Shared {
@@ -282,11 +299,11 @@ fn run(shared: &Shared) {
         drop(bench);
         last = Some(Instant::now());
         let appearance = Appearance::probe();
-        let reading = match (&mut sampler, mode == Mode::Running) {
+        let found = match (&mut sampler, mode == Mode::Running) {
             (Some(s), true) => match measure(s, &roster, poke) {
                 Ok(reading) => {
                     problem = None;
-                    reading
+                    Ok(reading)
                 }
                 Err(why) => {
                     s.forget();
@@ -294,14 +311,14 @@ fn run(shared: &Shared) {
                         shared.say(&format!("could not measure core load: {why}"));
                         problem = Some(why);
                     }
-                    None
+                    Err(())
                 }
             },
             (Some(s), false) => {
                 s.forget();
-                None
+                Err(())
             }
-            (None, _) => None,
+            (None, _) => Err(()),
         };
         let now = clock();
         let finished = Instant::now();
@@ -310,11 +327,7 @@ fn run(shared: &Shared) {
         bench.view.appearance = appearance;
         let failure = bench.view.expire(finished);
         if bench.keeps(mode) {
-            changed |= reading.is_some() || bench.view.reading.is_some();
-            if let Some(r) = &reading {
-                bench.view.monitor.take(r, now);
-            }
-            bench.view.reading = reading;
+            changed |= bench.settle(found, now);
         }
         drop(bench);
         if let Some(why) = failure {
@@ -365,6 +378,22 @@ mod tests {
         bench.reset = true;
         assert!(!bench.keeps(Mode::Running));
         assert!(!bench.begin());
+    }
+
+    #[test]
+    fn a_pass_without_a_result_leaves_the_cores_on_the_map() {
+        let mut bench = Bench::default();
+        let now = Clock { hour: 8, minute: 5 };
+        assert!(!bench.settle(Ok(None), now));
+        let reading = crate::scene::tests::reading();
+        let taken = reading.taken;
+        assert!(bench.settle(Ok(Some(reading)), now));
+        // Drawn again all the same: it may have become too old.
+        assert!(bench.settle(Ok(None), now));
+        assert_eq!(bench.view.reading.as_ref().map(|r| r.taken), Some(taken));
+        assert!(bench.settle(Err(()), now));
+        assert!(bench.view.reading.is_none());
+        assert!(!bench.settle(Err(()), now));
     }
 
     #[test]
