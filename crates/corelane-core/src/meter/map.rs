@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use super::{CpuTimes, Load};
 use crate::topology::{CpuSetId, Group, Topology};
 
 /// One physical core.
@@ -87,6 +88,14 @@ impl CoreMap {
         };
         std::iter::once(first).chain(second)
     }
+
+    /// Load of every core between two snapshots, bank by bank, or nothing
+    /// if the counters disagree.
+    pub fn loads(&self, before: &[CpuTimes], after: &[CpuTimes]) -> Option<Vec<Vec<Load>>> {
+        self.banks()
+            .map(|bank| bank.cores.iter().map(|c| c.load(before, after)).collect())
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -161,6 +170,35 @@ mod tests {
             wanted.sort_unstable();
             assert_eq!(found, wanted);
         }
+    }
+
+    #[test]
+    fn loads_follow_the_banks_and_need_every_counter() {
+        let core = |a, b| Core {
+            processors: vec![a, b],
+            ..Core::default()
+        };
+        let map = CoreMap::Two {
+            split: Split::Cache,
+            upper: Bank {
+                cores: vec![core(2, 3)],
+            },
+            lower: Bank {
+                cores: vec![core(0, 1)],
+            },
+        };
+        let before = [CpuTimes::default(); 4];
+        let mut after = before;
+        for (user, times) in (1..).zip(&mut after) {
+            times.user = user;
+        }
+        let load = |busy| Load { busy, total: busy };
+        assert_eq!(
+            map.loads(&before, &after),
+            Some(vec![vec![load(7)], vec![load(3)]])
+        );
+        assert_eq!(map.loads(&after, &before), None);
+        assert_eq!(map.loads(&before[..3], &after), None);
     }
 
     #[cfg(windows)]

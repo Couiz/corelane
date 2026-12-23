@@ -5,47 +5,62 @@
 use std::cell::{Cell, RefCell};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
     DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
+    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt,
     CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET,
     DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_NOCLIP,
     DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW,
-    EndPaint, FW_NORMAL, FW_SEMIBOLD, GetMonitorInfoW, HBITMAP, HDC, HFONT, InvalidateRect,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    SRCCOPY, ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    EndPaint, FW_NORMAL, FW_SEMIBOLD, GdiFlush, GetMonitorInfoW, HBITMAP, HDC, HFONT,
+    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, OUT_DEFAULT_PRECIS,
+    PAINTSTRUCT, SRCCOPY, ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_RETURN,
-    VK_SHIFT, VK_SPACE, VK_TAB,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB,
 };
 use windows_sys::Win32::UI::Shell::{NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetCursorPos,
-    GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, RegisterClassExW, SW_HIDE,
-    SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
-    WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA,
+    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, RegisterClassExW,
+    SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_sys::core::w;
 
 use super::{App, ICON};
 use crate::flyout::{self, Action, Display, Interaction, Measure, Rect, Style, Toggle, scale};
+use crate::model::{self, Status};
 use crate::scene::{Repair, Scene};
 use crate::wide::wide;
 
 const WM_MOUSELEAVE: u32 = 0x02a3;
+/// The timer of the moving bars.
+const MOTION: usize = 1;
+/// It comes round twice a frame, in milliseconds. Windows is not exact
+/// enough to be asked for every frame just once.
+const MOTION_EVERY: u32 = 16;
+/// How long a long title stays before it moves on by a letter.
+const SCROLL_EVERY: Duration = Duration::from_millis(200);
+/// How often a pinned core map looks which window is in front.
+const WATCH_EVERY: Duration = Duration::from_millis(250);
+/// How near an edge of the screen has to be to pull the window to it.
+const REACH: i32 = 10;
 
 fn bytes<T>() -> u32 {
     u32::try_from(size_of::<T>()).unwrap_or_default()
@@ -89,15 +104,14 @@ struct Font(HFONT);
 
 impl Font {
     fn new(style: Style, dpi: u32) -> Option<Self> {
-        let weight = if matches!(style, Style::Title | Style::Bold) {
-            FW_SEMIBOLD
-        } else {
-            FW_NORMAL
+        let weight = match style {
+            Style::Bold => FW_SEMIBOLD,
+            Style::Body => FW_NORMAL,
         };
         // SAFETY: the face name is a terminated static string.
         let font = unsafe {
             CreateFontW(
-                -scale(style.height(), dpi),
+                -scale(Style::HEIGHT, dpi),
                 0,
                 0,
                 0,
@@ -108,9 +122,9 @@ impl Font {
                 DEFAULT_CHARSET.into(),
                 OUT_DEFAULT_PRECIS.into(),
                 CLIP_DEFAULT_PRECIS.into(),
-                CLEARTYPE_QUALITY.into(),
+                ANTIALIASED_QUALITY.into(),
                 DEFAULT_PITCH.into(),
-                w!("Segoe UI"),
+                w!("Arial"),
             )
         };
         if font.is_null() {
@@ -130,20 +144,16 @@ impl Drop for Font {
 
 struct Fonts {
     dc: Dc,
-    title: Font,
     bold: Font,
     body: Font,
-    small: Font,
 }
 
 impl Fonts {
     fn new(dpi: u32) -> Option<Self> {
         Some(Self {
             dc: Dc::new()?,
-            title: Font::new(Style::Title, dpi)?,
             bold: Font::new(Style::Bold, dpi)?,
             body: Font::new(Style::Body, dpi)?,
-            small: Font::new(Style::Small, dpi)?,
         })
     }
 
@@ -157,10 +167,8 @@ impl Fonts {
         measure: bool,
     ) -> Rect {
         let font = match style {
-            Style::Title => &self.title,
             Style::Bold => &self.bold,
             Style::Body => &self.body,
-            Style::Small => &self.small,
         };
         // Centring is for drawing only: asked to centre while it measures,
         // Windows answers with half the height. A line may be taller than
@@ -208,8 +216,8 @@ struct Buffer {
     // Drop the DC before the selected bitmap.
     dc: Dc,
     _bitmap: Bitmap,
-    #[cfg(test)]
-    bits: *const [u8; 4],
+    bits: *mut [u8; 4],
+    length: usize,
 }
 
 impl Buffer {
@@ -269,9 +277,24 @@ impl Buffer {
         Some(Self {
             dc,
             _bitmap: bitmap,
-            #[cfg(test)]
             bits: bits.cast(),
+            length: pixels.len(),
         })
+    }
+
+    /// Paints parts without text again. The display must have the size the
+    /// buffer was made for.
+    fn repaint(&self, display: &Display, parts: &[Rect]) {
+        // SAFETY: completes GDI's own drawing on this thread before the
+        // bits are written.
+        unsafe { GdiFlush() };
+        // SAFETY: the bitmap lives as long as the buffer and has exactly
+        // this many pixels. Only this thread has it, GDI is done with it,
+        // and nothing else refers to its bits during this call.
+        let pixels = unsafe { std::slice::from_raw_parts_mut(self.bits, self.length) };
+        for part in parts {
+            flyout::repaint(display, *part, pixels);
+        }
     }
 }
 
@@ -288,7 +311,8 @@ fn icon_rect(main: HWND) -> Option<Rect> {
     (result >= 0).then(|| rect(bounds))
 }
 
-fn work_area(anchor: Rect) -> Option<Rect> {
+/// The work area and the whole of the monitor that is nearest.
+fn monitor(anchor: Rect) -> Option<(Rect, Rect)> {
     let area = native(anchor);
     // SAFETY: area is a screen rectangle valid for the call.
     let monitor = unsafe { MonitorFromRect(&raw const area, MONITOR_DEFAULTTONEAREST) };
@@ -298,7 +322,7 @@ fn work_area(anchor: Rect) -> Option<Rect> {
     };
     // SAFETY: info's size identifies the writable structure.
     let ok = unsafe { GetMonitorInfoW(monitor, &raw mut info) };
-    (ok != 0).then(|| rect(info.rcWork))
+    (ok != 0).then(|| (rect(info.rcWork), rect(info.rcMonitor)))
 }
 
 fn cursor() -> Option<POINT> {
@@ -308,7 +332,8 @@ fn cursor() -> Option<POINT> {
     (ok != 0).then_some(point)
 }
 
-fn corners(hwnd: HWND) -> bool {
+/// Has Windows leave the frame alone: it is drawn here, and is square.
+fn corners(hwnd: HWND) {
     let set = |attribute: i32, value: u32| {
         // SAFETY: both attributes below take a four-byte value.
         unsafe {
@@ -317,12 +342,14 @@ fn corners(hwnd: HWND) -> bool {
                 attribute.cast_unsigned(),
                 (&raw const value).cast(),
                 bytes::<u32>(),
-            ) >= 0
-        }
+            )
+        };
     };
-    let rounded = set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.cast_unsigned());
+    set(
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWMWCP_DONOTROUND.cast_unsigned(),
+    );
     set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
-    rounded
 }
 
 fn create() -> Option<HWND> {
@@ -351,7 +378,7 @@ fn create() -> Option<HWND> {
     // and no creation data or menu is passed.
     let hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
             class,
             w!("corelane"),
             WS_POPUP,
@@ -365,16 +392,35 @@ fn create() -> Option<HWND> {
             null(),
         )
     };
-    (!hwnd.is_null()).then_some(hwnd)
+    if hwnd.is_null() {
+        return None;
+    }
+    // A layered window is the only one that can let clicks through to
+    // another program. It is not shown before it has an opacity.
+    // SAFETY: the window was just created, and only values are passed.
+    unsafe { SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) };
+    Some(hwnd)
+}
+
+/// The process of the window in front.
+fn in_front() -> u32 {
+    // SAFETY: no arguments.
+    let window = unsafe { GetForegroundWindow() };
+    let mut process = 0;
+    // SAFETY: null, when no window is in front, is refused by the call.
+    // The process id is writable.
+    unsafe { GetWindowThreadProcessId(window, &raw mut process) };
+    process
 }
 
 struct Frame {
     display: Display,
-    buffer: Buffer,
+    buffer: Rc<Buffer>,
     fonts: Rc<Fonts>,
     anchor: Rect,
     work: Rect,
-    bounds: Rect,
+    /// Changes while the pointer pulls the window.
+    bounds: Cell<Rect>,
     dpi: u32,
     summary: String,
     repair: Option<Repair>,
@@ -385,10 +431,33 @@ pub(super) struct Flyout {
     window: Cell<HWND>,
     toggle: Cell<Toggle>,
     input: Cell<Interaction>,
+    /// When the core map was opened, from which a long title moves.
+    opened: Cell<Option<Instant>>,
+    /// Where the window was put by hand. Otherwise it is at the icon.
+    spot: Cell<Option<Rect>>,
+    /// From the corner of the window to the pointer that pulls it.
+    grip: Cell<Option<(i32, i32)>>,
+    /// When a pinned window last looked which window is in front.
+    watched: Cell<Option<Instant>>,
+    /// Whether a game is in front, and gets the clicks.
+    over_game: Cell<bool>,
     frame: RefCell<Option<Rc<Frame>>>,
 }
 
 impl Flyout {
+    pub(super) fn is_open(&self) -> bool {
+        self.current().is_some()
+    }
+
+    /// Whether the window lies over a game, which hides the taskbar.
+    pub(super) fn is_over_game(&self) -> bool {
+        self.over_game.get()
+    }
+
+    fn pinned(&self) -> bool {
+        self.input.get().pinned
+    }
+
     fn current(&self) -> Option<Rc<Frame>> {
         self.frame.try_borrow().ok()?.clone()
     }
@@ -407,14 +476,15 @@ impl Flyout {
     fn open(&self, app: &App, x: i32, y: i32, keyboard: bool) -> Option<()> {
         let hwnd = self.window(app)?;
         let anchor = icon_rect(app.window).unwrap_or(Rect::new(x, y, 0, 0));
-        let work = work_area(anchor)?;
+        let (work, _) = monitor(anchor)?;
+        let start = self.spot.get().unwrap_or(anchor);
         // SAFETY: move the hidden window to its monitor before asking for DPI.
         unsafe {
             SetWindowPos(
                 hwnd,
                 null_mut(),
-                anchor.x,
-                anchor.y,
+                start.x,
+                start.y,
                 1,
                 1,
                 SWP_NOACTIVATE | SWP_NOZORDER,
@@ -423,10 +493,9 @@ impl Flyout {
         // SAFETY: this is the popup just moved.
         let dpi = unsafe { GetDpiForWindow(hwnd) }.clamp(48, 768);
         let fonts = Rc::new(Fonts::new(dpi)?);
-        self.input.set(Interaction {
-            rounded: corners(hwnd),
-            ..Default::default()
-        });
+        corners(hwnd);
+        self.input.set(self.input.get().fresh());
+        self.opened.set(Some(Instant::now()));
         let scene = app.scene();
         let mut display = flyout::layout(&scene, dpi, self.input.get(), fonts.as_ref());
         if keyboard {
@@ -437,9 +506,8 @@ impl Flyout {
             });
             display = flyout::layout(&scene, dpi, self.input.get(), fonts.as_ref());
         }
-        let buffer = Buffer::new(&display, &fonts)?;
-        let gap = scale(12, dpi);
-        let bounds = flyout::place(anchor, work, (display.width, display.height), gap, gap);
+        let buffer = Rc::new(Buffer::new(&display, &fonts)?);
+        let bounds = self.bounds(anchor, work, &display, dpi);
         self.present(
             Frame {
                 display,
@@ -447,13 +515,15 @@ impl Flyout {
                 fonts,
                 anchor,
                 work,
-                bounds,
+                bounds: Cell::new(bounds),
                 dpi,
                 summary: scene.summary(),
                 repair: scene.repair.clone(),
             },
             true,
         )?;
+        // SAFETY: the popup is this thread's own, and no function is passed.
+        unsafe { SetTimer(hwnd, MOTION, MOTION_EVERY, None) };
         // SAFETY: the popup belongs to this thread and takes the keyboard.
         unsafe { SetForegroundWindow(hwnd) };
         // SAFETY: the window is still owned by this thread.
@@ -461,11 +531,101 @@ impl Flyout {
         Some(())
     }
 
+    fn bounds(&self, anchor: Rect, work: Rect, display: &Display, dpi: u32) -> Rect {
+        let size = (display.width, display.height);
+        if let Some(spot) = self.spot.get()
+            && let Some((_, screen)) = monitor(spot)
+        {
+            return flyout::stay(spot, screen, size);
+        }
+        let gap = scale(12, dpi);
+        flyout::place(anchor, work, size, gap, gap)
+    }
+
+    /// Draws the open window anew after the screen changed under it.
+    fn renew(&self, scene: &Scene) -> Option<()> {
+        let old = self.current()?;
+        // SAFETY: the popup is this thread's own.
+        let dpi = unsafe { GetDpiForWindow(self.window.get()) }.clamp(48, 768);
+        let fonts = Rc::new(Fonts::new(dpi)?);
+        let display = flyout::layout(scene, dpi, self.input.get(), fonts.as_ref());
+        let buffer = Rc::new(Buffer::new(&display, &fonts)?);
+        let bounds = self.bounds(old.anchor, old.work, &display, dpi);
+        self.present(
+            Frame {
+                display,
+                buffer,
+                fonts,
+                anchor: old.anchor,
+                work: old.work,
+                bounds: Cell::new(bounds),
+                dpi,
+                summary: scene.summary(),
+                repair: scene.repair.clone(),
+            },
+            false,
+        )
+    }
+
+    /// Takes hold of the window at the pointer.
+    fn grab(&self, frame: &Frame) {
+        if let Some(at) = cursor() {
+            let bounds = frame.bounds.get();
+            let grip = (at.x - bounds.x, at.y - bounds.y);
+            self.grip.set(Some(grip));
+            // SAFETY: the popup is this thread's own.
+            unsafe { SetCapture(self.window.get()) };
+        }
+    }
+
+    /// Moves the window along with the pointer that holds it.
+    fn pull(&self, frame: &Frame, (x, y): (i32, i32)) {
+        let Some(at) = cursor() else {
+            return;
+        };
+        let Some((work, screen)) = monitor(Rect::new(at.x, at.y, 1, 1)) else {
+            return;
+        };
+        let old = frame.bounds.get();
+        let to = Rect::new(at.x - x, at.y - y, old.w, old.h);
+        let bounds = flyout::drag(to, work, screen, scale(REACH, frame.dpi));
+        if bounds == old {
+            return;
+        }
+        // Moving to a screen of another density draws the window anew.
+        self.spot.set(Some(bounds));
+        frame.bounds.set(bounds);
+        // SAFETY: only values are passed, and size and order stay.
+        unsafe {
+            SetWindowPos(
+                self.window.get(),
+                null_mut(),
+                bounds.x,
+                bounds.y,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
+            )
+        };
+    }
+
+    /// Lets the window go. Returns whether it was held.
+    fn release(&self) -> bool {
+        let held = self.grip.take().is_some();
+        if held {
+            // SAFETY: no arguments. This thread has the capture.
+            unsafe { ReleaseCapture() };
+        }
+        held
+    }
+
     fn present(&self, frame: Frame, opening: bool) -> Option<()> {
         let hwnd = self.window.get();
         let previous = self.current();
-        let bounds = frame.bounds;
-        let moved = previous.as_ref().is_none_or(|old| old.bounds != bounds);
+        let bounds = frame.bounds.get();
+        let moved = previous
+            .as_ref()
+            .is_none_or(|old| old.bounds.get() != bounds);
         let title = previous
             .as_ref()
             .is_none_or(|old| old.summary != frame.summary)
@@ -511,6 +671,10 @@ impl Flyout {
         };
         let dpi = old.dpi;
         let mut input = self.input.get();
+        input.scroll = self.opened.get().map_or(0, |at| {
+            let steps = at.elapsed().as_millis() / SCROLL_EVERY.as_millis();
+            usize::try_from(steps).unwrap_or_default()
+        });
         let display = flyout::layout(scene, dpi, input, old.fonts.as_ref());
         input.focus = input
             .focus
@@ -522,12 +686,18 @@ impl Flyout {
             input.expanded = false;
         }
         self.input.set(input);
-        let Some(buffer) = Buffer::new(&display, &old.fonts) else {
+        let summary = scene.summary();
+        if let Some(parts) = display.damage(&old.display)
+            && summary == old.summary
+            && scene.repair == old.repair
+        {
+            self.touch(&old, display, &parts);
+            return;
+        }
+        let Some(buffer) = Buffer::new(&display, &old.fonts).map(Rc::new) else {
             return;
         };
-        let gap = scale(12, dpi);
-        let size = (display.width, display.height);
-        let bounds = flyout::place(old.anchor, old.work, size, gap, gap);
+        let bounds = self.bounds(old.anchor, old.work, &display, dpi);
         let _ = self.present(
             Frame {
                 display,
@@ -535,18 +705,51 @@ impl Flyout {
                 fonts: Rc::clone(&old.fonts),
                 anchor: old.anchor,
                 work: old.work,
-                bounds,
+                bounds: Cell::new(bounds),
                 dpi,
-                summary: scene.summary(),
+                summary,
                 repair: scene.repair.clone(),
             },
             false,
         );
     }
 
+    /// Shows a frame in which only bars and the title moved, in the same
+    /// bitmap.
+    fn touch(&self, old: &Frame, display: Display, parts: &[Rect]) {
+        if parts.is_empty() {
+            return;
+        }
+        old.buffer.repaint(&display, parts);
+        let replaced = self.frame.replace(Some(Rc::new(Frame {
+            display,
+            buffer: Rc::clone(&old.buffer),
+            fonts: Rc::clone(&old.fonts),
+            summary: old.summary.clone(),
+            repair: old.repair.clone(),
+            bounds: old.bounds.clone(),
+            ..*old
+        })));
+        drop(replaced);
+        for part in parts {
+            let area = native(*part);
+            // SAFETY: the rectangle outlives the call.
+            unsafe { InvalidateRect(self.window.get(), &raw const area, 0) };
+        }
+    }
+
     fn clear(&self) {
         if self.frame.take().is_some() {
-            self.input.set(Interaction::default());
+            self.input.set(self.input.get().fresh());
+            self.release();
+            self.let_through(false);
+            self.watched.set(None);
+            if !self.pinned() {
+                self.spot.set(None);
+            }
+            // SAFETY: the call takes no pointers. Without such a timer it
+            // fails and does no harm.
+            unsafe { KillTimer(self.window.get(), MOTION) };
             // SAFETY: this popup is reused until shutdown.
             unsafe { ShowWindow(self.window.get(), SW_HIDE) };
         }
@@ -590,6 +793,39 @@ impl Flyout {
         unsafe { EndPaint(hwnd, &raw const paint) };
     }
 
+    /// Has the clicks on the window go to what is under it, or not.
+    fn let_through(&self, on: bool) {
+        if self.over_game.replace(on) != on {
+            self.style(WS_EX_TRANSPARENT, on);
+        }
+    }
+
+    /// Gives the window an extended style, or takes it away.
+    fn style(&self, bit: u32, on: bool) {
+        let hwnd = self.window.get();
+        // SAFETY: the popup is this thread's own.
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        let bit = isize::try_from(bit).unwrap_or_default();
+        let style = if on { style | bit } else { style & !bit };
+        // SAFETY: only a style bit of our own window changes.
+        unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style) };
+    }
+
+    fn raise(&self) {
+        // SAFETY: only values are passed, and the window is not activated.
+        unsafe {
+            SetWindowPos(
+                self.window.get(),
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            )
+        };
+    }
+
     fn hover(&self, app: &App, action: Option<Action>) {
         let mut input = self.input.get();
         if input.hover != action {
@@ -597,6 +833,20 @@ impl Flyout {
             self.input.set(input);
             self.refresh(&app.scene());
         }
+    }
+}
+
+/// What a key of the main window asks for, as the menu of the icon does.
+fn wanted(key: Action, status: &Status) -> Option<model::Action> {
+    match (key, status) {
+        (Action::Play, Status::Stopped(_)) => Some(model::Action::Start),
+        (Action::Play | Action::Pause, Status::Paused) => Some(model::Action::Resume),
+        (Action::Pause, Status::Starting | Status::Running) => Some(model::Action::Pause),
+        (Action::Open, _) => Some(model::Action::Edit),
+        (Action::Reload, Status::Starting | Status::Running | Status::Paused) => {
+            Some(model::Action::Reload)
+        }
+        _ => None,
     }
 }
 
@@ -636,6 +886,47 @@ impl App {
         }
     }
 
+    /// Keeps a pinned map above a game, out of the way of its clicks.
+    fn watch_front(&self) {
+        let popup = &self.flyout;
+        let recent = |at: Instant| at.elapsed() < WATCH_EVERY;
+        if !popup.pinned() || popup.watched.get().is_some_and(recent) {
+            return;
+        }
+        popup.watched.set(Some(Instant::now()));
+        let front = in_front();
+        let games = |b: &super::meter::Bench| b.roster.games.iter().any(|g| g.process.pid == front);
+        let game = games(&self.shared.bench());
+        popup.let_through(game);
+        if game {
+            popup.release();
+            popup.hover(self, None);
+            // A game can be topmost itself, and then covers this window
+            // when it comes to the front or changes the screen.
+            popup.raise();
+        }
+    }
+
+    fn pin(&self, frame: &Frame) {
+        let popup = &self.flyout;
+        let mut input = popup.input.get();
+        input.pinned = !input.pinned;
+        popup.input.set(input);
+        // Without this a click leaves no window in front at all, and the
+        // keyboard with none, even if the window refuses to be activated.
+        popup.style(WS_EX_NOACTIVATE, input.pinned);
+        if input.pinned {
+            popup.spot.set(Some(frame.bounds.get()));
+        } else {
+            popup.let_through(false);
+            // Closed by the next click elsewhere, which only a window in
+            // front hears about.
+            // SAFETY: the popup is this thread's own.
+            unsafe { SetForegroundWindow(popup.window.get()) };
+        }
+        popup.refresh(&self.scene());
+    }
+
     fn repair(&self, button: &Repair) {
         let remote = self.remote.try_borrow().ok().and_then(|r| r.clone());
         let now = Instant::now();
@@ -663,6 +954,25 @@ impl App {
             return;
         }
         match action {
+            Action::Close => self.hide_map(false),
+            Action::Play | Action::Pause | Action::Open | Action::Reload => {
+                // The status may have changed since the key was drawn.
+                let status = self.shared.status();
+                if let Some(wanted) = wanted(action, &status) {
+                    self.act(wanted, &status, super::By::Menu);
+                }
+            }
+            Action::Pin => self.pin(&frame),
+            Action::Cores | Action::Alerts => {
+                let mut input = self.flyout.input.get();
+                if action == Action::Cores {
+                    input.hide_cores = !input.hide_cores;
+                } else {
+                    input.hide_alerts = !input.hide_alerts;
+                }
+                self.flyout.input.set(input);
+                self.flyout.refresh(&self.scene());
+            }
             Action::Fix => {
                 if let Some(button) = &frame.repair {
                     self.repair(button);
@@ -715,10 +1025,32 @@ impl App {
         };
         match message {
             WM_PAINT => popup.paint(),
+            WM_TIMER if wparam == MOTION => {
+                self.watch_front();
+                self.frame();
+            }
             WM_ERASEBKGND => return Some(1),
-            WM_ACTIVATE if wparam & 0xffff == WA_INACTIVE as usize => self.hide_map(true),
-            WM_DPICHANGED | WM_DISPLAYCHANGE => self.hide_map(false),
+            WM_ACTIVATE if wparam & 0xffff == WA_INACTIVE as usize => {
+                if !popup.pinned() {
+                    self.hide_map(true);
+                }
+            }
+            // A pinned map takes the keyboard from no other program.
+            WM_MOUSEACTIVATE if popup.pinned() => return isize::try_from(MA_NOACTIVATE).ok(),
+            WM_DPICHANGED | WM_DISPLAYCHANGE => {
+                // A game that changes the resolution must not close it, nor
+                // a screen of another density it is pulled to.
+                let stays = popup.pinned() || popup.grip.get().is_some();
+                if !stays || popup.renew(&self.scene()).is_none() {
+                    self.hide_map(false);
+                }
+            }
             WM_KEYDOWN if self.map_key(u16::try_from(wparam).ok()?, &frame.display) => {}
+            WM_LBUTTONDOWN if hit().is_none() => popup.grab(&frame),
+            WM_CAPTURECHANGED => popup.grip.set(None),
+            WM_MOUSEMOVE if popup.grip.get().is_some() => {
+                popup.pull(&frame, popup.grip.get()?);
+            }
             WM_MOUSEMOVE => {
                 let mut track = TRACKMOUSEEVENT {
                     cbSize: bytes::<TRACKMOUSEEVENT>(),
@@ -731,6 +1063,7 @@ impl App {
                 popup.hover(self, hit());
             }
             WM_MOUSELEAVE => popup.hover(self, None),
+            WM_LBUTTONUP if popup.release() => {}
             WM_LBUTTONUP => self.activate(hit()),
             WM_SETCURSOR => {
                 let mut point = cursor()?;
@@ -776,7 +1109,6 @@ unsafe extern "system" fn procedure(
 mod tests {
     use super::*;
     use crate::flyout::Text;
-    use windows_sys::Win32::Graphics::Gdi::GdiFlush;
     use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 
     #[test]
@@ -784,7 +1116,7 @@ mod tests {
         for dpi in [96, 192] {
             let fonts = Fonts::new(dpi).unwrap();
             let text = "Game & app";
-            let (width, height) = fonts.size(text, Style::Title, None);
+            let (width, height) = fonts.size(text, Style::Bold, None);
             assert!(width > 0 && height > 0);
             let area = Rect::new(10, 10, width, height);
             let display = Display {
@@ -793,7 +1125,7 @@ mod tests {
                 texts: vec![Text {
                     rect: area,
                     value: text.into(),
-                    style: Style::Title,
+                    style: Style::Bold,
                     colour: 0xff_ff_ff,
                     wrap: false,
                 }],
@@ -823,10 +1155,10 @@ mod tests {
     fn a_line_is_as_tall_alone_as_it_is_wrapped() {
         for dpi in [96, 144, 192] {
             let fonts = Fonts::new(dpi).unwrap();
-            for style in [Style::Title, Style::Bold, Style::Body, Style::Small] {
+            for style in [Style::Bold, Style::Body] {
                 let (_, alone) = fonts.size("Ag", style, None);
                 assert_eq!(alone, fonts.size("Ag", style, Some(1000)).1);
-                assert!(alone >= scale(style.height(), dpi));
+                assert!(alone >= scale(Style::HEIGHT, dpi));
             }
         }
     }
@@ -845,14 +1177,14 @@ mod tests {
     fn a_line_taller_than_its_box_keeps_its_tails() {
         let rows = |height: i32| {
             let fonts = Fonts::new(96).unwrap();
-            let (width, line) = fonts.size("g", Style::Title, None);
+            let (width, line) = fonts.size("g", Style::Bold, None);
             let display = Display {
                 width: width + 4,
                 height: line + 20,
                 texts: vec![Text {
                     rect: Rect::new(2, 10 + (line - height) / 2, width, height),
                     value: "g".into(),
-                    style: Style::Title,
+                    style: Style::Bold,
                     colour: 0xff_ff_ff,
                     wrap: false,
                 }],
@@ -869,9 +1201,35 @@ mod tests {
                 .filter(|row| row.iter().any(|&[b, g, r, _]| b | g | r != 0))
                 .count()
         };
-        let line = Fonts::new(96).unwrap().size("g", Style::Title, None).1;
+        let line = Fonts::new(96).unwrap().size("g", Style::Bold, None).1;
         assert!(rows(line) > 0);
         assert_eq!(rows(line), rows(line - 8));
+    }
+
+    #[test]
+    fn keys_ask_only_for_what_the_menu_offers() {
+        let stopped = Status::Stopped("why".into());
+        for status in [Status::Starting, Status::Running, Status::Paused, stopped] {
+            let offered = model::menu(&status);
+            for key in [Action::Play, Action::Pause, Action::Open, Action::Reload] {
+                if let Some(action) = wanted(key, &status) {
+                    assert!(
+                        offered.contains(&model::Entry::Item(action)),
+                        "{key:?} {status:?}"
+                    );
+                }
+            }
+            assert_eq!(wanted(Action::Close, &status), None);
+        }
+        assert_eq!(wanted(Action::Play, &Status::Running), None);
+        assert_eq!(
+            wanted(Action::Pause, &Status::Running),
+            Some(model::Action::Pause)
+        );
+        assert_eq!(
+            wanted(Action::Play, &Status::Paused),
+            Some(model::Action::Resume)
+        );
     }
 
     #[test]

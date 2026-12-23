@@ -27,6 +27,8 @@ pub struct Tick<'a> {
 /// What one physical core did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CoreReading {
+    /// Its first logical processor, as Windows and the configuration count.
+    pub cpu: u8,
     /// Sum over siblings before rounding.
     pub load: Load,
     /// How many logical processors contributed.
@@ -92,6 +94,9 @@ pub struct GameReading {
     pub name: String,
     /// Other distinct games.
     pub more: usize,
+    /// When the oldest game was started, in the 100-nanosecond ticks since
+    /// 1601 in which Windows counts.
+    pub since: u64,
     /// Time of all the games, including their children.
     pub g: Option<u64>,
     /// Time of managed apps with unexpected assignments.
@@ -153,7 +158,7 @@ fn name(image: Option<&Image>) -> String {
     }
 }
 
-fn games(members: &[Member]) -> Option<(String, usize)> {
+fn games(members: &[Member]) -> Option<(String, usize, u64)> {
     let oldest = members
         .iter()
         .min_by_key(|m| (m.sequence.unwrap_or(u64::MAX), m.process.created))?;
@@ -163,7 +168,11 @@ fn games(members: &[Member]) -> Option<(String, usize)> {
             roots.push(root);
         }
     }
-    Some((name(oldest.root.as_ref()), roots.len().saturating_sub(1)))
+    Some((
+        name(oldest.root.as_ref()),
+        roots.len().saturating_sub(1),
+        oldest.process.created,
+    ))
 }
 
 impl Bank {
@@ -188,6 +197,7 @@ impl Bank {
             bounds.min = bounds.min.checked_add(inner.busy)?;
             bounds.max = bounds.max.checked_add(outer.busy)?;
             readings.push(CoreReading {
+                cpu: core.processors.first().copied()?,
                 load,
                 siblings: u8::try_from(core.ids.len()).ok()?,
                 parked: core.ids.iter().all(|id| tick.parked.contains(id)),
@@ -430,7 +440,7 @@ fn games_in_interval(
     a: Bounds,
     b: Bounds,
 ) -> Option<GameReading> {
-    let (name, more) = games(&tick.roster.games)?;
+    let (name, more, since) = games(&tick.roster.games)?;
     let g = if previous.games == current.games {
         previous.delta(current.games.iter().copied(), tick.measured)
     } else {
@@ -440,6 +450,7 @@ fn games_in_interval(
     Some(GameReading {
         name,
         more,
+        since,
         g,
         x: None,
         a,
@@ -638,10 +649,10 @@ mod tests {
         let mut second = member(11, true);
         second.root = Some(Image::Name("helper.exe".into()));
         let mut group = vec![second.clone(), first.clone(), first];
-        assert_eq!(games(&group), Some(("first".to_owned(), 1)));
+        assert_eq!(games(&group), Some(("first".to_owned(), 1, 10)));
         second.sequence = Some(1);
         group.push(second);
-        assert_eq!(games(&group), Some(("helper.exe".to_owned(), 1)));
+        assert_eq!(games(&group), Some(("helper.exe".to_owned(), 1, 11)));
         let long = name(Some(&Image::Path("é".repeat(41).into())));
         assert_eq!(long.chars().count(), 40);
         assert!(long.ends_with('…'));

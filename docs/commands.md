@@ -100,18 +100,45 @@ Changes that are still on record, because a corelane was ended without the chanc
 | Icon | Meaning |
 | ---- | ------- |
 | Three horizontal bars | Starting, or waiting for a fresh reading. |
-| Columns | Total core load, busiest first. The upper row is the cache or P cores, the lower row the other cores. Similar cores share a single row. |
+| Bars | Total load of each core, in the same order and at the same height as on the core map. A light taskbar gets darker shades of the same colours. The upper row is the cache or P cores, the lower row the other cores. Similar cores share a single row. On a small icon, neighbours share a bar when there are more than eight cores in a row. |
 | Stripe | A game is running. The solid part shows the minimum share of game CPU time on the upper cores. With one row it shows the game's share of busy time. A checkerboard fills the remainder. Diagonal ticks mean game time is unavailable. |
 | Dashed baseline | A live alert on that row. Rest the pointer on the icon to read it. |
 | Detached dashes | An earlier alert on that row. |
 | Two upright bars | Paused: everything is put back, and nothing is placed until you resume. |
 | A square | Not running. The menu says why. |
 
-Left-click the icon to open the core map. The bars show total load in physical core order. A pause mark means every logical processor on that core is parked. The controller stands for the game and its children, the overlapping windows for managed apps. **Assigned** shows where Windows allows them to run by default. **Extra** stripes show unexpected defaults on the other bank. Both marks show permission, never execution.
+Left-click the icon to open the core map. It is laid out like a classic music player, as a stack of small windows:
+
+- **CORELANE** shows the running game where a player has the song, and how long the game has been running where it has the time: minutes and seconds, and hours and minutes with an H between them from an hour on. The small bars under the time are all cores at once. A name too long for its display goes round. The number below is the minimum share of game CPU time on the game cores. With a single group it is the game's minimum share of busy time. **kept** lights when at least 90% of game CPU time stayed on the game cores, and gives way to **alert** or **unclear** when it did not or cannot be told. **game** and **apps** light while a game and managed apps are running.
+- **GAME CORES** and **OTHER CORES**, or whatever the groups of your processor are, show the mean load of the group in the last second as a number, and the load of each core as a bar. The number under a bar is the first logical processor of that core, counted as in Task Manager and in the configuration.
+- **ALERTS** lists what went wrong, the last alert first, and offers the repair if there is one.
+
+The silver keys do the same as the menu of the icon:
+
+| Key | What it does |
+|---|---|
+| ▶ | Resumes after a pause, or starts again after corelane stopped. It is held down while corelane is running. |
+| ⏸ | Pauses. It is held down during a pause, and then resumes. |
+| ⏏ | Opens the configuration in an editor. |
+| **RELOAD** | Reads the configuration again. |
+| **PIN** | [Keeps the map on the screen](#keep-the-core-map-on-the-screen), or lets it close again. The lamp is green while it is pinned. |
+| **CORES**, **ALERTS** | Show and hide those windows, until corelane is started again. The lamp is green while a window shows, and orange when an alert waits in a hidden list. |
+
+The bars show total load in physical core order, the way Winamp's spectrum analyser showed music: green at the bottom, red at the top, with a grey cap that hangs in the air for a moment after a bar drops. While the map is open, its bars and those of the icon move together, about 30 times a second. While it is closed, or pinned over a game, the icon changes once a second. During a live alert, the bars of that row turn orange, or dark brown in the icon on a light taskbar. A pause mark means every logical processor on that core is parked. **Assigned** shows where Windows allows programs to run by default: the numbers of those cores glow, green for the game and its children, blue for managed apps. Where there are too many cores for numbers, they are blocks. The stripes of **Extra apps** and **Extra game** show unexpected defaults on the other bank. Both marks show permission, never execution.
 
 When an alert and the **Extra** marks agree, **Move** or **Keep** asks corelane to apply the configured cores again to the programs with those marks. It checks what Windows reports back, then measures again. If it cannot confirm the change, the map and recent activity say why. The change is [undone like any other](how-it-works.md#undo).
 
-Open a timed alert to see the evidence and clear its detached dashes. The most recent alert on each bank stays available after the game closes, until you review it and close the map or exit corelane. Use Tab or Shift+Tab to move, Enter or Space to select, and Escape to close.
+Open a timed alert to see the evidence and clear its detached dashes. The most recent alert on each bank stays available after the game closes, until you review it and close the map or exit corelane. Use Tab or Shift+Tab to move, Enter or Space to select, and Escape or the cross in the corner to close.
+
+### Keep the core map on the screen
+
+The core map closes when you click something else. Press **PIN** and it stays, above all other windows and above a game. Pull it by any part without a key to where you want it. It goes to an edge of the screen that is near. The icon and the cross still hide it, and it comes back pinned in the same place until corelane is started again. Turn **CORES** and **ALERTS** off to keep only the small window at the top.
+
+While a game with a `game = true` rule is in front, clicks go through the map to the game, so press its keys before you play or after you switch away. A game in exclusive full-screen mode draws over every other window. If the map is not there, choose borderless or windowed mode in the game.
+
+Windows has to put the map and the game together into one picture, which can cost a little latency or turn off variable refresh rate, depending on the graphics card. A picture that never changes can also wear an OLED screen.
+
+### The menu
 
 Right-click the icon for the menu. Its first line shows the version and the state.
 

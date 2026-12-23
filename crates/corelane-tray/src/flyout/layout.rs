@@ -1,8 +1,64 @@
-use super::{Action, Display, Glyph, Pattern, Rect, Shape, Style, Target, Text};
+//! The panel in the manner of a classic player: a main window, one more for
+//! each bank of cores and a list of alerts, stacked and drawn from scratch.
+
+use super::{Action, Display, Pattern, Rect, Shape, Sign, Style, Target, Text, pixel};
 use crate::model::Status;
 use crate::palette::{Colour, Palette};
-use crate::scene::{Bank, Mark, Owner, Repair, Scene};
-use corelane_core::meter::{Alert, Finding};
+use crate::scene::{Bank, Mark, Owner, Repair, Review, Scene};
+use crate::spectrum::ROWS;
+use corelane_core::meter::{Finding, Load};
+
+/// Every title bar, for the test that looks for missing letters.
+#[cfg(test)]
+pub(super) const TITLES: [&str; 7] = [
+    NAME,
+    ALERTS,
+    GAME_CORES,
+    OTHER_CORES,
+    P_CORES,
+    E_CORES,
+    ALL_CORES,
+];
+const NAME: &str = "CORELANE";
+const ALERTS: &str = "ALERTS";
+const GAME_CORES: &str = "GAME CORES";
+const OTHER_CORES: &str = "OTHER CORES";
+const P_CORES: &str = "P CORES";
+const E_CORES: &str = "E CORES";
+const ALL_CORES: &str = "ALL CORES";
+const ASSIGNED: &str = "ASSIGNED";
+const EXTRA_APPS: &str = "EXTRA APPS";
+const EXTRA_GAME: &str = "EXTRA GAME";
+const GAME: &str = "game";
+const APPS: &str = "apps";
+const KEPT: &str = "kept";
+const ALERT: &str = "alert";
+const UNCLEAR: &str = "unclear";
+const LOAD: &str = "LOAD";
+const HOURS: &str = "H";
+const CPU: &str = "CPU";
+const RELOAD: &str = "RELOAD";
+const PIN: &str = "PIN";
+const CORES: &str = "CORES";
+const NO_ALERTS: &str = "No alerts";
+const PERCENT: &str = "%";
+const AT_LEAST: &str = "≥";
+const ON_GAME: &str = "% on game cores";
+const ON_P: &str = "% on P cores";
+const OF_BUSY: &str = "% of busy time";
+
+/// Width of the panel, and where its displays start and end.
+const WIDTH: i32 = 312;
+const LEFT: i32 = 12;
+const RIGHT: i32 = WIDTH - LEFT;
+/// Where the text on a display starts.
+const INNER: i32 = LEFT + 6;
+/// Where the first bar starts, and where the last one may end.
+const BARS: (i32, i32) = (105, 294);
+/// Width, height and pitch of the digits of the clock.
+const DIGIT: (i32, i32, i32) = (9, 13, 12);
+/// What a title too long for its display has before it starts again.
+const AGAIN: &str = "  ***  ";
 
 /// Measures the same font that will draw the text.
 pub trait Measure {
@@ -12,15 +68,36 @@ pub trait Measure {
 
 /// Local state of the open window.
 #[derive(Clone, Copy, Debug, Default)]
+#[allow(clippy::struct_excessive_bools)] // Each is a switch of its own.
 pub struct Interaction {
-    /// Row under the pointer.
+    /// What is under the pointer.
     pub hover: Option<Action>,
-    /// Row with a visible focus ring.
+    /// What has a visible focus ring.
     pub focus: Option<Action>,
     /// Whether to include the proof.
     pub expanded: bool,
-    /// Whether Windows rounded the window corners.
-    pub rounded: bool,
+    /// How many letters a long title has moved on.
+    pub scroll: usize,
+    /// Whether the window stays when something else is clicked.
+    pub pinned: bool,
+    /// Whether the banks are hidden.
+    pub hide_cores: bool,
+    /// Whether the alerts are hidden.
+    pub hide_alerts: bool,
+}
+
+impl Interaction {
+    /// The state for the next time the window opens: what was hidden stays
+    /// hidden, and what was pinned stays pinned.
+    #[must_use]
+    pub fn fresh(self) -> Self {
+        Self {
+            pinned: self.pinned,
+            hide_cores: self.hide_cores,
+            hide_alerts: self.hide_alerts,
+            ..Self::default()
+        }
+    }
 }
 
 /// Convert device-independent pixels once, rounding to the nearest pixel.
@@ -36,6 +113,10 @@ struct Builder<'a> {
     input: Interaction,
     measure: &'a dyn Measure,
     y: i32,
+    /// The keys of the main window, which come after the repair in tab order.
+    keys: Vec<Target>,
+    /// Where the window being drawn starts, in shapes and in pixels.
+    start: (usize, i32),
 }
 
 /// Lay out the panel in client coordinates.
@@ -43,8 +124,8 @@ pub fn layout(scene: &Scene, dpi: u32, input: Interaction, measure: &dyn Measure
     let theme = scene.appearance.panel();
     let mut b = Builder {
         out: Display {
-            width: scale(312, dpi),
-            panel: theme.panel,
+            width: scale(WIDTH, dpi),
+            panel: theme.screen,
             ..Display::default()
         },
         theme,
@@ -52,26 +133,36 @@ pub fn layout(scene: &Scene, dpi: u32, input: Interaction, measure: &dyn Measure
         input,
         measure,
         y: 0,
+        keys: Vec::new(),
+        start: (0, 0),
     };
-    b.hero(scene);
-    for bank in &scene.banks {
-        b.bank(bank);
+    b.main(scene);
+    if !input.hide_cores {
+        for bank in &scene.banks {
+            b.bank(bank);
+        }
     }
-    if !scene.banks.is_empty() {
-        b.rows(scene);
+    if !scene.banks.is_empty() && !input.hide_alerts {
+        b.alerts(scene);
     }
     b.out.height = b.y;
-    let frame = Rect::new(0, 0, b.out.width, b.y);
-    b.shape(
-        frame,
-        if input.rounded { 8 } else { 0 },
-        theme.edge,
-        Pattern::Outline {
-            width: b.px(1),
-            dash: 0,
-        },
-    );
+    // Last in tab order: what the panel offers comes first.
+    let keys = std::mem::take(&mut b.keys);
+    b.out.targets.extend(keys);
+    b.close();
     b.out
+}
+
+fn inset(r: Rect, by: i32) -> Rect {
+    Rect::new(r.x + by, r.y + by, r.w - 2 * by, r.h - 2 * by)
+}
+
+fn mix(a: Colour, b: Colour) -> Colour {
+    let mut out = a.to_le_bytes();
+    for (a, b) in out.iter_mut().zip(b.to_le_bytes()) {
+        *a = a.midpoint(b);
+    }
+    Colour::from_le_bytes(out)
 }
 
 impl Builder<'_> {
@@ -79,24 +170,116 @@ impl Builder<'_> {
         scale(n, self.dpi)
     }
 
-    fn shape(&mut self, rect: Rect, radius: i32, colour: Colour, pattern: Pattern) {
+    /// Whether a contrast theme is on.
+    fn plain(&self) -> bool {
+        self.theme.highlight.is_some()
+    }
+
+    fn shape(&mut self, rect: Rect, colour: Colour, pattern: Pattern) {
         self.out.shapes.push(Shape {
             rect,
-            radius: self.px(radius),
+            radius: 0,
             colour,
             pattern,
             dpi: self.dpi,
         });
     }
 
-    fn glyph(&mut self, icon: Glyph, colour: Colour, x: i32, center: i32, dip: i32) {
-        let size = self.px(dip);
-        self.shape(
-            Rect::new(x, center - size / 2, size, size),
-            0,
-            colour,
-            Pattern::Glyph(icon),
-        );
+    fn fill(&mut self, rect: Rect, colour: Colour) {
+        self.shape(rect, colour, Pattern::Solid);
+    }
+
+    /// Edges of one pixel: above and on the left, below and on the right.
+    fn bevel(&mut self, r: Rect, upper: Colour, lower: Colour) {
+        let one = self.px(1);
+        self.fill(Rect::new(r.x, r.bottom() - one, r.w, one), lower);
+        self.fill(Rect::new(r.right() - one, r.y, one, r.h), lower);
+        self.fill(Rect::new(r.x, r.y, r.w - one, one), upper);
+        self.fill(Rect::new(r.x, r.y, one, r.h - one), upper);
+    }
+
+    /// A display let into the metal.
+    fn screen(&mut self, r: Rect, dotted: bool) {
+        self.fill(r, self.theme.screen);
+        if dotted {
+            self.shape(r, self.theme.dots, Pattern::Screen);
+        }
+        let around = inset(r, -self.px(1));
+        self.bevel(around, self.theme.shade, self.theme.shine);
+    }
+
+    /// A small picture, centred on a line.
+    fn sign(&mut self, sign: Sign, x: i32, center: i32, colour: Colour) {
+        let (w, h) = sign.size();
+        let one = self.px(1);
+        let rect = Rect::new(x, center - h * one / 2, w * one, h * one);
+        self.shape(rect, colour, Pattern::Pixels(sign.rows()));
+    }
+
+    /// Width of lettering, or none if a letter is missing.
+    fn letters_width(&self, text: &str) -> Option<i32> {
+        Some(pixel::width(text, pixel::rows)? * self.px(1))
+    }
+
+    /// Lettering of the skin, centred on a line. Returns where it ends.
+    fn letters(&mut self, text: &str, x: i32, center: i32, colour: Colour) -> i32 {
+        self.write(text, pixel::rows, (x, center), colour)
+    }
+
+    fn write(
+        &mut self,
+        text: &str,
+        letter: fn(char) -> Option<&'static str>,
+        (x, center): (i32, i32),
+        colour: Colour,
+    ) -> i32 {
+        let one = self.px(1);
+        let mut x = x;
+        for c in text.chars() {
+            let Some(rows) = letter(c) else {
+                continue;
+            };
+            let width = pixel::across(rows) * one;
+            if c != ' ' {
+                let top = center - pixel::HEIGHT * one / 2;
+                let rect = Rect::new(x, top, width, pixel::down(rows) * one);
+                self.shape(rect, colour, Pattern::Pixels(rows));
+            }
+            x += width + one;
+        }
+        x - one
+    }
+
+    fn caption_width(&self, text: &str) -> i32 {
+        pixel::width(text, pixel::metal).unwrap_or_default() * self.px(1)
+    }
+
+    /// A caption, in which small letters are small. Returns where it ends.
+    fn caption(&mut self, text: &str, x: i32, center: i32, colour: Colour) -> i32 {
+        self.write(text, pixel::metal, (x, center), colour)
+    }
+
+    /// One digit of segments this thick, which meet at the corners but do not
+    /// fill them.
+    fn digit(&mut self, digit: u32, r: Rect, t: i32, colour: Colour) {
+        let [top, left, right, middle, low_left, low_right, bottom] = pixel::segments(digit);
+        let half = r.y + (r.h - t) / 2;
+        let end = r.bottom() - t;
+        for (on, y) in [(top, r.y), (middle, half), (bottom, end)] {
+            if on {
+                self.fill(Rect::new(r.x + t, y, r.w - 2 * t, t), colour);
+            }
+        }
+        for (upper, lower, x) in [(left, low_left, r.x), (right, low_right, r.right() - t)] {
+            // Without a bar in the middle the side runs through.
+            let gap = if middle { t } else { 0 };
+            if upper {
+                self.fill(Rect::new(x, r.y + t, t, half + t - gap - r.y - t), colour);
+            }
+            if lower {
+                self.fill(Rect::new(x, half + gap, t, end - half - gap), colour);
+            }
+        }
     }
 
     fn width(&self, text: &str, style: Style) -> i32 {
@@ -135,417 +318,902 @@ impl Builder<'_> {
         (height.saturating_add(line - 1) / line).clamp(1, max)
     }
 
-    fn hero(&mut self, scene: &Scene) {
-        let pad = self.px(if scene.banks.is_empty() { 19 } else { 11 });
-        let (icon, colour) = match scene.status {
-            Status::Starting => (None, self.theme.dim),
-            Status::Paused => (Some(Glyph::Pause), self.theme.dim),
-            Status::Stopped(_) => (Some(Glyph::Stop), self.theme.stop),
-            Status::Running => (
-                Some(Glyph::Controller),
-                if scene.playing && scene.banks.len() == 2 {
-                    self.theme.ok
-                } else {
-                    self.theme.dim
-                },
-            ),
-        };
-        let left = self.px(if icon.is_some() { 51 } else { 15 });
-        let mut right = self.px(297);
-        let line = self.px(22);
-        let subtitle = scene.subtitle.as_ref().map_or(0, |s| {
-            self.px(3) + self.lines(s, right - left, 3) * self.px(18)
-        });
-        let height = (line + subtitle).max(if icon.is_some() { self.px(28) } else { 0 });
-        let center = pad + height / 2;
-        if let Some(icon) = icon {
-            self.glyph(icon, colour, self.px(15), center, 28);
-        }
-        if let Some(tag) = scene.tag {
-            let width = self.width(tag, Style::Small).min(self.px(110));
-            self.text(
-                tag,
-                Rect::new(right - width, pad, width, height),
-                Style::Small,
-                self.theme.slate,
-            );
-            let start = right - width - self.px(23);
-            self.glyph(Glyph::Windows, self.theme.slate, start, center, 18);
-            right = start - self.px(8);
-        }
-        let badge = match scene.finding {
-            Finding::None => None,
-            Finding::Kept => Some((Glyph::Ok, self.theme.ok)),
-            Finding::Alert(_) => Some((Glyph::Alert, self.theme.warn)),
-            Finding::Unclear(_) => Some((Glyph::Unclear, self.theme.dim)),
-        };
-        if badge.is_some() {
-            right -= self.px(25);
-        }
-        let top = pad + (height - line - subtitle) / 2;
-        let width = (right - left).max(0);
-        let mut title = scene.title.clone();
-        if self.width(&title, Style::Title) > width {
-            while title.pop().is_some() && self.width(&format!("{title}…"), Style::Title) > width
-            {
+    /// Starts a window with its title bar. What follows lies on its metal.
+    fn open(&mut self, name: &str, ink: Colour, ends: (i32, i32)) {
+        self.start = (self.out.shapes.len(), self.y);
+        let one = self.px(1);
+        let top = self.y + self.px(4);
+        let height = pixel::HEIGHT * one;
+        let unit = f64::from(one);
+        #[allow(clippy::cast_possible_truncation)]
+        let whole = |v: f64| (v * unit).ceil() as i32;
+        let step = |c| whole(pixel::title_width(c) + 0.6);
+        let width = name.chars().map(step).sum::<i32>();
+        let start = (self.out.width - width) / 2;
+        let gap = self.px(5);
+        for (from, to) in [
+            (self.px(ends.0), start - gap),
+            (start + width + gap, self.px(ends.1)),
+        ] {
+            // Stripes with dark edges and rounded ends.
+            let long = (to - from).max(0);
+            let edge = self.theme.shade;
+            if !self.plain() {
+                self.fill(Rect::new(from + one, top, long - 2 * one, 7 * one), edge);
+                self.fill(Rect::new(from, top + one, long, 5 * one), edge);
             }
-            title.push('…');
+            for (y, ink) in (1..).zip(self.theme.gold) {
+                let y = top + y * one;
+                let end = if self.plain() { ink } else { mix(ink, edge) };
+                self.fill(Rect::new(from + one, y, long - 2 * one, one), end);
+                self.fill(Rect::new(from + 2 * one, y, long - 4 * one, one), ink);
+            }
         }
-        self.text(
-            &title,
-            Rect::new(left, top, width, line),
-            Style::Title,
-            self.theme.fg,
-        );
-        if let Some((symbol, ink)) = badge {
-            self.glyph(
-                symbol,
-                ink,
-                left + self.width(&title, Style::Title).min(width) + self.px(6),
-                center,
-                19,
-            );
+        let mut x = start;
+        for c in name.chars() {
+            if c != ' ' {
+                let rect = Rect::new(x, top + one, whole(pixel::title_width(c)), height);
+                self.shape(rect, ink, Pattern::Title(c));
+            }
+            x += step(c);
         }
-        if let Some(sub) = &scene.subtitle {
-            self.wrapped(
-                sub,
-                Rect::new(left, top + line + self.px(3), width, subtitle - self.px(3)),
-                self.theme.dim,
-            );
+        self.y = self.head(self.y) + self.px(8);
+    }
+
+    /// Where the line under a title bar is.
+    fn head(&self, top: i32) -> i32 {
+        top + self.px(4) + 7 * self.px(1) + self.px(2)
+    }
+
+    /// Ends the window under what was drawn last, and puts metal behind it.
+    fn shut(&mut self) {
+        let (first, top) = self.start;
+        let one = self.px(1);
+        let (shine, shade) = (self.theme.shine, self.theme.shade);
+        let low = self.y + self.px(4);
+        let end = low + self.px(6);
+        let drawn = self.out.shapes.len();
+        let frame = Rect::new(0, top, self.out.width, end - top);
+        let [side, middle] = self.theme.metal;
+        self.shape(frame, side, Pattern::Metal(middle));
+        if self.plain() {
+            self.bevel(frame, shine, shine);
+        } else {
+            // Raised: light from above on the left, and a dark edge all round.
+            self.bevel(inset(frame, one), shine, shade);
+            self.bevel(frame, shade, shade);
+            // A line engraved around the contents: dark, then light.
+            let head = self.head(top);
+            let (left, right) = (self.px(5), self.out.width - self.px(4));
+            let line = Rect::new(left, head, right - left, low + 2 * one - head);
+            self.bevel(line, shade, shade);
+            let wide = Rect::new(left - one, head, one, line.h);
+            self.fill(wide, shade);
+            let wide = Rect::new(right - 2 * one, head + one, one, line.h - one);
+            self.fill(wide, shade);
+            let wide = Rect::new(left, low, line.w, one);
+            self.fill(wide, shade);
+            let light = Rect::new(left + one, head + one, right - left, low + 2 * one - head);
+            self.bevel(light, shine, shine);
         }
-        self.y = 2 * pad + height;
-        if matches!(scene.finding, Finding::Unclear(_))
-            && let Some(reason) = &scene.verdict
-        {
-            self.text(
-                reason,
-                Rect::new(self.px(15), self.y, self.px(282), self.px(18)),
-                Style::Body,
-                self.theme.dim,
+        let behind = self.out.shapes.len() - drawn;
+        if let Some(window) = self.out.shapes.get_mut(first..) {
+            window.rotate_right(behind);
+        }
+        self.y = end;
+    }
+
+    /// A gold cross on a dark plate, as far from the edge as the stripes.
+    fn close(&mut self) {
+        let action = Action::Close;
+        let size = 9 * self.px(1);
+        let top = self.px(4) - self.px(1);
+        let plate = Rect::new(self.out.width - self.px(5) - size, top, size, size);
+        let [gold, light, ..] = self.theme.gold;
+        let ink = match self.input.hover {
+            Some(Action::Close) => light,
+            _ if self.plain() => self.theme.fg,
+            _ => mix(gold, mix(gold, self.theme.shade)),
+        };
+        if !self.plain() {
+            self.fill(plate, mix(self.theme.shade, 0x5a_57_1a));
+        }
+        self.shape(plate, ink, Pattern::Cross);
+        let rect = inset(plate, -self.px(2));
+        self.focus(rect, action, 0, self.theme.bright);
+        self.out.targets.push(Target { rect, action });
+    }
+
+    /// A dotted ring around what the keyboard would choose.
+    fn focus(&mut self, rect: Rect, action: Action, by: i32, ink: Colour) {
+        let hover = self.input.hover == Some(action) && self.plain();
+        if self.input.focus == Some(action) || hover {
+            self.shape(
+                inset(rect, self.px(by)),
+                self.theme.highlight.unwrap_or(ink),
+                Pattern::Outline {
+                    width: self.px(1),
+                    dash: if hover { 0 } else { self.px(1) },
+                },
             );
-            self.y += self.px(29);
         }
     }
 
-    fn edge(&mut self) {
-        self.shape(
-            Rect::new(0, self.y, self.out.width, self.px(1)),
-            0,
-            self.theme.edge,
-            Pattern::Solid,
-        );
+    fn main(&mut self, scene: &Scene) {
+        self.open(NAME, self.theme.fg, (19, 293));
+        let one = self.px(1);
+        let [gold, ..] = self.theme.gold;
+        let ink = if self.plain() { self.theme.fg } else { gold };
+        let center = self.px(4) + 7 * one / 2;
+        self.sign(Sign::Mark, self.px(6), center, ink);
+        self.clock(scene);
+        let left = self.px(112);
+        let right = self.px(RIGHT);
+        let song = Rect::new(left, self.y, right - left, self.px(13));
+        self.screen(song, false);
+        self.song(&scene.title, song);
+        self.share(scene, left);
+        self.lamps(scene, left, right);
+        self.y += self.px(43);
+        self.controls(scene);
+        let reason = match scene.finding {
+            Finding::Unclear(_) => scene.verdict.as_ref(),
+            _ => None,
+        };
+        for text in scene.subtitle.iter().chain(reason) {
+            self.y += self.px(5);
+            self.notice(text, self.theme.lit, 3);
+        }
+        self.shut();
     }
 
+    /// The name of the game in the lettering of the skin. A long one goes
+    /// round letter by letter. Windows writes one that has other letters.
+    fn song(&mut self, title: &str, screen: Rect) {
+        self.out.strip = screen;
+        let x = screen.x + self.px(5);
+        let room = screen.w - self.px(9);
+        let ink = self.theme.lit;
+        let Some(width) = self.letters_width(title) else {
+            let rect = Rect::new(x, screen.y, room, screen.h);
+            self.text(title, rect, Style::Body, ink);
+            return;
+        };
+        let mut shown = title.to_owned();
+        if width > room {
+            let round = title.chars().count() + AGAIN.chars().count();
+            let from = self.input.scroll % round;
+            shown = title
+                .chars()
+                .chain(AGAIN.chars())
+                .cycle()
+                .skip(from)
+                .take(round)
+                .collect();
+            // Only whole letters, so nothing has to be cut off.
+            while self.letters_width(&shown).is_some_and(|w| w > room) && shown.pop().is_some() {}
+        }
+        let first = self.out.shapes.len();
+        self.letters(&shown, x, screen.y + screen.h / 2, ink);
+        self.out.song = self.out.shapes.split_off(first);
+    }
+
+    /// Words on a display of their own: in the lettering of the skin if they
+    /// fit on a line, else wrapped.
+    fn notice(&mut self, text: &str, colour: Colour, most: i32) {
+        let mut text = text.to_owned();
+        if let Some(first) = text.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        let inner = self.px(INNER);
+        let width = self.px(RIGHT) - self.px(6) - inner;
+        let short = self.letters_width(&text).is_some_and(|w| w <= width);
+        let edge = self.px(3);
+        let height = if short {
+            self.px(13)
+        } else {
+            self.lines(&text, width, most) * self.px(14) + 2 * edge
+        };
+        let rect = Rect::new(
+            self.px(LEFT),
+            self.y,
+            self.px(RIGHT) - self.px(LEFT),
+            height,
+        );
+        self.screen(rect, false);
+        if short {
+            self.letters(&text, inner, rect.y + height / 2, colour);
+        } else {
+            let inner = Rect::new(inner, rect.y + edge, width, height - 2 * edge);
+            self.wrapped(&text, inner, colour);
+        }
+        self.y += rect.h;
+    }
+
+    /// What corelane does, for how long the game has been running, and all
+    /// cores at once, where a player has the time and its analyser.
+    fn clock(&mut self, scene: &Scene) {
+        let screen = Rect::new(self.px(LEFT), self.y, self.px(92), self.px(43));
+        self.screen(screen, true);
+        self.overview(scene, screen);
+        let lit = self.theme.lit;
+        let (width, height, pitch) = DIGIT;
+        let top = self.y + self.px(4);
+        let center = top + self.px(height) / 2;
+        let sign = match scene.status {
+            Status::Paused => Some((Sign::Pause, lit)),
+            Status::Stopped(_) => Some((Sign::Stop, self.theme.stop)),
+            Status::Running if scene.playing => Some((Sign::Play, lit)),
+            Status::Starting | Status::Running => None,
+        };
+        if let Some((sign, ink)) = sign {
+            self.sign(sign, screen.x + self.px(14), center, ink);
+        }
+        if matches!(scene.status, Status::Running) {
+            // It watches, whether there is a game or not.
+            let size = self.px(3);
+            let at = Rect::new(screen.x + self.px(9), center - self.px(4), size, size);
+            self.fill(at, lit);
+        }
+        let Some(played) = scene.played else {
+            return;
+        };
+        // Minutes and seconds, and from an hour on hours and minutes.
+        let seconds = played.as_secs();
+        let long = seconds >= 3600;
+        let pairs = if long {
+            [seconds / 3600, seconds / 60 % 60]
+        } else {
+            [seconds / 60, seconds % 60]
+        };
+        for (x, n) in [36, 66].into_iter().zip(pairs) {
+            let x = screen.x + self.px(x);
+            let n = u32::try_from(n.min(99)).unwrap_or(99);
+            for (i, digit) in (0..).zip([n / 10, n % 10]) {
+                let at = Rect::new(x + self.px(pitch) * i, top, self.px(width), self.px(height));
+                self.digit(digit, at, self.px(1), lit);
+            }
+        }
+        // The colon, or the letter that says these are hours.
+        let middle = screen.x + self.px(60);
+        if long {
+            let half = self.caption_width(HOURS) / 2;
+            self.caption(HOURS, middle + self.px(2) - half, center, lit);
+        } else {
+            for y in [3, 8] {
+                let dash = Rect::new(middle, top + self.px(y), self.px(3), self.px(1));
+                self.fill(dash, lit);
+            }
+        }
+    }
+
+    /// The bars of all banks side by side, in rows of one pixel.
+    fn overview(&mut self, scene: &Scene, screen: Rect) {
+        let count: usize = scene.banks.iter().map(|b| b.levels.len()).sum();
+        let Ok(count @ 1..) = i32::try_from(count) else {
+            return;
+        };
+        let one = self.px(1);
+        // Whole pixels, unless lettering is larger than the rest.
+        let low = screen.bottom() - self.px(5);
+        let digits = screen.y + self.px(4) + self.px(DIGIT.1);
+        let height = (i32::from(ROWS) * one).min(low - digits - self.px(2));
+        let top = low - height;
+        let left = screen.x + self.px(11);
+        let room = screen.right() - self.px(5) - left;
+        // Three pixels and a gap, less if there are many, and a bar of
+        // nothing between the banks.
+        let pitch = (room / (count + 1)).clamp(1, 4 * one);
+        let gap = if pitch > one { one } else { 0 };
+        let mut x = left;
+        for bank in &scene.banks {
+            let (rows, check) = self.inks(bank);
+            for (core, &level) in bank.cores.iter().zip(&bank.levels) {
+                if !core.parked {
+                    let cell = Rect::new(x, top, pitch - gap, height);
+                    let check = check.min(one);
+                    self.shape(cell, self.theme.cap, Pattern::Bar { level, rows, check });
+                }
+                x += pitch;
+            }
+            x += pitch;
+        }
+        let [ink, other] = self.theme.axis;
+        let x = left - 3 * one;
+        let low = low + one;
+        let up = Rect::new(x, top, one, low + one - top);
+        self.shape(up, ink, Pattern::Axis(other));
+        let along = Rect::new(x, low, left + room - x, one);
+        self.shape(along, ink, Pattern::Axis(other));
+    }
+
+    /// The rows of the bars of a bank, and their checkers.
+    fn inks(&self, bank: &Bank) -> ([Colour; 16], i32) {
+        if !bank.alert {
+            (self.theme.load, 0)
+        } else if self.plain() {
+            ([self.theme.alert; 16], self.px(2))
+        } else {
+            ([self.theme.alert; 16], 0)
+        }
+    }
+
+    /// The face of a silver key.
+    fn key(&mut self, rect: Rect, down: bool, hover: bool) {
+        let one = self.px(1);
+        let [face, over, light, shade, _] = self.theme.button;
+        if self.plain() {
+            self.fill(rect, face);
+            self.bevel(rect, light, shade);
+            if down {
+                self.bevel(inset(rect, one), light, shade);
+            }
+            return;
+        }
+        let low = 0x7b_84_94;
+        let middle = mix(face, 0x9d_9c_b6);
+        if down {
+            self.fill(rect, mix(face, low));
+            self.bevel(inset(rect, one), shade, mix(face, low));
+            self.bevel(rect, self.theme.shade, middle);
+        } else {
+            let face = if hover { over } else { face };
+            self.fill(rect, face);
+            self.bevel(inset(rect, 2 * one), face, middle);
+            self.bevel(inset(rect, one), light, low);
+            self.bevel(rect, middle, shade);
+        }
+    }
+
+    /// A small lamp let into a key.
+    fn led(&mut self, x: i32, center: i32, colour: Colour) {
+        let one = self.px(1);
+        let [_, over, _, shade, _] = self.theme.button;
+        let lamp = Rect::new(x, center - self.px(2), self.px(4), self.px(3));
+        self.bevel(
+            inset(lamp, -one),
+            shade,
+            if self.plain() { shade } else { over },
+        );
+        self.fill(lamp, colour);
+    }
+
+    /// The colour of a lamp that is off.
+    fn off(&self) -> Colour {
+        if self.plain() {
+            self.theme.screen
+        } else {
+            0x18_4a_18
+        }
+    }
+
+    /// The keys under the display. Each does what the menu of the icon does.
+    fn controls(&mut self, scene: &Scene) {
+        self.y += self.px(6);
+        let status = &scene.status;
+        let paused = matches!(status, Status::Paused);
+        let stopped = matches!(status, Status::Stopped(_));
+        let going = !paused && !stopped;
+        let (width, height) = (self.px(23), self.px(18));
+        let mut x = self.px(LEFT);
+        for (sign, action, down, works) in [
+            (Sign::Go, Action::Play, going, !going),
+            (Sign::Rest, Action::Pause, paused, !stopped),
+            (Sign::Eject, Action::Open, false, true),
+        ] {
+            if action == Action::Open {
+                x += self.px(6);
+            }
+            let rect = Rect::new(x, self.y, width, height);
+            let ink = self.press(rect, action, down, works);
+            let push = if down { self.px(1) } else { 0 };
+            let left = x + (width - sign.size().0 * self.px(1)) / 2 + push;
+            self.sign(sign, left, self.y + height / 2 + push, ink);
+            x += width;
+        }
+        let shown = !scene.banks.is_empty();
+        let waiting = scene.repair.is_some() || scene.note.is_some() || scene.failure.is_some();
+        let lamp = |hidden: bool, waits: bool| match (shown, hidden, waits) {
+            (true, false, _) => self.theme.led,
+            (true, true, true) => self.theme.warn,
+            _ => self.off(),
+        };
+        let cores = lamp(self.input.hide_cores, false);
+        let pin = if self.input.pinned {
+            self.theme.led
+        } else {
+            self.off()
+        };
+        let alerts = lamp(self.input.hide_alerts, waiting);
+        let mut right = self.px(RIGHT);
+        let first = self.keys.len();
+        for (name, action, lamp, works, after) in [
+            (ALERTS, Action::Alerts, Some(alerts), shown, 1),
+            (CORES, Action::Cores, Some(cores), shown, 1),
+            (PIN, Action::Pin, Some(pin), true, 6),
+            (RELOAD, Action::Reload, None, !stopped, 0),
+        ] {
+            let before = self.px(if lamp.is_some() { 12 } else { 6 });
+            let width = before + self.caption_width(name) + self.px(6);
+            let rect = Rect::new(right - width, self.y + self.px(2), width, self.px(14));
+            let ink = self.press(rect, action, false, works);
+            let center = rect.y + rect.h / 2;
+            if let Some(colour) = lamp {
+                self.led(rect.x + self.px(5), center, colour);
+            }
+            self.caption(name, rect.x + before, center, ink);
+            right = rect.x - self.px(after);
+        }
+        // From left to right for the keyboard.
+        if let Some(switches) = self.keys.get_mut(first..) {
+            switches.reverse();
+        }
+        self.y += height;
+    }
+
+    /// A key that does something if it works. Returns the ink for its face.
+    fn press(&mut self, rect: Rect, action: Action, down: bool, works: bool) -> Colour {
+        let [.., shade, ink] = self.theme.button;
+        self.key(rect, down, works && self.input.hover == Some(action));
+        if works {
+            self.focus(rect, action, 3, ink);
+            self.keys.push(Target { rect, action });
+        }
+        // The one held down says what is going on, and is not grey.
+        if works || down { ink } else { shade }
+    }
+
+    /// The least of the game's time that ran where it should.
+    fn share(&mut self, scene: &Scene, left: i32) {
+        let field = Rect::new(left, self.y + self.px(18), self.px(31), self.px(10));
+        self.screen(field, false);
+        let center = field.y + field.h / 2;
+        let part = scene.share.filter(|_| scene.playing).map(|share| {
+            // Never more than was measured, so rounded down.
+            let of = u128::from(share.of.max(1));
+            let percent = u128::from(share.on.min(share.of)) * 100 / of;
+            format!("{AT_LEAST}{percent}")
+        });
+        let ink = if part.is_some() {
+            self.theme.fg
+        } else {
+            self.theme.dim
+        };
+        if let Some(part) = part {
+            let x = field.right() - self.px(3) - self.caption_width(&part);
+            self.caption(&part, x, center, self.theme.lit);
+        }
+        let on = match scene.banks.as_slice() {
+            [_] => OF_BUSY,
+            [bank, _] if bank.name == "P cores" => ON_P,
+            _ => ON_GAME,
+        };
+        self.caption(on, field.right() + self.px(4), center, ink);
+    }
+
+    /// A number in digits twice as large as those of the clock and without
+    /// leading zeros. Returns where it ends.
+    fn number(&mut self, value: u32, x: i32, y: i32, colour: Colour) -> i32 {
+        let (width, height, pitch) = DIGIT;
+        let (thick, gap) = (self.px(2), self.px(2 * (pitch - width)));
+        let mut x = x;
+        for unit in [100, 10, 1] {
+            if value >= unit || unit == 1 {
+                let digit = value / unit % 10;
+                // A clock keeps its places. Here a one would only leave a
+                // hole, so it is as wide as it looks.
+                let width = if digit == 1 {
+                    thick
+                } else {
+                    self.px(2 * width)
+                };
+                let at = Rect::new(x, y, width, self.px(2 * height));
+                self.digit(digit, at, thick, colour);
+                x += width + gap;
+            }
+        }
+        x - gap
+    }
+
+    /// Where a player says mono and stereo.
+    fn lamps(&mut self, scene: &Scene, left: i32, right: i32) {
+        let center = self.y + self.px(38);
+        let (verdict, ink) = match scene.finding {
+            Finding::None => (KEPT, None),
+            Finding::Kept => (KEPT, Some(self.theme.lit)),
+            Finding::Alert(_) => (ALERT, Some(self.theme.warn)),
+            Finding::Unclear(_) => (UNCLEAR, Some(self.theme.fg)),
+        };
+        self.lamp(verdict, left + self.px(2), center, ink);
+        let lit = |on: bool| on.then_some(self.theme.lit);
+        let (playing, managed) = (lit(scene.playing), lit(scene.tag.is_some()));
+        let apps = right - self.px(2) - self.lamp_width(APPS);
+        let game = apps - self.px(10) - self.lamp_width(GAME);
+        self.lamp(GAME, game, center, playing);
+        self.lamp(APPS, apps, center, managed);
+    }
+
+    /// Room for the box that stands for light in a contrast theme.
+    fn lamp_room(&self) -> i32 {
+        if self.plain() {
+            self.px(5) + 3 * self.px(1)
+        } else {
+            0
+        }
+    }
+
+    fn lamp_width(&self, text: &str) -> i32 {
+        self.lamp_room() + self.caption_width(text)
+    }
+
+    /// A word that glows while it is true.
+    fn lamp(&mut self, text: &str, x: i32, center: i32, ink: Option<Colour>) {
+        let one = self.px(1);
+        let word = x + self.lamp_room();
+        if self.plain() {
+            let size = self.px(5);
+            let lamp = Rect::new(x, center - size / 2, size, size);
+            self.fill(lamp, ink.unwrap_or(self.theme.screen));
+            self.bevel(lamp, self.theme.fg, self.theme.fg);
+        } else if let Some(ink) = ink {
+            let height = pixel::HEIGHT * one;
+            let around = Rect::new(word, center - height / 2, self.caption_width(text), height);
+            // Orange on orange is harder to read than green on green.
+            let most = if ink == self.theme.warn { 1 } else { 3 };
+            self.shape(inset(around, -self.px(4)), ink, Pattern::Glow(most));
+        }
+        self.caption(text, word, center, ink.unwrap_or(self.theme.dim));
+    }
+
+    /// Columns of the same width, whole pixels apart. A quarter is the gap.
     fn cells(&self, count: usize, height: i32) -> Vec<Rect> {
-        let gap = self.px(if count > 8 { 2 } else { 4 });
-        let width = self.px(182);
         let n = i32::try_from(count.min(64)).unwrap_or_default();
-        let at = |i: i32| self.px(115) + i * (width + gap) / n.max(1);
+        let (left, right) = (self.px(BARS.0), self.px(BARS.1));
+        let pitch = (4 * (right - left) / (4 * n - 1).max(1)).min(self.px(24));
+        let gap = (pitch / 4).max(1);
         (0..n)
-            .map(|i| Rect::new(at(i), self.y, at(i + 1) - gap - at(i), height))
+            .map(|i| Rect::new(left + i * pitch, self.y, (pitch - gap).max(1), height))
             .collect()
     }
 
     fn bank(&mut self, bank: &Bank) {
-        self.edge();
-        self.y += self.px(1) + self.px(10);
-        let height = self.px(39);
-        let name = if bank.alert {
+        let name = match bank.name {
+            "Game cores" => GAME_CORES,
+            "Other cores" => OTHER_CORES,
+            "P cores" => P_CORES,
+            "E cores" => E_CORES,
+            _ => ALL_CORES,
+        };
+        let ink = if bank.alert {
             self.theme.warn
         } else {
             self.theme.fg
         };
-        self.text(
-            bank.name,
-            Rect::new(self.px(15), self.y, self.px(95), height),
-            Style::Bold,
-            name,
+        self.open(name, ink, (6, WIDTH - 5));
+        // Every row of the display is as high as the next.
+        let height = self.px(3) * i32::from(ROWS);
+        let marks = i32::try_from(bank.marks.len().max(1)).unwrap_or_default();
+        let screen = Rect::new(
+            self.px(LEFT),
+            self.y,
+            self.px(RIGHT) - self.px(LEFT),
+            height + self.px(11) + marks * self.px(12) + if bank.alert { self.px(4) } else { 0 },
         );
-        let contrast = self.theme.highlight.is_some();
-        for (i, (cell, core)) in self
-            .cells(bank.cores.len(), height)
-            .into_iter()
-            .zip(&bank.cores)
-            .enumerate()
-        {
-            if core.parked {
-                self.shape(
-                    cell,
-                    3,
-                    self.theme.warn,
-                    Pattern::Outline {
-                        width: self.px(1),
-                        dash: self.px(3),
-                    },
-                );
-                let size = self.px(14);
-                let width = cell.w.min(size);
-                let symbol = Rect::new(
-                    cell.x + (cell.w - width) / 2,
-                    cell.y + (cell.h - size) / 2,
-                    width,
-                    size,
-                );
-                self.shape(symbol, 0, self.theme.warn, Pattern::Glyph(Glyph::Pause));
-            } else {
-                self.shape(cell, 3, self.theme.track, Pattern::Solid);
-                let fill = core.load.pixels(u32::try_from(height).unwrap_or_default());
-                let check = if contrast && i % 2 == 1 {
-                    self.px(2)
-                } else {
-                    0
-                };
-                self.shape(
-                    cell,
-                    3,
-                    self.theme.load,
-                    Pattern::Load {
-                        height: i32::try_from(fill).unwrap_or_default(),
-                        check,
-                    },
-                );
-                if contrast {
-                    self.shape(
-                        cell,
-                        3,
-                        self.theme.fg,
-                        Pattern::Outline {
-                            width: self.px(1),
-                            dash: self.px(1),
-                        },
-                    );
-                }
-            }
-        }
+        self.screen(screen, true);
+        self.y += self.px(5);
+        self.load(bank);
+        self.axis(bank, height);
+        self.bars(bank, height);
         self.y += height;
         if bank.alert {
+            let cells = self.cells(bank.levels.len(), 1);
+            let left = cells.first().map_or(0, |c| c.x);
+            let right = cells.last().map_or(left, |c| c.right());
             self.shape(
-                Rect::new(self.px(115), self.y + self.px(2), self.px(182), self.px(2)),
-                0,
+                Rect::new(left, self.y + self.px(2), right - left, self.px(2)),
                 self.theme.warn,
                 Pattern::Dashes,
             );
-            self.y += self.px(8);
+            self.y += self.px(4);
+        }
+        self.y += self.px(3);
+        if bank.marks.is_empty() {
+            let theme = self.theme;
+            self.caption(CPU, self.px(INNER), self.y + self.px(6), theme.unlit);
+            self.numbers(bank, None, theme.unlit);
         }
         for mark in &bank.marks {
-            self.mark(mark);
+            self.mark(bank, mark);
         }
-        self.y += self.px(10);
+        self.y = screen.bottom();
+        self.shut();
     }
 
-    fn mark(&mut self, mark: &Mark) {
-        self.y += self.px(4);
-        let height = self.px(19);
-        let (symbol, ink) = match mark.owner {
-            Owner::Game => (Glyph::Controller, self.theme.ok),
-            Owner::Apps => (Glyph::Windows, self.theme.slate),
+    /// Dots along the bars and under them, one for every two pixels.
+    fn axis(&mut self, bank: &Bank, height: i32) {
+        let cells = self.cells(bank.levels.len(), 1);
+        let (Some(first), Some(last)) = (cells.first(), cells.last()) else {
+            return;
+        };
+        let one = self.px(1);
+        let [ink, other] = self.theme.axis;
+        let x = first.x - 3 * one;
+        let end = self.y + height + 2 * one;
+        let up = Rect::new(x, self.y, one, end - self.y);
+        self.shape(up, ink, Pattern::Axis(other));
+        for (figure, y) in [("100", 3), ("50", 24), ("0", 45)] {
+            let left = x - self.px(3) - self.caption_width(figure);
+            self.caption(figure, left, self.y + self.px(y), self.theme.scale);
+        }
+        if !bank.alert {
+            let along = Rect::new(x, end - one, last.right() - x, one);
+            self.shape(along, ink, Pattern::Axis(other));
+        }
+    }
+
+    /// The mean load of the bank in the last second.
+    fn load(&mut self, bank: &Bank) {
+        let sum = bank
+            .cores
+            .iter()
+            .try_fold(Load::default(), |sum, core| sum.combine(core.load));
+        let x = self.px(INNER);
+        let top = self.y + self.px(4);
+        let ink = self.theme.lit;
+        if let Some(load) = sum {
+            let end = self.number(load.percent(), x, top, ink);
+            let (_, height, _) = DIGIT;
+            let base = top + self.px(2 * height) - pixel::HEIGHT * self.px(1) / 2;
+            self.caption(PERCENT, end + self.px(3), base, ink);
+        }
+        self.caption(LOAD, x, self.y + self.px(39), ink);
+    }
+
+    fn bars(&mut self, bank: &Bank, height: i32) {
+        let contrast = self.plain();
+        let cells = self.cells(bank.levels.len(), height);
+        let (rows, check) = self.inks(bank);
+        for (cell, (core, &level)) in cells.into_iter().zip(bank.cores.iter().zip(&bank.levels)) {
+            if core.parked {
+                let (width, dash) = (self.px(1), self.px(3));
+                self.shape(cell, self.theme.alert, Pattern::Outline { width, dash });
+                let wide = Sign::Parked.size().0 * self.px(1);
+                if wide + 2 * width <= cell.w {
+                    self.sign(
+                        Sign::Parked,
+                        cell.x + (cell.w - wide) / 2,
+                        cell.y + cell.h / 2,
+                        self.theme.alert,
+                    );
+                }
+            } else {
+                self.shape(cell, self.theme.cap, Pattern::Bar { level, rows, check });
+                if contrast {
+                    let (width, dash) = (self.px(1), self.px(1));
+                    self.shape(cell, self.theme.fg, Pattern::Outline { width, dash });
+                }
+            }
+        }
+    }
+
+    /// The number of every core under its bar, or nothing if there is no
+    /// room. Those in the mark glow.
+    fn numbers(&mut self, bank: &Bank, mark: Option<&Mark>, colour: Colour) -> bool {
+        let cells = self.cells(bank.cores.len(), 1);
+        let texts: Vec<_> = bank.cores.iter().map(|c| c.cpu.to_string()).collect();
+        let widest = texts.iter().map(|t| self.caption_width(t)).max();
+        let pitch = match cells.as_slice() {
+            [a, b, ..] => b.x - a.x,
+            _ => self.px(24),
+        };
+        if widest.is_none_or(|w| w + self.px(2) > pitch) {
+            return false;
+        }
+        let one = self.px(1);
+        let center = self.y + self.px(6);
+        for (i, (cell, text)) in cells.iter().zip(&texts).enumerate() {
+            let width = self.caption_width(text);
+            let x = cell.x + (cell.w - width) / 2;
+            let lit = mark.is_some_and(|m| m.cells.get(i) == Some(&true));
+            if lit {
+                let height = pixel::HEIGHT * one;
+                let around = Rect::new(x, center - height / 2, width, height);
+                if self.plain() {
+                    self.bevel(inset(around, -2 * one), colour, colour);
+                } else {
+                    self.shape(inset(around, -self.px(4)), colour, Pattern::Glow(4));
+                }
+            }
+            let ink = if lit { colour } else { self.theme.unlit };
+            self.caption(text, x, center, ink);
+        }
+        true
+    }
+
+    fn mark(&mut self, bank: &Bank, mark: &Mark) {
+        let ink = match mark.owner {
+            Owner::Game => self.theme.ok,
+            Owner::Apps => self.theme.slate,
         };
         let colour = if mark.extra { self.theme.warn } else { ink };
-        self.text(
-            mark.label(),
-            Rect::new(self.px(15), self.y, self.px(69), height),
-            Style::Small,
-            colour,
-        );
-        self.glyph(
-            symbol,
-            colour,
-            self.px(105) - height,
-            self.y + height / 2,
-            19,
-        );
+        let name = match (mark.extra, mark.owner) {
+            (false, _) => ASSIGNED,
+            (true, Owner::Game) => EXTRA_GAME,
+            (true, Owner::Apps) => EXTRA_APPS,
+        };
+        let center = self.y + self.px(6);
+        self.caption(name, self.px(INNER), center, colour);
+        if !mark.extra && self.numbers(bank, Some(mark), colour) {
+            self.y += self.px(12);
+            return;
+        }
         let pattern = if mark.extra {
             Pattern::Extra
-        } else if self.theme.highlight.is_some() && mark.owner == Owner::Apps {
+        } else if self.plain() && mark.owner == Owner::Apps {
             Pattern::Hatch
         } else {
             Pattern::Solid
         };
+        let size = self.px(6);
         for (mut cell, lit) in self
-            .cells(mark.cells.len(), self.px(8))
+            .cells(mark.cells.len(), size)
             .into_iter()
             .zip(&mark.cells)
         {
             if *lit {
-                cell.y += (height - cell.h) / 2;
-                self.shape(cell, 2, colour, pattern);
+                cell.y = center - size / 2;
+                self.shape(cell, colour, pattern);
             }
         }
-        self.y += height;
+        self.y += self.px(12);
     }
 
-    fn row(&mut self, action: Option<Action>, ink: Colour) -> Rect {
-        let rect = Rect::new(0, self.y, self.out.width, self.px(42));
-        if let Some(action) = action {
-            self.out.targets.push(Target { rect, action });
-            let hover = self.input.hover == Some(action);
-            if hover {
-                self.shape(rect, 0, self.theme.hover, Pattern::Solid);
-            }
-            if self.input.focus == Some(action) || (hover && self.theme.highlight.is_some()) {
-                let inset = self.px(3);
-                let frame = Rect::new(
-                    inset,
-                    rect.y + inset,
-                    rect.w - 2 * inset,
-                    rect.h - 2 * inset,
-                );
-                self.shape(
-                    frame,
-                    0,
-                    self.theme.highlight.unwrap_or(ink),
-                    Pattern::Outline {
-                        width: self.px(2),
-                        dash: 0,
-                    },
-                );
-            }
-        }
-        self.edge();
-        self.y += rect.h;
-        rect
-    }
-
-    fn rows(&mut self, scene: &Scene) {
-        let left = self.px(41);
-        let right = self.px(297);
+    /// The live alert, the earlier ones and the repair, if there are any.
+    fn alerts(&mut self, scene: &Scene) {
+        let past = scene.history.iter().any(|p| Some(p.bank) == scene.latest);
+        self.open(ALERTS, self.theme.fg, (6, WIDTH - 5));
+        let first = self.y;
         if let Some(repair) = &scene.repair {
-            let colour = if repair.enabled {
-                self.theme.warn
-            } else {
-                self.theme.dim
-            };
-            let row = self.row(repair.enabled.then_some(Action::Fix), colour);
-            let center = row.y + row.h / 2;
-            let glyph = match repair.owner {
-                Owner::Apps => Glyph::Windows,
-                Owner::Game => Glyph::Controller,
-            };
-            self.glyph(glyph, colour, self.px(15), center, 18);
-            let width = right - self.px(23) - left;
-            // Shorten the name, not the end, so the button still says what
-            // it does and where to.
-            let mut label = repair.label.clone();
-            let mut name = repair.name.clone();
-            while self.width(&label, Style::Bold) > width && name.pop().is_some() {
-                label = Repair::text(repair.owner, &format!("{name}…"));
-            }
-            self.text(
-                &label,
-                Rect::new(left, row.y, width, row.h),
-                Style::Bold,
-                colour,
-            );
-            self.glyph(Glyph::Arrow, colour, right - self.px(15), center, 15);
+            self.button(repair);
         } else if let Some(note) = &scene.note {
-            let row = self.row(None, self.theme.warn);
-            let glyph = if matches!(scene.finding, Finding::Alert(Alert::Parked { .. })) {
-                Glyph::Pause
-            } else {
-                Glyph::Alert
-            };
-            self.glyph(glyph, self.theme.warn, self.px(15), row.y + row.h / 2, 18);
-            self.text(
-                note,
-                Rect::new(left, row.y, right - left, row.h),
-                Style::Bold,
-                self.theme.warn,
-            );
+            self.notice(note, self.theme.warn, 2);
         }
         if let Some(failure) = &scene.failure {
-            let row = self.row(None, self.theme.warn);
-            self.glyph(
-                Glyph::Alert,
-                self.theme.warn,
-                self.px(15),
-                row.y + row.h / 2,
-                18,
-            );
-            self.wrapped(
-                failure,
-                Rect::new(left, row.y + self.px(3), right - left, row.h - self.px(6)),
-                self.theme.warn,
-            );
+            self.y += self.px(if self.y > first { 5 } else { 0 });
+            self.notice(failure, self.theme.warn, 2);
         }
-        self.review(scene);
+        if past {
+            self.y += self.px(if self.y > first { 5 } else { 0 });
+            self.review(scene);
+        }
+        if self.y == first {
+            self.notice(NO_ALERTS, self.theme.lit, 1);
+        }
+        self.shut();
     }
 
-    fn review(&mut self, scene: &Scene) {
-        let left = self.px(41);
-        let right = self.px(297);
-        let Some(past) = scene.history.iter().find(|p| Some(p.bank) == scene.latest) else {
-            return;
+    /// A silver key with its lamp, as wide as its words.
+    fn button(&mut self, repair: &Repair) {
+        let action = Action::Fix;
+        let [.., shade, ink] = self.theme.button;
+        let room = self.px(RIGHT) - self.px(LEFT);
+        let (before, after) = (self.px(17), self.px(8));
+        // Shorten the name, not the end, so the button still says what it
+        // does and where to.
+        let mut label = repair.label.clone();
+        let mut name = repair.name.clone();
+        let skin = self.letters_width(&label).is_some();
+        let wide = |b: &Self, label: &str| {
+            b.letters_width(label)
+                .filter(|_| skin)
+                .unwrap_or_else(|| b.width(label, Style::Bold))
         };
-        let available = scene.repair.is_none();
-        let row = self.row(available.then_some(Action::Review), self.theme.dim);
-        let center = row.y + row.h / 2;
-        self.glyph(Glyph::Back, self.theme.warn, self.px(15), center, 18);
-        let time = self.width(&past.time, Style::Small).min(self.px(80));
-        self.text(
-            &past.time,
-            Rect::new(left, row.y, time, row.h),
-            Style::Small,
-            self.theme.fg,
-        );
-        let x = left + time + self.px(8);
-        self.text(
-            &past.issue,
-            Rect::new(
-                x,
-                row.y,
-                right - x - if available { self.px(23) } else { 0 },
-                row.h,
-            ),
-            Style::Small,
-            self.theme.dim,
-        );
-        if !available {
-            return;
+        while wide(self, &label) > room - before - after && name.pop().is_some() {
+            label = Repair::text(repair.owner, &format!("{name}…"));
         }
-        self.glyph(
-            Glyph::Chevron(self.input.expanded),
-            self.theme.warn,
-            right - self.px(15),
-            center,
-            15,
-        );
-        if self.input.expanded {
-            self.proof(scene);
+        let width = wide(self, &label);
+        let rect = Rect::new(self.px(LEFT), self.y, before + width + after, self.px(17));
+        let hover = repair.enabled && self.input.hover == Some(action);
+        self.key(rect, false, hover);
+        let center = rect.y + rect.h / 2;
+        // Lit while it can be pressed.
+        let lamp = if repair.enabled {
+            self.theme.led
+        } else {
+            self.off()
+        };
+        self.led(rect.x + self.px(8), center, lamp);
+        let colour = if repair.enabled { ink } else { shade };
+        let left = rect.x + before;
+        if skin {
+            self.letters(&label, left, center, colour);
+        } else {
+            let rect = Rect::new(left, rect.y, width, rect.h);
+            self.text(&label, rect, Style::Bold, colour);
         }
+        if repair.enabled {
+            self.focus(rect, action, 3, ink);
+            self.out.targets.push(Target { rect, action });
+        }
+        self.y += rect.h;
     }
 
-    fn proof(&mut self, scene: &Scene) {
-        for (i, past) in scene.history.iter().enumerate() {
-            if i != 0 {
-                self.y += self.px(7);
+    /// Earlier alerts, set out like the songs of a list, the last one first.
+    fn review(&mut self, scene: &Scene) {
+        let action = Action::Review;
+        let available = scene.repair.is_none();
+        let open = available && self.input.expanded;
+        let (left, right) = (self.px(LEFT), self.px(RIGHT));
+        let line = self.px(14);
+        let inner = self.px(INNER);
+        let width = right - self.px(6) - inner;
+        let row = self.px(16);
+        let mut list: Vec<_> = scene.history.iter().collect();
+        list.sort_by_key(|past| Some(past.bank) != scene.latest);
+        let proof = |b: &Self, past: &Review| {
+            let lines = b.lines(&past.proof, width, 8);
+            if open {
+                (1 + lines) * line + b.px(4)
+            } else {
+                0
             }
-            let left = self.px(16);
-            let width = self.px(280);
-            let line = self.px(19);
-            self.text(
-                &past.heading,
-                Rect::new(left, self.y, width, line),
-                Style::Bold,
-                self.theme.fg,
-            );
-            self.y += line;
-            let height = self.lines(&past.proof, width, 8) * line;
-            self.wrapped(
-                &past.proof,
-                Rect::new(left, self.y, width, height),
-                self.theme.fg,
-            );
-            self.y += height;
+        };
+        let height = list.iter().map(|past| row + proof(self, past)).sum();
+        self.screen(Rect::new(left, self.y, right - left, height), false);
+        for (number, past) in (1..).zip(list) {
+            let entry = Rect::new(left, self.y, right - left, row);
+            // The first one opens and folds them all.
+            let first = available && number == 1;
+            let hover = first && self.input.hover == Some(action);
+            if hover {
+                self.fill(entry, self.theme.hover);
+            }
+            let ink = if hover || open {
+                self.theme.bright
+            } else {
+                self.theme.lit
+            };
+            let mut end = right - self.px(6);
+            if available {
+                let sign = if open { Sign::Up } else { Sign::Down };
+                end -= sign.size().0 * self.px(1);
+                if first {
+                    self.sign(sign, end, entry.y + row / 2, ink);
+                }
+                end -= self.px(7);
+            }
+            // The time stands where a list has the length of the song.
+            let time = self.width(&past.time, Style::Body).min(self.px(80));
+            let at = Rect::new(end - time, entry.y, time, row);
+            self.text(&past.time, at, Style::Body, ink);
+            let at = Rect::new(inner, entry.y, end - time - self.px(8) - inner, row);
+            self.text(&format!("{number}. {}", past.issue), at, Style::Body, ink);
+            self.y += row;
+            if first {
+                self.focus(entry, action, 1, self.theme.bright);
+                self.out.targets.push(Target {
+                    rect: entry,
+                    action,
+                });
+            }
+            if open {
+                // The row above has the time already.
+                let game = past.heading.split_once(" · ").map_or("", |(_, game)| game);
+                let at = Rect::new(inner, self.y, width, line);
+                self.text(game, at, Style::Body, self.theme.lit);
+                let height = proof(self, past) - self.px(4) - line;
+                let at = Rect::new(inner, self.y + line, width, height);
+                self.wrapped(&past.proof, at, self.theme.lit);
+                self.y += line + height + self.px(4);
+            }
         }
-        self.y += self.px(13);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::paint;
     use super::*;
-    use crate::palette::{Contrast, bgra};
+    use crate::palette::Contrast;
     use crate::scene::{
         self, BenchView,
         tests::{frame, reading, take},
@@ -554,9 +1222,9 @@ mod tests {
 
     struct Fixed(u32);
     impl Measure for Fixed {
-        fn size(&self, text: &str, style: Style, wrap: Option<i32>) -> (i32, i32) {
+        fn size(&self, text: &str, _: Style, wrap: Option<i32>) -> (i32, i32) {
             let width = i32::try_from(text.chars().count()).unwrap() * scale(7, self.0);
-            let line = scale(style.height(), self.0);
+            let line = scale(Style::HEIGHT, self.0);
             let limit = wrap.unwrap_or(width).max(1);
             (
                 width.min(limit),
@@ -569,11 +1237,45 @@ mod tests {
         layout(scene, 96, Interaction::default(), &Fixed(96))
     }
 
+    /// What is written in the lettering of the panel, a line for each run.
+    fn written(display: &Display) -> Vec<String> {
+        let mut lines: Vec<(Rect, String)> = Vec::new();
+        for shape in display.shapes.iter().chain(&display.song) {
+            let Pattern::Pixels(rows) = shape.pattern else {
+                continue;
+            };
+            let letters = "≥%*:,.'()-…".chars().chain('A'..='Z').chain('0'..='9');
+            let Some(letter) = letters.rev().find(|c| pixel::rows(*c) == Some(rows)) else {
+                continue;
+            };
+            let one = scale(1, shape.dpi).max(1);
+            match lines.last_mut() {
+                Some((last, line))
+                    if last.y == shape.rect.y
+                        && (0..=5 * one).contains(&(shape.rect.x - last.right())) =>
+                {
+                    if shape.rect.x - last.right() > one {
+                        line.push(' ');
+                    }
+                    line.push(letter);
+                    *last = shape.rect;
+                }
+                _ => lines.push((shape.rect, letter.into())),
+            }
+        }
+        let line = |(_, line): (_, String)| line.replace('0', "O");
+        lines.into_iter().map(line).collect()
+    }
+
+    fn says(display: &Display, text: &str) -> bool {
+        written(display).contains(&text.to_uppercase().replace('0', "O"))
+    }
+
     fn loads(display: &Display) -> Vec<Rect> {
         display
             .shapes
             .iter()
-            .filter(|s| matches!(s.pattern, Pattern::Load { .. }))
+            .filter(|s| matches!(s.pattern, Pattern::Bar { .. }) && s.rect.h > 30)
             .map(|s| s.rect)
             .collect()
     }
@@ -582,9 +1284,9 @@ mod tests {
     fn heights_and_dpi_follow_the_contents() {
         let scene = frame(reading());
         let normal = panel(&scene);
-        assert_eq!((normal.width, normal.height), (312, 216));
+        assert_eq!((normal.width, normal.height), (312, 346));
         let double = layout(&scene, 192, Interaction::default(), &Fixed(192));
-        assert_eq!((double.width, double.height), (624, 432));
+        assert_eq!((double.width, double.height), (624, 692));
         for (a, b) in normal.texts.iter().zip(&double.texts) {
             assert_eq!(a.value, b.value);
             assert_eq!(b.rect.h, 2 * a.rect.h);
@@ -594,16 +1296,26 @@ mod tests {
         }
         let mut r = reading();
         r.game = None;
-        assert_eq!(panel(&frame(r.clone())).height, 170);
+        assert_eq!(panel(&frame(r.clone())).height, 346);
         r.split = None;
-        assert_eq!(panel(&frame(r)).height, 110);
+        assert_eq!(panel(&frame(r)).height, 244);
         let mut r = reading();
         r.split = None;
-        assert_eq!(panel(&frame(r)).height, 125);
-        for (status, height) in [
-            (Status::Starting, 60),
-            (Status::Paused, 66),
-            (Status::Stopped("Problem".into()), 81),
+        assert_eq!(panel(&frame(r)).height, 262);
+        let (play, pause, open) = (Action::Play, Action::Pause, Action::Open);
+        let (reload, pin, close) = (Action::Reload, Action::Pin, Action::Close);
+        for (status, height, wanted) in [
+            (Status::Starting, 98, vec![pause, open, reload, pin, close]),
+            (
+                Status::Paused,
+                98,
+                vec![play, pause, open, reload, pin, close],
+            ),
+            (
+                Status::Stopped("Problem".into()),
+                116,
+                vec![play, open, pin, close],
+            ),
         ] {
             let solo = panel(&scene::compose(
                 &status,
@@ -611,7 +1323,8 @@ mod tests {
                 Instant::now(),
             ));
             assert_eq!(solo.height, height);
-            assert_eq!(solo.targets, []);
+            let keys: Vec<_> = solo.targets.iter().map(|t| t.action).collect();
+            assert_eq!(keys, wanted);
         }
     }
 
@@ -623,34 +1336,56 @@ mod tests {
         let display = panel(&scene);
         let boxes = loads(&display);
         assert_eq!(boxes.len(), 16);
-        assert!(boxes.iter().all(|rect| matches!(rect.w, 19 | 20)));
-        assert_eq!(boxes.first().unwrap().x, 115);
-        assert_eq!(boxes.last().unwrap().right(), 297);
+        assert!(boxes.iter().all(|rect| rect.w == 18));
+        assert_eq!(boxes.first().unwrap().x, 105);
+        assert_eq!(boxes.last().unwrap().right(), 291);
         assert!(
             display
                 .shapes
                 .iter()
-                .any(|s| matches!(s.pattern, Pattern::Load { height: 20, .. }))
+                .any(|s| matches!(s.pattern, Pattern::Bar { level, .. } if level.bar == 8))
         );
-        let pixels = paint(&display);
-        assert_eq!(pixels.get(112 * 312 + 124), Some(&bgra(display.panel, 255)));
+        // Every number of the lower bank glows and none of the upper.
+        let theme = scene.appearance.panel();
+        let glows = |ink| {
+            let glow = |s: &&Shape| s.colour == ink && s.pattern == Pattern::Glow(4);
+            display.shapes.iter().filter(glow).count()
+        };
+        assert_eq!((glows(theme.ok), glows(theme.slate)), (0, 8));
+        for (cpu, ink) in [("14", theme.unlit), ("16", theme.slate)] {
+            assert!(says(&display, cpu));
+            let first = Pattern::Pixels(pixel::rows(cpu.chars().next().unwrap()).unwrap());
+            let lit = |s: &Shape| s.pattern == first && s.colour == ink;
+            assert!(display.shapes.iter().any(lit), "{cpu}");
+        }
         let mut r = reading();
         r.lower.extend(r.upper.clone());
         r.upper.first_mut().unwrap().parked = true;
-        let display = panel(&frame(r));
+        let scene = frame(r);
+        let display = panel(&scene);
         let boxes = loads(&display);
         assert_eq!(boxes.len(), 23);
-        assert_eq!(boxes.first().unwrap().x, 138);
-        assert_eq!(boxes.last().unwrap().right(), 297);
+        assert_eq!(boxes.last().unwrap().right(), 294);
+        // Lettering is twice as large at 150%, so there the numbers give way
+        // to blocks.
+        assert!(
+            !display
+                .shapes
+                .iter()
+                .any(|s| s.pattern == Pattern::Solid && s.rect.h == 6)
+        );
+        let wide = layout(&scene, 144, Interaction::default(), &Fixed(144));
+        let block = |s: &&Shape| s.pattern == Pattern::Solid && s.rect.h == 9 && s.rect.w > 9;
+        assert!(wide.shapes.iter().filter(block).count() >= 8);
         assert_eq!(
             boxes.last().unwrap().x - boxes.iter().rev().nth(1).unwrap().right(),
-            2
+            3
         );
         assert!(
             display
                 .shapes
                 .iter()
-                .any(|s| s.pattern == Pattern::Glyph(Glyph::Pause))
+                .any(|s| s.pattern == Pattern::Pixels(Sign::Parked.rows()))
         );
     }
 
@@ -670,7 +1405,20 @@ mod tests {
         let mut bench = BenchView::default();
         take(&mut bench, r);
         let live = panel(&scene::compose(&Status::Running, &bench, Instant::now()));
-        assert_eq!(live.height, 289);
+        let inks = |display: &Display| {
+            let ink = |s: &Shape| match s.pattern {
+                Pattern::Bar { rows, .. } => Some(rows),
+                _ => None,
+            };
+            display.shapes.iter().filter_map(ink).collect::<Vec<_>>()
+        };
+        let theme = crate::palette::Appearance::default().panel();
+        assert_eq!(
+            inks(&live),
+            // The small bars under the clock come first.
+            [[theme.load; 8], [[theme.alert; 16]; 8]].concat().repeat(2)
+        );
+        assert_eq!(live.height, 362);
         assert_eq!(
             live.shapes
                 .iter()
@@ -685,13 +1433,19 @@ mod tests {
                 .count(),
             8
         );
-        assert_eq!(live.targets, []);
+        assert_eq!(live.tab(None, false), Some(Action::Pause));
         take(&mut bench, reading());
         let scene = scene::compose(&Status::Running, &bench, Instant::now());
         let closed = panel(&scene);
         assert_eq!(closed.tab(None, false), Some(Action::Review));
-        assert_eq!(closed.tab(Some(Action::Review), true), Some(Action::Review));
-        assert_eq!(closed.hit(20, 230), Some(Action::Review));
+        assert_eq!(closed.tab(Some(Action::Review), true), Some(Action::Close));
+        for target in &closed.targets {
+            let r = target.rect;
+            assert_eq!(
+                closed.hit(r.x + r.w / 2, r.y + r.h / 2),
+                Some(target.action)
+            );
+        }
         let open = layout(
             &scene,
             96,
@@ -706,40 +1460,25 @@ mod tests {
     }
 
     #[test]
-    fn title_ends_before_badge_and_tag_and_contrast_uses_patterns() {
+    fn a_contrast_theme_uses_patterns() {
         let mut scene = frame(reading());
-        scene.title = "long".repeat(10);
         scene.appearance.contrast = Some(Contrast {
             canvas: 0,
             text: 1,
             highlight: 2,
         });
         let display = panel(&scene);
-        let title = display
-            .texts
-            .iter()
-            .find(|t| t.style == Style::Title)
-            .unwrap();
-        assert!(title.value.ends_with('…'));
-        let badge = display
-            .shapes
-            .iter()
-            .find(|s| s.pattern == Pattern::Glyph(Glyph::Ok))
-            .unwrap();
-        let tag = display
-            .shapes
-            .iter()
-            .find(|s| s.pattern == Pattern::Glyph(Glyph::Windows))
-            .unwrap();
-        assert!(title.rect.right() <= badge.rect.x);
-        assert!(badge.rect.right() < tag.rect.x);
-        assert!(display.shapes.iter().any(|s| s.pattern == Pattern::Hatch));
-        assert!(
-            display
-                .shapes
-                .iter()
-                .any(|s| matches!(s.pattern, Pattern::Load { check: 2, .. }))
-        );
+        let checks = |display: &Display| {
+            let check = |s: &Shape| match s.pattern {
+                Pattern::Bar { check, .. } => Some(check),
+                _ => None,
+            };
+            display.shapes.iter().filter_map(check).collect::<Vec<_>>()
+        };
+        assert_eq!(checks(&display), [0; 32]);
+        scene.banks.last_mut().unwrap().alert = true;
+        let wanted = [[0; 8], [1; 8], [0; 8], [2; 8]].concat();
+        assert_eq!(checks(&panel(&scene)), wanted);
     }
 
     #[test]
@@ -751,31 +1490,20 @@ mod tests {
         take(&mut bench, contention(1));
         let show = |b: &BenchView| panel(&scene::compose(&Status::Running, b, Instant::now()));
         let ready = show(&bench);
-        assert_eq!(ready.targets.len(), 1);
         assert_eq!(ready.tab(None, false), Some(Action::Fix));
-        assert!(
-            ready
-                .shapes
-                .iter()
-                .any(|s| s.pattern == Pattern::Glyph(Glyph::Arrow))
-        );
-        assert!(
-            ready
-                .shapes
-                .iter()
-                .any(|s| s.pattern == Pattern::Glyph(Glyph::Back))
-        );
+        assert!(written(&ready).iter().any(|line| line.starts_with("MOVE ")));
+        assert!(ready.texts.iter().any(|t| t.value == "08:05"));
         assert!(
             !ready
                 .shapes
                 .iter()
-                .any(|s| matches!(s.pattern, Pattern::Glyph(Glyph::Chevron(_))))
+                .any(|s| s.pattern == Pattern::Pixels(Sign::Down.rows()))
         );
         bench.fix = Fix::Asked {
             since: Instant::now(),
         };
         let waiting = show(&bench);
-        assert_eq!(waiting.targets, []);
+        assert_eq!(waiting.tab(None, false), Some(Action::Pause));
         assert_eq!(waiting.height, ready.height);
         for why in [
             "the cores read back differ",
@@ -787,14 +1515,139 @@ mod tests {
             bench.fix = Fix::Failed(why.into());
             let failed = show(&bench);
             assert_eq!(failed.tab(None, false), Some(Action::Fix));
-            assert_eq!(failed.height, ready.height + 42);
-            assert!(
-                failed
-                    .texts
-                    .iter()
-                    .any(|t| t.value == format!("Not confirmed: {why}"))
-            );
+            assert!(failed.height > ready.height);
+            // Short enough for one line, or wrapped by Windows.
+            let text = format!("Not confirmed: {why}");
+            let wrapped = failed.texts.iter().any(|t| t.value == text);
+            assert!(wrapped || says(&failed, &text), "{:?}", written(&failed));
         }
+    }
+
+    #[test]
+    fn keys_hide_windows_and_say_what_waits() {
+        use crate::scene::tests::contention;
+        let mut bench = BenchView::default();
+        take(&mut bench, reading());
+        let scene = scene::compose(&Status::Running, &bench, Instant::now());
+        let show = |scene: &Scene, hide_cores, hide_alerts| {
+            let input = Interaction {
+                hide_cores,
+                hide_alerts,
+                expanded: true,
+                ..Interaction::default()
+            };
+            assert_eq!(input.fresh().hide_cores, hide_cores);
+            assert_eq!(input.fresh().hide_alerts, hide_alerts);
+            assert!(!input.fresh().expanded);
+            layout(scene, 96, input, &Fixed(96))
+        };
+        let lamps = |display: &Display, ink| {
+            let lamp = |s: &&Shape| s.colour == ink && (s.rect.w, s.rect.h) == (4, 3);
+            display.shapes.iter().filter(lamp).count()
+        };
+        let theme = scene.appearance.panel();
+        let all = show(&scene, false, false);
+        assert_eq!(all, panel(&scene));
+        assert_eq!((all.height, lamps(&all, theme.led)), (346, 2));
+        assert!(says(&all, NO_ALERTS));
+        let few = show(&scene, true, false);
+        assert_eq!((few.height, lamps(&few, theme.led)), (142, 1));
+        assert_eq!(loads(&few), []);
+        let least = show(&scene, true, true);
+        assert_eq!((least.height, lamps(&least, theme.led)), (98, 0));
+        // The keys stay, in the order they are seen, and the cross is last.
+        let actions: Vec<_> = least.targets.iter().map(|t| t.action).collect();
+        let (reload, cores, alerts) = (Action::Reload, Action::Cores, Action::Alerts);
+        let pin = Action::Pin;
+        let wanted = [
+            Action::Pause,
+            Action::Open,
+            reload,
+            pin,
+            cores,
+            alerts,
+            Action::Close,
+        ];
+        assert_eq!(actions, wanted);
+        // A hidden list still says that something waits in it.
+        for _ in 0..3 {
+            take(&mut bench, contention(1));
+        }
+        let scene = scene::compose(&Status::Running, &bench, Instant::now());
+        let hidden = show(&scene, true, true);
+        assert_eq!(lamps(&hidden, theme.warn), 1);
+        assert!(!hidden.targets.iter().any(|t| t.action == Action::Fix));
+        assert_eq!(lamps(&show(&scene, true, false), theme.warn), 0);
+    }
+
+    #[test]
+    fn the_pin_has_a_lamp_and_works_whatever_the_state() {
+        let scenes = [
+            frame(reading()),
+            scene::compose(
+                &Status::Stopped("why".into()),
+                &BenchView::default(),
+                Instant::now(),
+            ),
+        ];
+        for scene in scenes {
+            let show = |pinned| {
+                let input = Interaction {
+                    pinned,
+                    ..Interaction::default()
+                };
+                assert_eq!(input.fresh().pinned, pinned);
+                layout(&scene, 96, input, &Fixed(96))
+            };
+            let (loose, pinned) = (show(false), show(true));
+            assert_eq!(loose.targets, pinned.targets);
+            let key = pinned.targets.iter().find(|t| t.action == Action::Pin);
+            let key = key.unwrap().rect;
+            let changed: Vec<_> = pinned
+                .shapes
+                .iter()
+                .zip(&loose.shapes)
+                .filter(|(a, b)| a != b)
+                .collect();
+            // Only the lamp on the key.
+            let [(lamp, _)] = changed.as_slice() else {
+                panic!("{changed:?}");
+            };
+            assert_eq!(lamp.colour, scene.appearance.panel().led);
+            assert_eq!(lamp.rect.within(key), lamp.rect);
+        }
+    }
+
+    #[test]
+    fn two_alerts_are_a_list_with_the_last_one_first() {
+        use crate::scene::tests::contention;
+        let mut bench = BenchView::default();
+        let mut spill = reading();
+        let game = spill.game.as_mut().unwrap();
+        (game.a.min, game.a.max) = (75, 75);
+        (game.b.min, game.b.max) = (25, 25);
+        for trouble in [contention(1), spill] {
+            take(&mut bench, trouble);
+            take(&mut bench, reading());
+        }
+        let scene = scene::compose(&Status::Running, &bench, Instant::now());
+        let list = |display: &Display| {
+            let numbered = |t: &&Text| t.value.starts_with(|c: char| c.is_ascii_digit());
+            let texts = display.texts.iter().filter(numbered);
+            texts
+                .map(|t| t.value.clone())
+                .filter(|t| t.contains(". "))
+                .collect::<Vec<_>>()
+        };
+        let found = list(&panel(&scene));
+        assert_eq!(scene.history.len(), 2, "{:?}", scene.history);
+        let newest = scene
+            .history
+            .iter()
+            .find(|p| Some(p.bank) == scene.latest)
+            .unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found.first(), Some(&format!("1. {}", newest.issue)));
     }
 
     #[test]
@@ -806,16 +1659,164 @@ mod tests {
         }
         let mut scene = scene::compose(&Status::Running, &bench, Instant::now());
         let repair = scene.repair.as_mut().unwrap();
-        repair.name = "a-very-long-background-program".into();
+        repair.name = "a-very-long-name-of-a-background-program".into();
         repair.label = Repair::text(repair.owner, &repair.name);
         let shown = panel(&scene);
-        let label = shown
-            .texts
-            .iter()
-            .find(|t| t.value.starts_with("Move "))
-            .unwrap();
-        assert!(label.value.ends_with("… to other cores"), "{}", label.value);
-        assert!(label.value.len() < "Move a-very-long-background-program to other cores".len());
-        assert!(i32::try_from(label.value.chars().count()).unwrap() * 7 <= label.rect.w);
+        let lines = written(&shown);
+        let label = lines.iter().find(|l| l.starts_with("MOVE ")).unwrap();
+        assert!(label.ends_with("… TO OTHER CORES"), "{label}");
+        assert!(label.starts_with("MOVE A-VERY-LONG-"), "{label}");
+        let button = shown.targets.first().unwrap().rect;
+        assert!(button.right() <= 300);
+        // Letters the panel does not have are left to Windows.
+        let repair = scene.repair.as_mut().unwrap();
+        repair.name = "Żółw".into();
+        repair.label = Repair::text(repair.owner, &repair.name);
+        let shown = panel(&scene);
+        assert!(
+            shown
+                .texts
+                .iter()
+                .any(|t| t.value == "Move Żółw to other cores")
+        );
+    }
+
+    #[test]
+    fn a_long_title_goes_round_inside_its_display() {
+        let mut scene = frame(reading());
+        let show = |scene: &Scene, scroll, dpi| {
+            let input = Interaction {
+                scroll,
+                ..Interaction::default()
+            };
+            layout(scene, dpi, input, &Fixed(dpi))
+        };
+        // A short one stays where it is.
+        let still = show(&scene, 0, 96);
+        assert!(says(&still, &scene.title), "{:?}", written(&still));
+        assert_eq!(show(&scene, 3, 96).song, still.song);
+        scene.title = "Warhammer 40,000: Space Marine 2 (Anniversary Edition)".into();
+        let round = scene.title.chars().count() + AGAIN.chars().count();
+        for dpi in [96, 120, 144, 192] {
+            for scroll in 0..round {
+                let shown = show(&scene, scroll, dpi);
+                assert!(shown.song.len() > 20);
+                for letter in &shown.song {
+                    assert_eq!(letter.rect.within(shown.strip), letter.rect);
+                }
+            }
+        }
+        let first = show(&scene, 0, 96);
+        assert!(
+            written(&first)
+                .last()
+                .unwrap()
+                .starts_with("WARHAMMER 4O,OOO: SPACE")
+        );
+        assert_eq!(show(&scene, round, 96).song, first.song);
+        // Only its display has to be painted again.
+        let next = show(&scene, 1, 96);
+        assert_eq!(next.damage(&first), Some(vec![next.strip]));
+        let mut pixels = crate::flyout::paint(&first);
+        crate::flyout::repaint(&next, next.strip, &mut pixels);
+        assert_eq!(pixels, crate::flyout::paint(&next));
+        // One in other letters is cut off by Windows.
+        scene.title = "Ведьмак".into();
+        let other = show(&scene, 0, 96);
+        assert_eq!(other.song, []);
+        assert!(other.texts.iter().any(|t| t.value == "Ведьмак"));
+    }
+
+    #[test]
+    fn the_lettering_has_every_caption() {
+        for text in [
+            ASSIGNED, EXTRA_APPS, EXTRA_GAME, GAME, APPS, KEPT, ALERT, UNCLEAR, LOAD, HOURS, CPU,
+            RELOAD, PIN, CORES, ALERTS, PERCENT, AT_LEAST, ON_GAME, ON_P, OF_BUSY, AGAIN,
+            NO_ALERTS,
+        ] {
+            assert!(pixel::width(text, pixel::metal).is_some(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_full_load_leaves_room_for_the_scale() {
+        let mut r = reading();
+        for core in &mut r.upper {
+            core.load = Load {
+                busy: 100,
+                total: 100,
+            };
+        }
+        let shown = panel(&frame(r));
+        let axis = |s: &&Shape| matches!(s.pattern, Pattern::Axis(_)) && s.rect.h > 30;
+        let axis = shown.shapes.iter().find(axis).unwrap().rect;
+        let percent = Pattern::Pixels(pixel::rows('%').unwrap());
+        // The first one is beside the share, the next beside the digits.
+        let sign = shown.shapes.iter().filter(|s| s.pattern == percent).nth(1);
+        let sign = sign.unwrap().rect;
+        // The figures of the scale are up to 12 wide and 3 away.
+        assert!(
+            sign.x > 60 && sign.right() + 15 < axis.x,
+            "{sign:?} {axis:?}"
+        );
+    }
+
+    #[test]
+    fn the_clock_changes_from_minutes_to_hours() {
+        let mut scene = frame(reading());
+        let mut show = |seconds| {
+            scene.played = Some(std::time::Duration::from_secs(seconds));
+            let display = panel(&scene);
+            let lit = scene.appearance.panel().lit;
+            // Only the digits of the clock, which are the first ones.
+            let on = |s: &&Shape| s.pattern == Pattern::Solid && s.rect.x > 40 && s.rect.x < 104;
+            let count = display.shapes.iter().filter(on).filter(|s| s.rect.y < 60);
+            (
+                count.filter(|s| s.colour == lit).count(),
+                says(&display, HOURS),
+            )
+        };
+        // Segments of 0, 1, 5 and 1 and a colon, then of 0, 1, 0 and 2.
+        assert_eq!(show(111), (6 + 2 + 5 + 2 + 2, false));
+        assert_eq!(show(3600 + 120), (6 + 2 + 6 + 5, true));
+    }
+
+    #[test]
+    fn everything_fits_in_the_panel_at_every_scale() {
+        use crate::scene::tests::contention;
+        let mut bench = BenchView::default();
+        take(&mut bench, contention(0));
+        take(&mut bench, reading());
+        take(&mut bench, contention(1));
+        let mut scene = scene::compose(&Status::Running, &bench, Instant::now());
+        scene.played = Some(std::time::Duration::from_secs(5999));
+        for dpi in [96, 120, 144, 168, 192, 240, 288] {
+            let shown = layout(&scene, dpi, Interaction::default(), &Fixed(dpi));
+            let all = Rect::new(0, 0, shown.width, shown.height);
+            let boxes = shown.shapes.iter().chain(&shown.song).map(|s| s.rect);
+            for r in boxes.chain(shown.texts.iter().map(|t| t.rect)) {
+                assert_eq!(r.within(all), r, "at {dpi}");
+            }
+            // The small bars start below the digits of the clock.
+            let digits = shown.strip.y + scale(4, dpi) + scale(13, dpi);
+            let small = |s: &&Shape| {
+                matches!(s.pattern, Pattern::Bar { .. })
+                    && s.rect.y < shown.strip.y + scale(40, dpi)
+            };
+            assert_eq!(shown.shapes.iter().filter(small).count(), 16);
+            assert!(shown.shapes.iter().filter(small).all(|s| s.rect.y > digits));
+            // Lettering never runs into other lettering.
+            let captions: Vec<_> = shown
+                .shapes
+                .iter()
+                .filter(|s| matches!(s.pattern, Pattern::Pixels(_)))
+                .collect();
+            for (i, a) in captions.iter().enumerate() {
+                for b in captions.iter().skip(i + 1) {
+                    let both = a.rect.within(b.rect);
+                    assert!(both.w == 0 || both.h == 0, "{a:?} {b:?}");
+                }
+            }
+        }
     }
 }

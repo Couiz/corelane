@@ -7,7 +7,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use corelane_core::engine::Roster;
-use corelane_core::meter::{Clock, CoreMap, Reading, Sampler, Tick, processor_times};
+use corelane_core::meter::{
+    Clock, CoreMap, CpuTimes, Load, Reading, Sampler, Tick, processor_times,
+};
 use corelane_core::process::System;
 use corelane_core::topology;
 use windows_sys::Win32::Foundation::SYSTEMTIME;
@@ -22,7 +24,10 @@ use windows_sys::core::w;
 
 use super::Shared;
 use crate::palette::{Appearance, Colour, Contrast};
-use crate::scene::BenchView;
+use crate::scene::{BenchView, Pulse};
+
+/// How often the cores are looked at for the moving bars.
+const BEAT: Duration = Duration::from_millis(100);
 
 fn colour(index: SYS_COLOR_INDEX) -> Colour {
     // SAFETY: the index is a system colour, no pointers are passed.
@@ -89,6 +94,14 @@ pub(super) enum Mode {
     Stop,
 }
 
+/// What the bars on the screen are doing.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Bars {
+    #[default]
+    Still,
+    Moving,
+}
+
 #[derive(Default)]
 pub(super) struct Bench {
     pub(super) view: BenchView,
@@ -100,6 +113,8 @@ pub(super) struct Bench {
     pub(super) poke: bool,
     /// The sample being taken is from before something it has to show.
     pub(super) stale: bool,
+    /// Whether to look at the cores between two samples.
+    pub(super) bars: Bars,
 }
 
 impl Bench {
@@ -114,6 +129,11 @@ impl Bench {
     pub(super) fn overtake(&mut self) {
         self.stale = true;
         self.poke = true;
+    }
+
+    /// Whether quick looks have a use now.
+    fn beats(&self) -> bool {
+        self.bars == Bars::Moving && self.mode == Mode::Running && !self.reset
     }
 
     /// Whether a sample begun in this mode still stands. A pause, a new
@@ -136,7 +156,9 @@ impl Shared {
         self.bench_wake.notify_one();
     }
 
-    fn wait(&self, last: Option<Instant>) -> MutexGuard<'_, Bench> {
+    /// Waits for the next sample, or for a quick look in between. Returns
+    /// whether it is the sample's turn.
+    fn wait(&self, last: Option<Instant>, beat: Option<Instant>) -> (MutexGuard<'_, Bench>, bool) {
         let mut bench = self.bench();
         while bench.mode != Mode::Stop {
             let Some(last) = last else {
@@ -149,16 +171,69 @@ impl Shared {
             } else {
                 Duration::from_secs(5)
             };
-            let left = interval.saturating_sub(last.elapsed());
+            let mut left = interval.saturating_sub(last.elapsed());
             if left.is_zero() {
                 break;
+            }
+            if bench.beats() {
+                let next = beat.map_or(Duration::ZERO, |b| BEAT.saturating_sub(b.elapsed()));
+                if next.is_zero() {
+                    return (bench, false);
+                }
+                left = left.min(next);
             }
             (bench, _) = self
                 .bench_wake
                 .wait_timeout(bench, left)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        bench
+        (bench, true)
+    }
+
+    /// Takes a quick look at the cores. The window finds it by itself when
+    /// it draws the next frame. While none can be had, the last one stands
+    /// for half a second and then the bars follow the samples, which say
+    /// what is wrong.
+    fn beat(&self, map: &CoreMap, glance: &mut Option<Glance>) {
+        let taken = Instant::now();
+        let Ok(times) = processor_times() else {
+            return;
+        };
+        let Some(loads) = Glance::look(glance, map, taken, times) else {
+            return;
+        };
+        let mut bench = self.bench();
+        if bench.beats() {
+            bench.view.pulse = Some(Pulse { taken, loads });
+        }
+    }
+}
+
+/// The counters as they were at a quick look.
+struct Glance {
+    taken: Instant,
+    times: Vec<CpuTimes>,
+}
+
+impl Glance {
+    /// Compares the counters with the last ones and keeps them for the next
+    /// look. Windows now and then takes a few ticks of idle time back. Such
+    /// counters are passed over: the next look compares with the ones
+    /// before, unless those are too old by then.
+    fn look(
+        last: &mut Option<Self>,
+        map: &CoreMap,
+        taken: Instant,
+        times: Vec<CpuTimes>,
+    ) -> Option<Vec<Vec<Load>>> {
+        let recent = last
+            .as_ref()
+            .filter(|g| taken.saturating_duration_since(g.taken) < 4 * BEAT);
+        let loads = recent.and_then(|g| map.loads(&g.times, &times));
+        if recent.is_none() || loads.is_some() {
+            *last = Some(Self { taken, times });
+        }
+        loads
     }
 }
 
@@ -181,14 +256,26 @@ fn run(shared: &Shared) {
     let mut sampler = None;
     let mut last = None;
     let mut problem = None;
+    let mut map = None;
+    let mut glance: Option<Glance> = None;
+    let mut beat = None;
     loop {
-        let mut bench = shared.wait(last);
+        let (mut bench, sample) = shared.wait(last, beat);
         if bench.mode == Mode::Stop {
             return;
         }
+        if !sample {
+            drop(bench);
+            beat = Some(Instant::now());
+            if let Some(map) = &map {
+                shared.beat(map, &mut glance);
+            }
+            continue;
+        }
         let poke = bench.begin();
         if std::mem::take(&mut bench.reset) {
-            sampler = bench.map.clone().map(Sampler::new);
+            map.clone_from(&bench.map);
+            sampler = map.clone().map(Sampler::new);
         }
         let mode = bench.mode;
         let roster = bench.roster.clone();
@@ -278,6 +365,55 @@ mod tests {
         bench.reset = true;
         assert!(!bench.keeps(Mode::Running));
         assert!(!bench.begin());
+    }
+
+    #[test]
+    fn quick_looks_are_for_moving_bars_only() {
+        let mut bench = Bench {
+            mode: Mode::Running,
+            ..Bench::default()
+        };
+        assert!(!bench.beats());
+        bench.bars = Bars::Moving;
+        assert!(bench.beats());
+        bench.reset = true;
+        assert!(!bench.beats());
+        bench.reset = false;
+        bench.mode = Mode::Idle;
+        assert!(!bench.beats());
+    }
+
+    #[test]
+    fn a_counter_that_goes_back_costs_one_look_and_no_more() {
+        use corelane_core::meter::{Bank, Core};
+        let core = Core {
+            processors: vec![0],
+            ..Core::default()
+        };
+        let map = CoreMap::One(Bank { cores: vec![core] });
+        let start = Instant::now();
+        let mut last = None;
+        let mut look = |beat, idle, user| {
+            let times = CpuTimes {
+                idle,
+                kernel: idle,
+                user,
+            };
+            Glance::look(&mut last, &map, start + BEAT * beat, vec![times])
+        };
+        let load = |busy, total| Some(vec![vec![Load { busy, total }]]);
+        assert_eq!(look(0, 100, 0), None);
+        assert_eq!(look(1, 150, 50), load(50, 100));
+        assert_eq!(look(2, 140, 60), None);
+        // Compared with the look before the bad one.
+        assert_eq!(look(3, 200, 100), load(50, 100));
+        // After a break the counters only start again.
+        assert_eq!(look(7, 600, 100), None);
+        assert_eq!(look(8, 600, 200), load(100, 100));
+        // Counters that stay behind are taken as they are in the end.
+        assert_eq!(look(9, 0, 200), None);
+        assert_eq!(look(12, 0, 300), None);
+        assert_eq!(look(13, 0, 400), load(100, 100));
     }
 
     #[test]

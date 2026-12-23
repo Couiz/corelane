@@ -16,6 +16,7 @@ pub mod icon;
 pub mod model;
 pub mod palette;
 pub mod scene;
+pub mod spectrum;
 pub mod wide;
 
 #[cfg(windows)]

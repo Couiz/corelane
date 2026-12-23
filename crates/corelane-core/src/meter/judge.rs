@@ -161,6 +161,7 @@ pub(super) fn interval(a: u64, b: u64, g: Option<u64>) -> Reading {
             b: exact(b),
             name: "game".into(),
             more: 0,
+            since: 0,
             g,
             x: None,
             inconsistent: false,
