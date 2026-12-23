@@ -5,7 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -52,6 +52,8 @@ const MOTION: usize = 1;
 /// It comes round twice a frame, in milliseconds. Windows is not exact
 /// enough to be asked for every frame just once.
 const MOTION_EVERY: u32 = 16;
+/// How long a long title stays before it moves on by a letter.
+const SCROLL_EVERY: Duration = Duration::from_millis(200);
 
 fn bytes<T>() -> u32 {
     u32::try_from(size_of::<T>()).unwrap_or_default()
@@ -95,15 +97,14 @@ struct Font(HFONT);
 
 impl Font {
     fn new(style: Style, dpi: u32) -> Option<Self> {
-        let weight = if matches!(style, Style::Title | Style::Bold) {
-            FW_SEMIBOLD
-        } else {
-            FW_NORMAL
+        let weight = match style {
+            Style::Bold => FW_SEMIBOLD,
+            Style::Body => FW_NORMAL,
         };
         // SAFETY: the face name is a terminated static string.
         let font = unsafe {
             CreateFontW(
-                -scale(style.height(), dpi),
+                -scale(Style::HEIGHT, dpi),
                 0,
                 0,
                 0,
@@ -136,20 +137,16 @@ impl Drop for Font {
 
 struct Fonts {
     dc: Dc,
-    title: Font,
     bold: Font,
     body: Font,
-    small: Font,
 }
 
 impl Fonts {
     fn new(dpi: u32) -> Option<Self> {
         Some(Self {
             dc: Dc::new()?,
-            title: Font::new(Style::Title, dpi)?,
             bold: Font::new(Style::Bold, dpi)?,
             body: Font::new(Style::Body, dpi)?,
-            small: Font::new(Style::Small, dpi)?,
         })
     }
 
@@ -163,10 +160,8 @@ impl Fonts {
         measure: bool,
     ) -> Rect {
         let font = match style {
-            Style::Title => &self.title,
             Style::Bold => &self.bold,
             Style::Body => &self.body,
-            Style::Small => &self.small,
         };
         // Centring is for drawing only: asked to centre while it measures,
         // Windows answers with half the height. A line may be taller than
@@ -409,6 +404,8 @@ pub(super) struct Flyout {
     window: Cell<HWND>,
     toggle: Cell<Toggle>,
     input: Cell<Interaction>,
+    /// When the core map was opened, from which a long title moves.
+    opened: Cell<Option<Instant>>,
     frame: RefCell<Option<Rc<Frame>>>,
 }
 
@@ -453,6 +450,7 @@ impl Flyout {
         let fonts = Rc::new(Fonts::new(dpi)?);
         corners(hwnd);
         self.input.set(Interaction::default());
+        self.opened.set(Some(Instant::now()));
         let scene = app.scene();
         let mut display = flyout::layout(&scene, dpi, self.input.get(), fonts.as_ref());
         if keyboard {
@@ -539,6 +537,10 @@ impl Flyout {
         };
         let dpi = old.dpi;
         let mut input = self.input.get();
+        input.scroll = self.opened.get().map_or(0, |at| {
+            let steps = at.elapsed().as_millis() / SCROLL_EVERY.as_millis();
+            usize::try_from(steps).unwrap_or_default()
+        });
         let display = flyout::layout(scene, dpi, input, old.fonts.as_ref());
         input.focus = input
             .focus
@@ -580,7 +582,8 @@ impl Flyout {
         );
     }
 
-    /// Shows a frame in which only bars moved, in the same bitmap.
+    /// Shows a frame in which only bars and the title moved, in the same
+    /// bitmap.
     fn touch(&self, old: &Frame, display: Display, parts: &[Rect]) {
         if parts.is_empty() {
             return;
@@ -846,7 +849,7 @@ mod tests {
         for dpi in [96, 192] {
             let fonts = Fonts::new(dpi).unwrap();
             let text = "Game & app";
-            let (width, height) = fonts.size(text, Style::Title, None);
+            let (width, height) = fonts.size(text, Style::Bold, None);
             assert!(width > 0 && height > 0);
             let area = Rect::new(10, 10, width, height);
             let display = Display {
@@ -855,7 +858,7 @@ mod tests {
                 texts: vec![Text {
                     rect: area,
                     value: text.into(),
-                    style: Style::Title,
+                    style: Style::Bold,
                     colour: 0xff_ff_ff,
                     wrap: false,
                 }],
@@ -885,10 +888,10 @@ mod tests {
     fn a_line_is_as_tall_alone_as_it_is_wrapped() {
         for dpi in [96, 144, 192] {
             let fonts = Fonts::new(dpi).unwrap();
-            for style in [Style::Title, Style::Bold, Style::Body, Style::Small] {
+            for style in [Style::Bold, Style::Body] {
                 let (_, alone) = fonts.size("Ag", style, None);
                 assert_eq!(alone, fonts.size("Ag", style, Some(1000)).1);
-                assert!(alone >= scale(style.height(), dpi));
+                assert!(alone >= scale(Style::HEIGHT, dpi));
             }
         }
     }
@@ -907,14 +910,14 @@ mod tests {
     fn a_line_taller_than_its_box_keeps_its_tails() {
         let rows = |height: i32| {
             let fonts = Fonts::new(96).unwrap();
-            let (width, line) = fonts.size("g", Style::Title, None);
+            let (width, line) = fonts.size("g", Style::Bold, None);
             let display = Display {
                 width: width + 4,
                 height: line + 20,
                 texts: vec![Text {
                     rect: Rect::new(2, 10 + (line - height) / 2, width, height),
                     value: "g".into(),
-                    style: Style::Title,
+                    style: Style::Bold,
                     colour: 0xff_ff_ff,
                     wrap: false,
                 }],
@@ -931,7 +934,7 @@ mod tests {
                 .filter(|row| row.iter().any(|&[b, g, r, _]| b | g | r != 0))
                 .count()
         };
-        let line = Fonts::new(96).unwrap().size("g", Style::Title, None).1;
+        let line = Fonts::new(96).unwrap().size("g", Style::Bold, None).1;
         assert!(rows(line) > 0);
         assert_eq!(rows(line), rows(line - 8));
     }

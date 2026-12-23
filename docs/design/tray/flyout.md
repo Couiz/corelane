@@ -1,12 +1,22 @@
-312 px, drawn as a stack of classic Winamp windows. Nothing is copied from a skin: metal, bevels, gold stripes, lettering (5×6 pixels) and seven-segment digits are drawn in code. One look for light and dark taskbars; contrast themes keep system colors.
+312 px, drawn as a stack of classic Winamp windows. Nothing is copied from a skin: metal, bevels, gold stripes, lettering and seven-segment digits are drawn in code. The measure is the 2.91 base skin, never general taste: a change has to bring a proportion, weight or color closer to it. One look for light and dark taskbars; contrast themes keep system colors.
 
 | Window | Contents |
 |---|---|
-| CORELANE | State sign and time since the oldest game started (mm:ss, h:mm from an hour), game or state as the song title, floored minimum share, lamps KEPT/ALERT/UNCLEAR, GAME, APPS, reason if any |
+| CORELANE | State sign and time since the oldest game started (mm:ss, h:mm from an hour), game or state as the song title, floored minimum share after “≥”, glowing words KEPT/ALERT/UNCLEAR, GAME, APPS, reason if any |
 | One per bank | Mean load in digits, bars, Assigned and Extra marks |
-| ALERTS | Repair as a silver button, live alert, earlier alerts as a list |
+| ALERTS | Repair as a silver button with a green lamp, live alert, earlier alerts as a list with the time on the right |
 
-Match the tray: the same bars at the same moment ([motion](icon.md#tray)), on a black display with #182129 dots, 48 px high in rows of 3. “Game cores” above “Other cores” (“P cores”/“E cores” on hybrids). GetSystemCpuSetInformation maps siblings. Bars show “Total load”, exact mean sibling busy fraction from NtQuerySystemInformation(SystemProcessorPerformanceInformation) deltas: 100 ms while the flyout is open, falling as [the icon specification](icon.md#tray) says. Verdicts always use one-second deltas. Pause marks replace idle bars where every sibling reports Parked. “Other cores parked” explains the lower alert.
+| Part | Measure in pixels of the skin |
+|---|---|
+| Window | Dark edge, light inside it, and a line engraved around the contents 5 px in. Metal is lit from the middle both ways, with a 4×4 ordered grain |
+| Title bar | Smooth capitals 6 high with 1.85 stems, stripes 7 high with dark edges and rounded ends, thin load sign, dull gold cross on a dark plate |
+| Lettering | 4×6 with single strokes, capitals only. Text with other letters, wrapped notices and the list use Arial 11 |
+| Clock | Digits 9×13, one-pixel strokes, 12 apart, no unlit segments |
+| Load | The same digits twice as large, a one only as wide as it looks |
+| Display | Dots every 2 px, blue dotted scale left of and under the bars, bars three quarters of their pitch |
+| Long title | Moves on by a letter every 200 ms while the flyout is open, “***” before it starts again |
+
+Match the tray: the same bars at the same moment ([motion](icon.md#tray)), on a black display with #181829 dots, 48 px high in rows of 3. “Game cores” above “Other cores” (“P cores”/“E cores” on hybrids). GetSystemCpuSetInformation maps siblings. Bars show “Total load”, exact mean sibling busy fraction from NtQuerySystemInformation(SystemProcessorPerformanceInformation) deltas: 100 ms while the flyout is open, falling as [the icon specification](icon.md#tray) says. Verdicts always use one-second deltas. Pause marks replace idle bars where every sibling reports Parked. “Other cores parked” explains the lower alert.
 
 The controller identifies “Hades” including children. Overlapping windows identify “Managed apps” only. “Assigned” blocks show each group’s exact union of GetProcessDefaultCpuSets at readback, one block per physical core with any selected sibling. “Extra” stripes flag unexpected defaults. These indicate permission, never execution. Hide affected rows and withhold checks for “App assignments unknown” or “Game unrestricted”.
 
@@ -20,6 +30,6 @@ Tray states supply “No game”, “Paused”, “Stopped” with reason. Singl
 
 Click/Select above Shell_NotifyIconGetRect, work-area clamped. Tab, Enter/Space, Escape/outside dismissal. Keep native right-click. Cut timelines and diagnostic sheets.
 
-Text, digits and marks on a display reach ≥6:1, game against apps ≥1.7:1, lettering on the metal ≥4.5:1, switched-off lettering ≥3:1, button text ≥7:1. Load, cap and alert against the display ≥3.9:1. Forced colors use CanvasText/Canvas, checkers and hatching.
+Text, digits and marks on a display reach ≥6:1, game against apps ≥1.7:1, lettering on the metal ≥4.5:1 (on its own glow too), switched-off lettering ≥3:1, button text ≥7:1. Load, cap and alert against the display ≥3.9:1. Forced colors use CanvasText/Canvas, checkers and hatching.
 
 Eight days including tests.

@@ -2,14 +2,13 @@
 //! draws the text over the finished bitmap.
 
 mod draw;
-mod glyph;
 mod layout;
 mod pixel;
 mod place;
 
 pub use draw::{Pattern, Shape, paint, repaint};
-pub use glyph::Glyph;
 pub use layout::{Interaction, Measure, layout, scale};
+pub use pixel::Sign;
 pub use place::{Toggle, place};
 
 use crate::palette::Colour;
@@ -54,28 +53,18 @@ impl Rect {
     }
 }
 
-/// The four fonts used by the panel.
+/// The fonts used where the lettering of the panel does not do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
-    /// Game name or state.
-    Title,
-    /// Bank names and actions.
+    /// Actions.
     Bold,
-    /// Notices and proof.
+    /// Everything else.
     Body,
-    /// Captions and history.
-    Small,
 }
 
 impl Style {
     /// Height in device-independent pixels.
-    pub fn height(self) -> i32 {
-        match self {
-            Self::Title => 15,
-            Self::Bold | Self::Body => 13,
-            Self::Small => 12,
-        }
-    }
+    pub const HEIGHT: i32 = 11;
 }
 
 /// A run of text clipped to its box.
@@ -124,6 +113,10 @@ pub struct Display {
     pub panel: Colour,
     /// In paint order.
     pub shapes: Vec<Shape>,
+    /// The letters of the title, over the shapes.
+    pub song: Vec<Shape>,
+    /// The display they are on.
+    pub strip: Rect,
     /// Drawn over the shapes.
     pub texts: Vec<Text>,
     /// In tab order.
@@ -131,11 +124,12 @@ pub struct Display {
 }
 
 impl Display {
-    /// What to paint again when only bars moved since another picture, or
-    /// nothing if more than that changed.
+    /// What to paint again when only bars and the title moved since another
+    /// picture, or nothing if more than that changed.
     pub fn damage(&self, old: &Self) -> Option<Vec<Rect>> {
         let same = (self.width, self.height, self.panel) == (old.width, old.height, old.panel)
             && self.shapes.len() == old.shapes.len()
+            && self.strip == old.strip
             && self.texts == old.texts
             && self.targets == old.targets;
         if !same {
@@ -147,6 +141,7 @@ impl Display {
             .zip(&old.shapes)
             .filter(|(new, old)| new != old)
             .map(|(new, old)| (new.rect == old.rect && bar(new) && bar(old)).then_some(new.rect))
+            .chain((self.song != old.song).then_some(Some(self.strip)))
             .collect()
     }
 

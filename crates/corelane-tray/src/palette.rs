@@ -68,7 +68,9 @@ pub struct Palette {
     /// Edges in the shade.
     pub shade: Colour,
     /// The stripes of a title bar from the top.
-    pub gold: [Colour; 6],
+    pub gold: [Colour; 5],
+    /// The scale beside the bars.
+    pub axis: [Colour; 2],
     /// Lettering on the metal.
     pub fg: Colour,
     /// Lettering that is switched off.
@@ -77,8 +79,6 @@ pub struct Palette {
     pub lit: Colour,
     /// Chosen text on a display.
     pub bright: Colour,
-    /// Segments that are not lit.
-    pub ghost: Colour,
     /// Alerts.
     pub warn: Colour,
     /// Stop sign.
@@ -102,6 +102,8 @@ pub struct Palette {
     /// A button: its face, its face under the pointer, the edge in the
     /// light, the edge in the shade, and the lettering.
     pub button: [Colour; 5],
+    /// Its lamp when it can be pressed.
+    pub led: Colour,
     /// Outline in a contrast theme.
     pub highlight: Option<Colour>,
 }
@@ -144,12 +146,12 @@ impl Appearance {
                 metal: [canvas; 2],
                 shine: text,
                 shade: text,
-                gold: [canvas, text, canvas, canvas, text, canvas],
+                gold: [text, canvas, canvas, canvas, text],
+                axis: [canvas; 2],
                 fg: text,
                 dim: text,
                 lit: text,
                 bright: text,
-                ghost: canvas,
                 warn: text,
                 stop: text,
                 ok: text,
@@ -161,21 +163,20 @@ impl Appearance {
                 dots: canvas,
                 hover: canvas,
                 button: [canvas, canvas, text, text, text],
+                led: text,
                 highlight: Some(highlight),
             };
         }
         Palette {
-            metal: [0x1f_1f_2b, 0x3a_38_5a],
-            shine: 0x62_62_73,
-            shade: 0x0b_0b_14,
-            gold: [
-                0x40_3a_2c, 0xff_ef_a6, 0xd0_d3_dc, 0x44_3e_33, 0xd4_bd_7b, 0x9a_84_44,
-            ],
-            fg: 0xf4_f4_fa,
-            dim: 0x8c_8c_a2,
+            metal: [0x1a_1a_28, 0x38_38_5a],
+            shine: 0x66_66_74,
+            shade: 0x0f_0f_17,
+            gold: [0xec_ce_7a, 0xff_ff_ff, 0x45_41_3c, 0xa3_94_6a, 0xec_ce_7a],
+            axis: [0x00_52_84, 0x5e_95_ea],
+            fg: 0xff_ff_ff,
+            dim: 0x8c_8c_9c,
             lit: 0x00_e2_00,
             bright: 0xff_ff_ff,
-            ghost: 0x08_24_0c,
             warn: 0xff_99_58,
             stop: 0xff_7c_72,
             ok: 0x00_e2_00,
@@ -184,9 +185,10 @@ impl Appearance {
             cap: 0x96_96_96,
             alert: 0xff_99_58,
             screen: 0,
-            dots: 0x18_21_29,
+            dots: 0x18_18_29,
             hover: 0x00_00_c6,
-            button: [0xbd_ce_d6, 0xd8_e6_ec, 0xef_fd_ff, 0x69_79_87, 0x18_1c_2c],
+            button: [0xbd_ce_d6, 0xd5_de_f2, 0xef_ff_ff, 0x4a_5a_6b, 0x2f_37_4d],
+            led: 0x00_d6_00,
             highlight: None,
         }
     }
@@ -260,6 +262,16 @@ mod tests {
                 assert!(ratio(panel.warn, metal) >= 4.5);
                 assert!(ratio(panel.lit, metal) >= 4.5);
                 assert!(ratio(panel.dim, metal) >= 3.);
+                // A lit word at the brightest point of its glow.
+                for (ink, most) in [(panel.lit, 3), (panel.warn, 1), (panel.fg, 3)] {
+                    let mut glow = metal.to_le_bytes();
+                    for (under, over) in glow.iter_mut().zip(ink.to_le_bytes()) {
+                        let mixed = u16::from(*under) * (16 - most) + u16::from(over) * most;
+                        *under = u8::try_from(mixed / 16).unwrap();
+                    }
+                    let glow = Colour::from_le_bytes(glow);
+                    assert!(ratio(ink, glow) >= 4.5, "{ink:06x} {}", ratio(ink, glow));
+                }
             }
             assert!(ratio(panel.bright, panel.hover) >= 7.);
             let [face, over, _, _, ink] = panel.button;
