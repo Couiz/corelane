@@ -209,23 +209,9 @@ impl Shared {
 
     /// Changes the status and tells the window, without waiting for it.
     fn set(&self, status: Status) {
-        let running = status == Status::Running;
         let now = meter::clock();
+        self.bench().enter(&status, now);
         self.board().set(status);
-        {
-            let mut bench = self.bench();
-            if bench.mode != meter::Mode::Stop {
-                bench.mode = if running {
-                    meter::Mode::Running
-                } else {
-                    meter::Mode::Idle
-                };
-            }
-            if !running {
-                bench.reset = true;
-                bench.view.rest(now);
-            }
-        }
         self.poke();
         self.wake();
     }
@@ -432,7 +418,7 @@ fn serve(config: Config, topology: &Topology, inbox: &Inbox, shared: &Shared) ->
         }
         match report {
             run::Report::Roster(roster) => {
-                shared.bench().roster = roster;
+                shared.bench().enrol(roster);
                 shared.poke();
                 shared.wake();
             }

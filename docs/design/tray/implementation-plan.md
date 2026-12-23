@@ -159,7 +159,7 @@ If the thread cannot be started, corelane says so in the log and keeps the stati
 
 - `CALLBACK`: `WM_CONTEXTMENU` opens the native menu exactly as today. `NIN_SELECT` and `NIN_SELECT | NINF_KEY` now toggle the flyout instead of opening the menu.
 - `busy` (a menu or a message is open) keeps the flyout from opening. Opening the menu or a message while the flyout is open hides the flyout by deactivation; nothing else is needed.
-- Hotkeys go to the main window (`WM_HOTKEY`) and are untouched. A pause by hotkey while the flyout is open changes the status, the next `NEWS` composes a `Paused` scene, and the flyout repaints as the solo "Paused" panel.
+- Hotkeys go to the main window (`WM_HOTKEY`) and are untouched. A pause by hotkey while the flyout is open changes the status, the next `NEWS` composes a `Paused` scene, and the flyout repaints as "Paused". The cores stay on it and the meter goes on, without a game.
 - The flyout never opens a message box: a failed fix is said in the flyout and in the log.
 - `Action`, `menu()`, `Board`, notifications: unchanged.
 
@@ -448,7 +448,7 @@ Tests (Linux, fixed-width `Measure`): height of the main states at 96 dpi; every
 | State | Icon | Title · subtitle | Badge | Banks |
 | ----- | ---- | ---------------- | ----- | ----- |
 | `Starting` | lanes | Starting | none | none (solo) |
-| `Paused` | pause | Paused | none | none (solo) |
+| `Paused` | pause | Paused | none | loads only, no marks |
 | `Stopped(why)` | stop | Stopped · first line of `why` | none | none (solo) |
 | `Running`, no fresh reading | lanes | Running | none | none (solo) |
 | running, no game | bars, desktop rows | No game | none | loads only |
