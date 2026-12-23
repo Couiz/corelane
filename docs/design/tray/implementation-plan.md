@@ -192,7 +192,7 @@ pub struct CpuTimes { pub idle: u64, pub kernel: u64, pub user: u64 }   // kerne
 pub struct Load { pub busy: u64, pub total: u64 }                       // a fraction, kept exact
 ```
 
-Between two snapshots `a` (earlier) and `b` of one processor: `total = Δkernel + Δuser`, `busy = total − Δidle`, all with `checked_sub`; a counter that went backwards, or `Δidle > total`, makes the pair unusable (`None`), and the tick has no reading.
+Between two snapshots `a` (earlier) and `b` of one processor: `total = Δkernel + Δuser`, `busy = total − Δidle`, all with `checked_sub`; a counter that went backwards, or `Δidle > total`, makes the pair unusable (`None`), and the tick has no reading. Windows now and then takes idle time back, from `idle` and `kernel` alike and by up to a few hundred milliseconds. So snapshots of one pass, and the bounds below, only compare the busy time, `kernel + user − idle`, which that leaves as it was. A tick without a reading leaves the last one on the screen until it is three seconds old.
 
 - **Load of a physical core** (what a bar shows, "Total load"): `Load { busy: Σ busy, total: Σ total }` over its siblings, between `before` of the previous tick and `before` of this one. This is the mean of the siblings' busy fractions (their `total`s agree to within a clock tick).
 - **Load of an icon bin**: the same sum over every logical processor in the bin, which is the mean weighted by logical count the icon specification asks for.
@@ -231,7 +231,7 @@ impl Sampler { pub fn new(map: CoreMap) -> Self; pub fn tick(&mut self, tick: Ti
 
 The sampler keeps the previous tick's `before`, `after` and per-process `cpu_time`. The first tick after `new` or `forget` returns `None`.
 
-Processes are read between `before` and `after` of their tick. So the interval any process delta covers lies inside `[before₍ₖ₋₁₎, afterₖ]` (outer) and contains `[after₍ₖ₋₁₎, beforeₖ]` (inner). The counters only grow, so for the busy time of a bank:
+Processes are read between `before` and `after` of their tick. So the interval any process delta covers lies inside `[before₍ₖ₋₁₎, afterₖ]` (outer) and contains `[after₍ₖ₋₁₎, beforeₖ]` (inner). The busy time only grows, so for the busy time of a bank:
 
 ```text
 A_min = Σ busy(after₍ₖ₋₁₎ → beforeₖ) over the upper bank's logical processors
@@ -496,7 +496,7 @@ Verify, then CI. No behaviour changes for a user: nothing consumes the new repor
 
 **2.2** `meter/times.rs` with tests: a delta of two snapshots; idle included in kernel; a counter going backwards is `None`; core load sums siblings; percent and pixel rounding (half rounds up); `total == 0`.
 
-**2.3** `meter/windows.rs`: `processor_times`, `MeterError { Os(i32) , Malformed }` with `Display`. `Cargo.toml` features. Tests (Windows, CI): as many entries as `topology::detect()` has processors on a single-group machine; two calls 50 ms apart: no counter decreases and `busy ≤ total` for every processor; **calibration**: spin one thread for 300 ms between two calls; this process's `GetProcessTimes` delta (through `System::measure` of `System.key(std::process::id())`) is at most the machine's total busy delta over the bracketing snapshots plus one clock tick (156 250) per logical processor, and at least 200 ms. The tolerance is for the test only.
+**2.3** `meter/windows.rs`: `processor_times`, `MeterError { Os(i32) , Malformed }` with `Display`. `Cargo.toml` features. Tests (Windows, CI): as many entries as `topology::detect()` has processors on a single-group machine; two calls 50 ms apart: the busy time of no processor decreases; **calibration**: spin one thread for 300 ms between two calls; this process's `GetProcessTimes` delta (through `System::measure` of `System.key(std::process::id())`) is at most the machine's total busy delta over the bracketing snapshots plus one clock tick (156 250) per logical processor, and at least 200 ms. The tolerance is for the test only.
 
 **2.4** `process/windows.rs`: `Measured`, `System::measure`, with the tests of 2.3.
 

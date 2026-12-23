@@ -92,8 +92,8 @@ mod tests {
         let after = processor_times().unwrap();
         assert_eq!(before.len(), after.len());
         for (start, end) in before.into_iter().zip(after) {
-            let load = end.since(start).unwrap();
-            assert!(load.busy <= load.total);
+            // The idle time alone can go back over so short a time.
+            assert!(end.busy_since(start).is_some());
         }
     }
 
@@ -121,7 +121,7 @@ mod tests {
         let after = processor_times().unwrap();
         let allowance = 156_250_u64.saturating_mul(u64::try_from(before.len()).unwrap());
         let busy = before.into_iter().zip(after).fold(0_u64, |sum, (a, b)| {
-            sum.saturating_add(b.since(a).unwrap().busy)
+            sum.saturating_add(b.busy_since(a).unwrap())
         });
         assert!(elapsed >= 2_000_000, "process time {elapsed}");
         assert!(

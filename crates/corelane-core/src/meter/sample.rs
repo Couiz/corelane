@@ -189,13 +189,15 @@ impl Bank {
         let mut readings = Vec::new();
         for core in &self.cores {
             let load = core.load(&previous.before, tick.before)?;
-            let inner = core.load(&previous.after, tick.before)?;
-            let outer = core.load(&previous.before, tick.after)?;
-            // Reject a backwards counter even inside a single pass.
-            core.load(&previous.before, &previous.after)?;
-            core.load(tick.before, tick.after)?;
-            bounds.min = bounds.min.checked_add(inner.busy)?;
-            bounds.max = bounds.max.checked_add(outer.busy)?;
+            let inner = core.busy(&previous.after, tick.before)?;
+            let outer = core.busy(&previous.before, tick.after)?;
+            // Reject busy time that goes back even inside a single pass.
+            // Idle time does now and then, and is no reason to lose the
+            // whole reading.
+            core.busy(&previous.before, &previous.after)?;
+            core.busy(tick.before, tick.after)?;
+            bounds.min = bounds.min.checked_add(inner)?;
+            bounds.max = bounds.max.checked_add(outer)?;
             readings.push(CoreReading {
                 cpu: core.processors.first().copied()?,
                 load,
@@ -559,6 +561,40 @@ mod tests {
         );
         s.forget();
         assert!(tick(&mut s, 20, &r, &measures(20)).is_none());
+    }
+
+    #[test]
+    fn idle_time_taken_back_inside_a_pass_keeps_the_reading() {
+        let mut s = sampler();
+        let mut look = |before: (u64, u64), after: (u64, u64)| {
+            let times = |(idle, user)| {
+                [CpuTimes {
+                    idle,
+                    kernel: idle,
+                    user,
+                }; 4]
+            };
+            s.tick(Tick {
+                before: &times(before),
+                after: &times(after),
+                parked: &[],
+                roster: &Roster::default(),
+                measured: &BTreeMap::new(),
+            })
+        };
+        assert!(look((100, 0), (80, 1)).is_none());
+        // Taken back in the pass before, then in this one.
+        for (before, after) in [((190, 10), (170, 11)), ((280, 20), (281, 20))] {
+            let reading = look(before, after).unwrap();
+            let load = Load {
+                busy: 20,
+                total: 200,
+            };
+            assert_eq!(reading.upper.first().unwrap().load, load);
+            assert_eq!(reading.lower.first().unwrap().load, load);
+        }
+        // Busy time never goes back.
+        assert!(look((380, 30), (380, 29)).is_none());
     }
 
     #[test]
