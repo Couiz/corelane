@@ -132,26 +132,17 @@ pub(crate) fn check(folder: &Path, skin: Option<OsString>) -> Result<Checked, St
     let name = skin.to_string_lossy().into_owned();
     let look = match Choice::from_id(&name) {
         Some(Choice::BuiltIn(skin)) => Ok(*skin.look()),
-        Some(Choice::Own(name)) if !ends_like_a_file(&name) => files::read(folder, &name),
+        Some(Choice::Own(name)) if files::stem(&name).is_none() => files::read(folder, &name),
         _ => read(Path::new(&skin)),
     };
     checked.add(&name, look);
     Ok(checked)
 }
 
-fn ends_like_a_file(name: &str) -> bool {
-    Path::new(name)
-        .extension()
-        .is_some_and(|ending| ending.eq_ignore_ascii_case("toml"))
-}
-
 /// Reads a file that was named by whoever runs this.
 fn read(file: &Path) -> Result<Look, Vec<String>> {
     let text = config::read(file).map_err(|error| vec![text::unreadable(file, &error)])?;
-    Look::parse(&text).map_err(|found| {
-        let line = |error| format!("{}, {error}", file.display());
-        found.iter().map(line).collect()
-    })
+    files::parse(&file.display().to_string(), &text)
 }
 
 impl Checked {
@@ -185,9 +176,9 @@ pub(crate) fn created(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use corelane_core::skin::BuiltIn;
+    use corelane_test_support::TempDir;
 
     use super::*;
-    use crate::init::tests::Folder;
 
     fn parsed(args: &[&str]) -> Result<Option<Skin>, OsString> {
         parse(args.iter().map(OsString::from))
@@ -237,8 +228,8 @@ mod tests {
 
     #[test]
     fn a_new_skin_is_a_copy_under_a_name_of_its_own() {
-        let folder = Folder::new("skins");
-        let skins = folder.0.join("corelane").join("skins");
+        let folder = TempDir::new("skins");
+        let skins = folder.path().join("corelane").join("skins");
         let first = create(&skins, None, None).unwrap();
         assert_eq!(first, skins.join("My skin.toml"));
         let second = create(&skins, None, Some("Classic")).unwrap();
@@ -260,14 +251,14 @@ mod tests {
 
     #[test]
     fn a_check_says_what_is_wrong_and_what_is_hard_to_read() {
-        let folder = Folder::new("skins-check");
-        let nothing = check(&folder.0, None).unwrap();
+        let folder = TempDir::new("skins-check");
+        let nothing = check(folder.path(), None).unwrap();
         assert!(nothing.good.starts_with("There are no skins in "));
 
         let text = "[colors]\ntext = \"#111\"";
-        fs::write(folder.0.join("dark.toml"), text).unwrap();
-        fs::write(folder.0.join("wrong.toml"), "[colors]\ntxt = 1").unwrap();
-        let all = check(&folder.0, None).unwrap();
+        fs::write(folder.path().join("dark.toml"), text).unwrap();
+        fs::write(folder.path().join("wrong.toml"), "[colors]\ntxt = 1").unwrap();
+        let all = check(folder.path(), None).unwrap();
         assert!(
             all.good
                 .starts_with("dark can be used.\n  text on screen is hard to read")
@@ -277,13 +268,13 @@ mod tests {
                 .starts_with("wrong, line 2: there is no `txt` in [colors]")
         );
 
-        let one = |skin: OsString| check(&folder.0, Some(skin)).unwrap();
+        let one = |skin: OsString| check(folder.path(), Some(skin)).unwrap();
         assert_eq!(one("dark".into()).good, all.good);
         assert_eq!(one("wrong".into()).bad, all.bad);
         assert_eq!(one("corelane".into()).good, "corelane can be used.\n");
         assert_eq!(one("other".into()).bad, "there is no skin called other\n");
         // By its path, from anywhere.
-        let file = folder.0.join("wrong.toml");
+        let file = folder.path().join("wrong.toml");
         let bad = one(file.clone().into()).bad;
         assert!(
             bad.starts_with(&format!("{}, line 2: ", file.display())),

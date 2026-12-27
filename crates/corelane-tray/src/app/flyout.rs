@@ -1131,6 +1131,8 @@ unsafe extern "system" fn procedure(
 
 #[cfg(test)]
 mod tests {
+    use corelane_core::skin::files::Choice;
+
     use super::*;
     use crate::flyout::Text;
     use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
@@ -1234,7 +1236,7 @@ mod tests {
     fn keys_ask_only_for_what_the_menu_offers() {
         let stopped = Status::Stopped("why".into());
         for status in [Status::Starting, Status::Running, Status::Paused, stopped] {
-            let offered = model::menu(&status);
+            let offered = model::menu(&status, &[], &Choice::default());
             for key in [Action::Play, Action::Pause, Action::Open, Action::Reload] {
                 if let Some(action) = wanted(key, &status) {
                     assert!(

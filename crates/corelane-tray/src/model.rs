@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use corelane_core::config::{Hotkey, Hotkeys};
+use corelane_core::skin::files::Choice;
 
 /// What corelane is doing, as far as its icon tells.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -485,27 +486,13 @@ pub fn label(action: Action, keys: &Hotkeys) -> String {
     }
 }
 
-/// The skins to choose from, and which one is in use.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SkinMenu {
-    /// Their names, in the order of the menu.
-    pub names: Vec<String>,
-    /// The place of the one in use, if it is among them.
-    pub chosen: Option<usize>,
-}
-
 /// What was chosen from the menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Chosen {
     /// One of the actions.
     Action(Action),
-    /// The skin at a place in [`SkinMenu::names`].
+    /// The skin at this place among those the menu was made with.
     Skin(usize),
-}
-
-impl SkinMenu {
-    /// What else the menu of the skins offers, under them.
-    pub const ACTIONS: [Action; 2] = [Action::NewSkin, Action::SkinsFolder];
 }
 
 impl Chosen {
@@ -533,15 +520,6 @@ impl Chosen {
     }
 }
 
-/// What the item that opens the skins says.
-pub const SKINS: &str = "S&kin";
-
-/// A name as a menu item. There, `&` would underline the letter after it.
-#[must_use]
-pub fn menu_name(name: &str) -> String {
-    name.replace('&', "&&")
-}
-
 /// One line of the menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entry {
@@ -551,8 +529,18 @@ pub enum Entry {
     Separator,
     /// Something to choose.
     Item(Action),
-    /// The skins, in a menu of their own.
-    Skins,
+    /// A skin to choose.
+    Skin {
+        /// Its place among all of them.
+        at: usize,
+        /// What it is called. Every `&` is doubled: a single one would
+        /// underline the letter after it.
+        name: String,
+        /// Whether it is the one in use.
+        worn: bool,
+    },
+    /// More of the menu behind one item, with what that says.
+    More(&'static str, Vec<Self>),
 }
 
 /// corelane's name with its version, as the menu and the messages show it.
@@ -571,9 +559,23 @@ fn word(status: &Status) -> &'static str {
     }
 }
 
-/// The menu for a status, top to bottom.
+/// The menu for a status, top to bottom, with these skins to choose from and
+/// the one in use.
 #[must_use]
-pub fn menu(status: &Status) -> Vec<Entry> {
+pub fn menu(status: &Status, skins: &[Choice], worn: &Choice) -> Vec<Entry> {
+    let mut wardrobe: Vec<_> = (0..)
+        .zip(skins)
+        .map(|(at, skin)| Entry::Skin {
+            at,
+            name: skin.name().replace('&', "&&"),
+            worn: skin == worn,
+        })
+        .collect();
+    wardrobe.extend([
+        Entry::Separator,
+        Entry::Item(Action::NewSkin),
+        Entry::Item(Action::SkinsFolder),
+    ]);
     let own = match status {
         Status::Starting | Status::Running => [Action::Pause, Action::Reload],
         Status::Paused => [Action::Resume, Action::Reload],
@@ -586,7 +588,7 @@ pub fn menu(status: &Status) -> Vec<Entry> {
     entries.extend(own.map(Entry::Item));
     entries.extend([
         Entry::Item(Action::Edit),
-        Entry::Skins,
+        Entry::More("S&kin", wardrobe),
         Entry::Item(Action::Activity),
         Entry::Separator,
         Entry::Item(Action::Exit),
@@ -696,8 +698,12 @@ mod tests {
         [Status::Starting, Status::Running, Status::Paused, stopped()]
     }
 
+    fn plain_menu(status: &Status) -> Vec<Entry> {
+        menu(status, &[], &Choice::default())
+    }
+
     fn items(status: &Status) -> Vec<Action> {
-        menu(status)
+        plain_menu(status)
             .into_iter()
             .filter_map(|entry| match entry {
                 Entry::Item(action) => Some(action),
@@ -1329,7 +1335,6 @@ mod tests {
             assert_eq!(Chosen::from_id(chosen.id()), Some(chosen));
         }
         assert_eq!(Chosen::from_id(0), None);
-        assert_eq!(menu_name("Salt & Pepper"), "Salt && Pepper");
         assert_eq!(Action::from_id(0), None);
         assert_eq!(Action::from_id(11), None);
     }
@@ -1343,7 +1348,7 @@ mod tests {
                 .zip(["starting", "running", "paused", "not running"])
         {
             assert_eq!(
-                menu(&status)[..2],
+                plain_menu(&status)[..2],
                 [
                     Entry::Title(format!("corelane {version}: {word}")),
                     Entry::Separator
@@ -1373,28 +1378,59 @@ mod tests {
 
     #[test]
     fn every_item_of_a_menu_has_a_letter_of_its_own() {
-        for status in every_status() {
-            let mut letters: Vec<char> = items(&status)
-                .into_iter()
-                .map(|action| {
-                    let (_, rest) = action.label().split_once('&').unwrap();
-                    rest.chars().next().unwrap().to_ascii_lowercase()
-                })
-                .collect();
-            assert!(menu(&status).contains(&Entry::Skins));
-            letters.push('k');
-            assert!(SKINS.contains("&k"));
+        fn check(menu: &[Entry]) {
+            let mut letters = Vec::new();
+            for entry in menu {
+                let label = match entry {
+                    Entry::Item(action) => action.label(),
+                    Entry::More(label, inner) => {
+                        check(inner);
+                        label
+                    }
+                    _ => continue,
+                };
+                let (_, rest) = label.split_once('&').unwrap();
+                letters.push(rest.chars().next().unwrap().to_ascii_lowercase());
+            }
             let count = letters.len();
             letters.sort_unstable();
             letters.dedup();
-            assert_eq!(letters.len(), count, "{status:?}");
+            assert_eq!(letters.len(), count, "{menu:?}");
+        }
+        for status in every_status() {
+            check(&plain_menu(&status));
+        }
+    }
+
+    #[test]
+    fn the_skins_are_behind_one_item_with_a_mark_at_the_one_in_use() {
+        let skins = ["classic", "Salt & Pepper"].map(|id| Choice::from_id(id).unwrap());
+        for (worn, marks) in [(&skins[1], [false, true]), (&Choice::default(), [false; 2])] {
+            let menu = menu(&Status::Running, &skins, worn);
+            let more = menu.iter().find_map(|entry| match entry {
+                Entry::More(_, inner) => Some(inner),
+                _ => None,
+            });
+            let skin = |at, name: &str, worn| Entry::Skin {
+                at,
+                name: name.into(),
+                worn,
+            };
+            assert_eq!(
+                more.unwrap()[..3],
+                [
+                    skin(0, "Classic", marks[0]),
+                    skin(1, "Salt && Pepper", marks[1]),
+                    Entry::Separator
+                ]
+            );
         }
     }
 
     #[test]
     fn leaving_is_always_last_and_set_apart() {
         for status in every_status() {
-            let menu = menu(&status);
+            let menu = plain_menu(&status);
             assert_eq!(
                 menu[menu.len() - 2..],
                 [Entry::Separator, Entry::Item(Action::Exit)]

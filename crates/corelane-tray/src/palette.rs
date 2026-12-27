@@ -1,7 +1,7 @@
 //! The colours of the icon and of the core map: those of a skin, or of the
 //! system when a contrast theme is on.
 
-use corelane_core::skin::{Look, ROWS, Style};
+use corelane_core::skin::{Bars, Colours, Look, ROWS, Style};
 
 pub use corelane_core::skin::Colour;
 
@@ -47,64 +47,14 @@ pub enum IconPalette {
     Contrast(Contrast),
 }
 
-/// Colours of the core map. It looks the same on either taskbar, so there
-/// is one set for a skin and one for contrast themes.
+/// What the panel and its contents are drawn with: a skin, or the colours of a
+/// contrast theme in its place.
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
-    /// A window at the edges and in the middle.
-    pub metal: [Colour; 2],
-    /// Edges that catch the light.
-    pub shine: Colour,
-    /// Edges in the shade.
-    pub shade: Colour,
-    /// The stripes of a title bar from the top.
-    pub gold: [Colour; 5],
-    /// The cross that closes the map, and the plate under it.
-    pub close: [Colour; 2],
-    /// The scale beside the bars.
-    pub axis: [Colour; 2],
-    /// Lettering on a window.
-    pub fg: Colour,
-    /// Lettering that is switched off.
-    pub dim: Colour,
-    /// Text and digits on a display.
-    pub lit: Colour,
-    /// Chosen text on a display.
-    pub bright: Colour,
-    /// Alerts, and the bars of a live one.
-    pub warn: Colour,
-    /// Stop sign.
-    pub stop: Colour,
-    /// Game marks.
-    pub ok: Colour,
-    /// Managed app marks.
-    pub slate: Colour,
-    /// Rows of a bar, lowest first.
-    pub load: [Colour; ROWS],
-    /// Whether there is a gap between the rows.
-    pub split: bool,
-    /// The lines behind the bars at half and at full load.
-    pub lines: Option<Colour>,
-    /// The figures of the scale.
-    pub scale: Colour,
-    /// The number of a core that is not assigned.
-    pub unlit: Colour,
-    /// Falling caps, if there are any.
-    pub cap: Option<Colour>,
-    /// A display.
-    pub screen: Colour,
-    /// The dots on it.
-    pub dots: Option<Colour>,
-    /// The entry under the pointer.
-    pub hover: Colour,
-    /// The face of a key, and its face under the pointer.
-    pub key: [Colour; 2],
-    /// The edges of a key, from the light to the shade.
-    pub rim: [Colour; 4],
-    /// The lettering on a key.
-    pub ink: Colour,
-    /// The lamp on a key when it is on, and when it is off.
-    pub led: [Colour; 2],
+    /// Its colours.
+    pub colours: Colours,
+    /// Its bars.
+    pub bars: Bars,
     /// Which way all this is drawn.
     pub style: Style,
     /// Outline in a contrast theme.
@@ -142,36 +92,9 @@ impl Appearance {
         if let Some(contrast) = self.contrast {
             return contrast.panel();
         }
-        let c = &look.colours;
-        let [shine, shade] = c.edge;
         Palette {
-            metal: c.window,
-            shine,
-            shade,
-            gold: c.stripes,
-            close: c.close,
-            axis: c.axis,
-            fg: c.title,
-            dim: c.muted,
-            lit: c.text,
-            bright: c.selected,
-            warn: c.alert,
-            stop: c.stopped,
-            ok: c.game,
-            slate: c.apps,
-            load: look.bars.rows,
-            split: look.bars.split,
-            lines: look.bars.lines,
-            scale: c.scale,
-            unlit: c.number,
-            cap: look.bars.cap,
-            screen: c.screen,
-            dots: c.dots,
-            hover: c.hover,
-            key: c.key,
-            rim: c.key_edge,
-            ink: c.key_text,
-            led: c.lamp,
+            colours: look.colours,
+            bars: look.bars,
             style: look.style,
             highlight: None,
         }
@@ -187,33 +110,35 @@ impl Contrast {
             highlight,
         } = self;
         Palette {
-            metal: [canvas; 2],
-            shine: text,
-            shade: text,
-            gold: [text, canvas, canvas, canvas, text],
-            close: [text, canvas],
-            axis: [canvas; 2],
-            fg: text,
-            dim: text,
-            lit: text,
-            bright: text,
-            warn: text,
-            stop: text,
-            ok: text,
-            slate: text,
-            load: [text; ROWS],
-            split: false,
-            lines: None,
-            scale: text,
-            unlit: text,
-            cap: Some(text),
-            screen: canvas,
-            dots: None,
-            hover: canvas,
-            key: [canvas; 2],
-            rim: [text; 4],
-            ink: text,
-            led: [text, canvas],
+            colours: Colours {
+                window: [canvas; 2],
+                edge: [text; 2],
+                title: text,
+                muted: text,
+                stripes: [text, canvas, canvas, canvas, text],
+                close: [text, canvas],
+                screen: canvas,
+                dots: None,
+                text,
+                selected: text,
+                hover: canvas,
+                game: text,
+                apps: text,
+                alert: text,
+                stopped: text,
+                scale: text,
+                axis: [canvas; 2],
+                number: text,
+                key: [canvas; 2],
+                key_edge: [text; 4],
+                key_text: text,
+                lamp: [text, canvas],
+            },
+            bars: Bars {
+                rows: [text; ROWS],
+                cap: Some(text),
+                ..Bars::default()
+            },
             style: Style {
                 raised: true,
                 stripes: true,
@@ -287,19 +212,29 @@ mod tests {
             for other in [lowest, game] {
                 assert!(ratio(alert, other) >= 1.8);
             }
-            for ink in [panel.lit, panel.bright, panel.ok, panel.warn, panel.stop] {
-                assert!(ratio(ink, panel.screen) >= 7.);
+            for ink in [
+                panel.colours.text,
+                panel.colours.selected,
+                panel.colours.game,
+                panel.colours.alert,
+                panel.colours.stopped,
+            ] {
+                assert!(ratio(ink, panel.colours.screen) >= 7.);
             }
-            assert!(ratio(panel.slate, panel.screen) >= 6.);
-            assert!(ratio(panel.scale, panel.screen) >= 6.);
-            assert!(ratio(panel.unlit, panel.screen) >= 4.);
-            for metal in panel.metal {
-                assert!(ratio(panel.fg, metal) >= 7.);
-                assert!(ratio(panel.warn, metal) >= 4.5);
-                assert!(ratio(panel.lit, metal) >= 4.5);
-                assert!(ratio(panel.dim, metal) >= 3.);
+            assert!(ratio(panel.colours.apps, panel.colours.screen) >= 6.);
+            assert!(ratio(panel.colours.scale, panel.colours.screen) >= 6.);
+            assert!(ratio(panel.colours.number, panel.colours.screen) >= 4.);
+            for metal in panel.colours.window {
+                assert!(ratio(panel.colours.title, metal) >= 7.);
+                assert!(ratio(panel.colours.alert, metal) >= 4.5);
+                assert!(ratio(panel.colours.text, metal) >= 4.5);
+                assert!(ratio(panel.colours.muted, metal) >= 3.);
                 // A lit word at the brightest point of its glow.
-                for (ink, most) in [(panel.lit, 3), (panel.warn, 1), (panel.fg, 3)] {
+                for (ink, most) in [
+                    (panel.colours.text, 3),
+                    (panel.colours.alert, 1),
+                    (panel.colours.title, 3),
+                ] {
                     let mut glow = metal.to_le_bytes();
                     for (under, over) in glow.iter_mut().zip(ink.to_le_bytes()) {
                         let mixed = u16::from(*under) * (16 - most) + u16::from(over) * most;
@@ -309,17 +244,18 @@ mod tests {
                     assert!(ratio(ink, glow) >= 4.5, "{ink:06x} {}", ratio(ink, glow));
                 }
             }
-            assert!(ratio(panel.bright, panel.hover) >= 7.);
-            let ([face, over], ink) = (panel.key, panel.ink);
+            assert!(ratio(panel.colours.selected, panel.colours.hover) >= 7.);
+            let ([face, over], ink) = (panel.colours.key, panel.colours.key_text);
             assert!(ratio(ink, face) >= 7. && ratio(ink, over) >= 7.);
             for row in panel
-                .load
+                .bars
+                .rows
                 .into_iter()
-                .chain([panel.cap.unwrap(), panel.warn])
+                .chain([panel.bars.cap.unwrap(), panel.colours.alert])
             {
-                assert!(ratio(row, panel.screen) >= 3.9);
+                assert!(ratio(row, panel.colours.screen) >= 3.9);
             }
-            assert!(ratio(panel.ok, panel.slate) >= 1.7);
+            assert!(ratio(panel.colours.game, panel.colours.apps) >= 1.7);
         }
     }
 }

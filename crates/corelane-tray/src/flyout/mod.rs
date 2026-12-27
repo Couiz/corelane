@@ -48,6 +48,11 @@ impl Rect {
         let h = self.bottom().min(other.bottom()).saturating_sub(y);
         Self::new(x, y, w.max(0), h.max(0))
     }
+    /// Whether the two boxes have a point in common.
+    pub fn meets(self, other: Self) -> bool {
+        let both = self.within(other);
+        both.w > 0 && both.h > 0
+    }
     /// Whether this point is inside the box.
     pub fn contains(self, x: i32, y: i32) -> bool {
         (self.x..self.right()).contains(&x) && (self.y..self.bottom()).contains(&y)
@@ -155,7 +160,7 @@ impl Display {
             if new == old {
                 continue;
             }
-            parts.push(new.rect);
+            parts.push(new.damage(old));
             if new.rect != old.rect {
                 parts.push(old.rect);
             }
@@ -168,10 +173,7 @@ impl Display {
             // A line may be taller than its box.
             let Rect { x, y, w, h } = text.rect;
             let around = Rect::new(x, y - h, w, 3 * h);
-            parts.iter().any(|part| {
-                let both = part.within(around);
-                both.w > 0 && both.h > 0
-            })
+            parts.iter().any(|part| part.meets(around))
         });
         (!written).then_some(parts)
     }

@@ -73,9 +73,9 @@ For the terminal: `corelane skin new [NAME] [--from SKIN]`, `corelane skin check
 
 | Part | Where | What it does |
 |---|---|---|
-| Format | `corelane-core/src/skin/` | Parses a file into a `Skin`, with line and column for every problem, like `config`. Pure, tested on Linux |
+| Format | `corelane-core/src/skin/` | Parses a file into a `Look`, with the line of every problem. Pure, tested on Linux |
 | Built-in skins | `corelane-core/src/skin/*.toml` | `include_str!`, parsed by the same code |
-| Colours | `corelane-tray/src/palette.rs` | `Palette` and `IconPalette` come from a `Skin`, the taskbar and the contrast theme, once for each change |
+| Colours | `corelane-tray/src/palette.rs` | `Palette` and `IconPalette` come from a `Look`, the taskbar and the contrast theme |
 | Drawing | `corelane-tray/src/flyout/layout.rs` | Five places ask for the style: title bar, window frame, display, key, lamp. The four colours still written in this file move into the skin |
 | Menu | `model.rs`, `app/mod.rs` | The submenu |
 | Files | `corelane-core/src/skin/files.rs`, `app/skins.rs` | Names, lists and copies skins; reads them away from the window's thread |
@@ -102,7 +102,7 @@ The first row was read from a running tray on Windows. It may include some time 
 
 Three changes get there:
 
-1. **Repaint only what changed.** When the clock or a percentage changes, the whole window is painted into a new bitmap, which happens every second. Digits always keep seven segments, so the pictures can be compared shape by shape and only the difference is painted. In the prototype the result was the same pixel for pixel.
+1. **Repaint only what changed.** When the clock or a percentage changes, the whole window is painted into a new bitmap, which happens every second. Digits always keep seven segments, and what is left out leaves an empty shape behind, so the pictures can be compared shape by shape and only the difference is painted. Of a bar that is the rows that changed. In the prototype the result was the same pixel for pixel.
 2. **Move the icon at most ten times a second** while the map is open. Every change has Explorer draw the taskbar again. In Windows Sandbox that cost up to 18% of one core with the map pinned, against about 1% for the tray itself. The loads are only read ten times a second anyway.
 3. **Leave the icon alone while a full-screen game covers its taskbar.** Nobody sees it there. Measuring for alerts goes on.
 

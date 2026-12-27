@@ -87,39 +87,17 @@ pub(crate) fn created(path: &Path) -> String {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use std::path::PathBuf;
-
+mod tests {
     use corelane_core::config::{Config, STARTER};
+    use corelane_test_support::TempDir;
 
     use super::*;
 
-    /// A folder of its own for one test, removed when the test ends.
-    pub(crate) struct Folder(pub(crate) PathBuf);
-
-    impl Folder {
-        pub(crate) fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "corelane-cli-test-{}-init-{name}",
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for Folder {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[test]
     fn the_configuration_to_start_from_is_valid_and_does_nothing() {
-        let folder = Folder::new("starter");
+        let folder = TempDir::new("starter");
         // In a folder that is not there yet either.
-        let path = folder.0.join("corelane").join("config.toml");
+        let path = folder.path().join("corelane").join("config.toml");
 
         create(&path, STARTER).unwrap();
 
@@ -150,8 +128,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_configuration_that_is_there_is_not_touched() {
-        let folder = Folder::new("existing");
-        let path = folder.0.join("config.toml");
+        let folder = TempDir::new("existing");
+        let path = folder.path().join("config.toml");
         fs::write(&path, "schema = 1\n").unwrap();
 
         let error = create(&path, STARTER).unwrap_err();
@@ -162,8 +140,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_file_that_could_not_be_written_whole_is_not_left_behind() {
-        let folder = Folder::new("cut-short");
-        let path = folder.0.join("corelane").join("config.toml");
+        let folder = TempDir::new("cut-short");
+        let path = folder.path().join("corelane").join("config.toml");
 
         // The disk fills up with a part of the file written.
         let error = create_with(&path, |file| {
@@ -193,8 +171,8 @@ pub(crate) mod tests {
         /// delete it.
         const SHARE_READ_AND_WRITE: u32 = 0x1 | 0x2;
 
-        let folder = Folder::new("held");
-        let path = folder.0.join("config.toml");
+        let folder = TempDir::new("held");
+        let path = folder.path().join("config.toml");
         let mut holder = None;
 
         let error = create_with(&path, |_| {

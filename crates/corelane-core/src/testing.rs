@@ -1,7 +1,6 @@
 //! Helpers shared by the tests of this crate.
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+pub(crate) use corelane_test_support::TempDir;
 
 use crate::process::PriorityClass;
 
@@ -17,34 +16,6 @@ pub(crate) fn priority_at_start(creator: Option<PriorityClass>) -> PriorityClass
     match creator {
         Some(class @ (PriorityClass::Idle | PriorityClass::BelowNormal)) => class,
         Some(_) | None => PriorityClass::Normal,
-    }
-}
-
-/// A directory of its own for one test, removed when the test ends.
-pub(crate) struct TempDir(PathBuf);
-
-impl TempDir {
-    /// Creates an empty directory. `name` only makes it recognisable.
-    pub(crate) fn new(name: &str) -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let unique = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "corelane-test-{}-{unique}-{name}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

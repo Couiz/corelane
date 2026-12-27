@@ -113,12 +113,18 @@ pub(crate) fn corelane(arguments: &[&OsStr]) -> Result<bool, OpenError> {
 }
 
 fn run(program: &Path, arguments: &[&OsStr]) -> Result<bool, OpenError> {
+    let process = start_under(&shell()?, program, arguments, &windows_directory()?)?;
+    exit_code(&process, PATIENCE).map(|code| code == 0)
+}
+
+/// Waits this many milliseconds for a program to end, and returns its exit
+/// code.
+fn exit_code(process: &OwnedHandle, patience: u32) -> Result<u32, OpenError> {
     const DOING: &str = "waiting for a program to end";
 
-    let process = start_under(&shell()?, program, arguments, &windows_directory()?)?;
     let handle = process.as_raw_handle();
     // SAFETY: the handle is open.
-    match unsafe { WaitForSingleObject(handle, PATIENCE) } {
+    match unsafe { WaitForSingleObject(handle, patience) } {
         WAIT_OBJECT_0 => {}
         WAIT_TIMEOUT => {
             return Err(OpenError::Os {
@@ -133,7 +139,7 @@ fn run(program: &Path, arguments: &[&OsStr]) -> Result<bool, OpenError> {
     if unsafe { GetExitCodeProcess(handle, &raw mut code) } == 0 {
         return Err(failed(DOING));
     }
-    Ok(code == 0)
+    Ok(code)
 }
 
 /// The id of the process that owns the desktop: the shell the person
@@ -487,6 +493,7 @@ mod tests {
     use std::process::{Command, Stdio};
 
     use corelane_core::process::{Image, System};
+    use corelane_test_support::TempDir;
     use windows_sys::Win32::System::Threading::{GetProcessId, TerminateProcess};
 
     use super::*;
@@ -526,15 +533,7 @@ mod tests {
 
         /// Waits for it to end and returns its exit code.
         fn exit_code(&self) -> u32 {
-            let handle = self.0.as_raw_handle();
-            // SAFETY: the handle is open.
-            let waited = unsafe { WaitForSingleObject(handle, 30_000) };
-            assert_eq!(waited, WAIT_OBJECT_0, "the program did not end");
-            let mut code = 0;
-            // SAFETY: the handle is open and `code` is valid for a write.
-            let read = unsafe { GetExitCodeProcess(handle, &raw mut code) };
-            assert_ne!(read, 0);
-            code
+            exit_code(&self.0, 30_000).unwrap()
         }
     }
 
@@ -547,15 +546,6 @@ mod tests {
             // after this.
             // SAFETY: the handle is open.
             unsafe { WaitForSingleObject(self.0.as_raw_handle(), 5_000) };
-        }
-    }
-
-    /// A folder for a test, removed when the test is over.
-    struct Folder(PathBuf);
-
-    impl Drop for Folder {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
@@ -618,10 +608,8 @@ mod tests {
 
     #[test]
     fn an_argument_with_spaces_reaches_the_program_as_one() {
-        let folder =
-            Folder(std::env::temp_dir().join(format!("corelane tray test {}", std::process::id())));
-        std::fs::create_dir_all(&folder.0).unwrap();
-        std::fs::write(folder.0.join("it is here.txt"), "").unwrap();
+        let folder = TempDir::new("a name with spaces");
+        std::fs::write(folder.path().join("it is here.txt"), "").unwrap();
         let this = process(std::process::id());
         // `where` looks in a folder for a name when it is given both with
         // a colon between them, and says by its exit code what came of it:
@@ -629,7 +617,7 @@ mod tests {
         // sense of. Taken apart at the spaces, this request is one of
         // those.
         let look_for = |name: &str| {
-            let mut request = folder.0.clone().into_os_string();
+            let mut request = folder.path().as_os_str().to_owned();
             request.push(":");
             request.push(name);
             Started(start_under(&this, &system32("where.exe"), &[&request], &windows()).unwrap())

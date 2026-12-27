@@ -17,7 +17,7 @@ use crate::config::{ReadError, read_own};
 use crate::text;
 
 /// Most skins of a person's own that are listed.
-pub const MAX_FILES: usize = 40;
+const MAX_FILES: usize = 40;
 
 /// Most entries of the folder that are looked at.
 const MAX_ENTRIES: usize = 1000;
@@ -58,6 +58,15 @@ impl Choice {
             Self::Own(name) => name,
         }
     }
+
+    /// The name in the menu.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::BuiltIn(skin) => skin.name(),
+            Self::Own(name) => name,
+        }
+    }
 }
 
 /// Whether a skin of somebody's own can be called this: it is the name of a
@@ -79,6 +88,13 @@ pub fn path(folder: &Path, name: &str) -> PathBuf {
     folder.join(format!("{name}.{EXTENSION}"))
 }
 
+/// The name of the skin in a file that is called this, if it ends like one.
+#[must_use]
+pub fn stem(file: &str) -> Option<&str> {
+    let (name, ending) = file.rsplit_once('.')?;
+    ending.eq_ignore_ascii_case(EXTENSION).then_some(name)
+}
+
 /// The names of the skins in the folder, in the order of the menu. There
 /// are none if there is no folder.
 ///
@@ -96,10 +112,9 @@ pub fn list(folder: &Path) -> io::Result<Vec<String>> {
     let mut names: Vec<String> = entries
         .take(MAX_ENTRIES)
         .filter_map(|entry| {
-            let name = entry.ok()?.file_name().into_string().ok()?;
-            let (name, extension) = name.rsplit_once('.')?;
-            let fits = extension.eq_ignore_ascii_case(EXTENSION) && is_name(name);
-            fits.then(|| name.to_owned())
+            let file = entry.ok()?.file_name().into_string().ok()?;
+            let name = stem(&file).filter(|name| is_name(name))?;
+            Some(name.to_owned())
         })
         .collect();
     names.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
@@ -114,8 +129,17 @@ pub fn list(folder: &Path) -> io::Result<Vec<String>> {
 ///
 /// Returns the lines. There is always at least one.
 pub fn read(folder: &Path, name: &str) -> Result<Look, Vec<String>> {
-    let text = read_text(folder, name).map_err(|why| vec![why])?;
-    Look::parse(&text).map_err(|found| {
+    parse(name, &read_text(folder, name).map_err(|why| vec![why])?)
+}
+
+/// Reads the text of a skin that goes by this name, or says in a few lines
+/// what is wrong with it.
+///
+/// # Errors
+///
+/// Returns the lines. There is always at least one.
+pub fn parse(name: &str, text: &str) -> Result<Look, Vec<String>> {
+    Look::parse(text).map_err(|found| {
         let line = |error: &super::SkinError| format!("{name}, {error}");
         found.iter().map(line).collect()
     })
@@ -150,8 +174,9 @@ pub fn copy_of(folder: &Path, from: &Choice) -> Result<String, String> {
     match from {
         Choice::BuiltIn(skin) => Ok(starter(*skin)),
         Choice::Own(name) => {
-            read(folder, name).map_err(|why| why.join("\n"))?;
-            read_text(folder, name)
+            let text = read_text(folder, name)?;
+            parse(name, &text).map_err(|why| why.join("\n"))?;
+            Ok(text)
         }
     }
 }

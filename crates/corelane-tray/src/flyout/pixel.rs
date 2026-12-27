@@ -130,7 +130,7 @@ pub(super) fn letter((set, small): Face, c: char) -> Option<Letter> {
 }
 
 /// The rows of a letter on the metal.
-pub(super) fn metal(c: char) -> Option<Rows> {
+fn metal(c: char) -> Option<Rows> {
     lower(c).or_else(|| rows(c))
 }
 

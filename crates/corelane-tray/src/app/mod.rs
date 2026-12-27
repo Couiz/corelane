@@ -36,6 +36,7 @@ mod unelevated;
 
 use std::cell::{Cell, RefCell};
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -49,6 +50,7 @@ use corelane_core::datadir::DataDir;
 use corelane_core::logfile::{self, LogFile};
 use corelane_core::output::Lines;
 use corelane_core::run::{self, Inbox, Recovered, Remote, RunError, Served};
+use corelane_core::skin::files::Choice;
 use corelane_core::topology::{self, Topology};
 use corelane_core::{paths, text};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -75,8 +77,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::model::{
-    self, Action, Board, Chosen, Entry, Notice, Parting, Press, Registrar, SkinMenu, Status, Step,
-    Throttle,
+    self, Action, Board, Chosen, Entry, Notice, Parting, Press, Registrar, Status, Step, Throttle,
 };
 use crate::spectrum::Spectrum;
 use crate::wide::{field, wide};
@@ -277,10 +278,8 @@ impl Shared {
 }
 
 /// Where the person's configuration is, or why that cannot be told.
-fn config_file() -> Result<std::path::PathBuf, String> {
-    paths::config_file().map_err(|code| {
-        format!("Windows would not say where your application settings are (error {code:#010x})")
-    })
+fn config_file() -> Result<PathBuf, String> {
+    paths::config_file().map_err(text::no_settings_folder)
 }
 
 /// Reads the person's configuration, or says why it cannot be used.
@@ -323,10 +322,13 @@ enum Errand {
 enum Back {
     Start(Result<(Config, Topology), String>),
     Reload(Result<Config, String>, By),
-    /// What to tell the person, if anything.
-    Opened(Option<(Kind, String)>),
-    /// The skin that was made, if one was, and what to tell the person.
-    NewSkin(Option<String>, Option<(Kind, String)>),
+    /// Something was opened.
+    Opened {
+        /// The skin that was made for it, if one was.
+        made: Option<String>,
+        /// What to tell the person, if anything.
+        told: Option<(Kind, String)>,
+    },
 }
 
 impl Errand {
@@ -348,12 +350,19 @@ impl Errand {
                 Back::Start(found)
             }
             Self::Reload(by) => Back::Reload(load(), by),
-            Self::Edit => Back::Opened(edit()),
+            Self::Edit => Back::Opened {
+                made: None,
+                told: edit(),
+            },
             Self::NewSkin(from) => {
-                let (made, told) = skins::make(&from);
-                Back::NewSkin(made, told)
+                let (made, opened) = skins::make(&from);
+                let told = opened.err().map(|why| (Kind::Warning, why));
+                Back::Opened { made, told }
             }
-            Self::SkinsFolder => Back::Opened(skins::open_folder()),
+            Self::SkinsFolder => Back::Opened {
+                made: None,
+                told: skins::open_folder().err().map(|why| (Kind::Warning, why)),
+            },
         }
     }
 }
@@ -413,13 +422,17 @@ fn edit() -> Option<(Kind, String)> {
             ),
         ));
     }
-    unelevated::open(&path).err().map(|error| {
-        (
-            Kind::Warning,
-            format!(
-                "The configuration could not be opened: {error}.\n\nIt is {}",
-                path.display()
-            ),
+    let opened = open("The configuration", &path);
+    opened.err().map(|why| (Kind::Warning, why))
+}
+
+/// Opens a file or a folder of the person's with a program of theirs, or says
+/// that it could not be opened and where it is.
+fn open(what: &str, path: &Path) -> Result<(), String> {
+    unelevated::open(path).map_err(|error| {
+        format!(
+            "{what} could not be opened: {error}.\n\nIt is {}",
+            path.display()
         )
     })
 }
@@ -571,75 +584,52 @@ struct Shown {
     icon: Icon,
 }
 
-/// Adds the menu of the skins to another menu.
-fn add_skins(menu: HMENU, skins: &SkinMenu) {
-    // SAFETY: the call takes no arguments.
-    let inner = unsafe { CreatePopupMenu() };
-    if inner.is_null() {
-        return;
-    }
-    for (at, name) in skins.names.iter().enumerate() {
-        let mark = if skins.chosen == Some(at) {
-            MF_CHECKED
-        } else {
-            0
-        };
-        let id = usize::try_from(Chosen::Skin(at).id()).unwrap_or(0);
-        let label = wide(&model::menu_name(name));
-        // SAFETY: the menu was just made, and the label is text that ends
-        // with a zero, which the menu copies.
-        unsafe { AppendMenuW(inner, MF_STRING | mark, id, label.as_ptr()) };
-    }
-    // SAFETY: the menu was just made, and a separator has no label.
-    unsafe { AppendMenuW(inner, MF_SEPARATOR, 0, null()) };
-    for action in SkinMenu::ACTIONS {
-        let id = usize::try_from(action.id()).unwrap_or(0);
-        let label = wide(action.label());
-        // SAFETY: as above, and the label ends with a zero.
-        unsafe { AppendMenuW(inner, MF_STRING, id, label.as_ptr()) };
-    }
-    let label = wide(model::SKINS);
-    // SAFETY: both menus are valid, and the label ends with a zero. The
-    // inner menu belongs to the other one from here on.
-    let added = unsafe { AppendMenuW(menu, MF_POPUP, inner.expose_provenance(), label.as_ptr()) };
-    if added == 0 {
-        // SAFETY: nobody took the menu, which was made here.
-        unsafe { DestroyMenu(inner) };
-    }
-}
-
-/// Shows a menu at a place on the screen and returns what was chosen.
-fn choose(
-    window: HWND,
-    entries: &[Entry],
-    keys: &Hotkeys,
-    skins: &SkinMenu,
-    (x, y): (i32, i32),
-) -> Option<Chosen> {
+/// Makes a menu of these entries. There is none if Windows will not make it.
+fn popup(entries: &[Entry], keys: &Hotkeys) -> Option<HMENU> {
     // SAFETY: the call takes no arguments.
     let menu = unsafe { CreatePopupMenu() };
     if menu.is_null() {
         return None;
     }
+    let number = |chosen: Chosen| usize::try_from(chosen.id()).unwrap_or(0);
     for entry in entries {
+        let mut inner = None;
         let (flags, id, label) = match entry {
-            Entry::Title(title) => (MF_STRING | MF_GRAYED, 0, Some(wide(title))),
-            Entry::Separator => (MF_SEPARATOR, 0, None),
-            Entry::Skins => {
-                add_skins(menu, skins);
-                continue;
-            }
+            Entry::Title(title) => (MF_STRING | MF_GRAYED, 0, title.clone()),
+            Entry::Separator => (MF_SEPARATOR, 0, String::new()),
             Entry::Item(action) => (
                 MF_STRING,
-                usize::try_from(action.id()).unwrap_or(0),
-                Some(wide(&model::label(*action, keys))),
+                number(Chosen::Action(*action)),
+                model::label(*action, keys),
             ),
+            Entry::Skin { at, name, worn } => {
+                let mark = if *worn { MF_CHECKED } else { 0 };
+                (MF_STRING | mark, number(Chosen::Skin(*at)), name.clone())
+            }
+            Entry::More(label, entries) => {
+                inner = popup(entries, keys);
+                let Some(inner) = inner else {
+                    continue;
+                };
+                (MF_POPUP, inner.expose_provenance(), (*label).to_owned())
+            }
         };
-        let label = label.as_ref().map_or(null(), Vec::as_ptr);
-        // SAFETY: the menu was just made, and the label is null or text
-        // that ends with a zero, which the menu copies.
-        unsafe { AppendMenuW(menu, flags, id, label) };
+        let label = wide(&label);
+        // SAFETY: the menu was just made, and the label is text that ends
+        // with a zero, which the menu copies. A menu in it belongs to it from
+        // here on.
+        let added = unsafe { AppendMenuW(menu, flags, id, label.as_ptr()) };
+        if let Some(inner) = inner.filter(|_| added == 0) {
+            // SAFETY: nobody took this menu, which was made here.
+            unsafe { DestroyMenu(inner) };
+        }
     }
+    Some(menu)
+}
+
+/// Shows a menu at a place on the screen and returns what was chosen.
+fn choose(window: HWND, entries: &[Entry], keys: &Hotkeys, x: i32, y: i32) -> Option<Chosen> {
+    let menu = popup(entries, keys)?;
     // A menu only closes when something else is clicked if its window is
     // in front.
     // SAFETY: the call takes no pointers.
@@ -660,7 +650,7 @@ fn choose(
     // SAFETY: posting takes no pointers. Windows asks for a message after
     // a menu of this kind, or the next one may not close as it should.
     unsafe { PostMessageW(window, WM_NULL, 0, 0) };
-    // SAFETY: the menu was made here and is destroyed once, and the menu in
+    // SAFETY: the menu was made for this and is destroyed once, and those in
     // it with it.
     unsafe { DestroyMenu(menu) };
     u32::try_from(chosen).ok().and_then(Chosen::from_id)
@@ -675,8 +665,8 @@ struct App {
     /// The motion of the bars, for the icon and the core map alike.
     spectrum: RefCell<Spectrum>,
     icon_size: Cell<u32>,
-    /// When the icon was last moved with the bars of the open core map.
-    moved: Cell<Option<Instant>>,
+    /// Keeps the icon from moving with every frame of the open core map.
+    moves: Cell<Throttle>,
     meter: RefCell<Option<JoinHandle<()>>>,
     /// The message Windows sends to every window when the taskbar was
     /// made anew, and every icon with it is gone.
@@ -690,9 +680,8 @@ struct App {
     /// Where a thread on an errand leaves what it found, and where that is
     /// picked up.
     errands: (Sender<Back>, Receiver<Back>),
-    /// Whether a thread is away on an errand. One goes at a time: they all
-    /// read the same file, and one that does not come back is not followed
-    /// by more.
+    /// Whether a thread is away on an errand. One goes at a time, and one
+    /// that does not come back is not followed by more.
     away: Cell<bool>,
     /// The hotkeys Windows has given this window. They are had while
     /// corelane serves and given back when it has stopped.
@@ -788,9 +777,9 @@ impl App {
         if self.over.get() || !self.spectrum.borrow().due(now) {
             return;
         }
-        let due = |at: Instant| now.saturating_duration_since(at) >= ICON_APART;
-        if self.placed.get() && !self.flyout.is_over_game() && self.moved.get().is_none_or(due) {
-            self.moved.set(Some(now));
+        let mut moves = self.moves.get();
+        if self.placed.get() && !self.flyout.is_over_game() && moves.admit(now) {
+            self.moves.set(moves);
             self.show();
         } else {
             // Behind a game, once a second will do for the icon. Putting a
@@ -945,13 +934,17 @@ impl App {
             return;
         }
         let status = self.shared.status();
-        let skins = self.skins.menu();
-        let entries = model::menu(&status);
-        let chosen = choose(self.window, &entries, &self.bound.get(), &skins, (x, y));
+        let skins = self.skins.all();
+        let entries = model::menu(&status, &skins, &self.skins.choice());
+        let chosen = choose(self.window, &entries, &self.bound.get(), x, y);
         self.busy.set(false);
         match chosen {
             Some(Chosen::Action(action)) => self.act(action, &status, By::Menu),
-            Some(Chosen::Skin(at)) => self.wear(at),
+            Some(Chosen::Skin(at)) => {
+                if let Some(skin) = skins.into_iter().nth(at) {
+                    self.wear(skin);
+                }
+            }
             None => {}
         }
     }
@@ -989,7 +982,7 @@ impl App {
                 }
             }
             Action::Edit => self.send(Errand::Edit),
-            Action::NewSkin => self.send(Errand::NewSkin(self.skins.id())),
+            Action::NewSkin => self.send(Errand::NewSkin(self.skins.choice().id().to_owned())),
             Action::SkinsFolder => self.send(Errand::SkinsFolder),
             Action::Activity => self.activity(),
             Action::Exit => self.leave(LEAVING),
@@ -1150,14 +1143,9 @@ impl App {
                         ),
                     );
                 }
-                Back::Opened(told) => {
-                    if let Some((kind, text)) = told {
-                        self.tell(kind, &text);
-                    }
-                }
-                Back::NewSkin(made, told) => {
+                Back::Opened { made, told } => {
                     if let Some(name) = made {
-                        self.wear_own(name);
+                        self.wear(Choice::Own(name));
                     }
                     if let Some((kind, text)) = told {
                         self.tell(kind, &text);
@@ -1527,7 +1515,7 @@ pub fn run() -> ExitCode {
         skins: skins::Skins::remembered(shared.data.path(), paths::skins_folder().ok()),
         spectrum: RefCell::default(),
         icon_size: Cell::new(16),
-        moved: Cell::new(None),
+        moves: Cell::new(Throttle::new(ICON_APART)),
         meter: RefCell::new(meter::start(&shared)),
         taskbar_created,
         remote: RefCell::new(None),

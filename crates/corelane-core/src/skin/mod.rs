@@ -211,8 +211,6 @@ impl BuiltIn {
 pub struct SkinError {
     /// Line of the problem, counted from 1.
     pub line: usize,
-    /// Character within the line, counted from 1.
-    pub column: usize,
     /// What is wrong.
     pub message: String,
 }

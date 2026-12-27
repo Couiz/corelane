@@ -8,6 +8,7 @@ use super::{
     Bars, BuiltIn, Colour, Colours, Letters, Look, MAX_BYTES, MAX_NAME_CHARS, MAX_PROBLEMS, ROWS,
     SkinError,
 };
+use crate::text::plain;
 
 type Value<'i> = Spanned<DeValue<'i>>;
 
@@ -39,35 +40,34 @@ pub(super) fn parse(text: &str, base: &Look) -> Result<Look, Vec<SkinError>> {
     Err(located(read, problems))
 }
 
-/// Gives every problem its line and column, in the order of the file.
+/// Gives every problem its line, in the order of the file.
 fn located(text: &str, mut problems: Vec<(usize, String)>) -> Vec<SkinError> {
     problems.sort_by_key(|(at, _)| *at);
     problems.truncate(MAX_PROBLEMS);
+    let ends = |at| text.bytes().take(at).filter(|b| *b == b'\n').count();
     problems
         .into_iter()
-        .map(|(at, message)| {
-            let before: String = text
-                .char_indices()
-                .take_while(|(i, _)| *i < at)
-                .map(|(_, c)| c)
-                .collect();
-            let line = before.rsplit('\n').next().unwrap_or_default();
-            SkinError {
-                line: before.matches('\n').count() + 1,
-                column: line.chars().count() + 1,
-                message,
-            }
+        .map(|(at, message)| SkinError {
+            line: ends(at) + 1,
+            message,
         })
         .collect()
 }
 
+/// Has a colour that is made from others follow them, if this file changed
+/// them. What the file says about it itself is read after this.
+fn follow<S: PartialEq, T>(was: &S, now: &S, derived: &mut T, make: impl FnOnce(&S) -> T) {
+    if was != now {
+        *derived = make(now);
+    }
+}
+
 fn look(root: &DeTable<'_>, base: &Look, problems: &mut Vec<(usize, String)>) -> Look {
     let mut top = Table::new(root, "", problems);
-    let ids = BuiltIn::ALL.map(BuiltIn::id);
-    let base = top
-        .word("base", &ids)
-        .and_then(|at| BuiltIn::ALL.get(at))
-        .map_or(*base, |base| *base.look());
+    let mut named = None;
+    let ids = BuiltIn::ALL.map(|skin| (skin.id(), Some(skin)));
+    top.word("base", &ids, &mut named);
+    let base = named.map_or(*base, |skin| *skin.look());
     let [colors, bars, light, style] =
         ["colors", "bars", "light-taskbar", "style"].map(|name| top.table(name));
     top.done();
@@ -82,25 +82,31 @@ fn look(root: &DeTable<'_>, base: &Look, problems: &mut Vec<(usize, String)>) ->
     if let Some(table) = bars {
         self::bars(&mut Table::new(table, "bars", problems), &mut look.bars);
     }
-    // What the icon has on a light taskbar follows the colours that were
-    // changed, unless the file has an opinion.
-    if look.bars.rows != base.bars.rows {
-        look.light.rows = look.bars.rows.map(|c| on_light(c, 3.5));
-    }
-    if look.bars.cap != base.bars.cap {
-        look.light.cap = look.bars.cap.map_or(look.light.cap, |c| on_light(c, 5.4));
-    }
-    if look.colours.alert != base.colours.alert {
-        look.light.alert = on_light(look.colours.alert, 7.);
-    }
-    if look.colours.stopped != base.colours.stopped {
-        look.light.stopped = on_light(look.colours.stopped, 5.4);
-    }
+    let light_rows = |rows: &[Colour; ROWS]| rows.map(|c| on_light(c, 3.5));
+    follow(
+        &base.bars.rows,
+        &look.bars.rows,
+        &mut look.light.rows,
+        light_rows,
+    );
+    let cap = look.light.cap;
+    let light_cap = |now: &Option<Colour>| now.map_or(cap, |c| on_light(c, 5.4));
+    follow(
+        &base.bars.cap,
+        &look.bars.cap,
+        &mut look.light.cap,
+        light_cap,
+    );
+    let (was, now) = (&base.colours, &look.colours);
+    follow(&was.alert, &now.alert, &mut look.light.alert, |c| {
+        on_light(*c, 7.)
+    });
+    follow(&was.stopped, &now.stopped, &mut look.light.stopped, |c| {
+        on_light(*c, 5.4)
+    });
     if let Some(table) = light {
         let mut table = Table::new(table, "light-taskbar", problems);
-        if let Some(rows) = table.ramp("bars") {
-            look.light.rows = rows;
-        }
+        table.ramp("bars", &mut look.light.rows);
         table.colour("cap", &mut look.light.cap);
         table.colour("alert", &mut look.light.alert);
         table.colour("stopped", &mut look.light.stopped);
@@ -108,28 +114,27 @@ fn look(root: &DeTable<'_>, base: &Look, problems: &mut Vec<(usize, String)>) ->
     }
     if let Some(table) = style {
         let mut table = Table::new(table, "style", problems);
-        if let Some(at) = table.word("edges", &["flat", "raised"]) {
-            look.style.raised = at == 1;
-        }
-        if let Some(at) = table.word("title", &["plain", "stripes"]) {
-            look.style.stripes = at == 1;
-        }
-        if let Some(glow) = table.switch("glow") {
-            look.style.glow = glow;
-        }
-        if let Some(at) = table.word("letters", &["classic", "visitor"]) {
-            look.style.letters = if at == 1 {
-                Letters::Visitor
-            } else {
-                Letters::Classic
-            };
-        }
+        let style = &mut look.style;
+        table.word(
+            "edges",
+            &[("flat", false), ("raised", true)],
+            &mut style.raised,
+        );
+        table.word(
+            "title",
+            &[("plain", false), ("stripes", true)],
+            &mut style.stripes,
+        );
+        table.switch("glow", &mut style.glow);
+        let sets = [("classic", Letters::Classic), ("visitor", Letters::Visitor)];
+        table.word("letters", &sets, &mut style.letters);
         table.done();
     }
     look
 }
 
 fn colours(table: &mut Table<'_, '_, '_>, c: &mut Colours) {
+    let base = *c;
     table.colour("title", &mut c.title);
     table.colour("muted", &mut c.muted);
     table.colour("screen", &mut c.screen);
@@ -144,33 +149,31 @@ fn colours(table: &mut Table<'_, '_, '_>, c: &mut Colours) {
     table.colour("number", &mut c.number);
     table.colour("key-text", &mut c.key_text);
     table.colour_or_none("dots", &mut c.dots);
-    if let Some(all) = table.colours("stripes", 5) {
-        c.stripes = spread(&all);
-    }
+    table.ramp("stripes", &mut c.stripes);
     table.pair("window", &mut c.window, |only| only);
     table.pair("axis", &mut c.axis, |only| only);
-    if table.pair("edge", &mut c.edge, |only| only) {
-        // Keys look like the window they are on, unless the file says how.
-        c.key_edge = spread(&c.edge);
-    }
-    if let Some(all) = table.colours("key-edge", 4) {
-        c.key_edge = spread(&all);
-    }
+    table.pair("edge", &mut c.edge, |only| only);
+    // Keys look like the window they are on, and so does the plate of the
+    // cross that closes it, unless the file says how.
+    follow(&base.edge, &c.edge, &mut c.key_edge, |edge| spread(edge));
+    table.ramp("key-edge", &mut c.key_edge);
     let (text, screen, [window, _]) = (c.key_text, c.screen, c.window);
+    let [_, plate] = &mut c.close;
+    follow(&base.window, &c.window, plate, |_| window);
+    table.pair("close", &mut c.close, |_| window);
     table.pair("key", &mut c.key, |face| between(face, text, 1, 12));
     table.pair("lamp", &mut c.lamp, |on| between(on, screen, 2, 3));
-    table.pair("close", &mut c.close, |_| window);
     table.done();
 }
 
 fn bars(table: &mut Table<'_, '_, '_>, bars: &mut Bars) {
-    if let Some(rows) = table.ramp("colors") {
-        bars.rows = rows;
-    }
+    table.ramp("colors", &mut bars.rows);
     table.colour_or_none("cap", &mut bars.cap);
-    if let Some(at) = table.word("rows", &["solid", "split"]) {
-        bars.split = at == 1;
-    }
+    table.word(
+        "rows",
+        &[("solid", false), ("split", true)],
+        &mut bars.split,
+    );
     table.colour_or_none("lines", &mut bars.lines);
     table.done();
 }
@@ -218,24 +221,28 @@ impl<'t, 'i, 'p> Table<'t, 'i, 'p> {
         Some(text)
     }
 
-    /// Which of a few words the value is.
-    fn word(&mut self, key: &'static str, words: &[&str]) -> Option<usize> {
-        let text = self.text(key)?;
-        let at = words.iter().position(|word| *word == text);
-        if at.is_none() {
-            let words: Vec<_> = words.iter().map(|word| format!("\"{word}\"")).collect();
+    /// One of a few words, each with what it stands for.
+    fn word<T: Copy>(&mut self, key: &'static str, words: &[(&str, T)], to: &mut T) {
+        let Some(text) = self.text(key) else {
+            return;
+        };
+        if let Some((_, meant)) = words.iter().find(|(word, _)| *word == text) {
+            *to = *meant;
+        } else {
+            let words: Vec<_> = words
+                .iter()
+                .map(|(word, _)| format!("\"{word}\""))
+                .collect();
             self.wrong(key, &format!("this has to be {}", words.join(" or ")));
         }
-        at
     }
 
-    fn switch(&mut self, key: &'static str) -> Option<bool> {
-        let value = self.get(key)?;
-        let DeValue::Boolean(on) = value.get_ref() else {
-            self.wrong(key, "this has to be true or false");
-            return None;
-        };
-        Some(*on)
+    fn switch(&mut self, key: &'static str, to: &mut bool) {
+        match self.get(key).map(Spanned::get_ref) {
+            None => {}
+            Some(DeValue::Boolean(on)) => *to = *on,
+            Some(_) => self.wrong(key, "this has to be true or false"),
+        }
     }
 
     fn table(&mut self, key: &'static str) -> Option<&'t DeTable<'i>> {
@@ -250,10 +257,9 @@ impl<'t, 'i, 'p> Table<'t, 'i, 'p> {
     /// One colour, or a list of up to `most`. Never empty.
     fn colours(&mut self, key: &'static str, most: usize) -> Option<Vec<Colour>> {
         let value = self.get(key)?;
-        let one = std::slice::from_ref(value);
-        let items = match value.get_ref() {
+        let items: Vec<_> = match value.get_ref() {
             DeValue::Array(list) if most > 1 => list.iter().collect(),
-            _ => one.iter().collect::<Vec<_>>(),
+            _ => vec![value],
         };
         if items.is_empty() || items.len() > most {
             self.wrong(key, &format!("this has to be 1 to {most} colours"));
@@ -294,23 +300,24 @@ impl<'t, 'i, 'p> Table<'t, 'i, 'p> {
     }
 
     /// Two colours. A second one that is left out is made from the first.
-    /// Returns whether there were any.
     fn pair(
         &mut self,
         key: &'static str,
         pair: &mut [Colour; 2],
         second: impl FnOnce(Colour) -> Colour,
-    ) -> bool {
+    ) {
         match self.colours(key, 2).as_deref() {
             Some([one, two, ..]) => *pair = [*one, *two],
             Some([one]) => *pair = [*one, second(*one)],
-            _ => return false,
+            _ => {}
         }
-        true
     }
 
-    fn ramp(&mut self, key: &'static str) -> Option<[Colour; ROWS]> {
-        self.colours(key, ROWS).map(|all| spread(&all))
+    /// Up to as many colours as there are places, spread over them.
+    fn ramp<const N: usize>(&mut self, key: &'static str, to: &mut [Colour; N]) {
+        if let Some(all) = self.colours(key, N) {
+            *to = spread(&all);
+        }
     }
 
     /// Reports every key that was not asked for.
@@ -331,8 +338,7 @@ impl<'t, 'i, 'p> Table<'t, 'i, 'p> {
                 .min()
                 .filter(|(steps, _)| *steps <= 2)
                 .map(|(_, known)| format!("; did you mean `{known}`?"));
-            // In an escaped form nothing in it can move the text around it.
-            let name: String = name.escape_debug().take(MAX_NAME_CHARS).collect();
+            let name: String = plain(name).chars().take(MAX_NAME_CHARS).collect();
             let why = format!("there is no `{name}` {place}{}", like.unwrap_or_default());
             self.problems.push((key.span().start, why));
         }
@@ -416,6 +422,11 @@ mod tests {
         assert_eq!(look.light.alert, base.light.alert);
         assert!(!look.style.raised && look.style.stripes && !look.style.glow);
         assert_eq!(look.style.letters, Letters::Visitor);
+        // What is made from another colour follows it, and only if it changed.
+        let brown = Look::parse("[colors]\nwindow = \"#241916\"").unwrap();
+        assert_eq!(brown.colours.close[1], 0x0024_1916);
+        let same = "base = \"classic\"\n[colors]\nedge = [\"#666674\", \"#0f0f17\"]";
+        assert_eq!(Look::parse(same).as_ref(), Ok(base));
         let own = "[bars]\ncolors = \"#ffffff\"\n[light-taskbar]\nbars = \"#123456\"";
         assert_eq!(Look::parse(own).unwrap().light.rows, [0x12_34_56; 16]);
     }
@@ -455,7 +466,7 @@ glow = \"yes\"
             ]
         );
         let found = Look::parse("# ż\n  x = 1").unwrap_err();
-        assert!(matches!(found.as_slice(), [e] if (e.line, e.column) == (2, 3)));
+        assert!(matches!(found.as_slice(), [e] if e.line == 2));
     }
 
     #[test]

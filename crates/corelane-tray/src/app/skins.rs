@@ -25,9 +25,10 @@ use std::time::{Duration, SystemTime};
 use corelane_core::paths;
 use corelane_core::skin::files::{self, Choice};
 use corelane_core::skin::{BuiltIn, Look};
+use corelane_core::text;
 
-use super::{App, Kind, MOST_LINES, Shared, unelevated};
-use crate::model::{self, SkinMenu};
+use super::{App, Kind, MOST_LINES, Shared, open, unelevated};
+use crate::model;
 
 /// Name of the file in the data directory.
 const CHOICE: &str = "skin";
@@ -123,9 +124,9 @@ impl Skins {
         self.flaw.borrow().clone()
     }
 
-    /// The name of the skin in use.
-    pub(super) fn id(&self) -> String {
-        self.choice.borrow().id().to_owned()
+    /// The skin in use.
+    pub(super) fn choice(&self) -> Choice {
+        self.choice.borrow().clone()
     }
 
     /// The name of the skin in use if it is one of the person's own.
@@ -175,10 +176,7 @@ impl Skins {
     /// Sees to it that the file of the skin in use is watched while the core
     /// map can be seen, and only then. This is asked for every frame.
     pub(super) fn watch(&self, seen: bool, shared: &Arc<Shared>) {
-        let wanted = match &*self.choice.borrow() {
-            Choice::Own(name) if seen => Some(name.clone()),
-            _ => None,
-        };
+        let wanted = self.own().filter(|_| seen);
         let mut watched = self.watched.borrow_mut();
         if watched.as_ref().map(|(name, _)| name) == wanted.as_ref() {
             return;
@@ -202,8 +200,8 @@ impl Skins {
         });
     }
 
-    /// What there is to choose from.
-    pub(super) fn menu(&self) -> SkinMenu {
+    /// All skins there are to choose from, in the order of the menu.
+    pub(super) fn all(&self) -> Vec<Choice> {
         let late = self.listing.take().or_else(|| {
             let folder = self.folder.clone()?;
             let (found, listing) = channel();
@@ -221,23 +219,9 @@ impl Skins {
             }
         }
         let own = self.names.borrow();
-        let choice = self.choice.borrow();
-        let all = BuiltIn::ALL.map(Choice::BuiltIn).into_iter();
-        let mut all = all.chain(own.iter().cloned().map(Choice::Own));
-        let names = BuiltIn::ALL.map(|skin| skin.name().to_owned());
-        SkinMenu {
-            chosen: all.position(|skin| skin == *choice),
-            names: names.into_iter().chain(own.iter().cloned()).collect(),
-        }
-    }
-
-    /// The skin at a place in the last menu.
-    fn at(&self, at: usize) -> Option<Choice> {
-        if let Some(skin) = BuiltIn::ALL.get(at) {
-            return Some(Choice::BuiltIn(*skin));
-        }
-        let name = at.checked_sub(BuiltIn::ALL.len())?;
-        Some(Choice::Own(self.names.borrow().get(name)?.clone()))
+        let own = own.iter().cloned().map(Choice::Own);
+        let built_in = BuiltIn::ALL.map(Choice::BuiltIn);
+        built_in.into_iter().chain(own).collect()
     }
 
     fn put_on(&self, choice: Choice, look: &Look) {
@@ -248,11 +232,11 @@ impl Skins {
 
     /// Takes in what a thread has read about the skin in use. Returns what is
     /// wrong with it, for the log.
-    fn take(&self, read: Read) -> Option<String> {
-        if self.own().as_ref() != Some(&read.name) {
+    fn take(&self, name: &str, look: Result<Look, Vec<String>>) -> Option<String> {
+        if self.own().as_deref() != Some(name) {
             return None;
         }
-        let why = match read.look {
+        let why = match look {
             Ok(look) => {
                 self.look.set(look);
                 self.flaw.replace(None);
@@ -305,93 +289,73 @@ fn changes(
 }
 
 /// Where the skins of the person's own are, or what to say if nobody knows.
-fn folder() -> Result<PathBuf, (Kind, String)> {
-    paths::skins_folder().map_err(|code| {
-        let why = format!("Windows would not say where your skins are (error {code:#010x}).");
-        (Kind::Warning, why)
-    })
+fn folder() -> Result<PathBuf, String> {
+    paths::skins_folder().map_err(text::no_settings_folder)
 }
 
 /// Has `corelane skin` do something in the person's folder, without
-/// administrator rights.
-fn ask(arguments: &[&str], what: &str) -> Result<(), (Kind, String)> {
-    let mut all = vec![OsStr::new("skin")];
-    all.extend(arguments.iter().map(OsStr::new));
+/// administrator rights, or says why it was not done.
+fn ask(command: &str, arguments: &[&str], what: &str) -> Result<(), String> {
+    let mut all = vec!["skin", command];
+    all.extend(arguments);
+    let all: Vec<_> = all.into_iter().map(OsStr::new).collect();
     let why = match unelevated::corelane(&all) {
         Ok(true) => return Ok(()),
         Ok(false) => "corelane.exe could not do it".to_owned(),
         Err(error) => error.to_string(),
     };
-    let again = arguments.first().unwrap_or(&"--help");
-    let text =
-        format!("{what}: {why}.\n\nIt can be done in a terminal instead:\n\ncorelane skin {again}");
-    Err((Kind::Warning, text))
+    Err(format!(
+        "{what}: {why}.\n\nIt can be done in a terminal instead:\n\ncorelane skin {command}"
+    ))
 }
 
-fn opened(result: Result<(), unelevated::OpenError>, path: &Path) -> Option<(Kind, String)> {
-    let error = result.err()?;
-    let text = format!(
-        "It could not be opened: {error}.\n\nIt is {}",
-        path.display()
-    );
-    Some((Kind::Warning, text))
-}
-
-/// Makes a skin that looks like the one in use and opens it in the person's
-/// editor. Returns its name, if it was made, and what to tell the person, if
-/// anything. This waits for a program: it is not for the window's thread.
-pub(super) fn make(from: &str) -> (Option<String>, Option<(Kind, String)>) {
+/// Makes a skin that looks like the one of this name and opens it in the
+/// person's editor. Returns what it is called, if it was made, and whether
+/// all went well or what to tell the person. This waits for a program: it is
+/// not for the window's thread.
+pub(super) fn make(from: &str) -> (Option<String>, Result<(), String>) {
     let made = folder().and_then(|folder| {
-        let taken = files::list(&folder).unwrap_or_default();
-        let name = files::free_name(&taken);
+        let name = files::free_name(&files::list(&folder).unwrap_or_default());
         ask(
-            &["new", &name, "--from", from],
+            "new",
+            &[&name, "--from", from],
             "A new skin could not be made",
         )?;
         Ok((files::path(&folder, &name), name))
     });
     match made {
-        Ok((path, name)) => (Some(name), opened(unelevated::open(&path), &path)),
-        Err(told) => (None, Some(told)),
+        Ok((path, name)) => (Some(name), open("The new skin", &path)),
+        Err(why) => (None, Err(why)),
     }
 }
 
-/// Opens the folder of the skins, which is made if it is not there. Returns
-/// what to tell the person, if anything. Not for the window's thread either.
-pub(super) fn open_folder() -> Option<(Kind, String)> {
-    let folder = match folder() {
-        Ok(folder) => folder,
-        Err(told) => return Some(told),
-    };
-    if !folder.is_dir()
-        && let Err(told) = ask(&["folder"], "The folder of the skins could not be made")
-    {
-        return Some(told);
+/// Opens the folder of the skins, which is made if it is not there, or says
+/// why not. Not for the window's thread either.
+pub(super) fn open_folder() -> Result<(), String> {
+    let folder = folder()?;
+    if !folder.is_dir() {
+        ask("folder", &[], "The folder of the skins could not be made")?;
     }
-    opened(unelevated::open(&folder), &folder)
+    open("The folder of the skins", &folder)
 }
 
 impl App {
-    /// Puts on the skin at a place in the menu, and remembers it. One of the
-    /// person's own is read first.
-    pub(super) fn wear(&self, at: usize) {
-        match self.skins.at(at) {
-            Some(Choice::BuiltIn(skin)) => {
-                self.put_on(Choice::BuiltIn(skin), skin.look());
+    /// Puts on a skin and remembers it. One of the person's own is read
+    /// first, and put on once that is done.
+    pub(super) fn wear(&self, skin: Choice) {
+        match skin {
+            Choice::BuiltIn(built_in) => {
+                self.put_on(skin, built_in.look());
                 self.show();
             }
-            Some(Choice::Own(name)) => self.wear_own(name),
-            None => {}
-        }
-    }
-
-    /// Puts on a skin of the person's own once it is read.
-    pub(super) fn wear_own(&self, name: String) {
-        if !self.skins.read(name, Why::Chosen, &self.shared) {
-            self.tell(
-                Kind::Warning,
-                "The skin could not be read. Try again in a moment.",
-            );
+            Choice::Own(name) => {
+                if !self.skins.read(name, Why::Chosen, &self.shared) {
+                    self.tell(
+                        Kind::Warning,
+                        "The skin could not be read. Try again in a moment.",
+                    );
+                }
+            }
         }
     }
 
@@ -416,8 +380,7 @@ impl App {
                     self.tell(Kind::Warning, &text);
                 }
                 (why, look) => {
-                    let name = read.name;
-                    let flaw = self.skins.take(Read { name, look, why });
+                    let flaw = self.skins.take(&read.name, look);
                     // Not while somebody is at work on it, who sees it on the
                     // map and would fill the log.
                     if let Some(flaw) = flaw.filter(|_| why == Why::Again) {
@@ -431,120 +394,93 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use corelane_test_support::TempDir;
+
     use super::*;
 
-    /// A folder for a test, removed when the test is over.
-    struct Folder(PathBuf);
-
-    impl Folder {
-        fn new(name: &str) -> Self {
-            let id = std::process::id();
-            let folder = std::env::temp_dir().join(format!("corelane-tray-{name}-{id}"));
-            let _ = fs::remove_dir_all(&folder);
-            fs::create_dir_all(&folder).unwrap();
-            Self(folder)
-        }
-
-        fn skins(&self) -> Skins {
-            Skins::remembered(&self.0, Some(self.0.clone()))
-        }
-
-        fn put(&self, name: &str, text: &str) {
-            fs::write(files::path(&self.0, name), text).unwrap();
-        }
+    fn kept(folder: &TempDir) -> Skins {
+        Skins::remembered(folder.path(), Some(folder.path().into()))
     }
 
-    impl Drop for Folder {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn put(folder: &TempDir, name: &str, text: &str) {
+        fs::write(files::path(folder.path(), name), text).unwrap();
     }
 
     #[test]
     fn a_choice_is_kept_and_anything_else_is_the_default() {
-        let folder = Folder::new("choice");
-        let skins = folder.skins();
-        assert_eq!(skins.id(), "corelane");
+        let folder = TempDir::new("skin-choice");
+        let skins = kept(&folder);
+        assert_eq!(skins.choice().id(), "corelane");
         for (choice, look) in [
             (Choice::BuiltIn(BuiltIn::Classic), BuiltIn::Classic),
             // It has to be read first.
             (Choice::Own("Ember".into()), BuiltIn::Corelane),
         ] {
             skins.put_on(choice.clone(), look.look());
-            skins.remember(&folder.0).unwrap();
-            let again = folder.skins();
-            assert_eq!(*again.choice.borrow(), choice);
+            skins.remember(folder.path()).unwrap();
+            let again = kept(&folder);
+            assert_eq!(again.choice(), choice);
             assert_eq!(again.look(), *look.look());
         }
         for other in ["", "..\\other", "a/b", &"x".repeat(1000)] {
-            fs::write(folder.0.join(CHOICE), other).unwrap();
-            assert_eq!(folder.skins().id(), "corelane");
+            fs::write(folder.path().join(CHOICE), other).unwrap();
+            assert_eq!(kept(&folder).choice().id(), "corelane");
         }
     }
 
     #[test]
     fn the_menu_has_the_skins_of_corelane_and_those_in_the_folder() {
-        let folder = Folder::new("menu");
-        let skins = folder.skins();
-        folder.put("Moss", "");
-        folder.put("Ember", "");
-        let menu = skins.menu();
-        assert_eq!(menu.names, ["corelane", "Classic", "Ember", "Moss"]);
-        assert_eq!(menu.chosen, Some(0));
-        assert_eq!(skins.at(1), Some(Choice::BuiltIn(BuiltIn::Classic)));
-        assert_eq!(skins.at(3), Some(Choice::Own("Moss".into())));
-        assert_eq!(skins.at(4), None);
-        skins.put_on(Choice::Own("Moss".into()), &Look::default());
-        assert_eq!(skins.menu().chosen, Some(3));
-        fs::remove_file(files::path(&folder.0, "Moss")).unwrap();
-        assert_eq!(skins.menu().chosen, None);
+        let folder = TempDir::new("skin-menu");
+        let skins = kept(&folder);
+        put(&folder, "Moss", "");
+        put(&folder, "Ember", "");
+        let own = |name: &str| Choice::Own(name.into());
+        let [corelane, classic] = BuiltIn::ALL.map(Choice::BuiltIn);
+        assert_eq!(skins.all(), [corelane, classic, own("Ember"), own("Moss")]);
+        fs::remove_file(files::path(folder.path(), "Moss")).unwrap();
+        assert_eq!(skins.all().len(), 3);
     }
 
     #[test]
     fn a_mistake_keeps_the_last_look_and_is_said() {
-        let folder = Folder::new("mistake");
-        let skins = folder.skins();
-        let read = |name: &str, look| Read {
-            name: name.into(),
-            look,
-            why: Why::Watched,
-        };
+        let folder = TempDir::new("skin-mistake");
+        let skins = kept(&folder);
         let classic = *BuiltIn::Classic.look();
         skins.put_on(Choice::Own("Ember".into()), &classic);
         let wrong = || Err(vec!["Ember, line 1: no".into(), "Ember, line 2: no".into()]);
         assert_eq!(
-            skins.take(read("Ember", wrong())).as_deref(),
+            skins.take("Ember", wrong()).as_deref(),
             Some("Ember, line 1: no (and 1 more)")
         );
         assert!(skins.flaw().is_some());
         assert_eq!(skins.look(), classic);
         // What was read about another skin comes too late.
-        assert_eq!(skins.take(read("Moss", Ok(Look::default()))), None);
+        assert_eq!(skins.take("Moss", Ok(Look::default())), None);
         assert_eq!(skins.look(), classic);
         let corelane = *BuiltIn::Corelane.look();
-        assert_eq!(skins.take(read("Ember", Ok(corelane))), None);
+        assert_eq!(skins.take("Ember", Ok(corelane)), None);
         assert_eq!((skins.look(), skins.flaw()), (corelane, None));
         // Another skin has no part in the mistake.
-        skins.take(read("Ember", wrong()));
+        skins.take("Ember", wrong());
         skins.put_on(Choice::default(), &corelane);
         assert_eq!(skins.flaw(), None);
     }
 
     #[test]
     fn a_file_is_read_again_when_it_changes_until_nobody_wants_to_know() {
-        let folder = Folder::new("changes");
-        folder.put("Ember", "base = \"classic\"");
+        let folder = TempDir::new("skin-changes");
+        put(&folder, "Ember", "base = \"classic\"");
         let (stay, gone) = channel();
         let (found, looks) = channel();
-        let at = folder.0.clone();
+        let at = folder.path().to_owned();
         let thread = thread::spawn(move || {
             changes(&at, "Ember", &gone, |look| found.send(look).unwrap());
         });
         let next = || looks.recv_timeout(Duration::from_secs(20)).unwrap();
         assert_eq!(next(), Ok(*BuiltIn::Classic.look()));
-        folder.put("Ember", "# as it was, and something wrong\nx = 1");
+        put(&folder, "Ember", "# as it was, and something wrong\nx = 1");
         assert!(next().unwrap_err()[0].contains("there is no `x`"));
-        folder.put("Ember", "");
+        put(&folder, "Ember", "");
         assert_eq!(next(), Ok(*BuiltIn::Corelane.look()));
         drop(stay);
         thread.join().unwrap();

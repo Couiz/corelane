@@ -35,9 +35,7 @@ impl Configured {
     /// What there is to say about it, in a sentence.
     pub(crate) fn sentence(&self) -> String {
         match self {
-            Self::Nowhere(code) => format!(
-                "Windows would not say where your application settings are (error {code:#010x})."
-            ),
+            Self::Nowhere(code) => format!("{}.", text::no_settings_folder(*code)),
             Self::Missing(name) => {
                 format!("there is none yet. `corelane init` creates one, as {name}.")
             }

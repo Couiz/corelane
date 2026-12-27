@@ -352,6 +352,13 @@ pub fn unreadable(path: &Path, error: &ReadError) -> String {
     }
 }
 
+/// That Windows gave this code when it was asked for the folder of the
+/// person's settings, which is where the configuration and the skins are.
+#[must_use]
+pub fn no_settings_folder(code: u32) -> String {
+    format!("Windows would not say where your application settings are (error {code:#010x})")
+}
+
 /// Lists the problems of a file that is not a valid configuration.
 #[must_use]
 pub fn problems(name: &str, errors: &[ConfigError]) -> String {

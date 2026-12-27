@@ -495,9 +495,7 @@ fn load(file: &ConfigFile) -> Option<Config> {
 /// cannot be told.
 #[cfg(windows)]
 fn usual_config() -> Result<PathBuf, String> {
-    corelane_core::paths::config_file().map_err(|code| {
-        format!("Windows would not say where your application settings are (error {code:#010x})")
-    })
+    corelane_core::paths::config_file().map_err(text::no_settings_folder)
 }
 
 /// Where the configuration is kept when no file is named, or why that
@@ -576,9 +574,7 @@ fn init() -> ExitCode {
 /// Where the skins of the account are kept, or why that cannot be told.
 #[cfg(windows)]
 fn skins_folder() -> Result<PathBuf, String> {
-    corelane_core::paths::skins_folder().map_err(|code| {
-        format!("Windows would not say where your application settings are (error {code:#010x})")
-    })
+    corelane_core::paths::skins_folder().map_err(text::no_settings_folder)
 }
 
 /// Where the skins of the account are kept, or why that cannot be told.
