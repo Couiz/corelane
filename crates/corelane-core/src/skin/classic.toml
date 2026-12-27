@@ -1,8 +1,6 @@
 # Classic: in the manner of the players of the late nineties.
 # Everything is explained in docs/skins.md of the corelane repository.
 
-name = "Classic"
-
 [colors]
 # The window. Two colours are metal: at the edges and in the middle.
 window = ["#1a1a28", "#38385a"]

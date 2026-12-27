@@ -31,6 +31,7 @@
 
 mod flyout;
 mod meter;
+mod skins;
 mod unelevated;
 
 use std::cell::{Cell, RefCell};
@@ -63,18 +64,19 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreateIconFromResourceEx, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-    FindWindowW, GWLP_USERDATA, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HICON,
+    FindWindowW, GWLP_USERDATA, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HICON, HMENU,
     IDI_APPLICATION, IsWindow, KillTimer, LR_DEFAULTCOLOR, LoadIconW, MB_ICONERROR,
     MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MESSAGEBOX_STYLE,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-    WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_NULL,
-    WM_QUERYENDSESSION, WM_TIMER, WNDCLASSEXW,
+    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, MessageBoxW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY,
+    WM_NULL, WM_QUERYENDSESSION, WM_TIMER, WNDCLASSEXW,
 };
 
 use crate::model::{
-    self, Action, Board, Entry, Notice, Parting, Press, Registrar, Status, Step, Throttle,
+    self, Action, Board, Chosen, Entry, Notice, Parting, Press, Registrar, SkinMenu, Status, Step,
+    Throttle,
 };
 use crate::spectrum::Spectrum;
 use crate::wide::{field, wide};
@@ -558,8 +560,43 @@ struct Shown {
     icon: Icon,
 }
 
+/// Adds the menu of the skins to another menu.
+fn add_skins(menu: HMENU, skins: &SkinMenu) {
+    // SAFETY: the call takes no arguments.
+    let inner = unsafe { CreatePopupMenu() };
+    if inner.is_null() {
+        return;
+    }
+    for (at, name) in skins.names.iter().enumerate() {
+        let mark = if skins.chosen == Some(at) {
+            MF_CHECKED
+        } else {
+            0
+        };
+        let id = usize::try_from(Chosen::Skin(at).id()).unwrap_or(0);
+        let label = wide(&model::menu_name(name));
+        // SAFETY: the menu was just made, and the label is text that ends
+        // with a zero, which the menu copies.
+        unsafe { AppendMenuW(inner, MF_STRING | mark, id, label.as_ptr()) };
+    }
+    let label = wide(model::SKINS);
+    // SAFETY: both menus are valid, and the label ends with a zero. The
+    // inner menu belongs to the other one from here on.
+    let added = unsafe { AppendMenuW(menu, MF_POPUP, inner.expose_provenance(), label.as_ptr()) };
+    if added == 0 {
+        // SAFETY: nobody took the menu, which was made here.
+        unsafe { DestroyMenu(inner) };
+    }
+}
+
 /// Shows a menu at a place on the screen and returns what was chosen.
-fn choose(window: HWND, entries: &[Entry], keys: &Hotkeys, x: i32, y: i32) -> Option<Action> {
+fn choose(
+    window: HWND,
+    entries: &[Entry],
+    keys: &Hotkeys,
+    skins: &SkinMenu,
+    (x, y): (i32, i32),
+) -> Option<Chosen> {
     // SAFETY: the call takes no arguments.
     let menu = unsafe { CreatePopupMenu() };
     if menu.is_null() {
@@ -569,6 +606,10 @@ fn choose(window: HWND, entries: &[Entry], keys: &Hotkeys, x: i32, y: i32) -> Op
         let (flags, id, label) = match entry {
             Entry::Title(title) => (MF_STRING | MF_GRAYED, 0, Some(wide(title))),
             Entry::Separator => (MF_SEPARATOR, 0, None),
+            Entry::Skins => {
+                add_skins(menu, skins);
+                continue;
+            }
             Entry::Item(action) => (
                 MF_STRING,
                 usize::try_from(action.id()).unwrap_or(0),
@@ -600,9 +641,10 @@ fn choose(window: HWND, entries: &[Entry], keys: &Hotkeys, x: i32, y: i32) -> Op
     // SAFETY: posting takes no pointers. Windows asks for a message after
     // a menu of this kind, or the next one may not close as it should.
     unsafe { PostMessageW(window, WM_NULL, 0, 0) };
-    // SAFETY: the menu was made here and is destroyed once.
+    // SAFETY: the menu was made here and is destroyed once, and the menu in
+    // it with it.
     unsafe { DestroyMenu(menu) };
-    u32::try_from(chosen).ok().and_then(Action::from_id)
+    u32::try_from(chosen).ok().and_then(Chosen::from_id)
 }
 
 /// What the window's thread keeps.
@@ -610,6 +652,7 @@ struct App {
     window: HWND,
     shared: Arc<Shared>,
     flyout: flyout::Flyout,
+    skins: skins::Skins,
     /// The motion of the bars, for the icon and the core map alike.
     spectrum: RefCell<Spectrum>,
     icon_size: Cell<u32>,
@@ -703,6 +746,7 @@ impl App {
         };
         let now = Instant::now();
         let mut scene = scene::compose(&status, &view, now);
+        scene.look = self.skins.look();
         scene.time(SystemTime::now());
         let mut spectrum = self.spectrum.borrow_mut();
         // The bars only move while the core map is open. The rest of the
@@ -878,10 +922,14 @@ impl App {
             return;
         }
         let status = self.shared.status();
-        let chosen = choose(self.window, &model::menu(&status), &self.bound.get(), x, y);
+        let skins = self.skins.menu();
+        let entries = model::menu(&status);
+        let chosen = choose(self.window, &entries, &self.bound.get(), &skins, (x, y));
         self.busy.set(false);
-        if let Some(action) = chosen {
-            self.act(action, &status, By::Menu);
+        match chosen {
+            Some(Chosen::Action(action)) => self.act(action, &status, By::Menu),
+            Some(Chosen::Skin(at)) => self.wear(at),
+            None => {}
         }
     }
 
@@ -1434,6 +1482,7 @@ pub fn run() -> ExitCode {
         window,
         shared: Arc::clone(&shared),
         flyout: flyout::Flyout::default(),
+        skins: skins::Skins::remembered(shared.data.path()),
         spectrum: RefCell::default(),
         icon_size: Cell::new(16),
         moved: Cell::new(None),

@@ -454,7 +454,7 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
     let mut scene = Scene {
         status: status.clone(),
         appearance: bench.appearance,
-        look: BuiltIn::default().skin().look,
+        look: *BuiltIn::default().look(),
         title: title.into(),
         subtitle: match status {
             Status::Stopped(why) => why.lines().next().map(corelane_core::text::plain),

@@ -1,12 +1,14 @@
 //! The panel in the manner of a classic player: a main window, one more for
 //! each bank of cores and a list of alerts, stacked and drawn from scratch.
 
-use super::{Action, Display, Pattern, Rect, Shape, Sign, Style, Target, Text, pixel};
+use super::pixel::{self, Face, Letter};
+use super::{Action, Display, Pattern, Rect, Shape, Sign, Style, Target, Text};
 use crate::model::Status;
 use crate::palette::{Colour, Palette};
 use crate::scene::{Bank, Mark, Owner, Repair, Review, Scene};
 use crate::spectrum::{Level, ROWS};
 use corelane_core::meter::{Finding, Load};
+use corelane_core::skin::Letters;
 
 /// Every title bar, for the test that looks for missing letters.
 #[cfg(test)]
@@ -51,6 +53,8 @@ const OF_BUSY: &str = "% of busy time";
 const WIDTH: i32 = 312;
 const LEFT: i32 = 12;
 const RIGHT: i32 = WIDTH - LEFT;
+/// Height of a line where the lettering has several.
+const LINE: i32 = 10;
 /// Where the text on a display starts.
 const INNER: i32 = LEFT + 6;
 /// Where the first bar starts, and where the last one may end.
@@ -220,30 +224,25 @@ impl Builder<'_> {
 
     /// Width of lettering, or none if a letter is missing.
     fn letters_width(&self, text: &str) -> Option<i32> {
-        Some(pixel::width(text, pixel::rows)? * self.px(1))
+        Some(pixel::width(text, (self.theme.style.letters, false))? * self.px(1))
     }
 
     /// Lettering of the skin, centred on a line. Returns where it ends.
     fn letters(&mut self, text: &str, x: i32, center: i32, colour: Colour) -> i32 {
-        self.write(text, pixel::rows, (x, center), colour)
+        let face = (self.theme.style.letters, false);
+        self.write(text, face, (x, center), colour)
     }
 
-    fn write(
-        &mut self,
-        text: &str,
-        letter: fn(char) -> Option<&'static str>,
-        (x, center): (i32, i32),
-        colour: Colour,
-    ) -> i32 {
+    fn write(&mut self, text: &str, face: Face, (x, center): (i32, i32), colour: Colour) -> i32 {
         let one = self.px(1);
         let mut x = x;
         for c in text.chars() {
-            let Some(rows) = letter(c) else {
+            let Some(Letter { rows, above }) = pixel::letter(face, c) else {
                 continue;
             };
             let width = pixel::across(rows) * one;
             if c != ' ' {
-                let top = center - pixel::HEIGHT * one / 2;
+                let top = center - pixel::HEIGHT * one / 2 - above * one;
                 let rect = Rect::new(x, top, width, pixel::down(rows) * one);
                 self.shape(rect, colour, Pattern::Pixels(rows));
             }
@@ -253,12 +252,17 @@ impl Builder<'_> {
     }
 
     fn caption_width(&self, text: &str) -> i32 {
-        pixel::width(text, pixel::metal).unwrap_or_default() * self.px(1)
+        self.width_in(self.theme.style.letters, text)
+    }
+
+    fn width_in(&self, set: Letters, text: &str) -> i32 {
+        pixel::width(text, (set, true)).unwrap_or_default() * self.px(1)
     }
 
     /// A caption, in which small letters are small. Returns where it ends.
     fn caption(&mut self, text: &str, x: i32, center: i32, colour: Colour) -> i32 {
-        self.write(text, pixel::metal, (x, center), colour)
+        let face = (self.theme.style.letters, true);
+        self.write(text, face, (x, center), colour)
     }
 
     /// One digit of segments this thick, which meet at the corners but do not
@@ -521,6 +525,61 @@ impl Builder<'_> {
         self.out.song = self.out.shapes.split_off(first);
     }
 
+    /// Breaks a text into lines of lettering. There are none if a letter is
+    /// missing or a word is too long, which is then left to Windows, and in
+    /// the classic letters, where only single lines are written with them.
+    fn flow(&self, text: &str, width: i32) -> Option<Vec<String>> {
+        if self.theme.style.letters == Letters::Classic {
+            return None;
+        }
+        let mut lines = Vec::new();
+        let mut line = String::new();
+        for word in text.split_whitespace() {
+            if self.letters_width(word)? > width {
+                return None;
+            }
+            let gap = if line.is_empty() { "" } else { " " };
+            let longer = format!("{line}{gap}{word}");
+            if self.letters_width(&longer)? > width {
+                lines.push(std::mem::replace(&mut line, word.into()));
+            } else {
+                line = longer;
+            }
+        }
+        lines.push(line);
+        Some(lines)
+    }
+
+    /// Writes lines of lettering from this height on.
+    fn paragraph(&mut self, lines: &[String], x: i32, mut y: i32, colour: Colour) {
+        for line in lines {
+            self.letters(line, x, y + self.px(LINE) / 2, colour);
+            y += self.px(LINE);
+        }
+    }
+
+    /// Whether a text is written in the lettering where the classic skin
+    /// has a font of Windows.
+    fn lettered(&self, text: &str) -> bool {
+        self.theme.style.letters != Letters::Classic && self.letters_width(text).is_some()
+    }
+
+    /// Width of an entry of a list.
+    fn entry_width(&self, text: &str) -> i32 {
+        self.letters_width(text)
+            .filter(|_| self.lettered(text))
+            .unwrap_or_else(|| self.width(text, Style::Body))
+    }
+
+    /// An entry of a list, cut off by Windows if it is too long.
+    fn entry(&mut self, text: &str, rect: Rect, colour: Colour) {
+        if self.lettered(text) && self.entry_width(text) <= rect.w {
+            self.letters(text, rect.x, rect.y + rect.h / 2, colour);
+        } else {
+            self.text(text, rect, Style::Body, colour);
+        }
+    }
+
     /// Words on a display of their own: in the lettering of the skin if they
     /// fit on a line, else wrapped.
     fn notice(&mut self, text: &str, colour: Colour, most: i32) {
@@ -532,10 +591,15 @@ impl Builder<'_> {
         let width = self.px(RIGHT) - self.px(6) - inner;
         let short = self.letters_width(&text).is_some_and(|w| w <= width);
         let edge = self.px(3);
-        let height = if short {
-            self.px(13)
-        } else {
-            self.lines(&text, width, most) * self.px(14) + 2 * edge
+        let lines = self.flow(&text, width).filter(|_| !short);
+        let lines = lines.filter(|l| i32::try_from(l.len()).is_ok_and(|n| n <= most));
+        let height = match &lines {
+            _ if short => self.px(13),
+            Some(lines) => {
+                let count = i32::try_from(lines.len()).unwrap_or(most);
+                count * self.px(LINE) + self.px(3)
+            }
+            None => self.lines(&text, width, most) * self.px(14) + 2 * edge,
         };
         let rect = Rect::new(
             self.px(LEFT),
@@ -546,6 +610,8 @@ impl Builder<'_> {
         self.screen(rect, false);
         if short {
             self.letters(&text, inner, rect.y + height / 2, colour);
+        } else if let Some(lines) = lines {
+            self.paragraph(&lines, inner, rect.y + self.px(2), colour);
         } else {
             let inner = Rect::new(inner, rect.y + edge, width, height - 2 * edge);
             self.wrapped(&text, inner, colour);
@@ -747,11 +813,18 @@ impl Builder<'_> {
         let going = !paused && !stopped;
         let (width, height) = (self.px(23), self.px(18));
         let mut x = self.px(LEFT);
+        // The words on the keys are wider in the other letters, so there one
+        // of them is a sign.
+        let signs = self.theme.style.letters == Letters::Visitor;
+        let again = signs.then_some((Sign::Again, Action::Reload, false, !stopped));
         for (sign, action, down, works) in [
             (Sign::Go, Action::Play, going, !going),
             (Sign::Rest, Action::Pause, paused, !stopped),
             (Sign::Eject, Action::Open, false, true),
-        ] {
+        ]
+        .into_iter()
+        .chain(again)
+        {
             if action == Action::Open {
                 x += self.px(6);
             }
@@ -779,6 +852,9 @@ impl Builder<'_> {
             (PIN, Action::Pin, Some(pin), true, 6),
             (RELOAD, Action::Reload, None, !stopped, 0),
         ] {
+            if signs && action == Action::Reload {
+                continue;
+            }
             let before = self.px(if lamp.is_some() { 12 } else { 6 });
             let width = before + self.caption_width(name) + self.px(6);
             let rect = Rect::new(right - width, self.y + self.px(2), width, self.px(14));
@@ -1048,18 +1124,23 @@ impl Builder<'_> {
     fn numbers(&mut self, bank: &Bank, mark: Option<&Mark>, colour: Colour) -> bool {
         let cells = self.cells(bank.cores.len(), 1);
         let texts: Vec<_> = bank.cores.iter().map(|c| c.cpu.to_string()).collect();
-        let widest = texts.iter().map(|t| self.caption_width(t)).max();
         let pitch = match cells.as_slice() {
             [a, b, ..] => b.x - a.x,
             _ => self.px(24),
         };
-        if widest.is_none_or(|w| w + self.px(2) > pitch) {
+        // Narrower figures where those of the skin do not fit.
+        let fits = |set: &Letters| {
+            let widest = texts.iter().map(|t| self.width_in(*set, t)).max();
+            widest.is_some_and(|w| w + self.px(2) <= pitch)
+        };
+        let sets = [self.theme.style.letters, Letters::Classic];
+        let Some(set) = sets.into_iter().find(fits) else {
             return false;
-        }
+        };
         let one = self.px(1);
         let center = self.y + self.px(6);
         for (i, (cell, text)) in cells.iter().zip(&texts).enumerate() {
-            let width = self.caption_width(text);
+            let width = self.width_in(set, text);
             let x = cell.x + (cell.w - width) / 2;
             let lit = mark.is_some_and(|m| m.cells.get(i) == Some(&true));
             if lit {
@@ -1072,7 +1153,7 @@ impl Builder<'_> {
                 }
             }
             let ink = if lit { colour } else { self.theme.unlit };
-            self.caption(text, x, center, ink);
+            self.write(text, (set, true), (x, center), ink);
         }
         true
     }
@@ -1196,12 +1277,14 @@ impl Builder<'_> {
         let mut list: Vec<_> = scene.history.iter().collect();
         list.sort_by_key(|past| Some(past.bank) != scene.latest);
         let proof = |b: &Self, past: &Review| {
-            let lines = b.lines(&past.proof, width, 8);
-            if open {
-                (1 + lines) * line + b.px(4)
-            } else {
-                0
+            if !open {
+                return 0;
             }
+            let words = match b.flow(&past.proof, width) {
+                Some(lines) => i32::try_from(lines.len()).unwrap_or(8) * b.px(LINE),
+                None => b.lines(&past.proof, width, 8) * line,
+            };
+            line + words + b.px(4)
         };
         let height = list.iter().map(|past| row + proof(self, past)).sum();
         self.screen(Rect::new(left, self.y, right - left, height), false);
@@ -1228,11 +1311,11 @@ impl Builder<'_> {
                 end -= self.px(7);
             }
             // The time stands where a list has the length of the song.
-            let time = self.width(&past.time, Style::Body).min(self.px(80));
+            let time = self.entry_width(&past.time).min(self.px(80));
             let at = Rect::new(end - time, entry.y, time, row);
-            self.text(&past.time, at, Style::Body, ink);
+            self.entry(&past.time, at, ink);
             let at = Rect::new(inner, entry.y, end - time - self.px(8) - inner, row);
-            self.text(&format!("{number}. {}", past.issue), at, Style::Body, ink);
+            self.entry(&format!("{number}. {}", past.issue), at, ink);
             self.y += row;
             if first {
                 self.focus(entry, action, 1, self.theme.bright);
@@ -1245,10 +1328,14 @@ impl Builder<'_> {
                 // The row above has the time already.
                 let game = past.heading.split_once(" · ").map_or("", |(_, game)| game);
                 let at = Rect::new(inner, self.y, width, line);
-                self.text(game, at, Style::Body, self.theme.lit);
+                self.entry(game, at, self.theme.lit);
                 let height = proof(self, past) - self.px(4) - line;
-                let at = Rect::new(inner, self.y + line, width, height);
-                self.wrapped(&past.proof, at, self.theme.lit);
+                if let Some(lines) = self.flow(&past.proof, width) {
+                    self.paragraph(&lines, inner, self.y + line, self.theme.lit);
+                } else {
+                    let at = Rect::new(inner, self.y + line, width, height);
+                    self.wrapped(&past.proof, at, self.theme.lit);
+                }
                 self.y += line + height + self.px(4);
             }
         }
@@ -1277,6 +1364,21 @@ pub(super) mod tests {
                 line * ((width + limit - 1) / limit).max(1),
             )
         }
+    }
+
+    pub(super) fn look(skin: BuiltIn, scene: &Scene) -> Scene {
+        let mut scene = scene.clone();
+        scene.look = *skin.look();
+        scene
+    }
+
+    /// Most of these tests are about the classic look.
+    fn layout(scene: &Scene, dpi: u32, input: Interaction, measure: &dyn Measure) -> Display {
+        super::layout(&look(BuiltIn::Classic, scene), dpi, input, measure)
+    }
+
+    fn theme() -> Palette {
+        crate::palette::Appearance::default().panel(BuiltIn::Classic.look())
     }
 
     fn panel(scene: &Scene) -> Display {
@@ -1399,7 +1501,7 @@ pub(super) mod tests {
                 .any(|s| matches!(s.pattern, Pattern::Bar { level, .. } if level.bar == 8))
         );
         // Every number of the lower bank glows and none of the upper.
-        let theme = scene.appearance.panel(&scene.look);
+        let theme = theme();
         let glows = |ink| {
             let glow = |s: &&Shape| s.colour == ink && s.pattern == Pattern::Glow(4);
             display.shapes.iter().filter(glow).count()
@@ -1465,7 +1567,7 @@ pub(super) mod tests {
             };
             display.shapes.iter().filter_map(ink).collect::<Vec<_>>()
         };
-        let theme = crate::palette::Appearance::default().panel(&BuiltIn::Classic.skin().look);
+        let theme = theme();
         assert_eq!(
             inks(&live),
             // The small bars under the clock come first.
@@ -1598,7 +1700,7 @@ pub(super) mod tests {
             let lamp = |s: &&Shape| s.colour == ink && (s.rect.w, s.rect.h) == (4, 3);
             display.shapes.iter().filter(lamp).count()
         };
-        let theme = scene.appearance.panel(&scene.look);
+        let theme = theme();
         let [on, _] = theme.led;
         let all = show(&scene, false, false);
         assert_eq!(all, panel(&scene));
@@ -1667,7 +1769,7 @@ pub(super) mod tests {
             let [(lamp, _)] = changed.as_slice() else {
                 panic!("{changed:?}");
             };
-            let [on, _] = scene.appearance.panel(&scene.look).led;
+            let [on, _] = theme().led;
             assert_eq!(lamp.colour, on);
             assert_eq!(lamp.rect.within(key), lamp.rect);
         }
@@ -1789,7 +1891,9 @@ pub(super) mod tests {
             RELOAD, PIN, CORES, ALERTS, PERCENT, AT_LEAST, ON_GAME, ON_P, OF_BUSY, AGAIN,
             NO_ALERTS,
         ] {
-            assert!(pixel::width(text, pixel::metal).is_some(), "{text}");
+            for set in [Letters::Classic, Letters::Visitor] {
+                assert!(pixel::width(text, (set, true)).is_some(), "{text}");
+            }
         }
     }
 
@@ -1822,7 +1926,7 @@ pub(super) mod tests {
         let mut show = |seconds| {
             scene.played = Some(std::time::Duration::from_secs(seconds));
             let display = panel(&scene);
-            let lit = scene.appearance.panel(&scene.look).lit;
+            let lit = theme().lit;
             // Only the digits of the clock, which are the first ones.
             let on = |s: &&Shape| {
                 s.pattern == Pattern::Solid && s.rect.x > 40 && s.rect.x < 104 && s.rect.w > 0
@@ -1845,8 +1949,10 @@ pub(super) mod tests {
         for r in [contention(0), reading()] {
             take(&mut bench, r);
         }
-        let mut scene = scene::compose(&Status::Running, &bench, Instant::now());
-        for dpi in [96, 120, 144, 192] {
+        let scene = scene::compose(&Status::Running, &bench, Instant::now());
+        let all = BuiltIn::ALL.map(|skin| [96, 120, 144, 192].map(|dpi| (skin, dpi)));
+        for (skin, dpi) in all.into_iter().flatten() {
+            let mut scene = look(skin, &scene);
             let mut show = |seconds, busy, hover| {
                 scene.played = Some(std::time::Duration::from_secs(seconds));
                 for core in scene.banks.iter_mut().flat_map(|b| &mut b.cores) {
@@ -1856,7 +1962,7 @@ pub(super) mod tests {
                     hover,
                     ..Interaction::default()
                 };
-                layout(&scene, dpi, input, &Fixed(dpi))
+                super::layout(&scene, dpi, input, &Fixed(dpi))
             };
             // Every digit of the clock, the load of a bank, a lit key.
             let old = show(1427, 38, None);
@@ -1883,8 +1989,18 @@ pub(super) mod tests {
         take(&mut bench, contention(1));
         let mut scene = scene::compose(&Status::Running, &bench, Instant::now());
         scene.played = Some(std::time::Duration::from_secs(5999));
-        for dpi in [96, 120, 144, 168, 192, 240, 288] {
-            let shown = layout(&scene, dpi, Interaction::default(), &Fixed(dpi));
+        let scales = [96, 120, 144, 168, 192, 240, 288];
+        let all = BuiltIn::ALL.map(|skin| scales.map(|dpi| (skin, dpi)));
+        for (skin, dpi) in all.into_iter().flatten() {
+            let scene = look(skin, &scene);
+            let shown = super::layout(&scene, dpi, Interaction::default(), &Fixed(dpi));
+            // Nor does one key lie on another.
+            for (i, a) in shown.targets.iter().enumerate() {
+                for b in shown.targets.iter().skip(i + 1) {
+                    let both = a.rect.within(b.rect);
+                    assert!(both.w == 0 || both.h == 0, "{skin:?} at {dpi}: {a:?} {b:?}");
+                }
+            }
             let all = Rect::new(0, 0, shown.width, shown.height);
             let boxes = shown.shapes.iter().chain(&shown.song).map(|s| s.rect);
             for r in boxes.chain(shown.texts.iter().map(|t| t.rect)) {
@@ -1918,7 +2034,7 @@ pub(super) mod tests {
 /// sums over every pixel, text and key of it.
 #[cfg(test)]
 mod unchanged {
-    use super::tests::Fixed;
+    use super::tests::{Fixed, look};
     use super::*;
     use crate::palette::Contrast;
     use crate::scene::{
@@ -1926,6 +2042,7 @@ mod unchanged {
         tests::{contention, reading, take},
     };
     use corelane_core::meter::Bounds;
+    use corelane_core::skin::BuiltIn;
     use std::time::{Duration, Instant};
 
     fn sum(display: &Display) -> u64 {
@@ -1939,7 +2056,8 @@ mod unchanged {
 
     fn scenes() -> Vec<(&'static str, Scene, Interaction)> {
         let show = |status: &Status, bench: &BenchView| {
-            let mut scene = scene::compose(status, bench, Instant::now());
+            let scene = scene::compose(status, bench, Instant::now());
+            let mut scene = look(BuiltIn::Classic, &scene);
             scene.played = scene.playing.then(|| Duration::from_secs(1427));
             scene
         };

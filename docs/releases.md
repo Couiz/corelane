@@ -31,7 +31,7 @@ Your configuration is not touched. If `install` says that an older program goes 
 | File | What it is |
 | ---- | ---------- |
 | `corelane.exe`, `corelane-tray.exe` | The two programs. |
-| `corelane-<version>-windows-x64.zip` | An archive that holds the two programs and the licences. |
+| `corelane-<version>-windows-x64.zip` | An archive that holds the two programs, the licences and `NOTICE.txt`, which credits work by others. |
 | `corelane.manifest` | The version, and the size and SHA-256 of each of the files above. |
 | `corelane.manifest.sig` | The signature of corelane's makers on the manifest. |
 
@@ -253,9 +253,9 @@ and nobody signs by hand.
    once.
 2. **Build.** On a runner GitHub provides for that one job, from the locked
    dependencies, with the paths of that machine taken out.
-3. **Sign.** A second job puts the two programs and the licences, as they are
-   in the sources, into the archive, writes the manifest and signs it. It
-   runs nothing that was built. The key is a secret of a GitHub environment
+3. **Sign.** A second job puts the two programs, the licences and `NOTICE.txt`,
+   as they are in the sources, into the archive, writes the manifest and
+   signs it. It runs nothing that was built. The key is a secret of a GitHub environment
    that is given to `main` only, so a branch or a tag that brings a workflow
    of its own does not get it, and it is at hand for the one step that signs.
    The jobs after this one take what it hands on, which is the whole release,

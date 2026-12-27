@@ -1,10 +1,17 @@
-312 px, drawn as a stack of classic Winamp windows. Nothing is copied from a skin: metal, bevels, gold stripes, lettering and seven-segment digits are drawn in code. The measure is the 2.91 base skin, never general taste: a change has to bring a proportion, weight or color closer to it. One look for light and dark taskbars; contrast themes keep system colors.
+312 px, drawn as a stack of classic Winamp windows. Everything is drawn in code, from the colors and switches of a [skin](skins.md). Two are built in:
+
+- **corelane**, the default: flat slate windows with thin lines, cyan bars in split rows, white caps, no dots, no glow, the letters of Visitor TT2 BRK. The measure is how well it reads and how little it costs to draw.
+- **Classic**: metal, bevels, gold stripes, glowing words. Nothing is copied from a skin of Winamp. The measure is the 2.91 base skin, never general taste: a change has to bring a proportion, weight or color closer to it.
+
+All skins have the same windows, contents and keys in the same order. One look for light and dark taskbars; contrast themes keep system colors.
 
 | Window | Contents |
 |---|---|
 | CORELANE | State sign and time since the oldest game started (mm:ss, h:mm from an hour), game or state as the song title, floored minimum share after “≥”, glowing words kept/alert/unclear, game, apps, all bars once more under the clock, keys, reason if any |
 | One per bank | Mean load in digits, bars with a gold scale, numbers of the cores, Assigned and Extra marks |
 | ALERTS | “No alerts”, or repair as a silver button with a green lamp, live alert, earlier alerts as a list with the time on the right |
+
+The parts of Classic. The corelane skin has the same measures, without what its switches turn off:
 
 | Part | Measure in pixels of the skin |
 |---|---|
@@ -19,7 +26,9 @@
 | Display | Dots every 2 px, blue dotted scale left of and under the bars, bars three quarters of their pitch |
 | Long title | Moves on by a letter every 200 ms while the flyout is open, “***” before it starts again |
 
-Match the tray: the same bars at the same moment ([motion](icon.md#tray)), on a black display with #181829 dots, 48 px high in rows of 3. “Game cores” above “Other cores” (“P cores”/“E cores” on hybrids). GetSystemCpuSetInformation maps siblings. Bars show “Total load”, exact mean sibling busy fraction from NtQuerySystemInformation(SystemProcessorPerformanceInformation) deltas: 100 ms while the flyout is open, falling as [the icon specification](icon.md#tray) says. Verdicts always use one-second deltas. Pause marks replace idle bars where every sibling reports Parked. “Other cores parked” explains the lower alert.
+What differs in the letters of the corelane skin: 5×5, capitals only, in lines of 10. They also write wrapped notices and the list. Two of its figures are 11 wide, so the narrower classic ones take over under many cores. RELOAD would run into ⏏ at 150%, so it is a ↻ key beside it.
+
+Match the tray: the same bars at the same moment ([motion](icon.md#tray)), on the display of the skin, 48 px high in rows of 3. “Game cores” above “Other cores” (“P cores”/“E cores” on hybrids). GetSystemCpuSetInformation maps siblings. Bars show “Total load”, exact mean sibling busy fraction from NtQuerySystemInformation(SystemProcessorPerformanceInformation) deltas: 100 ms while the flyout is open, falling as [the icon specification](icon.md#tray) says. Verdicts always use one-second deltas. Pause marks replace idle bars where every sibling reports Parked. “Other cores parked” explains the lower alert.
 
 The controller identifies “Hades” including children. Overlapping windows identify “Managed apps” only. “Assigned” numbers show each group’s exact union of GetProcessDefaultCpuSets at readback, one per physical core with any selected sibling. “Extra” stripes flag unexpected defaults. These indicate permission, never execution. Hide affected rows and withhold checks for “App assignments unknown” or “Game unrestricted”.
 
@@ -31,12 +40,12 @@ Keep latest resolved alert per bank through exit. GetLocalTime HH:mm and “Game
 
 Tray states supply “No game”, “Paused”, “Stopped” with reason. “Paused” keeps the bars and the history, without game, share, marks or verdict: nothing is placed, so nothing is judged. The icon keeps its pause pillars. Single group gets “All cores”, “No split needed”.
 
-Keys do only what the menu does in the same state: ▶ Resume or Start, ⏸ Pause or Resume, ⏏ Edit, RELOAD. CORES and ALERTS hide windows until the tray ends. PIN is always on top, which Winamp has as the A beside its clock. No seek bar, volume, stop, previous or next: they would do nothing.
+Keys do only what the menu does in the same state: ▶ Resume or Start, ⏸ Pause or Resume, ⏏ Edit, RELOAD or ↻ Reload. CORES and ALERTS hide windows until the tray ends. PIN is always on top, which Winamp has as the A beside its clock. No seek bar, volume, stop, previous or next: they would do nothing.
 
 Pinned: stays on deactivation, kept in place until the tray ends, pulled by anything that is no key, drawn to screen and work-area edges within 10 px, clamped to the monitor, growing away from the nearer edge. Never takes the keyboard. While a process of a running game is in front it is raised four times a second, lets clicks through (WS_EX_TRANSPARENT) and leaves the icon at one change a second. Nothing is injected into the game or read from it.
 
 Click/Select above Shell_NotifyIconGetRect, work-area clamped. Tab, Enter/Space, Escape/outside dismissal. Keep native right-click. Cut timelines and diagnostic sheets.
 
-Text, digits and marks on a display reach ≥6:1, game against apps ≥1.7:1, lettering on the metal ≥4.5:1 (on its own glow too), switched-off lettering ≥3:1, button text ≥7:1. Load, cap and alert against the display ≥3.9:1. Forced colors use CanvasText/Canvas, checkers and hatching.
+Text, digits and marks on a display reach ≥6:1, game against apps ≥1.7:1, lettering on the window ≥4.5:1 (on its own glow too), switched-off lettering ≥3:1, button text ≥7:1. Load, cap and alert against the display ≥3.9:1. Both built-in skins are held to this by a test. Forced colors use CanvasText/Canvas, checkers and hatching.
 
 Eight days including tests.

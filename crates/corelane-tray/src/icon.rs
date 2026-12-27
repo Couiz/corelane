@@ -443,7 +443,7 @@ mod tests {
     use crate::palette::{Appearance, Contrast};
 
     fn dark() -> IconPalette {
-        Appearance::default().icon(&corelane_core::skin::BuiltIn::Classic.skin().look)
+        Appearance::default().icon(corelane_core::skin::BuiltIn::Classic.look())
     }
     fn row(n: usize, bar: u8) -> Row {
         Row {

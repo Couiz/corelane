@@ -1,5 +1,8 @@
 //! The lettering and the signs of the panel, drawn pixel by pixel for it.
 
+use super::visitor;
+use corelane_core::skin::Letters;
+
 /// Height of a capital in pixels of the skin.
 pub(super) const HEIGHT: i32 = 6;
 
@@ -98,6 +101,34 @@ fn lower(c: char) -> Option<Rows> {
     })
 }
 
+/// A letter to draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Letter {
+    /// Its rows.
+    pub(super) rows: Rows,
+    /// How many of them are above a line of [`HEIGHT`].
+    pub(super) above: i32,
+}
+
+/// Which letters to use: a set, and whether small ones are wanted. Without
+/// them, or where the set has none, capitals stand for them.
+pub(super) type Face = (Letters, bool);
+
+/// The letter of a set.
+pub(super) fn letter((set, small): Face, c: char) -> Option<Letter> {
+    match set {
+        Letters::Classic => {
+            let rows = if small { metal(c) } else { rows(c) }?;
+            Some(Letter { rows, above: 0 })
+        }
+        // One row less than a line has, which is left free at the top.
+        Letters::Visitor => visitor::letter(c).map(|(above, rows)| Letter {
+            rows,
+            above: above - 1,
+        }),
+    }
+}
+
 /// The rows of a letter on the metal.
 pub(super) fn metal(c: char) -> Option<Rows> {
     lower(c).or_else(|| rows(c))
@@ -120,10 +151,10 @@ pub(super) fn down(rows: Rows) -> i32 {
 }
 
 /// How wide a text is in pixels of the skin, or none if a letter is missing.
-pub(super) fn width(text: &str, letter: fn(char) -> Option<Rows>) -> Option<i32> {
+pub(super) fn width(text: &str, face: Face) -> Option<i32> {
     let mut sum = 0;
     for c in text.chars() {
-        sum += across(letter(c)?) + 1;
+        sum += across(letter(face, c)?.rows) + 1;
     }
     Some(sum.max(1) - 1)
 }
@@ -162,6 +193,8 @@ pub enum Sign {
     Rest,
     /// On the key that opens the configuration.
     Eject,
+    /// On the key that reads it again.
+    Again,
 }
 
 impl Sign {
@@ -185,6 +218,9 @@ impl Sign {
                 ".....#..... ....#.#.... ...#...#... ..#.....#.. .#.......#. ########### ........... ########### #.........# ###########"
             }
             Self::Up => "...#... ..#.#.. .#...#. #.....#",
+            Self::Again => {
+                "...####..#. ..#....#.#. .#......##. #......###. #.......... #.......... #.......... .#......#.. ..#....#... ...####...."
+            }
         }
     }
 
@@ -307,9 +343,16 @@ mod tests {
                 assert_eq!((other, c), ('0', 'O'));
             }
         }
-        assert!(rows('ż').is_none() && width("aż", rows).is_none());
-        assert_eq!(width("Tie", rows), Some(5 + 1 + 3 + 1 + 4));
-        assert_eq!(width("Tie", metal), Some(5 + 1 + 1 + 1 + 4));
+        assert!(rows('ż').is_none() && width("aż", (Letters::Classic, false)).is_none());
+        assert_eq!(
+            width("Tie", (Letters::Classic, false)),
+            Some(5 + 1 + 3 + 1 + 4)
+        );
+        assert_eq!(
+            width("Tie", (Letters::Classic, true)),
+            Some(5 + 1 + 1 + 1 + 4)
+        );
+        assert_eq!(width("Tiż", (Letters::Visitor, true)), Some(3 * 5 + 2));
         for c in 'a'..='z' {
             let Some(rows) = lower(c) else { continue };
             // Only tails go below the line.

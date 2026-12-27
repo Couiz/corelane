@@ -232,16 +232,32 @@ mod tests {
 
     #[test]
     fn contrast_on_both_taskbars_and_panels() {
+        for (skin, dark, light) in [
+            (
+                BuiltIn::Classic,
+                [576, 807, 1689, 1413, 680],
+                [542, 759, 1733, 875, 566],
+            ),
+            (
+                BuiltIn::Corelane,
+                [1566, 807, 1689, 1413, 680],
+                [523, 875, 1733, 875, 566],
+            ),
+        ] {
+            check(skin.look(), dark, light);
+        }
+    }
+
+    fn check(look: &Look, dark: [i32; 5], bright: [i32; 5]) {
         for (light, strip, hover, expected) in [
-            (false, 0x1c_1c_1c, 0x29_29_29, [576, 807, 1689, 1413, 680]),
-            (true, 0xee_ee_ee, 0xe3_e3_e3, [542, 759, 1733, 875, 566]),
+            (false, 0x1c_1c_1c, 0x29_29_29, dark),
+            (true, 0xee_ee_ee, 0xe3_e3_e3, bright),
         ] {
             let theme = Appearance {
                 light,
                 ..Appearance::default()
             };
-            let look = BuiltIn::Classic.skin().look;
-            let panel = theme.panel(&look);
+            let panel = theme.panel(look);
             let IconPalette::Normal {
                 load,
                 cap,
@@ -249,7 +265,7 @@ mod tests {
                 game,
                 pause,
                 stop,
-            } = theme.icon(&look)
+            } = theme.icon(look)
             else {
                 unreachable!()
             };
@@ -292,7 +308,11 @@ mod tests {
             assert!(ratio(panel.bright, panel.hover) >= 7.);
             let ([face, over], ink) = (panel.key, panel.ink);
             assert!(ratio(ink, face) >= 7. && ratio(ink, over) >= 7.);
-            for row in panel.load.into_iter().chain([panel.cap.unwrap(), panel.warn]) {
+            for row in panel
+                .load
+                .into_iter()
+                .chain([panel.cap.unwrap(), panel.warn])
+            {
                 assert!(ratio(row, panel.screen) >= 3.9);
             }
             assert!(ratio(panel.ok, panel.slate) >= 1.7);

@@ -1,4 +1,4 @@
-//! Turns the text of a skin's file into a [`Skin`].
+//! Turns the text of a skin's file into a [`Look`].
 
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
@@ -6,14 +6,14 @@ use toml::de::{DeTable, DeValue};
 use super::colour::{between, on_light, read, spread};
 use super::{
     Bars, BuiltIn, Colour, Colours, Letters, Look, MAX_BYTES, MAX_NAME_CHARS, MAX_PROBLEMS, ROWS,
-    Skin, SkinError,
+    SkinError,
 };
 
 type Value<'i> = Spanned<DeValue<'i>>;
 
 /// Reads a skin. What it leaves out comes from the skin it names, or else
 /// from `base`.
-pub(super) fn parse(text: &str, base: &Look) -> Result<Skin, Vec<SkinError>> {
+pub(super) fn parse(text: &str, base: &Look) -> Result<Look, Vec<SkinError>> {
     let mut problems = Vec::new();
     // Editors on Windows may put a byte order mark in front of the text.
     let read = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -23,9 +23,9 @@ pub(super) fn parse(text: &str, base: &Look) -> Result<Skin, Vec<SkinError>> {
     } else {
         match DeTable::parse(read) {
             Ok(root) => {
-                let skin = skin(root.get_ref(), base, &mut problems);
+                let look = look(root.get_ref(), base, &mut problems);
                 if problems.is_empty() {
-                    return Ok(skin);
+                    return Ok(look);
                 }
             }
             Err(error) => {
@@ -61,22 +61,13 @@ fn located(text: &str, mut problems: Vec<(usize, String)>) -> Vec<SkinError> {
         .collect()
 }
 
-fn skin(root: &DeTable<'_>, base: &Look, problems: &mut Vec<(usize, String)>) -> Skin {
+fn look(root: &DeTable<'_>, base: &Look, problems: &mut Vec<(usize, String)>) -> Look {
     let mut top = Table::new(root, "", problems);
-    let name = top.text("name").map(str::trim).and_then(|name| {
-        let fits = (1..=MAX_NAME_CHARS).contains(&name.chars().count());
-        if !fits || name.chars().any(char::is_control) {
-            let why = format!("a name has 1 to {MAX_NAME_CHARS} characters");
-            top.wrong("name", &why);
-            return None;
-        }
-        Some(name.to_owned())
-    });
     let ids = BuiltIn::ALL.map(BuiltIn::id);
     let base = top
         .word("base", &ids)
         .and_then(|at| BuiltIn::ALL.get(at))
-        .map_or(*base, |base| base.skin().look);
+        .map_or(*base, |base| *base.look());
     let [colors, bars, light, style] =
         ["colors", "bars", "light-taskbar", "style"].map(|name| top.table(name));
     top.done();
@@ -135,7 +126,7 @@ fn skin(root: &DeTable<'_>, base: &Look, problems: &mut Vec<(usize, String)>) ->
         }
         table.done();
     }
-    Skin { name, look }
+    look
 }
 
 fn colours(table: &mut Table<'_, '_, '_>, c: &mut Colours) {
@@ -373,23 +364,21 @@ mod tests {
     use super::*;
 
     fn problems(text: &str) -> Vec<String> {
-        let found = Skin::parse(text).unwrap_err();
+        let found = Look::parse(text).unwrap_err();
         found.iter().map(ToString::to_string).collect()
     }
 
     #[test]
     fn an_empty_file_is_the_base() {
-        let base = BuiltIn::default().skin().look;
+        let base = *BuiltIn::default().look();
         for text in ["", "\u{feff}", "# nothing\n", "[colors]\n[bars]\n"] {
-            let skin = Skin::parse(text).unwrap();
-            assert_eq!((skin.name, skin.look), (None, base));
+            assert_eq!(Look::parse(text), Ok(base));
         }
     }
 
     #[test]
     fn what_a_file_says_goes_over_its_base() {
         let text = r##"
-            name = " Ember "
             base = "classic"
             [colors]
             window = "#241916"
@@ -405,10 +394,8 @@ mod tests {
             glow = false
             letters = "visitor"
         "##;
-        let skin = Skin::parse(text).unwrap();
-        let base = BuiltIn::Classic.skin().look;
-        let look = skin.look;
-        assert_eq!(skin.name.as_deref(), Some("Ember"));
+        let look = Look::parse(text).unwrap();
+        let base = BuiltIn::Classic.look();
         assert_eq!(look.colours.window, [0x0024_1916; 2]);
         assert_eq!(look.colours.edge, [0x55_44_33, 0x11_11_11]);
         let [light, .., shade] = look.colours.key_edge;
@@ -427,13 +414,13 @@ mod tests {
         assert!(!look.style.raised && look.style.stripes && !look.style.glow);
         assert_eq!(look.style.letters, Letters::Visitor);
         let own = "[bars]\ncolors = \"#ffffff\"\n[light-taskbar]\nbars = \"#123456\"";
-        assert_eq!(Skin::parse(own).unwrap().look.light.rows, [0x12_34_56; 16]);
+        assert_eq!(Look::parse(own).unwrap().light.rows, [0x12_34_56; 16]);
     }
 
     #[test]
     fn every_problem_has_its_line_and_says_what_to_do() {
         let text = "\
-nam = \"x\"
+bsae = \"x\"
 base = \"other\"
 [colors]
 windw = \"#000000\"
@@ -451,8 +438,8 @@ glow = \"yes\"
         assert_eq!(
             problems(text),
             [
-                "line 1: there is no `nam` at the top of the file; did you mean `name`?",
-                "line 2: base: this has to be \"classic\"",
+                "line 1: there is no `bsae` at the top of the file; did you mean `base`?",
+                "line 2: base: this has to be \"corelane\" or \"classic\"",
                 "line 4: there is no `windw` in [colors]; did you mean `window`?",
                 "line 5: text: a colour is written like \"#22b3d4\"",
                 "line 6: title: a colour is written like \"#22b3d4\"",
@@ -464,7 +451,7 @@ glow = \"yes\"
                 "line 14: there is no `pictures` at the top of the file",
             ]
         );
-        let found = Skin::parse("name = \"ż\"\n  x = 1").unwrap_err();
+        let found = Look::parse("# ż\n  x = 1").unwrap_err();
         assert!(matches!(found.as_slice(), [e] if (e.line, e.column) == (2, 3)));
     }
 
@@ -479,12 +466,11 @@ glow = \"yes\"
         );
         for text in [
             "[colors",
-            "name = \"a\\qb\"",
+            "base = \"a\\qb\"",
             "\0",
             "colors = 1",
-            "name = \"\"",
-            "name = \"a\\u0007\"",
-            &format!("name = \"{}\"", "x".repeat(MAX_NAME_CHARS + 1)),
+            "base = \"a\\u0007\"",
+            &format!("base = \"{}\"", "x".repeat(5000)),
             &format!("\"{}\" = 1", "\\u202e".repeat(500)),
             &format!("x = {}", "[".repeat(5000)),
         ] {

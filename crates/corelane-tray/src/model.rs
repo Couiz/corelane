@@ -475,6 +475,58 @@ pub fn label(action: Action, keys: &Hotkeys) -> String {
     }
 }
 
+/// The skins to choose from, and which one is in use.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkinMenu {
+    /// Their names, in the order of the menu.
+    pub names: Vec<String>,
+    /// The place of the one in use, if it is among them.
+    pub chosen: Option<usize>,
+}
+
+/// What was chosen from the menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chosen {
+    /// One of the actions.
+    Action(Action),
+    /// The skin at a place in [`SkinMenu::names`].
+    Skin(usize),
+}
+
+impl Chosen {
+    /// The number of the first skin. The actions have smaller ones.
+    const SKINS: u32 = 100;
+
+    /// The number the menu item has. Never zero, like that of an action.
+    #[must_use]
+    pub fn id(self) -> u32 {
+        match self {
+            Self::Action(action) => action.id(),
+            Self::Skin(at) => u32::try_from(at)
+                .unwrap_or(u32::MAX)
+                .saturating_add(Self::SKINS),
+        }
+    }
+
+    /// What a menu item's number stands for.
+    #[must_use]
+    pub fn from_id(id: u32) -> Option<Self> {
+        match id.checked_sub(Self::SKINS) {
+            Some(at) => usize::try_from(at).ok().map(Self::Skin),
+            None => Action::from_id(id).map(Self::Action),
+        }
+    }
+}
+
+/// What the item that opens the skins says.
+pub const SKINS: &str = "S&kin";
+
+/// A name as a menu item. There, `&` would underline the letter after it.
+#[must_use]
+pub fn menu_name(name: &str) -> String {
+    name.replace('&', "&&")
+}
+
 /// One line of the menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entry {
@@ -484,6 +536,8 @@ pub enum Entry {
     Separator,
     /// Something to choose.
     Item(Action),
+    /// The skins, in a menu of their own.
+    Skins,
 }
 
 /// corelane's name with its version, as the menu and the messages show it.
@@ -517,6 +571,7 @@ pub fn menu(status: &Status) -> Vec<Entry> {
     entries.extend(own.map(Entry::Item));
     entries.extend([
         Entry::Item(Action::Edit),
+        Entry::Skins,
         Entry::Item(Action::Activity),
         Entry::Separator,
         Entry::Item(Action::Exit),
@@ -1251,7 +1306,15 @@ mod tests {
         for (index, action) in Action::ALL.into_iter().enumerate() {
             assert_eq!(usize::try_from(action.id()).unwrap(), index + 1);
             assert_eq!(Action::from_id(action.id()), Some(action));
+            let chosen = Chosen::Action(action);
+            assert_eq!(Chosen::from_id(chosen.id()), Some(chosen));
         }
+        for at in [0, 1, 200] {
+            let chosen = Chosen::Skin(at);
+            assert_eq!(Chosen::from_id(chosen.id()), Some(chosen));
+        }
+        assert_eq!(Chosen::from_id(0), None);
+        assert_eq!(menu_name("Salt & Pepper"), "Salt && Pepper");
         assert_eq!(Action::from_id(0), None);
         assert_eq!(Action::from_id(9), None);
     }
@@ -1303,6 +1366,9 @@ mod tests {
                     rest.chars().next().unwrap().to_ascii_lowercase()
                 })
                 .collect();
+            assert!(menu(&status).contains(&Entry::Skins));
+            letters.push('k');
+            assert!(SKINS.contains("&k"));
             let count = letters.len();
             letters.sort_unstable();
             letters.dedup();

@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 
 pub use colour::{Colour, contrast};
 
-/// Longest name of a skin, in characters.
+/// Longest name of a skin, which is that of its file, in characters.
 pub const MAX_NAME_CHARS: usize = 40;
 
 /// Most problems one reading of a file lists.
@@ -27,15 +27,6 @@ pub const MAX_BYTES: usize = 64 * 1024;
 
 /// Rows of a bar.
 pub const ROWS: usize = 16;
-
-/// A skin with its name.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Skin {
-    /// What the menu shows, if the file says.
-    pub name: Option<String>,
-    /// What it looks like.
-    pub look: Look,
-}
 
 /// Everything a skin decides.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -149,20 +140,32 @@ pub enum Letters {
 /// The skins that come with corelane.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BuiltIn {
-    /// In the manner of a classic player.
+    /// corelane's own.
     #[default]
+    Corelane,
+    /// In the manner of a classic player.
     Classic,
 }
 
 impl BuiltIn {
     /// All of them, in the order of the menu.
-    pub const ALL: [Self; 1] = [Self::Classic];
+    pub const ALL: [Self; 2] = [Self::Corelane, Self::Classic];
 
     /// The name in files and on the command line.
     #[must_use]
     pub fn id(self) -> &'static str {
         match self {
+            Self::Corelane => "corelane",
             Self::Classic => "classic",
+        }
+    }
+
+    /// The name in the menu.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Corelane => "corelane",
+            Self::Classic => "Classic",
         }
     }
 
@@ -179,23 +182,23 @@ impl BuiltIn {
     #[must_use]
     pub fn text(self) -> &'static str {
         match self {
+            Self::Corelane => include_str!("corelane.toml"),
             Self::Classic => include_str!("classic.toml"),
         }
     }
 
-    /// The skin itself. It is read once.
+    /// What it looks like. The file is read once.
     #[must_use]
-    pub fn skin(self) -> &'static Skin {
-        static CLASSIC: OnceLock<Skin> = OnceLock::new();
+    pub fn look(self) -> &'static Look {
+        static CORELANE: OnceLock<Look> = OnceLock::new();
+        static CLASSIC: OnceLock<Look> = OnceLock::new();
         let kept = match self {
+            Self::Corelane => &CORELANE,
             Self::Classic => &CLASSIC,
         };
         kept.get_or_init(|| {
             // Tests see to it that these files have no problems.
-            parse::parse(self.text(), &Look::default()).unwrap_or(Skin {
-                name: None,
-                look: Look::default(),
-            })
+            parse::parse(self.text(), &Look::default()).unwrap_or_default()
         })
     }
 }
@@ -219,7 +222,7 @@ impl fmt::Display for SkinError {
 
 impl std::error::Error for SkinError {}
 
-impl Skin {
+impl Look {
     /// Reads a skin from the text of a file. What the file leaves out comes
     /// from the skin it is based on.
     ///
@@ -228,11 +231,9 @@ impl Skin {
     /// Returns the problems found, ordered by position, at most
     /// [`MAX_PROBLEMS`]. There is always at least one.
     pub fn parse(text: &str) -> Result<Self, Vec<SkinError>> {
-        parse::parse(text, &BuiltIn::default().skin().look)
+        parse::parse(text, BuiltIn::default().look())
     }
-}
 
-impl Look {
     /// What is hard to read in these colours, in words for whoever makes
     /// the skin. Such a skin can be used all the same.
     #[must_use]
@@ -290,9 +291,8 @@ mod tests {
             other.style.stripes = true;
             other.style.glow = true;
             assert_eq!(one, parse::parse(skin.text(), &other), "{skin:?}");
-            assert_eq!(one.as_ref(), Ok(skin.skin()));
-            assert!(skin.skin().name.is_some());
-            assert_eq!(skin.skin().look.hard_to_read(), Vec::<String>::new());
+            assert_eq!(one.as_ref(), Ok(skin.look()));
+            assert_eq!(skin.look().hard_to_read(), Vec::<String>::new());
             assert_eq!(BuiltIn::from_id(&skin.id().to_uppercase()), Some(skin));
         }
         assert_eq!(BuiltIn::from_id("other"), None);
@@ -301,7 +301,7 @@ mod tests {
     #[test]
     fn what_is_hard_to_read_is_named() {
         let text = "[colors]\nscreen = \"#ffffff\"\ntext = \"#eeeeee\"";
-        let found = Skin::parse(text).unwrap().look.hard_to_read();
+        let found = Look::parse(text).unwrap().hard_to_read();
         assert!(
             found
                 .iter()

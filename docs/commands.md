@@ -107,24 +107,24 @@ Changes that are still on record, because a corelane was ended without the chanc
 | Two upright bars | Paused: everything is put back, and nothing is placed until you resume. |
 | A square | Not running. The menu says why. |
 
-Left-click the icon to open the core map. It is laid out like a classic music player, as a stack of small windows:
+Left-click the icon to open the core map. It is laid out like a classic music player, as a stack of small windows. What it looks like is up to its [skin](#skins):
 
 - **CORELANE** shows the running game where a player has the song, and how long the game has been running where it has the time: minutes and seconds, and hours and minutes with an H between them from an hour on. The small bars under the time are all cores at once. During a pause it says **Paused** and nothing about a game, and the bars go on showing the load of the cores. A name too long for its display goes round. The number below is the minimum share of game CPU time on the game cores. With a single group it is the game's minimum share of busy time. **kept** lights when at least 90% of game CPU time stayed on the game cores, and gives way to **alert** or **unclear** when it did not or cannot be told. **game** and **apps** light while a game and managed apps are running.
 - **GAME CORES** and **OTHER CORES**, or whatever the groups of your processor are, show the mean load of the group in the last second as a number, and the load of each core as a bar. The number under a bar is the first logical processor of that core, counted as in Task Manager and in the configuration.
 - **ALERTS** lists what went wrong, the last alert first, and offers the repair if there is one.
 
-The silver keys do the same as the menu of the icon:
+The keys do the same as the menu of the icon:
 
 | Key | What it does |
 |---|---|
 | ▶ | Resumes after a pause, or starts again after corelane stopped. It is held down while corelane is running. |
 | ⏸ | Pauses: every program gets back the cores it had before corelane changed them. It is held down during a pause, and then resumes. |
 | ⏏ | Opens the configuration in an editor. |
-| **RELOAD** | Reads the configuration again. |
-| **PIN** | [Keeps the map on the screen](#keep-the-core-map-on-the-screen), or lets it close again. The lamp is green while it is pinned. |
-| **CORES**, **ALERTS** | Show and hide those windows, until corelane is started again. The lamp is green while a window shows, and orange when an alert waits in a hidden list. |
+| ↻, or **RELOAD** in the classic skin | Reads the configuration again. |
+| **PIN** | [Keeps the map on the screen](#keep-the-core-map-on-the-screen), or lets it close again. The lamp is lit while it is pinned. |
+| **CORES**, **ALERTS** | Show and hide those windows, until corelane is started again. The lamp is lit while a window shows, and orange when an alert waits in a hidden list. |
 
-The bars show total load in physical core order, the way Winamp's spectrum analyser showed music: green at the bottom, red at the top, with a grey cap that hangs in the air for a moment after a bar drops. While the map is open, its bars move about 30 times a second and those of the icon about ten times. While it is closed, or pinned over a game, the icon changes once a second. Behind a game that fills the main screen it does not change at all, because nobody sees it. During a pause only the map has bars. During a live alert, the bars of that row turn orange, or dark brown in the icon on a light taskbar. A pause mark means every logical processor on that core is parked. **Assigned** shows where Windows allows programs to run by default: the numbers of those cores glow, green for the game and its children, blue for managed apps. Where there are too many cores for numbers, they are blocks. The stripes of **Extra apps** and **Extra game** show unexpected defaults on the other bank. Both marks show permission, never execution.
+The bars show total load in physical core order, the way Winamp's spectrum analyser showed music: with a cap that hangs in the air for a moment after a bar drops. While the map is open, its bars move about 30 times a second and those of the icon about ten times. While it is closed, or pinned over a game, the icon changes once a second. Behind a game that fills the main screen it does not change at all, because nobody sees it. During a pause only the map has bars. During a live alert, the bars of that row turn orange, or dark brown in the icon on a light taskbar. A pause mark means every logical processor on that core is parked. **Assigned** shows where Windows allows programs to run by default: the numbers of those cores are lit, in one colour for the game and its children and in another for managed apps. Where there are too many cores for numbers, they are blocks. The stripes of **Extra apps** and **Extra game** show unexpected defaults on the other bank. Both marks show permission, never execution.
 
 When an alert and the **Extra** marks agree, **Move** or **Keep** asks corelane to apply the configured cores again to the programs with those marks. It checks what Windows reports back, then measures again. If it cannot confirm the change, the map and recent activity say why. The change is [undone like any other](how-it-works.md#undo).
 
@@ -145,11 +145,21 @@ Right-click the icon for the menu. Its first line shows the version and the stat
 - **Pause** and **Resume** get corelane out of the way for a while without closing it.
 - **Reload configuration** reads the file again. A file with a problem is not taken: the configuration in use stays in use, and the problems are shown.
 - **Edit configuration** opens the file in your editor, [without corelane's administrator rights](how-it-works.md#why-it-needs-administrator-rights).
+- **Skin** changes [what the icon and the core map look like](#skins).
 - **Show recent activity** shows the last lines of the log, and how to [read all of it](how-it-works.md#the-log).
 - **Start** and **Why is it not running?** take the place of Pause and Reload while corelane is not running.
 - **Exit** puts everything back and leaves.
 
 [Hotkeys](configuration.md#hotkeys) can pause and reload from inside a game. corelane has them while it is running or paused, and gives them back while it is not running.
+
+### Skins
+
+Right-click the icon and choose one under **Skin**. The icon and an open core map change at once, and corelane remembers the choice.
+
+- **corelane** is flat and quiet, and takes the least work to draw.
+- **Classic** has the metal, the silver keys and the green and red bars of the music players of the late nineties, in the manner of Winamp.
+
+While Windows uses a contrast theme, its colours take the place of those of any skin.
 
 ## `topology --dump`
 

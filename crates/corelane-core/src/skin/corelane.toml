@@ -1,0 +1,67 @@
+# corelane: flat, quiet, and the cheapest to draw.
+# Everything is explained in docs/skins.md of the corelane repository.
+
+[colors]
+# The window. Two colours are metal: at the edges and in the middle.
+window = "#151b23"
+# Its edge. Two colours are the side in the light and the side in the shade.
+edge = "#3d444d"
+# Words on the window, and words that are switched off.
+title = "#f0f6fc"
+muted = "#656c76"
+# The stripes of a title bar, from the top.
+stripes = "#3d444d"
+# The cross that closes the map, and the plate under it.
+close = "#9198a1"
+
+# A display, and the dots on it, or "none".
+screen = "#0d1117"
+dots = "none"
+# Words and digits on a display, chosen words, and the row under the pointer.
+text = "#35c6e6"
+selected = "#f0f6fc"
+hover = "#262c36"
+# Marks of the game and of managed apps, alerts, and the stop sign.
+game = "#62d9f2"
+apps = "#9d86ff"
+alert = "#ff9958"
+stopped = "#ff7c72"
+# The figures beside the bars, the dotted lines, and the numbers of cores
+# that are not assigned.
+scale = "#9198a1"
+axis = "#3d444d"
+number = "#767e88"
+
+# A key, and a key under the pointer.
+key = ["#262c36", "#323a46"]
+# Its edges, from the light to the shade.
+key-edge = "#3d444d"
+key-text = "#f0f6fc"
+# The lamp on a key, on and off.
+lamp = ["#35c6e6", "#656c76"]
+
+[bars]
+# From the bottom. One to sixteen colours, spread over the sixteen rows.
+colors = ["#0f7f9c", "#62d9f2"]
+# What a falling bar leaves behind for a moment, or "none".
+cap = "#f0f6fc"
+# "solid", or "split" for a gap between the rows.
+rows = "split"
+
+[style]
+# "flat" or "raised".
+edges = "flat"
+# "plain" or "stripes".
+title = "plain"
+# Whether lit words glow.
+glow = false
+# "classic" or "visitor".
+letters = "visitor"
+
+# The icon on a light taskbar. What is left out is worked out from the
+# colours above.
+[light-taskbar]
+bars = ["#0e7a96", "#0b87a8"]
+cap = "#5c636d"
+alert = "#7a2300"
+stopped = "#b51e33"
