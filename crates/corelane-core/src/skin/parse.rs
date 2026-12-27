@@ -171,6 +171,7 @@ fn bars(table: &mut Table<'_, '_, '_>, bars: &mut Bars) {
     if let Some(at) = table.word("rows", &["solid", "split"]) {
         bars.split = at == 1;
     }
+    table.colour_or_none("lines", &mut bars.lines);
     table.done();
 }
 
@@ -389,6 +390,7 @@ mod tests {
             colors = ["#9a2f12", "#ffd07a"]
             cap = "none"
             rows = "split"
+            lines = "#404040"
             [style]
             edges = "flat"
             glow = false
@@ -407,6 +409,7 @@ mod tests {
         assert_eq!(look.bars.rows.first(), Some(&0x009a_2f12));
         assert_eq!(look.bars.rows.last(), Some(&0x00ff_d07a));
         assert_eq!((look.bars.cap, look.bars.split), (None, true));
+        assert_eq!((look.bars.lines, base.bars.lines), (Some(0x40_40_40), None));
         for row in look.light.rows {
             assert!(contrast(row, 0xee_ee_ee) >= 3.5);
         }

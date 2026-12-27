@@ -83,6 +83,8 @@ pub struct Palette {
     pub load: [Colour; ROWS],
     /// Whether there is a gap between the rows.
     pub split: bool,
+    /// The lines behind the bars at half and at full load.
+    pub lines: Option<Colour>,
     /// The figures of the scale.
     pub scale: Colour,
     /// The number of a core that is not assigned.
@@ -159,6 +161,7 @@ impl Appearance {
             slate: c.apps,
             load: look.bars.rows,
             split: look.bars.split,
+            lines: look.bars.lines,
             scale: c.scale,
             unlit: c.number,
             cap: look.bars.cap,
@@ -200,6 +203,7 @@ impl Contrast {
             slate: text,
             load: [text; ROWS],
             split: false,
+            lines: None,
             scale: text,
             unlit: text,
             cap: Some(text),

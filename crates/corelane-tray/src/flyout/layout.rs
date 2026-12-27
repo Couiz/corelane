@@ -1067,9 +1067,19 @@ impl Builder<'_> {
         let end = self.y + height + 2 * one;
         let up = Rect::new(x, self.y, one, end - self.y);
         self.shape(up, ink, Pattern::Axis(other));
-        for (figure, y) in [("100", 3), ("50", 24), ("0", 45)] {
+        for (figure, row) in [("100", 1), ("50", 8), ("0", 15)] {
+            let mut y = self.y + self.px(3 * row);
+            if let Some(line) = self.theme.lines {
+                // Where a bar of that load ends. At some scales the rows are
+                // higher than the rest of the window has grown.
+                y = self.y + height / i32::from(ROWS) * row;
+                if row < 15 {
+                    let line_at = Rect::new(first.x, y, last.right() - first.x, one);
+                    self.shape(line_at, line, Pattern::Dashes);
+                }
+            }
             let left = x - self.px(3) - self.caption_width(figure);
-            self.caption(figure, left, self.y + self.px(y), self.theme.scale);
+            self.caption(figure, left, y, self.theme.scale);
         }
         if !bank.alert {
             let along = Rect::new(x, end - one, last.right() - x, one);
@@ -1922,6 +1932,46 @@ pub(super) mod tests {
             sign.x > 60 && sign.right() + 15 < axis.x,
             "{sign:?} {axis:?}"
         );
+    }
+
+    #[test]
+    fn lines_mark_half_and_full_load() {
+        let skin = BuiltIn::Corelane;
+        for dpi in [96, 120, 144, 192] {
+            let theme = crate::palette::Appearance::default().panel(skin.look());
+            let mut r = reading();
+            let load = |busy| Load { busy, total: 100 };
+            for (core, busy) in r.upper.iter_mut().zip([100, 50].into_iter().cycle()) {
+                core.load = load(busy);
+            }
+            let scene = look(skin, &frame(r));
+            let shown = super::layout(&scene, dpi, Interaction::default(), &Fixed(dpi));
+            let lines: Vec<_> = (shown.shapes.iter())
+                .filter(|s| s.pattern == Pattern::Dashes && Some(s.colour) == theme.lines)
+                .map(|s| s.rect)
+                .collect();
+            // Two for each group of cores.
+            assert_eq!(lines.len(), 4);
+            // The first bar is full and the second one half full. Each ends
+            // where its line is.
+            // At 200% the small bars are higher than 30 pixels too.
+            let mut bars = loads(&shown);
+            bars.retain(|bar| bar.h > scale(30, dpi));
+            for ((line, bar), rows) in lines.iter().zip(&bars).zip([15, 8]) {
+                assert_eq!(line.y, bar.bottom() - rows * (bar.h / i32::from(ROWS)));
+                assert_eq!((line.x, line.h), (bars[0].x, scale(1, dpi)));
+            }
+            let level = |bar: &Rect| {
+                let shape = shown.shapes.iter().find(|s| s.rect == *bar);
+                match shape.map(|s| s.pattern) {
+                    Some(Pattern::Bar { level, .. }) => level.bar,
+                    _ => 0,
+                }
+            };
+            assert_eq!([level(&bars[0]), level(&bars[1])], [15, 8]);
+        }
+        let classic = panel(&frame(reading()));
+        assert!(!classic.shapes.iter().any(|s| s.pattern == Pattern::Dashes));
     }
 
     #[test]

@@ -100,6 +100,8 @@ pub struct Bars {
     pub cap: Option<Colour>,
     /// Whether there is a gap between the rows.
     pub split: bool,
+    /// The lines behind the bars at half and at full load.
+    pub lines: Option<Colour>,
 }
 
 /// The colours of the icon on a light taskbar.
@@ -287,6 +289,7 @@ mod tests {
             other.colours.screen = 1;
             other.colours.key_text = 1;
             other.bars.rows = [1; ROWS];
+            other.bars.lines = Some(1);
             other.light.rows = [1; ROWS];
             other.style.raised = true;
             other.style.stripes = true;

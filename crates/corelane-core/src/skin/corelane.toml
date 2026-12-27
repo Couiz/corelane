@@ -47,6 +47,8 @@ colors = ["#0f7f9c", "#62d9f2"]
 cap = "#f0f6fc"
 # "solid", or "split" for a gap between the rows.
 rows = "split"
+# The dashed lines behind the bars at 50% and 100%, or "none".
+lines = "#545d68"
 
 [style]
 # "flat" or "raised".
