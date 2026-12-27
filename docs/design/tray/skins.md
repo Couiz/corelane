@@ -24,7 +24,7 @@ key    = "#362620"
 colors = ["#9a2f12", "#ffd07a"]
 ```
 
-A skin has no pictures, no fonts, no layout and no code. Every skin has the same windows, keys and lettering in the same order.
+A skin has no pictures, no fonts, no layout and no code. Every skin has the same windows and keys in the same order, and picks one of the two built-in sets of letters.
 
 - **It stays simple.** A skin is written in any text editor and shared as a few lines of text.
 - **It stays cheap.** A skin is a small table of numbers in memory. There is nothing to decode, scale or cache.
@@ -54,6 +54,7 @@ Winamp's own `.wsz` files are therefore not read.
 | `[style]` | `edges` | `"flat"` or `"raised"` |
 | | `title` | `"plain"` or `"stripes"` |
 | | `glow` | `true` or `false` |
+| | `letters` | `"visitor"` or `"classic"` |
 
 A second colour that is left out is mixed from the first. Contrast themes of Windows override every skin, as now.
 
@@ -65,9 +66,19 @@ Both are files of this same format, compiled into the program. So the format is 
 |---|---|---|
 | Look | Flat slate windows, thin lines, bars in the cyan of the corelane logo with split rows, white caps | The player of today, unchanged |
 | Style | `flat`, `plain`, no glow, no dots, `split` | `raised`, `stripes`, glow, dots, `solid` |
+| Letters | Visitor TT2 BRK, 5×5 pixels | The letters of today, mostly 4×6 pixels |
 | Measure for changes | Legible, quiet, the cheapest to draw | The 2.91 base skin only, as [`flyout.md`](flyout.md) says |
 
 The menu calls the second one "Classic", and the documentation says that it is in the manner of Winamp. The name Winamp belongs to someone else.
+
+## Letters of the corelane skin
+
+Visitor TT2 BRK by Brian Kent (Ænigma Fonts). Its letters lie on a grid of 5×5 pixels, so they become patterns in the code like the letters of today. No font file is shipped or installed, and drawing costs the same.
+
+- **Licence.** The readme allows any use, and asks for permission before a font is altered or sold. In the [copyright file of Debian's `fonts-aenigma`](https://sources.debian.org/src/fonts-aenigma/), the author agreed in 2008 that anyone may distribute his fonts, change them and base new ones on them, if changes are noted and he is credited. The letters go into a file of their own with his name, the source, the terms and a list of what was changed. The notice also comes with every release.
+- **Added by us.** `≥`, which the font lacks, and the Polish letters Ą Ć Ę Ł Ń Ś Ź Ż. Ó is redrawn to match. The font has capitals only. A title in any other script is still written in Arial.
+- **Many cores in one bank.** Two figures are 11 pixels wide and do not fit under 16 bars. There the numbers use the narrower classic figures, or they would turn into blocks.
+- **At 150%.** A pixel of a letter becomes two, while the window grows by half, and RELOAD runs into the key beside it. In this skin RELOAD becomes a key with an arrow, next to the one that opens the configuration. All scales are tested for overlap.
 
 ## How a person uses it
 
@@ -125,7 +136,7 @@ One pull request each, on top of #47:
 
 1. `perf(tray): repaint only what changed and move the icon less often`. The three changes above, measured in Windows Sandbox before and after.
 2. `refactor(tray): describe the look of the core map in a skin`. The format, the parser and `classic`. The picture must stay the same: checksums of every state at 100, 125, 150 and 200%, taken before the change.
-3. `feat(tray): give corelane a skin of its own`. `corelane` as the default, the submenu, the remembered choice.
+3. `feat(tray): give corelane a skin of its own`. `corelane` as the default with its letters and their notice, the submenu, the remembered choice.
 4. `feat(tray): load skins from a folder`. Files, live preview, `corelane skin new` and `check`, and `docs/skins.md` with a short guide.
 
 The whole stack is merged only after the owner has tried it and agreed.
@@ -138,4 +149,4 @@ The whole stack is merged only after the owner has tried it and agreed.
 
 ## Left out
 
-Pictures, `.wsz` files, fonts, other layouts, sounds, and a skin editor. A tool that takes the colours of a `.wsz` file and writes a skin could come later without changing the format.
+Pictures, `.wsz` files, fonts from files, other layouts, sounds, and a skin editor. A tool that takes the colours of a `.wsz` file and writes a skin could come later without changing the format.
