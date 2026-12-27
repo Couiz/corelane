@@ -491,6 +491,10 @@ impl Builder<'_> {
             self.y += self.px(5);
             self.notice(text, self.theme.lit, 3);
         }
+        if let Some(flaw) = &scene.flaw {
+            self.y += self.px(5);
+            self.notice(flaw, self.theme.warn, 4);
+        }
         self.shut();
     }
 
@@ -1992,8 +1996,14 @@ pub(super) mod tests {
         let scales = [96, 120, 144, 168, 192, 240, 288];
         let all = BuiltIn::ALL.map(|skin| scales.map(|dpi| (skin, dpi)));
         for (skin, dpi) in all.into_iter().flatten() {
-            let scene = look(skin, &scene);
-            let shown = super::layout(&scene, dpi, Interaction::default(), &Fixed(dpi));
+            let mut scene = look(skin, &scene);
+            let show =
+                |scene: &Scene| super::layout(scene, dpi, Interaction::default(), &Fixed(dpi));
+            let without = show(&scene).height;
+            let flaw = "Ember, line 12: there is no `windw` in [colors]; did you mean `window`?";
+            scene.flaw = Some(format!("{flaw} (and 3 more)"));
+            let shown = show(&scene);
+            assert!(shown.height >= without + scale(18, dpi));
             // Nor does one key lie on another.
             for (i, a) in shown.targets.iter().enumerate() {
                 for b in shown.targets.iter().skip(i + 1) {

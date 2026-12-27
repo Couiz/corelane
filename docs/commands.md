@@ -11,6 +11,7 @@ Commands are typed in PowerShell, in the folder that holds corelane: `.\corelane
 | `status` | Says whether corelane is running, whether its programs and a task by its name are in place, and whether your configuration is valid. | shows more | Nothing. |
 | `doctor` | Looks for what is in corelane's way, and says what to do about it. | shows more | Nothing. |
 | `reset` | Puts back what a corelane that crashed or was killed left changed. | required | Puts those settings back, stops the listening for process starts it left going, and sets aside a record it cannot read. |
+| `skin` | Makes and checks [skins](#skins), which say what the icon and the core map look like. | `skin new` is refused, like `init` | `skin new` writes one file, `skin folder` makes the folder if it is missing. |
 | `install` | Copies corelane to `C:\Program Files\corelane`, or wherever Windows keeps programs, and starts it at every sign-in. | required | That folder and a sign-in task. |
 | `uninstall` | Removes what `install` put in place. | required | Removes the task, the programs and corelane's own files, and puts back what is still on record. |
 | `verify [FOLDER]` | Checks a downloaded release against its signed manifest, and says what else is in the folder. | not needed | Nothing. |
@@ -158,8 +159,17 @@ Right-click the icon and choose one under **Skin**. The icon and an open core ma
 
 - **corelane** is flat and quiet, and takes the least work to draw.
 - **Classic** has the metal, the silver keys and the green and red bars of the music players of the late nineties, in the manner of Winamp.
+- Those of your own follow, by the names of their files.
+- **New skin** makes one that looks like the skin in use, puts it on and opens it in your editor.
+- **Open skins folder** opens `%APPDATA%\corelane\skins`, where they are.
 
-While Windows uses a contrast theme, its colours take the place of those of any skin.
+[Skins](skins.md) says how to change, share and add them. The same can be done in a terminal:
+
+| Command | What it does |
+| ------- | ------------ |
+| `skin new [NAME] [--from SKIN]` | Creates a skin that looks like another one, or like corelane's own. |
+| `skin check [SKIN]` | Says what is wrong with a skin, or with all of yours, and what is hard to read. `SKIN` is a name, or a file that ends in `.toml`. The exit code is 1 when a skin cannot be used. |
+| `skin folder` | Prints where your skins are. |
 
 ## `topology --dump`
 

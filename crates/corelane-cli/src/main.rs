@@ -5,7 +5,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use corelane_core::config::{Config, ReadError};
+use corelane_core::config::{Config, ReadError, STARTER};
 use corelane_core::text;
 use corelane_core::topology::Topology;
 
@@ -33,6 +33,7 @@ mod init;
 mod install;
 mod reset;
 mod run;
+mod skin;
 mod status;
 mod topology;
 mod validate;
@@ -52,6 +53,7 @@ Commands:
   status    Show whether corelane is running, and what is known of it
   doctor    Look for what keeps corelane from doing its work
   reset     Put back everything corelane changed on running programs
+  skin      Make and check skins, which say what corelane looks like
   install   Install corelane and start it whenever you sign in
   uninstall Remove what install put in place
   verify    Check that downloaded files are a release, as its makers signed it
@@ -233,6 +235,33 @@ Options:
   -h, --help  Print this help
 ";
 
+const SKIN_USAGE: &str = "\
+Make and check skins, which say what the icon and the core map look like.
+
+A skin is a small text file in a folder among your application settings. The
+menu of corelane's icon lists the skins and changes from one to another.
+
+Usage: corelane skin new [NAME] [--from SKIN]
+       corelane skin check [SKIN]
+       corelane skin folder
+
+  new     Create a skin that looks like SKIN, with every setting explained.
+          Without --from it looks like corelane's own. Run it from an
+          ordinary terminal, not from one that was elevated
+  check   Say what is wrong with a skin and what is hard to read in it.
+          SKIN is a name, or a file that ends in .toml. Without it, all
+          skins in the folder are checked
+  folder  Create the folder if it is missing, and print where it is
+
+SKIN is corelane, classic, or the name of a file in the folder without the
+.toml at its end.
+
+The exit code is 1 when a skin cannot be used.
+
+Options:
+  -h, --help  Print this help
+";
+
 const TOPOLOGY_USAGE: &str = "\
 Show this processor's layout and the core groups it provides.
 
@@ -268,6 +297,8 @@ enum Command {
     Uninstall,
     VerifyHelp,
     Verify { folder: Option<PathBuf> },
+    SkinHelp,
+    Skin(skin::Skin),
 }
 
 /// A command line that could not be understood.
@@ -319,6 +350,13 @@ where
             }
             Some("verify") if command == Command::Help => {
                 return parse_file(args, FileCommand::Verify);
+            }
+            Some("skin") if command == Command::Help => {
+                return match skin::parse(args) {
+                    Ok(Some(skin)) => Ok(Command::Skin(skin)),
+                    Ok(None) => Ok(Command::SkinHelp),
+                    Err(arg) => Err(unknown(&arg)),
+                };
             }
             Some("init") if command == Command::Help => {
                 return parse_bare(args, Command::Init, Command::InitHelp);
@@ -515,7 +553,7 @@ fn elevated_from_limited() -> std::io::Result<bool> {
 /// Creates a configuration to start from where `validate` and `run` look
 /// for one.
 fn init() -> ExitCode {
-    if let Some(why) = init::refusal(elevated_from_limited()) {
+    if let Some(why) = init::refusal("init", elevated_from_limited()) {
         complain!("error: {why}");
         return ExitCode::FAILURE;
     }
@@ -526,13 +564,64 @@ fn init() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match init::create(&file) {
+    match init::create(&file, STARTER) {
         Ok(()) => print(&init::created(&file)),
         Err(message) => {
             complain!("error: {message}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// Where the skins of the account are kept, or why that cannot be told.
+#[cfg(windows)]
+fn skins_folder() -> Result<PathBuf, String> {
+    corelane_core::paths::skins_folder().map_err(|code| {
+        format!("Windows would not say where your application settings are (error {code:#010x})")
+    })
+}
+
+/// Where the skins of the account are kept, or why that cannot be told.
+#[cfg(not(windows))]
+fn skins_folder() -> Result<PathBuf, String> {
+    Err("there is no usual place for skins on this system".to_owned())
+}
+
+/// Makes or checks skins.
+fn skin(command: skin::Skin) -> ExitCode {
+    let done = skins_folder().and_then(|folder| match command {
+        skin::Skin::New { name, from } => {
+            if let Some(why) = init::refusal("skin new", elevated_from_limited()) {
+                return Err(why);
+            }
+            let file = skin::create(&folder, name, from.as_deref())?;
+            Ok(print(&skin::created(&file)))
+        }
+        skin::Skin::Check { skin } => {
+            let checked = skin::check(&folder, skin)?;
+            complain_with!("{}", checked.bad);
+            let printed = print(&checked.good);
+            Ok(if checked.bad.is_empty() {
+                printed
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        skin::Skin::Folder => {
+            // One that is there is only named, from any terminal.
+            if !folder.is_dir() {
+                if let Some(why) = init::refusal("skin folder", elevated_from_limited()) {
+                    return Err(why);
+                }
+                skin::make_folder(&folder)?;
+            }
+            Ok(print(&format!("{}\n", folder.display())))
+        }
+    });
+    done.unwrap_or_else(|why| {
+        complain!("error: {why}");
+        ExitCode::FAILURE
+    })
 }
 
 /// Checks a configuration file. The report goes to standard output and
@@ -665,7 +754,7 @@ fn install() -> ExitCode {
                 )
             });
             // `init` creates one, and is not for every terminal.
-            let init_refused_here = init::refusal(elevated_from_limited()).is_some();
+            let init_refused_here = init::refusal("init", elevated_from_limited()).is_some();
             print(&install::installed(
                 &installed,
                 configured,
@@ -779,6 +868,8 @@ fn main() -> ExitCode {
         Ok(Command::Uninstall) => uninstall(),
         Ok(Command::VerifyHelp) => print(VERIFY_USAGE),
         Ok(Command::Verify { folder }) => verify(folder),
+        Ok(Command::SkinHelp) => print(SKIN_USAGE),
+        Ok(Command::Skin(command)) => skin(command),
         Err(UsageError::UnknownArgument(arg)) => {
             complain!("error: unknown argument '{arg}'\n\n{USAGE}");
             ExitCode::from(2)
@@ -906,6 +997,16 @@ mod tests {
             parse_strs(&["init", "here.toml"]),
             unknown_argument("here.toml")
         );
+    }
+
+    #[test]
+    fn skin_has_commands_of_its_own() {
+        assert_eq!(parse_strs(&["skin"]), Ok(Command::SkinHelp));
+        assert_eq!(
+            parse_strs(&["skin", "folder"]),
+            Ok(Command::Skin(skin::Skin::Folder))
+        );
+        assert_eq!(parse_strs(&["skin", "paint"]), unknown_argument("paint"));
     }
 
     #[test]

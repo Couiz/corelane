@@ -9,6 +9,7 @@
 //! they can do, a file of somebody's own can do as well.
 
 mod colour;
+pub mod files;
 mod parse;
 
 use std::fmt;
@@ -296,6 +297,25 @@ mod tests {
             assert_eq!(BuiltIn::from_id(&skin.id().to_uppercase()), Some(skin));
         }
         assert_eq!(BuiltIn::from_id("other"), None);
+    }
+
+    #[test]
+    fn the_guide_shows_a_skin_that_works_and_names_every_key() {
+        let guide = include_str!("../../../../docs/skins.md").replace("\r\n", "\n");
+        let example = guide.split("```toml\n").nth(1).unwrap();
+        let example = example.split("```").next().unwrap();
+        let look = Look::parse(example).unwrap();
+        assert_ne!(look, *BuiltIn::default().look());
+        assert_eq!(look.hard_to_read(), Vec::<String>::new());
+        for skin in BuiltIn::ALL {
+            let lines = skin.text().lines();
+            for key in lines
+                .filter_map(|line| line.split_once(" = "))
+                .map(|(key, _)| key)
+            {
+                assert!(guide.contains(&format!("`{key}`")), "{key}");
+            }
+        }
     }
 
     #[test]

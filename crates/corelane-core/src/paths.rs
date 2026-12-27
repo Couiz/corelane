@@ -30,6 +30,9 @@ use windows_sys::core::GUID;
 /// Windows keeps for the settings of their programs.
 const CONFIG: [&str; 2] = ["corelane", "config.toml"];
 
+/// The folder of a person's skins, beside their configuration.
+const SKINS: &str = "skins";
+
 /// The folder Windows keeps for a purpose, for the account this process
 /// runs as. The error is the code Windows gave.
 ///
@@ -87,6 +90,18 @@ pub fn config_file() -> Result<PathBuf, u32> {
     Ok(CONFIG.iter().fold(folder, |path, part| path.join(part)))
 }
 
+/// Where the skins of the account this process runs as are kept: the folder
+/// `skins` beside the configuration. What [`config_file`] says about writing
+/// there goes for it as well.
+///
+/// # Errors
+///
+/// Returns the code Windows gave when it will not say where those settings
+/// are.
+pub fn skins_folder() -> Result<PathBuf, u32> {
+    Ok(config_file()?.with_file_name(SKINS))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,6 +118,8 @@ mod tests {
         // The folder above corelane's own is there on every account.
         let settings = file.parent().and_then(|folder| folder.parent()).unwrap();
         assert!(settings.is_dir(), "{}", settings.display());
+        let skins = skins_folder().unwrap();
+        assert!(skins.ends_with(r"corelane\skins"), "{}", skins.display());
     }
 
     #[test]

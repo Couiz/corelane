@@ -8,9 +8,9 @@
 //! The window's thread is the one that hears a request to leave, from the
 //! menu or from Windows when the person signs out, and leaving is what
 //! puts everything back. So it never waits for anything that may not come:
-//! the configuration is in the person's folders, which may be on another
-//! machine, and is read on a thread of its own that hands back what it
-//! found.
+//! the configuration and the skins are in the person's folders, which may be
+//! on another machine, and are read on threads of their own that hand back
+//! what they found.
 //!
 //! The process runs with administrator rights on a desktop where programs
 //! without them run too, so what it takes from that desktop is kept small.
@@ -305,7 +305,7 @@ fn load() -> Result<Config, String> {
 
 /// What a thread is sent away to do, so that the window's thread does not
 /// wait for it.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Errand {
     /// Read the configuration and the processor, to start serving.
     Start,
@@ -313,6 +313,10 @@ enum Errand {
     Reload(By),
     /// Open the configuration in the person's editor.
     Edit,
+    /// Make a skin that looks like the one of this name, and open it there.
+    NewSkin(String),
+    /// Open the folder of the skins.
+    SkinsFolder,
 }
 
 /// What came of an errand.
@@ -320,7 +324,9 @@ enum Back {
     Start(Result<(Config, Topology), String>),
     Reload(Result<Config, String>, By),
     /// What to tell the person, if anything.
-    Edit(Option<(Kind, String)>),
+    Opened(Option<(Kind, String)>),
+    /// The skin that was made, if one was, and what to tell the person.
+    NewSkin(Option<String>, Option<(Kind, String)>),
 }
 
 impl Errand {
@@ -342,7 +348,12 @@ impl Errand {
                 Back::Start(found)
             }
             Self::Reload(by) => Back::Reload(load(), by),
-            Self::Edit => Back::Edit(edit()),
+            Self::Edit => Back::Opened(edit()),
+            Self::NewSkin(from) => {
+                let (made, told) = skins::make(&from);
+                Back::NewSkin(made, told)
+            }
+            Self::SkinsFolder => Back::Opened(skins::open_folder()),
         }
     }
 }
@@ -579,6 +590,14 @@ fn add_skins(menu: HMENU, skins: &SkinMenu) {
         // with a zero, which the menu copies.
         unsafe { AppendMenuW(inner, MF_STRING | mark, id, label.as_ptr()) };
     }
+    // SAFETY: the menu was just made, and a separator has no label.
+    unsafe { AppendMenuW(inner, MF_SEPARATOR, 0, null()) };
+    for action in SkinMenu::ACTIONS {
+        let id = usize::try_from(action.id()).unwrap_or(0);
+        let label = wide(action.label());
+        // SAFETY: as above, and the label ends with a zero.
+        unsafe { AppendMenuW(inner, MF_STRING, id, label.as_ptr()) };
+    }
     let label = wide(model::SKINS);
     // SAFETY: both menus are valid, and the label ends with a zero. The
     // inner menu belongs to the other one from here on.
@@ -747,6 +766,10 @@ impl App {
         let now = Instant::now();
         let mut scene = scene::compose(&status, &view, now);
         scene.look = self.skins.look();
+        scene.flaw = self.skins.flaw();
+        // Behind a game nobody edits a skin.
+        let seen = open && !self.flyout.is_over_game();
+        self.skins.watch(seen, &self.shared);
         scene.time(SystemTime::now());
         let mut spectrum = self.spectrum.borrow_mut();
         // The bars only move while the core map is open. The rest of the
@@ -955,7 +978,10 @@ impl App {
                 self.ask(by, Remote::resume);
             }
             Action::Start => self.send(Errand::Start),
-            Action::Reload => self.send(Errand::Reload(by)),
+            Action::Reload => {
+                self.skins.read_again(&self.shared);
+                self.send(Errand::Reload(by));
+            }
             Action::Why => {
                 if let Status::Stopped(why) = status {
                     let why = model::brief(why, MOST_LINES);
@@ -963,6 +989,8 @@ impl App {
                 }
             }
             Action::Edit => self.send(Errand::Edit),
+            Action::NewSkin => self.send(Errand::NewSkin(self.skins.id())),
+            Action::SkinsFolder => self.send(Errand::SkinsFolder),
             Action::Activity => self.activity(),
             Action::Exit => self.leave(LEAVING),
         }
@@ -990,6 +1018,7 @@ impl App {
             return;
         }
         self.back();
+        self.skins_back();
         self.changed();
     }
 
@@ -1052,18 +1081,19 @@ impl App {
     fn send(&self, errand: Errand) {
         let by = match errand {
             Errand::Reload(by) => by,
-            Errand::Start | Errand::Edit => By::Menu,
+            _ => By::Menu,
         };
         if self.away.replace(true) {
             self.complain(
                 by,
-                "corelane is still reading the configuration. Try again in a moment.",
+                "corelane is still at work on what you asked for before. Try again in a moment.",
             );
             return;
         }
         // Only now that the errand is under way: a start that was turned
         // down must leave the status as it was.
-        if matches!(errand, Errand::Start) {
+        let start = matches!(errand, Errand::Start);
+        if start {
             self.shared.set(Status::Starting);
         }
         let found = self.errands.0.clone();
@@ -1078,9 +1108,10 @@ impl App {
         if let Err(error) = sent {
             self.away.set(false);
             let why = format!("could not start a thread: {error}");
-            match errand {
-                Errand::Start => self.not_started(why),
-                Errand::Reload(_) | Errand::Edit => self.complain(by, &format!("{why}.")),
+            if start {
+                self.not_started(why);
+            } else {
+                self.complain(by, &format!("{why}."));
             }
         }
     }
@@ -1119,8 +1150,19 @@ impl App {
                         ),
                     );
                 }
-                Back::Edit(Some((kind, text))) => self.tell(kind, &text),
-                Back::Edit(None) => {}
+                Back::Opened(told) => {
+                    if let Some((kind, text)) = told {
+                        self.tell(kind, &text);
+                    }
+                }
+                Back::NewSkin(made, told) => {
+                    if let Some(name) = made {
+                        self.wear_own(name);
+                    }
+                    if let Some((kind, text)) = told {
+                        self.tell(kind, &text);
+                    }
+                }
             }
         }
     }
@@ -1482,7 +1524,7 @@ pub fn run() -> ExitCode {
         window,
         shared: Arc::clone(&shared),
         flyout: flyout::Flyout::default(),
-        skins: skins::Skins::remembered(shared.data.path()),
+        skins: skins::Skins::remembered(shared.data.path(), paths::skins_folder().ok()),
         spectrum: RefCell::default(),
         icon_size: Cell::new(16),
         moved: Cell::new(None),
@@ -1509,6 +1551,7 @@ pub fn run() -> ExitCode {
         // to what it points to mutably.
         let app = unsafe { &*app };
         app.show();
+        app.skins.read_again(&app.shared);
         app.send(Errand::Start);
     }
 

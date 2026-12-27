@@ -1,4 +1,4 @@
-# Skins for the core map: plan
+# Skins for the core map
 
 The core map gets a look of corelane's own as the default, the classic player as the second skin, and skins anyone can add as a small text file. This comes before the tray stack (#41 to #44, #46, #47) is merged, and is built on top of it.
 
@@ -7,7 +7,6 @@ The core map gets a look of corelane's own as the default, the classic player as
 One TOML file with colours and a few switches. Everything in it is optional: what it leaves out comes from the skin it names as its base.
 
 ```toml
-name = "Ember"
 base = "corelane"
 
 [colors]
@@ -16,12 +15,12 @@ edge   = "#553a30"
 screen = "#140d0b"
 title  = "#fff1e6"
 text   = "#ffb066"
-game   = "#ffb066"
+game   = "#ffd9a8"
 lamp   = "#ffb066"
 key    = "#362620"
 
 [bars]
-colors = ["#9a2f12", "#ffd07a"]
+colors = ["#b8431f", "#ffd07a"]
 ```
 
 A skin has no pictures, no fonts, no layout and no code. Every skin has the same windows and keys in the same order, and picks one of the two built-in sets of letters.
@@ -32,31 +31,7 @@ A skin has no pictures, no fonts, no layout and no code. Every skin has the same
 
 Winamp's own `.wsz` files are therefore not read.
 
-### Keys
-
-| Table | Key | Value |
-|---|---|---|
-| top | `name` | Shown in the menu. The file name if left out |
-| top | `base` | `"corelane"` (default) or `"classic"`. Never another file, so there are no chains |
-| `[colors]` | `window` | One colour, or two for metal: at the edges and in the middle |
-| | `edge` | One colour, or two for a raised edge: light and shade |
-| | `title`, `muted` | Lettering on the window, and lettering that is switched off |
-| | `screen`, `dots` | A display, and the dots on it |
-| | `text`, `selected`, `hover` | On a display: text, chosen text, the row under the pointer |
-| | `game`, `apps`, `alert`, `stopped` | Marks of the game and of managed apps, alerts, the stop sign |
-| | `scale`, `axis`, `number` | Figures beside the bars, their dotted lines, numbers of cores that are not assigned |
-| | `key`, `key-text`, `lamp` | Keys, their lettering, their lamps. `key` and `lamp` take a second colour for hover and off |
-| | `stripes` | The five stripes of a classic title bar |
-| `[bars]` | `colors` | 1 to 16 colours from the bottom, spread evenly over the 16 rows |
-| | `on-light-taskbar` | The same for the icon on a light taskbar. Worked out from `colors` if left out |
-| | `cap` | A colour, or `"none"` |
-| | `rows` | `"solid"` or `"split"` |
-| `[style]` | `edges` | `"flat"` or `"raised"` |
-| | `title` | `"plain"` or `"stripes"` |
-| | `glow` | `true` or `false` |
-| | `letters` | `"visitor"` or `"classic"` |
-
-A second colour that is left out is mixed from the first. Contrast themes of Windows override every skin, as now.
+The file name is the name of the skin, and nothing in the file repeats it. [The guide](../../skins.md) lists every key. A colour that is left out where there can be several is worked out from the first. Contrast themes of Windows override every skin, as now.
 
 ## The two built-in skins
 
@@ -76,7 +51,7 @@ The menu calls the second one "Classic", and the documentation says that it is i
 Visitor TT2 BRK by Brian Kent (Ænigma Fonts). Its letters lie on a grid of 5×5 pixels, so they become patterns in the code like the letters of today. No font file is shipped or installed, and drawing costs the same.
 
 - **Licence.** The readme allows any use, and asks for permission before a font is altered or sold. In the [copyright file of Debian's `fonts-aenigma`](https://sources.debian.org/src/fonts-aenigma/), the author agreed in 2008 that anyone may distribute his fonts, change them and base new ones on them, if changes are noted and he is credited. The letters go into a file of their own with his name, the source, the terms and a list of what was changed. The notice also comes with every release.
-- **Added by us.** `≥`, which the font lacks, and the Polish letters Ą Ć Ę Ł Ń Ś Ź Ż. Ó is redrawn to match. The font has capitals only. A title in any other script is still written in Arial.
+- **Added by us.** `≥`, which the font lacks, and the Polish letters Ą Ć Ę Ł Ń Ś Ź Ż. Ó and `™` are redrawn. The font has capitals only. A title in any other script is still written in Arial.
 - **Many cores in one bank.** Two figures are 11 pixels wide and do not fit under 16 bars. There the numbers use the narrower classic figures, or they would turn into blocks.
 - **At 150%.** A pixel of a letter becomes two, while the window grows by half, and RELOAD runs into the key beside it. In this skin RELOAD becomes a key with an arrow, next to the one that opens the configuration. All scales are tested for overlap.
 
@@ -90,9 +65,9 @@ Right-click the icon, **Skin**:
 
 While the map is open, saving the file shows the change within a second. A mistake keeps the last good look and says on the map which line is wrong.
 
-Files are in `%APPDATA%\corelane\skins\`. The file name is what the choice is remembered by.
+Files are in `%APPDATA%\corelane\skins\`. The file name is what the choice is remembered by. A file that is chosen from the menu and has a mistake is not put on, and a message says why.
 
-For the terminal: `corelane skin new [NAME]` and `corelane skin check FILE`. `check` also warns about text that is hard to read against its background. Such a skin still loads.
+For the terminal: `corelane skin new [NAME] [--from SKIN]`, `corelane skin check [SKIN]` and `corelane skin folder`. `check` also warns about text that is hard to read against its background. Such a skin still loads.
 
 ## How it is built
 
@@ -103,16 +78,17 @@ For the terminal: `corelane skin new [NAME]` and `corelane skin check FILE`. `ch
 | Colours | `corelane-tray/src/palette.rs` | `Palette` and `IconPalette` come from a `Skin`, the taskbar and the contrast theme, once for each change |
 | Drawing | `corelane-tray/src/flyout/layout.rs` | Five places ask for the style: title bar, window frame, display, key, lamp. The four colours still written in this file move into the skin |
 | Menu | `model.rs`, `app/mod.rs` | The submenu |
-| Files | `app/skins.rs` | Lists and reads files away from the window's thread |
+| Files | `corelane-core/src/skin/files.rs`, `app/skins.rs` | Names, lists and copies skins; reads them away from the window's thread |
 
 - **Reading.** As for the configuration (`config::read_own`): an ordinary file, one the account could read without administrator rights, at most 64 KiB.
-- **Writing in the person's folders.** Never from the tray. **New skin** starts `corelane skin new` without administrator rights, under the desktop shell as **Edit configuration** does.
+- **Writing in the person's folders.** Never from the tray. **New skin** starts `corelane skin new` without administrator rights, under the desktop shell as **Edit configuration** does. **Open skins folder** has `corelane skin folder` make it if it is missing. Where the desktop itself has administrator rights, both are refused and name the command.
+- **The list.** The folder is listed when the menu is opened, on a thread the menu waits for no longer than 200 ms.
 - **The choice.** One name in the data directory, which only administrators can write to. The tray never writes to `config.toml`.
 - **At the start.** A chosen file that is missing or broken gives the default skin and a line in the log. The choice is kept, so the skin is back when the file is.
 
 ## What it may cost
 
-Skins add no thread, timer or file access while the map is closed. A file is read at the start, when it is chosen, and on **RELOAD**. Only while the map is open with a skin from a file does a thread look at the file's time once a second, and it ends with the map.
+Skins add no thread, timer or file access while the map is closed. A file is read at the start, when it is chosen, and on **RELOAD**. Only while the map is open with a skin from a file does a thread look at the file's time once a second. It ends with the map, and while the map lies over a game.
 
 The stack was measured before this plan, and a prototype of the flat skin and of partial repainting was timed against it:
 

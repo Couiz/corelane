@@ -348,6 +348,10 @@ pub enum Action {
     Why,
     /// Open the configuration in an editor.
     Edit,
+    /// Make a skin and open it in an editor.
+    NewSkin,
+    /// Open the folder of the skins.
+    SkinsFolder,
     /// Show the last lines of the log.
     Activity,
     /// Put everything back and leave.
@@ -356,7 +360,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order of their numbers.
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::Pause,
         Self::Resume,
         Self::Start,
@@ -365,6 +369,8 @@ impl Action {
         Self::Edit,
         Self::Activity,
         Self::Exit,
+        Self::NewSkin,
+        Self::SkinsFolder,
     ];
 
     /// The number a menu item of this action has. Never zero, which is
@@ -380,6 +386,8 @@ impl Action {
             Self::Edit => 6,
             Self::Activity => 7,
             Self::Exit => 8,
+            Self::NewSkin => 9,
+            Self::SkinsFolder => 10,
         }
     }
 
@@ -400,6 +408,8 @@ impl Action {
             Self::Reload => "Re&load configuration",
             Self::Why => "&Why is it not running?",
             Self::Edit => "&Edit configuration",
+            Self::NewSkin => "&New skin",
+            Self::SkinsFolder => "&Open skins folder",
             Self::Activity => "Show recent &activity",
             Self::Exit => "E&xit",
         }
@@ -466,7 +476,7 @@ pub fn label(action: Action, keys: &Hotkeys) -> String {
     let press = match action {
         Action::Pause | Action::Resume => Some(Press::Pause),
         Action::Reload => Some(Press::Reload),
-        Action::Start | Action::Why | Action::Edit | Action::Activity | Action::Exit => None,
+        _ => None,
     };
     match press.and_then(|press| press.key(keys)) {
         // What follows a tab is shown at the right edge of the menu.
@@ -491,6 +501,11 @@ pub enum Chosen {
     Action(Action),
     /// The skin at a place in [`SkinMenu::names`].
     Skin(usize),
+}
+
+impl SkinMenu {
+    /// What else the menu of the skins offers, under them.
+    pub const ACTIONS: [Action; 2] = [Action::NewSkin, Action::SkinsFolder];
 }
 
 impl Chosen {
@@ -1316,7 +1331,7 @@ mod tests {
         assert_eq!(Chosen::from_id(0), None);
         assert_eq!(menu_name("Salt & Pepper"), "Salt && Pepper");
         assert_eq!(Action::from_id(0), None);
-        assert_eq!(Action::from_id(9), None);
+        assert_eq!(Action::from_id(11), None);
     }
 
     #[test]

@@ -257,6 +257,8 @@ pub struct Scene {
     pub appearance: Appearance,
     /// The skin of both surfaces.
     pub look: Look,
+    /// What is wrong with the file of the skin.
+    pub flaw: Option<String>,
     /// First line.
     pub title: String,
     /// Reason for stopping or for showing only one bank.
@@ -455,6 +457,7 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
         status: status.clone(),
         appearance: bench.appearance,
         look: *BuiltIn::default().look(),
+        flaw: None,
         title: title.into(),
         subtitle: match status {
             Status::Stopped(why) => why.lines().next().map(corelane_core::text::plain),

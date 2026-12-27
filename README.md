@@ -86,13 +86,13 @@ Half the cores of a Ryzen 9 X3D have 3D V-Cache. The usual fix parks the others 
    .\corelane install
    ```
 
-   This copies corelane, usually to `C:\Program Files\corelane`, and starts it in the notification area at every sign-in. It also asks for a start right away and says whether it saw one. Left-click the icon for the [core map](docs/commands.md#the-icon-and-its-menu) or right-click for Pause, Edit configuration and Reload configuration. Optional [hotkeys](docs/configuration.md#hotkeys) work even in a game.
+   This copies corelane, usually to `C:\Program Files\corelane`, and starts it in the notification area at every sign-in. It also asks for a start right away and says whether it saw one. Left-click the icon for the [core map](docs/commands.md#the-icon-and-its-menu) or right-click for Pause, Edit configuration, Reload configuration and [skins](docs/skins.md). Optional [hotkeys](docs/configuration.md#hotkeys) work even in a game.
 
 ## Undo
 
 - **Stop it:** Pause or Exit in the menu, or Ctrl+C for `corelane run`. Everything is put back, or corelane says what was not.
 - **It crashed, was killed or left something:** start it again, or run `.\corelane reset` (administrator). Either puts back what is on record, unless something else changed it since; what Windows refuses stays there for a retry. Restarting an affected program clears it too.
-- **Remove it:** `.\corelane uninstall` (administrator, no `corelane run` going) removes the sign-in task, the programs and corelane's files, but not your configuration. If it has to keep something, it says what, why and what to do.
+- **Remove it:** `.\corelane uninstall` (administrator, no `corelane run` going) removes the sign-in task, the programs and corelane's files, but not your configuration and skins. If it has to keep something, it says what, why and what to do.
 
 ## Help
 
