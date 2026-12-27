@@ -245,9 +245,10 @@ Usage: corelane skin new [NAME] [--from SKIN]
        corelane skin check [SKIN]
        corelane skin folder
 
-  new     Create a skin that looks like SKIN, with every setting explained.
-          Without --from it looks like corelane's own. Run it from an
-          ordinary terminal, not from one that was elevated
+  new     Create a skin that looks like SKIN, or else like corelane's own.
+          A copy of one that comes with corelane has every setting
+          explained. Run it from an ordinary terminal, not from one that
+          was elevated
   check   Say what is wrong with a skin and what is hard to read in it.
           SKIN is a name, or a file that ends in .toml. Without it, all
           skins in the folder are checked

@@ -20,7 +20,8 @@ pub use colour::{Colour, contrast};
 /// Longest name of a skin, which is that of its file, in characters.
 pub const MAX_NAME_CHARS: usize = 40;
 
-/// Most problems one reading of a file lists.
+/// Most problems one reading of a file lists, besides a line that says how
+/// many more there are.
 pub const MAX_PROBLEMS: usize = 20;
 
 /// Largest file of a skin that is read, in bytes.
@@ -229,8 +230,8 @@ impl Look {
     ///
     /// # Errors
     ///
-    /// Returns the problems found, ordered by position, at most
-    /// [`MAX_PROBLEMS`]. There is always at least one.
+    /// Returns the problems found, ordered by position. There is always at
+    /// least one. Of more than [`MAX_PROBLEMS`] the rest are only counted.
     pub fn parse(text: &str) -> Result<Self, Vec<SkinError>> {
         parse::parse(text, BuiltIn::default().look())
     }
@@ -250,6 +251,7 @@ impl Look {
             ("muted", c.muted, "window", edge, 2.),
             ("text", c.text, "screen", c.screen, 4.5),
             ("selected", c.selected, "hover", c.hover, 4.5),
+            ("selected", c.selected, "screen", c.screen, 4.5),
             ("game", c.game, "screen", c.screen, 4.5),
             ("apps", c.apps, "screen", c.screen, 4.5),
             ("alert", c.alert, "screen", c.screen, 4.5),
@@ -321,6 +323,13 @@ mod tests {
 
     #[test]
     fn what_is_hard_to_read_is_named() {
+        let text = "[colors]\nselected = \"#0d1117\"\nhover = \"#fff\"";
+        let found = Look::parse(text).unwrap().hard_to_read();
+        assert!(
+            found
+                .iter()
+                .any(|f| f.starts_with("selected on screen is hard"))
+        );
         let text = "[colors]\nscreen = \"#ffffff\"\ntext = \"#eeeeee\"";
         let found = Look::parse(text).unwrap().hard_to_read();
         assert!(

@@ -40,10 +40,15 @@ pub(super) fn parse(text: &str, base: &Look) -> Result<Look, Vec<SkinError>> {
     Err(located(read, problems))
 }
 
-/// Gives every problem its line, in the order of the file.
+/// Gives every problem its line, in the order of the file. Where there are
+/// too many to list, the last line says how many were left out.
 fn located(text: &str, mut problems: Vec<(usize, String)>) -> Vec<SkinError> {
     problems.sort_by_key(|(at, _)| *at);
-    problems.truncate(MAX_PROBLEMS);
+    let left_out = problems.len().saturating_sub(MAX_PROBLEMS);
+    if let Some((_, message)) = problems.get_mut(MAX_PROBLEMS).filter(|_| left_out > 1) {
+        *message = format!("{left_out} more problems from here on");
+        problems.truncate(MAX_PROBLEMS + 1);
+    }
     let ends = |at| text.bytes().take(at).filter(|b| *b == b'\n').count();
     problems
         .into_iter()
@@ -473,7 +478,16 @@ glow = \"yes\"
     fn a_file_that_means_harm_is_turned_down_briefly() {
         let many: Vec<_> = (0..5000).map(|i| format!("k{i} = 1")).collect();
         let many = many.join("\n");
-        assert_eq!(problems(&many).len(), MAX_PROBLEMS);
+        let found = problems(&many);
+        assert_eq!(found.len(), MAX_PROBLEMS + 1);
+        assert_eq!(
+            found.last().unwrap(),
+            "line 21: 4980 more problems from here on"
+        );
+        let few: Vec<_> = many.lines().take(MAX_PROBLEMS + 1).collect();
+        let found = problems(&few.join("\n"));
+        assert_eq!(found.len(), few.len());
+        assert!(found.last().unwrap().contains("there is no `k20`"));
         assert_eq!(
             problems(&" ".repeat(MAX_BYTES + 1)),
             ["line 1: the file is larger than 64 KiB"]

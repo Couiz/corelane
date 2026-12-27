@@ -2067,6 +2067,26 @@ pub(super) mod tests {
         assert_eq!(show(3600 + 120), (6 + 2 + 6 + 5, true));
     }
 
+    /// It once had the colour of what lies under it.
+    #[test]
+    fn the_cross_shows_under_the_pointer_in_a_contrast_theme() {
+        for skin in BuiltIn::ALL {
+            let mut scene = look(skin, &frame(reading()));
+            scene.appearance.contrast = Some(Contrast {
+                canvas: 0x10_10_10,
+                text: 0xff_ff_ff,
+                highlight: 0x20_c0_ff,
+            });
+            let input = Interaction {
+                hover: Some(Action::Close),
+                ..Interaction::default()
+            };
+            let shown = super::layout(&scene, 96, input, &Fixed(96));
+            let cross = (shown.shapes.iter()).find(|s| s.pattern == Pattern::Cross);
+            assert_eq!(cross.unwrap().colour, 0xff_ff_ff);
+        }
+    }
+
     #[test]
     fn only_what_changed_is_painted_again() {
         use crate::scene::tests::contention;

@@ -85,10 +85,11 @@ pub(crate) fn create(
         Some(name) => {
             return Err(format!(
                 "a skin cannot be called \"{name}\": its name is that of a file, has at most \
-                 {MAX_NAME_CHARS} characters, and is not one of a skin that comes with corelane"
+                 {MAX_NAME_CHARS} characters, and is not one of a skin that comes with corelane \
+                 nor one that Windows keeps for itself, such as NUL"
             ));
         }
-        None => files::free_name(&listed(folder)?),
+        None => files::free_name(folder),
     };
     let text = files::copy_of(folder, &from)?;
     let path = files::path(folder, &name);
@@ -100,10 +101,6 @@ pub(crate) fn create(
 pub(crate) fn make_folder(folder: &Path) -> Result<(), String> {
     fs::create_dir_all(folder)
         .map_err(|error| format!("cannot create {}: {error}", folder.display()))
-}
-
-fn listed(folder: &Path) -> Result<Vec<String>, String> {
-    files::list(folder).map_err(|error| format!("cannot list {}: {error}", folder.display()))
 }
 
 /// What came of looking at skins.
@@ -120,7 +117,8 @@ pub(crate) struct Checked {
 pub(crate) fn check(folder: &Path, skin: Option<OsString>) -> Result<Checked, String> {
     let mut checked = Checked::default();
     let Some(skin) = skin else {
-        let names = listed(folder)?;
+        let names = files::list(folder)
+            .map_err(|error| format!("cannot list {}: {error}", folder.display()))?;
         if names.is_empty() {
             checked.good = format!("There are no skins in {}\n", folder.display());
         }
@@ -244,6 +242,7 @@ mod tests {
         assert!(why("Mine", None).contains("is there already"));
         assert!(why("..\\x", None).contains("cannot be called"));
         assert!(why("Classic", None).contains("cannot be called"));
+        assert!(why("nul", None).contains("cannot be called"));
         assert!(why("x", Some("nothing")).contains("no skin called nothing"));
         assert!(why("x", Some("../x")).contains("no skin called ../x"));
         assert!(created(&first).contains("choose Skin, My skin.\n"));
@@ -267,6 +266,14 @@ mod tests {
             all.bad
                 .starts_with("wrong, line 2: there is no `txt` in [colors]")
         );
+
+        // However many there are, none is passed over.
+        for i in 0..60 {
+            fs::write(folder.path().join(format!("a{i}.toml")), "").unwrap();
+        }
+        let many = check(folder.path(), None).unwrap();
+        assert_eq!(many.good.matches("can be used").count(), 61);
+        assert_eq!(many.bad, all.bad);
 
         let one = |skin: OsString| check(folder.path(), Some(skin)).unwrap();
         assert_eq!(one("dark".into()).good, all.good);

@@ -209,13 +209,18 @@ impl Throttle {
     /// Whether what is asked for at `now` is to be done at once. If it
     /// is, it counts as done at `now`.
     pub fn admit(&mut self, now: Instant) -> bool {
-        let due = self
-            .last
-            .is_none_or(|last| now.saturating_duration_since(last) >= self.apart);
+        let due = self.due(now);
         if due {
             self.last = Some(now);
         }
         due
+    }
+
+    /// Whether what is asked for at `now` would be done at once.
+    #[must_use]
+    pub fn due(&self, now: Instant) -> bool {
+        self.last
+            .is_none_or(|last| now.saturating_duration_since(last) >= self.apart)
     }
 }
 

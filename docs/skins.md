@@ -10,7 +10,7 @@ To change the skin, right-click the icon and choose one under **Skin**.
 
 ## Make your own
 
-1. Choose the skin you want to start from, then **Skin**, **New skin**. This makes a copy with every setting explained, puts it on and opens it in your editor.
+1. Choose the skin you want to start from, then **Skin**, **New skin**. This makes a copy, puts it on and opens it in your editor. A copy of corelane or Classic has every setting explained.
 2. Left-click the icon and press **PIN**, so that the core map stays open while you edit.
 3. Change a colour and save. The map shows it within a second. If something is wrong, the map says what and in which line, and keeps the last look that was fine.
 
@@ -18,7 +18,7 @@ The name of the file is the name of the skin. Rename the file to rename the skin
 
 ## Share and add skins
 
-**Skin**, **Open skins folder** opens `%APPDATA%\corelane\skins`. Copy a `.toml` file from there to give it to somebody, or put one in to add it. It is in the menu the next time you open it.
+**Skin**, **Open skins folder** opens `%APPDATA%\corelane\skins`. Copy a `.toml` file from there to give it to somebody, or put one in to add it. It is in the menu the next time you open it. The menu shows the first 40 of your skins in alphabetical order, and always the one in use.
 
 A skin cannot do anything but change colours and the settings below: it has no pictures, no fonts and no code.
 

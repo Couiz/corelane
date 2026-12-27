@@ -12,15 +12,15 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::{BuiltIn, Look, MAX_NAME_CHARS};
-use crate::config::{ReadError, read_own};
+use super::{BuiltIn, Look, MAX_BYTES, MAX_NAME_CHARS};
+use crate::config::{ReadError, read_own_up_to};
 use crate::text;
 
-/// Most skins of a person's own that are listed.
-const MAX_FILES: usize = 40;
+/// Most skins of a person's own in the menu, besides the one in use.
+const MENU_FILES: usize = 40;
 
-/// Most entries of the folder that are looked at.
-const MAX_ENTRIES: usize = 1000;
+/// Most entries of the folder that are looked at for the menu.
+const MENU_ENTRIES: usize = 1000;
 
 const EXTENSION: &str = "toml";
 
@@ -76,10 +76,32 @@ impl Choice {
 pub fn is_name(name: &str) -> bool {
     (1..=MAX_NAME_CHARS).contains(&name.chars().count())
         && !name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
-        && !name.starts_with([' ', '.', '-'])
-        && !name.ends_with([' ', '.'])
+        && !name.starts_with(['.', '-'])
+        && !name.ends_with('.')
+        && name.trim() == name
         && text::plain(name) == name
+        && !is_device(name)
         && BuiltIn::from_id(name).is_none()
+}
+
+/// Whether Windows has a device of this name, and so no file, whatever
+/// ending it is given.
+fn is_device(name: &str) -> bool {
+    let first = name.split('.').next().unwrap_or_default();
+    let first = first.trim_end().to_ascii_uppercase();
+    if let Some(port) = first
+        .strip_prefix("COM")
+        .or_else(|| first.strip_prefix("LPT"))
+    {
+        let mut number = port.chars();
+        // Windows takes the raised figures for figures.
+        let is_number = |c: char| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³');
+        return number.next().is_some_and(is_number) && number.next().is_none();
+    }
+    matches!(
+        &*first,
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    )
 }
 
 /// The file of a skin, whose name [`is_name`] has agreed to.
@@ -95,7 +117,7 @@ pub fn stem(file: &str) -> Option<&str> {
     ending.eq_ignore_ascii_case(EXTENSION).then_some(name)
 }
 
-/// The names of the skins in the folder, in the order of the menu. There
+/// The names of all skins in the folder, in the order of the menu. There
 /// are none if there is no folder.
 ///
 /// Only names are looked at, and not whether they are skins.
@@ -104,13 +126,34 @@ pub fn stem(file: &str) -> Option<&str> {
 ///
 /// Returns the error of a folder that is there and cannot be listed.
 pub fn list(folder: &Path) -> io::Result<Vec<String>> {
+    names(folder, usize::MAX)
+}
+
+/// The names of the skins in the folder that the menu has room for, and
+/// among them always the one that is in use, if it is there.
+///
+/// # Errors
+///
+/// As for [`list`].
+pub fn list_for_menu(folder: &Path, in_use: Option<&str>) -> io::Result<Vec<String>> {
+    let mut names = names(folder, MENU_ENTRIES)?;
+    let mut room = MENU_FILES;
+    names.retain(|name| {
+        let first = room > 0;
+        room = room.saturating_sub(1);
+        first || in_use == Some(name)
+    });
+    Ok(names)
+}
+
+fn names(folder: &Path, most: usize) -> io::Result<Vec<String>> {
     let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
     let mut names: Vec<String> = entries
-        .take(MAX_ENTRIES)
+        .take(most)
         .filter_map(|entry| {
             let file = entry.ok()?.file_name().into_string().ok()?;
             let name = stem(&file).filter(|name| is_name(name))?;
@@ -118,7 +161,6 @@ pub fn list(folder: &Path) -> io::Result<Vec<String>> {
         })
         .collect();
     names.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
-    names.truncate(MAX_FILES);
     Ok(names)
 }
 
@@ -146,22 +188,22 @@ pub fn parse(name: &str, text: &str) -> Result<Look, Vec<String>> {
 }
 
 fn read_text(folder: &Path, name: &str) -> Result<String, String> {
-    read_own(&path(folder, name)).map_err(|error| match error {
+    read_own_up_to(&path(folder, name), MAX_BYTES).map_err(|error| match error {
         ReadError::NotFound => format!("there is no skin called {name}"),
         // Without the folder, which says nothing and takes up the room.
         other => text::unreadable(Path::new(name), &other),
     })
 }
 
-/// A name for a new skin that none of these has.
+/// A name for a new skin that none in the folder has.
 #[must_use]
-pub fn free_name(taken: &[String]) -> String {
+pub fn free_name(folder: &Path) -> String {
     const FIRST: &str = "My skin";
-    let taken: Vec<_> = taken.iter().map(|name| name.to_lowercase()).collect();
     let names = (2..).map(|number| format!("{FIRST} {number}"));
     std::iter::once(FIRST.to_owned())
         .chain(names)
-        .find(|name| !taken.contains(&name.to_lowercase()))
+        // Whatever is there, be it a link to nowhere, has the name.
+        .find(|name| fs::symlink_metadata(path(folder, name)).is_err())
         .unwrap_or_default()
 }
 
@@ -217,6 +259,9 @@ mod tests {
             "my skin 2",
             "Zażółć (v2.0)",
             "Tom's & co",
+            "Nulls",
+            "com10",
+            "Aux-2",
             &longest,
         ] {
             assert!(is_name(good), "{good}");
@@ -243,6 +288,12 @@ mod tests {
             "a\u{202e}b",
             "<a>",
             "a|b",
+            "\u{a0}Classic",
+            "NUL",
+            "aux.mini",
+            "lpt1",
+            "COM¹",
+            "con .x",
             &long,
         ] {
             assert!(!is_name(bad), "{bad}");
@@ -274,10 +325,17 @@ mod tests {
             fs::write(folder.join(file), "").unwrap();
         }
         assert_eq!(list(folder).unwrap(), ["A", "b", "c"]);
-        for i in 0..MAX_FILES + 5 {
+        for i in 0..MENU_FILES {
             fs::write(path(folder, &format!("many {i:03}")), "").unwrap();
         }
-        assert_eq!(list(folder).unwrap().len(), MAX_FILES);
+        assert_eq!(list(folder).unwrap().len(), MENU_FILES + 3);
+        let menu = |in_use| list_for_menu(folder, in_use).unwrap();
+        assert_eq!(menu(None).len(), MENU_FILES);
+        assert_eq!(menu(Some("b")), menu(None));
+        let last = format!("many {:03}", MENU_FILES - 1);
+        assert_eq!(menu(Some(&last)).len(), MENU_FILES + 1);
+        assert_eq!(menu(Some(&last)).last(), Some(&last));
+        assert_eq!(menu(Some("gone")), menu(None));
     }
 
     #[test]
@@ -304,16 +362,26 @@ mod tests {
             read(folder, "Ember"),
             Err(vec!["Ember is not UTF-8 text; save it as UTF-8".into()])
         );
+        // No more of it is read than a skin can be.
+        put(&vec![0xff; 2 * MAX_BYTES]);
+        assert_eq!(
+            read(folder, "Ember"),
+            Err(vec!["Ember is larger than 64 KiB".into()])
+        );
     }
 
     #[test]
     fn a_new_name_is_one_that_nobody_has() {
-        let free =
-            |taken: &[&str]| free_name(&taken.iter().map(ToString::to_string).collect::<Vec<_>>());
-        assert_eq!(free(&[]), "My skin");
-        assert_eq!(free(&["my SKIN", "Other"]), "My skin 2");
-        assert_eq!(free(&["My skin", "My skin 2", "My skin 4"]), "My skin 3");
-        assert!(is_name(&free(&[])));
+        let folder = TempDir::new("skins-free");
+        let folder = folder.path();
+        assert_eq!(free_name(&folder.join("missing")), "My skin");
+        for next in ["My skin", "My skin 2", "My skin 3"] {
+            assert_eq!(free_name(folder), next);
+            assert!(is_name(next));
+            fs::write(path(folder, next), "").unwrap();
+        }
+        fs::remove_file(path(folder, "My skin 2")).unwrap();
+        assert_eq!(free_name(folder), "My skin 2");
     }
 
     #[test]

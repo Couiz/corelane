@@ -44,6 +44,8 @@ Both are files of this same format, compiled into the program. So the format is 
 | Letters | Visitor TT2 BRK, 5×5 pixels | The letters of today, mostly 4×6 pixels |
 | Measure for changes | Legible, quiet, the cheapest to draw | The 2.91 base skin only, as [`flyout.md`](flyout.md) says |
 
+One thing in Classic is not as it was: in a contrast theme of Windows the cross that closes the map no longer vanishes under the pointer.
+
 The menu calls the second one "Classic", and the documentation says that it is in the manner of Winamp. The name Winamp belongs to someone else.
 
 ## Letters of the corelane skin
@@ -60,12 +62,12 @@ Visitor TT2 BRK by Brian Kent (Ænigma Fonts). Its letters lie on a grid of 5×5
 Right-click the icon, **Skin**:
 
 - **corelane**, **Classic** and every file in the skins folder, with a mark at the one in use. Choosing one changes the icon and an open map at once.
-- **New skin** makes a commented copy of the skin in use and opens it in the editor.
+- **New skin** makes a copy of the skin in use and opens it in the editor. A copy of a built-in skin explains every setting.
 - **Open skins folder**.
 
 While the map is open, saving the file shows the change within a second. A mistake keeps the last good look and says on the map which line is wrong.
 
-Files are in `%APPDATA%\corelane\skins\`. The file name is what the choice is remembered by. A file that is chosen from the menu and has a mistake is not put on, and a message says why.
+Files are in `%APPDATA%\corelane\skins\`. The file name is what the choice is remembered by. A file that is chosen from the menu and has a mistake is not put on, and a message says why. Of several choices the last one holds, however long a file takes to be read.
 
 For the terminal: `corelane skin new [NAME] [--from SKIN]`, `corelane skin check [SKIN]` and `corelane skin folder`. `check` also warns about text that is hard to read against its background. Such a skin still loads.
 
@@ -82,7 +84,8 @@ For the terminal: `corelane skin new [NAME] [--from SKIN]`, `corelane skin check
 
 - **Reading.** As for the configuration (`config::read_own`): an ordinary file, one the account could read without administrator rights, at most 64 KiB.
 - **Writing in the person's folders.** Never from the tray. **New skin** starts `corelane skin new` without administrator rights, under the desktop shell as **Edit configuration** does. **Open skins folder** has `corelane skin folder` make it if it is missing. Where the desktop itself has administrator rights, both are refused and name the command.
-- **The list.** The folder is listed when the menu is opened, on a thread the menu waits for no longer than 200 ms.
+- **The list.** The folder is listed when the menu is opened, on a thread the menu waits for no longer than 200 ms. The menu shows 40 skins and the one in use. `corelane skin check` goes through all of them.
+- **A folder that does not answer.** Where it is, is asked on the threads too, never on the window's. At most four of them are away at a time. **New skin** and **Open skins folder** do not hold up starting, reloading or editing the configuration. What could not be read is tried again once a second while the map is open.
 - **The choice.** One name in the data directory, which only administrators can write to. The tray never writes to `config.toml`.
 - **At the start.** A chosen file that is missing or broken gives the default skin and a line in the log. The choice is kept, so the skin is back when the file is.
 
@@ -103,8 +106,8 @@ The first row was read from a running tray on Windows. It may include some time 
 Three changes get there:
 
 1. **Repaint only what changed.** When the clock or a percentage changes, the whole window is painted into a new bitmap, which happens every second. Digits always keep seven segments, and what is left out leaves an empty shape behind, so the pictures can be compared shape by shape and only the difference is painted. Of a bar that is the rows that changed. In the prototype the result was the same pixel for pixel.
-2. **Move the icon at most ten times a second** while the map is open. Every change has Explorer draw the taskbar again. In Windows Sandbox that cost up to 18% of one core with the map pinned, against about 1% for the tray itself. The loads are only read ten times a second anyway.
-3. **Leave the icon alone while a full-screen game covers its taskbar.** Nobody sees it there. Measuring for alerts goes on.
+2. **Move the icon at most ten times a second** while the map is open. Every change has Explorer draw the taskbar again. That corelane has stopped shows at once. In Windows Sandbox that cost up to 18% of one core with the map pinned, against about 1% for the tray itself. The loads are only read ten times a second anyway.
+3. **Leave the icon alone while a full-screen game covers its taskbar.** Nobody sees it there. Only a change of status is still handed over, because nothing may follow it. Measuring for alerts goes on.
 
 ## Steps
 
