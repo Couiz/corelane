@@ -32,14 +32,15 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA,
-    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, RegisterClassExW,
-    SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
+    RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_sys::core::w;
 
@@ -413,6 +414,21 @@ fn in_front() -> u32 {
     process
 }
 
+/// Whether the window in front fills the screen that has the notification
+/// area, which is the main one.
+fn fills_main_screen() -> bool {
+    // SAFETY: no arguments.
+    let window = unsafe { GetForegroundWindow() };
+    let mut area = RECT::default();
+    // SAFETY: null is refused by the call, and the rectangle is writable.
+    if unsafe { GetWindowRect(window, &raw mut area) } == 0 {
+        return false;
+    }
+    let area = rect(area);
+    // The main screen starts at the origin.
+    monitor(Rect::new(0, 0, 1, 1)).is_some_and(|(_, screen)| screen.within(area) == screen)
+}
+
 struct Frame {
     display: Display,
     buffer: Rc<Buffer>,
@@ -714,8 +730,7 @@ impl Flyout {
         );
     }
 
-    /// Shows a frame in which only bars and the title moved, in the same
-    /// bitmap.
+    /// Shows a frame in which only some parts changed, in the same bitmap.
     fn touch(&self, old: &Frame, display: Display, parts: &[Rect]) {
         if parts.is_empty() {
             return;
@@ -886,6 +901,17 @@ impl App {
         }
     }
 
+    fn game_in_front(&self) -> bool {
+        let front = in_front();
+        let bench = self.shared.bench();
+        bench.roster.games.iter().any(|g| g.process.pid == front)
+    }
+
+    /// Whether a game covers the notification area, and with it the icon.
+    pub(super) fn icon_is_covered(&self) -> bool {
+        self.game_in_front() && fills_main_screen()
+    }
+
     /// Keeps a pinned map above a game, out of the way of its clicks.
     fn watch_front(&self) {
         let popup = &self.flyout;
@@ -894,9 +920,7 @@ impl App {
             return;
         }
         popup.watched.set(Some(Instant::now()));
-        let front = in_front();
-        let games = |b: &super::meter::Bench| b.roster.games.iter().any(|g| g.process.pid == front);
-        let game = games(&self.shared.bench());
+        let game = self.game_in_front();
         popup.let_through(game);
         if game {
             popup.release();

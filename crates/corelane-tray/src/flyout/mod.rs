@@ -138,25 +138,41 @@ pub struct Display {
 }
 
 impl Display {
-    /// What to paint again when only bars and the title moved since another
-    /// picture, or nothing if more than that changed.
+    /// What to paint again after another picture with the same shapes, or
+    /// nothing if that is not enough: when the window itself changed, or
+    /// something under a text that Windows wrote, which would be lost.
     pub fn damage(&self, old: &Self) -> Option<Vec<Rect>> {
         let same = (self.width, self.height, self.panel) == (old.width, old.height, old.panel)
             && self.shapes.len() == old.shapes.len()
             && self.strip == old.strip
-            && self.texts == old.texts
-            && self.targets == old.targets;
+            && self.texts == old.texts;
         if !same {
             return None;
         }
-        let bar = |s: &Shape| matches!(s.pattern, Pattern::Bar { .. });
-        self.shapes
-            .iter()
-            .zip(&old.shapes)
-            .filter(|(new, old)| new != old)
-            .map(|(new, old)| (new.rect == old.rect && bar(new) && bar(old)).then_some(new.rect))
-            .chain((self.song != old.song).then_some(Some(self.strip)))
-            .collect()
+        let mut parts = Vec::new();
+        for (new, old) in self.shapes.iter().zip(&old.shapes) {
+            if new == old {
+                continue;
+            }
+            parts.push(new.rect);
+            if new.rect != old.rect {
+                parts.push(old.rect);
+            }
+        }
+        if self.song != old.song {
+            parts.push(self.strip);
+        }
+        parts.retain(|r| r.w > 0 && r.h > 0);
+        let written = self.texts.iter().any(|text| {
+            // A line may be taller than its box.
+            let Rect { x, y, w, h } = text.rect;
+            let around = Rect::new(x, y - h, w, 3 * h);
+            parts.iter().any(|part| {
+                let both = part.within(around);
+                both.w > 0 && both.h > 0
+            })
+        });
+        (!written).then_some(parts)
     }
 
     /// The enabled row under the pointer.

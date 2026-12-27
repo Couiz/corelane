@@ -133,10 +133,10 @@ pub(super) fn lit(rows: Rows, x: i32, y: i32) -> bool {
     let (Ok(x), Ok(y)) = (usize::try_from(x), usize::try_from(y)) else {
         return false;
     };
-    rows.split(' ')
-        .nth(y)
-        .and_then(|row| row.as_bytes().get(x))
-        .is_some_and(|b| *b == b'#')
+    // All rows are as long as the first, and a space ends each.
+    let rows = rows.as_bytes();
+    let width = rows.iter().position(|b| *b == b' ').unwrap_or(rows.len());
+    x < width && rows.get(y * (width + 1) + x) == Some(&b'#')
 }
 
 /// Small pictures.

@@ -107,6 +107,12 @@ const RETRY_EVERY: u32 = 2000;
 /// that news, and each time costs several exchanges with the taskbar.
 const REMAKE_APART: Duration = Duration::from_secs(2);
 
+/// How far apart, at least, the icon is moved with the bars of the open core
+/// map. The loads are read ten times a second, and each change has Explorer
+/// draw the notification area again, which costs far more than drawing the
+/// map does.
+const ICON_APART: Duration = Duration::from_millis(95);
+
 /// How long leaving waits for everything to be put back.
 const LEAVING: Duration = Duration::from_secs(5);
 /// How long it waits when Windows is shutting down or the person is
@@ -607,6 +613,8 @@ struct App {
     /// The motion of the bars, for the icon and the core map alike.
     spectrum: RefCell<Spectrum>,
     icon_size: Cell<u32>,
+    /// When the icon was last moved with the bars of the open core map.
+    moved: Cell<Option<Instant>>,
     meter: RefCell<Option<JoinHandle<()>>>,
     /// The message Windows sends to every window when the taskbar was
     /// made anew, and every icon with it is gone.
@@ -713,11 +721,13 @@ impl App {
         if self.over.get() || !self.spectrum.borrow().due(now) {
             return;
         }
-        if self.placed.get() && !self.flyout.is_over_game() {
+        let due = |at: Instant| now.saturating_duration_since(at) >= ICON_APART;
+        if self.placed.get() && !self.flyout.is_over_game() && self.moved.get().is_none_or(due) {
+            self.moved.set(Some(now));
             self.show();
         } else {
-            // Nobody sees the icon behind a game: once a second will do.
-            // Putting a lost icon back is left to its own timer.
+            // Behind a game, once a second will do for the icon. Putting a
+            // lost icon back is left to its own timer.
             self.flyout.refresh(&self.scene());
         }
     }
@@ -739,12 +749,15 @@ impl App {
         let size = self.icon_size.get();
         let pixels = icon::pixels(&icon::picture(&scene), size, &scene.appearance.icon());
         let tip = scene::tooltip(&scene);
+        // Nobody sees the icon behind a game that fills the screen. It is
+        // brought up to date by the first sample after that.
         let same = self.placed.get()
-            && self
+            && (self
                 .shown
                 .borrow()
                 .as_ref()
-                .is_some_and(|s| s.pixels == pixels && s.tip == tip);
+                .is_some_and(|s| s.pixels == pixels && s.tip == tip)
+                || self.icon_is_covered());
         if !same {
             let icon = Icon::new(&pixels, size);
             let mut notice = self.notice(icon.handle, &tip);
@@ -1419,6 +1432,7 @@ pub fn run() -> ExitCode {
         flyout: flyout::Flyout::default(),
         spectrum: RefCell::default(),
         icon_size: Cell::new(16),
+        moved: Cell::new(None),
         meter: RefCell::new(meter::start(&shared)),
         taskbar_created,
         remote: RefCell::new(None),

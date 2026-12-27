@@ -260,25 +260,24 @@ impl Builder<'_> {
     }
 
     /// One digit of segments this thick, which meet at the corners but do not
-    /// fill them.
+    /// fill them. One that is dark is there without a size, so two pictures
+    /// with other digits can still be compared shape by shape.
     fn digit(&mut self, digit: u32, r: Rect, t: i32, colour: Colour) {
         let [top, left, right, middle, low_left, low_right, bottom] = pixel::segments(digit);
         let half = r.y + (r.h - t) / 2;
         let end = r.bottom() - t;
         for (on, y) in [(top, r.y), (middle, half), (bottom, end)] {
-            if on {
-                self.fill(Rect::new(r.x + t, y, r.w - 2 * t, t), colour);
-            }
+            let width = if on { r.w - 2 * t } else { 0 };
+            self.fill(Rect::new(r.x + t, y, width, t), colour);
         }
         for (upper, lower, x) in [(left, low_left, r.x), (right, low_right, r.right() - t)] {
             // Without a bar in the middle the side runs through.
             let gap = if middle { t } else { 0 };
-            if upper {
-                self.fill(Rect::new(x, r.y + t, t, half + t - gap - r.y - t), colour);
-            }
-            if lower {
-                self.fill(Rect::new(x, half + gap, t, end - half - gap), colour);
-            }
+            let width = |on: bool| if on { t } else { 0 };
+            let high = half + t - gap - r.y - t;
+            self.fill(Rect::new(x, r.y + t, width(upper), high), colour);
+            let high = end - half - gap;
+            self.fill(Rect::new(x, half + gap, width(lower), high), colour);
         }
     }
 
@@ -1211,7 +1210,7 @@ impl Builder<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::palette::Contrast;
     use crate::scene::{
@@ -1220,7 +1219,7 @@ mod tests {
     };
     use std::time::Instant;
 
-    struct Fixed(u32);
+    pub(super) struct Fixed(pub(super) u32);
     impl Measure for Fixed {
         fn size(&self, text: &str, _: Style, wrap: Option<i32>) -> (i32, i32) {
             let width = i32::try_from(text.chars().count()).unwrap() * scale(7, self.0);
@@ -1776,7 +1775,9 @@ mod tests {
             let display = panel(&scene);
             let lit = scene.appearance.panel().lit;
             // Only the digits of the clock, which are the first ones.
-            let on = |s: &&Shape| s.pattern == Pattern::Solid && s.rect.x > 40 && s.rect.x < 104;
+            let on = |s: &&Shape| {
+                s.pattern == Pattern::Solid && s.rect.x > 40 && s.rect.x < 104 && s.rect.w > 0
+            };
             let count = display.shapes.iter().filter(on).filter(|s| s.rect.y < 60);
             (
                 count.filter(|s| s.colour == lit).count(),
@@ -1786,6 +1787,42 @@ mod tests {
         // Segments of 0, 1, 5 and 1 and a colon, then of 0, 1, 0 and 2.
         assert_eq!(show(111), (6 + 2 + 5 + 2 + 2, false));
         assert_eq!(show(3600 + 120), (6 + 2 + 6 + 5, true));
+    }
+
+    #[test]
+    fn only_what_changed_is_painted_again() {
+        use crate::scene::tests::contention;
+        let mut bench = BenchView::default();
+        for r in [contention(0), reading()] {
+            take(&mut bench, r);
+        }
+        let mut scene = scene::compose(&Status::Running, &bench, Instant::now());
+        for dpi in [96, 120, 144, 192] {
+            let mut show = |seconds, busy, hover| {
+                scene.played = Some(std::time::Duration::from_secs(seconds));
+                for core in scene.banks.iter_mut().flat_map(|b| &mut b.cores) {
+                    core.load = Load { busy, total: 100 };
+                }
+                let input = Interaction {
+                    hover,
+                    ..Interaction::default()
+                };
+                layout(&scene, dpi, input, &Fixed(dpi))
+            };
+            // Every digit of the clock, the load of a bank, a lit key.
+            let old = show(1427, 38, None);
+            let new = show(3599, 74, Some(Action::Reload));
+            let parts = new.damage(&old).unwrap();
+            let size = |r: &Rect| r.w * r.h;
+            assert!(parts.iter().map(size).sum::<i32>() < new.width * new.height / 8);
+            let mut pixels = crate::flyout::paint(&old);
+            for part in parts {
+                crate::flyout::repaint(&new, part, &mut pixels);
+            }
+            assert_eq!(pixels, crate::flyout::paint(&new));
+            // Text that Windows wrote would be painted over.
+            assert_eq!(show(3599, 74, Some(Action::Review)).damage(&new), None);
+        }
     }
 
     #[test]
@@ -1825,5 +1862,119 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+/// The picture of the classic look must not change by accident. These are
+/// sums over every pixel, text and key of it.
+#[cfg(test)]
+mod unchanged {
+    use super::tests::Fixed;
+    use super::*;
+    use crate::palette::Contrast;
+    use crate::scene::{
+        self, BenchView, Fix,
+        tests::{contention, reading, take},
+    };
+    use corelane_core::meter::Bounds;
+    use std::time::{Duration, Instant};
+
+    fn sum(display: &Display) -> u64 {
+        let words = format!("{:?}{:?}", display.texts, display.targets);
+        let pixels = crate::flyout::paint(display);
+        let bytes = pixels.iter().flatten().copied().chain(words.bytes());
+        bytes.fold(0xcbf2_9ce4_8422_2325, |sum: u64, byte| {
+            (sum ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    fn scenes() -> Vec<(&'static str, Scene, Interaction)> {
+        let show = |status: &Status, bench: &BenchView| {
+            let mut scene = scene::compose(status, bench, Instant::now());
+            scene.played = scene.playing.then(|| Duration::from_secs(1427));
+            scene
+        };
+        let still = Interaction::default();
+        let of = |r| {
+            let mut bench = BenchView::default();
+            take(&mut bench, r);
+            show(&Status::Running, &bench)
+        };
+        let mut out = vec![("game", of(reading()), still)];
+        for (name, action) in [
+            ("hover play", Action::Pause),
+            ("hover reload", Action::Reload),
+            ("hover close", Action::Close),
+        ] {
+            let input = Interaction {
+                hover: Some(action),
+                focus: Some(Action::Open),
+                pinned: true,
+                ..still
+            };
+            out.push((name, of(reading()), input));
+        }
+        let mut r = reading();
+        r.game = None;
+        out.push(("no game", of(r.clone()), still));
+        r.split = None;
+        out.push(("one bank", of(r), still));
+        let mut r = reading();
+        r.lower.extend(r.upper.clone());
+        r.upper.first_mut().unwrap().parked = true;
+        out.push(("many cores", of(r), still));
+        let mut astray = reading();
+        let game = astray.game.as_mut().unwrap();
+        game.a = Bounds { min: 75, max: 75 };
+        game.b = Bounds { min: 25, max: 25 };
+        out.push(("astray", of(astray.clone()), still));
+        let mut bench = BenchView::default();
+        for r in [contention(1), reading(), astray, reading()] {
+            take(&mut bench, r);
+        }
+        let scene = show(&Status::Running, &bench);
+        out.push(("earlier alerts", scene.clone(), still));
+        let input = Interaction {
+            expanded: true,
+            hover: Some(Action::Review),
+            ..still
+        };
+        out.push(("their proof", scene, input));
+        take(&mut bench, contention(1));
+        bench.fix = Fix::Failed("nothing to change".into());
+        out.push(("repair", show(&Status::Running, &bench), still));
+        let input = Interaction {
+            hide_cores: true,
+            hide_alerts: true,
+            ..still
+        };
+        out.push(("hidden", show(&Status::Running, &bench), input));
+        out.push(("paused", show(&Status::Paused, &bench), still));
+        let stopped = Status::Stopped("Problem".into());
+        out.push(("stopped", show(&stopped, &bench), still));
+        let mut scene = show(&Status::Running, &bench);
+        scene.appearance.contrast = Some(Contrast {
+            canvas: 0x10_10_10,
+            text: 0xff_ff_ff,
+            highlight: 0x20_c0_ff,
+        });
+        let input = Interaction {
+            hover: Some(Action::Reload),
+            focus: Some(Action::Fix),
+            ..still
+        };
+        out.push(("contrast", scene, input));
+        out
+    }
+
+    #[test]
+    fn classic_looks_as_it_did() {
+        let line = |(name, scene, input): (&str, Scene, Interaction)| {
+            let sum = |dpi| sum(&layout(&scene, dpi, input, &Fixed(dpi)));
+            let [a, b, c, d] = [96, 120, 144, 192].map(sum);
+            format!("{name}: {a:016x} {b:016x} {c:016x} {d:016x}\n")
+        };
+        let found: String = scenes().into_iter().map(line).collect();
+        assert_eq!(found, include_str!("classic.sums"));
     }
 }
