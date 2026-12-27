@@ -1,19 +1,9 @@
-//! One theme for the taskbar and the core map. Colours are `0xRR_GG_BB`.
+//! The colours of the icon and of the core map: those of a skin, or of the
+//! system when a contrast theme is on.
 
-/// A colour without an alpha channel.
-pub type Colour = u32;
+use corelane_core::skin::{Look, ROWS, Style};
 
-/// The rows of Winamp's own spectrum analyser, lowest first.
-const CLASSIC: [Colour; 16] = [
-    0x18_84_08, 0x29_94_00, 0x31_9c_08, 0x39_b5_10, 0x32_be_10, 0x29_ce_10, 0x94_de_21, 0xbd_de_29,
-    0xd6_b5_21, 0xde_a5_18, 0xc6_7b_08, 0xd6_73_00, 0xd6_66_00, 0xd6_5a_00, 0xce_29_10, 0xef_31_10,
-];
-
-/// The same, dark enough for a light taskbar.
-const DARKER: [Colour; 16] = [
-    0x18_84_08, 0x28_91_00, 0x2e_91_07, 0x2e_91_0d, 0x26_90_0c, 0x1d_92_0b, 0x5c_8a_14, 0x71_85_19,
-    0x92_7b_17, 0xa0_77_11, 0xb2_6f_07, 0xbe_66_00, 0xc9_60_00, 0xd2_58_00, 0xce_29_10, 0xef_31_10,
-];
+pub use corelane_core::skin::Colour;
 
 /// The three system colours used in a contrast theme.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,9 +31,9 @@ pub enum IconPalette {
     /// Transparent background.
     Normal {
         /// Rows of a bar, lowest first.
-        load: [Colour; 16],
-        /// Falling caps.
-        cap: Colour,
+        load: [Colour; ROWS],
+        /// Falling caps, if there are any.
+        cap: Option<Colour>,
         /// The bars of a live alert.
         alert: Colour,
         /// Game stripe.
@@ -57,21 +47,23 @@ pub enum IconPalette {
     Contrast(Contrast),
 }
 
-/// Colours of the core map. It looks like a classic player on either
-/// taskbar, so there is one set and one for contrast themes.
+/// Colours of the core map. It looks the same on either taskbar, so there
+/// is one set for a skin and one for contrast themes.
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
-    /// The metal at the edges and in the middle.
+    /// A window at the edges and in the middle.
     pub metal: [Colour; 2],
-    /// Edges that catch the light, and those in the shade.
+    /// Edges that catch the light.
     pub shine: Colour,
     /// Edges in the shade.
     pub shade: Colour,
     /// The stripes of a title bar from the top.
     pub gold: [Colour; 5],
+    /// The cross that closes the map, and the plate under it.
+    pub close: [Colour; 2],
     /// The scale beside the bars.
     pub axis: [Colour; 2],
-    /// Lettering on the metal.
+    /// Lettering on a window.
     pub fg: Colour,
     /// Lettering that is switched off.
     pub dim: Colour,
@@ -79,7 +71,7 @@ pub struct Palette {
     pub lit: Colour,
     /// Chosen text on a display.
     pub bright: Colour,
-    /// Alerts.
+    /// Alerts, and the bars of a live one.
     pub warn: Colour,
     /// Stop sign.
     pub stop: Colour,
@@ -88,116 +80,142 @@ pub struct Palette {
     /// Managed app marks.
     pub slate: Colour,
     /// Rows of a bar, lowest first.
-    pub load: [Colour; 16],
+    pub load: [Colour; ROWS],
+    /// Whether there is a gap between the rows.
+    pub split: bool,
     /// The figures of the scale.
     pub scale: Colour,
     /// The number of a core that is not assigned.
     pub unlit: Colour,
-    /// Falling caps.
-    pub cap: Colour,
-    /// The bars of a live alert.
-    pub alert: Colour,
+    /// Falling caps, if there are any.
+    pub cap: Option<Colour>,
     /// A display.
     pub screen: Colour,
     /// The dots on it.
-    pub dots: Colour,
+    pub dots: Option<Colour>,
     /// The entry under the pointer.
     pub hover: Colour,
-    /// A button: its face, its face under the pointer, the edge in the
-    /// light, the edge in the shade, and the lettering.
-    pub button: [Colour; 5],
-    /// Its lamp when it can be pressed.
-    pub led: Colour,
+    /// The face of a key, and its face under the pointer.
+    pub key: [Colour; 2],
+    /// The edges of a key, from the light to the shade.
+    pub rim: [Colour; 4],
+    /// The lettering on a key.
+    pub ink: Colour,
+    /// The lamp on a key when it is on, and when it is off.
+    pub led: [Colour; 2],
+    /// Which way all this is drawn.
+    pub style: Style,
     /// Outline in a contrast theme.
     pub highlight: Option<Colour>,
 }
 
 impl Appearance {
     /// Colours against the taskbar.
-    pub fn icon(self) -> IconPalette {
+    pub fn icon(self, look: &Look) -> IconPalette {
         if let Some(c) = self.contrast {
             IconPalette::Contrast(c)
         } else if self.light {
             IconPalette::Normal {
-                load: DARKER,
-                cap: 0x60_60_60,
-                alert: 0x8a_28_00,
+                load: look.light.rows,
+                cap: look.bars.cap.and(Some(look.light.cap)),
+                alert: look.light.alert,
                 game: 0x00_09_0c,
                 pause: 0x3a_42_4e,
-                stop: 0xb5_1e_33,
+                stop: look.light.stopped,
             }
         } else {
             IconPalette::Normal {
-                load: CLASSIC,
-                cap: 0x96_96_96,
-                alert: 0xff_99_58,
+                load: look.bars.rows,
+                cap: look.bars.cap,
+                alert: look.colours.alert,
                 game: 0xff_ff_f0,
                 pause: 0xe7_ea_ef,
-                stop: 0xff_7c_72,
+                stop: look.colours.stopped,
             }
         }
     }
 
     /// Colours of the panel and its contents.
-    pub fn panel(self) -> Palette {
-        if let Some(Contrast {
+    pub fn panel(self, look: &Look) -> Palette {
+        if let Some(contrast) = self.contrast {
+            return contrast.panel();
+        }
+        let c = &look.colours;
+        let [shine, shade] = c.edge;
+        Palette {
+            metal: c.window,
+            shine,
+            shade,
+            gold: c.stripes,
+            close: c.close,
+            axis: c.axis,
+            fg: c.title,
+            dim: c.muted,
+            lit: c.text,
+            bright: c.selected,
+            warn: c.alert,
+            stop: c.stopped,
+            ok: c.game,
+            slate: c.apps,
+            load: look.bars.rows,
+            split: look.bars.split,
+            scale: c.scale,
+            unlit: c.number,
+            cap: look.bars.cap,
+            screen: c.screen,
+            dots: c.dots,
+            hover: c.hover,
+            key: c.key,
+            rim: c.key_edge,
+            ink: c.key_text,
+            led: c.lamp,
+            style: look.style,
+            highlight: None,
+        }
+    }
+}
+
+impl Contrast {
+    /// Three colours for everything, whatever the skin.
+    fn panel(self) -> Palette {
+        let Self {
             canvas,
             text,
             highlight,
-        }) = self.contrast
-        {
-            return Palette {
-                metal: [canvas; 2],
-                shine: text,
-                shade: text,
-                gold: [text, canvas, canvas, canvas, text],
-                axis: [canvas; 2],
-                fg: text,
-                dim: text,
-                lit: text,
-                bright: text,
-                warn: text,
-                stop: text,
-                ok: text,
-                slate: text,
-                load: [text; 16],
-                scale: text,
-                unlit: text,
-                cap: text,
-                alert: text,
-                screen: canvas,
-                dots: canvas,
-                hover: canvas,
-                button: [canvas, canvas, text, text, text],
-                led: text,
-                highlight: Some(highlight),
-            };
-        }
+        } = self;
         Palette {
-            metal: [0x1a_1a_28, 0x38_38_5a],
-            shine: 0x66_66_74,
-            shade: 0x0f_0f_17,
-            gold: [0xec_ce_7a, 0xff_ff_ff, 0x45_41_3c, 0xa3_94_6a, 0xec_ce_7a],
-            axis: [0x00_52_84, 0x5e_95_ea],
-            fg: 0xff_ff_ff,
-            dim: 0x8c_8c_9c,
-            lit: 0x00_e2_00,
-            bright: 0xff_ff_ff,
-            warn: 0xff_99_58,
-            stop: 0xff_7c_72,
-            ok: 0x00_e2_00,
-            slate: 0x5c_8f_ff,
-            load: CLASSIC,
-            scale: 0xd8_a8_18,
-            unlit: 0x6e_6e_84,
-            cap: 0x96_96_96,
-            alert: 0xff_99_58,
-            screen: 0,
-            dots: 0x18_18_29,
-            hover: 0x00_00_c6,
-            button: [0xbd_ce_d6, 0xd5_de_f2, 0xef_ff_ff, 0x4a_5a_6b, 0x2f_37_4d],
-            led: 0x00_d6_00,
-            highlight: None,
+            metal: [canvas; 2],
+            shine: text,
+            shade: text,
+            gold: [text, canvas, canvas, canvas, text],
+            close: [text, canvas],
+            axis: [canvas; 2],
+            fg: text,
+            dim: text,
+            lit: text,
+            bright: text,
+            warn: text,
+            stop: text,
+            ok: text,
+            slate: text,
+            load: [text; ROWS],
+            split: false,
+            scale: text,
+            unlit: text,
+            cap: Some(text),
+            screen: canvas,
+            dots: None,
+            hover: canvas,
+            key: [canvas; 2],
+            rim: [text; 4],
+            ink: text,
+            led: [text, canvas],
+            style: Style {
+                raised: true,
+                stripes: true,
+                ..Style::default()
+            },
+            highlight: Some(highlight),
         }
     }
 }
@@ -210,22 +228,8 @@ pub(crate) fn bgra(rgb: Colour, alpha: u8) -> [u8; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn luminance(rgb: Colour) -> f64 {
-        let [b, g, r, _] = bgra(rgb, 255);
-        let linear = |channel| {
-            let v = f64::from(channel) / 255.;
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
-    }
-    fn ratio(a: Colour, b: Colour) -> f64 {
-        let (x, y) = (luminance(a), luminance(b));
-        (x.max(y) + 0.05) / (x.min(y) + 0.05)
-    }
+    use corelane_core::skin::{BuiltIn, contrast as ratio};
+
     #[test]
     fn contrast_on_both_taskbars_and_panels() {
         for (light, strip, hover, expected) in [
@@ -236,7 +240,8 @@ mod tests {
                 light,
                 ..Appearance::default()
             };
-            let panel = theme.panel();
+            let look = BuiltIn::Classic.skin().look;
+            let panel = theme.panel(&look);
             let IconPalette::Normal {
                 load,
                 cap,
@@ -244,10 +249,11 @@ mod tests {
                 game,
                 pause,
                 stop,
-            } = theme.icon()
+            } = theme.icon(&look)
             else {
                 unreachable!()
             };
+            let cap = cap.unwrap();
             for (colour, hundredths) in [cap, alert, game, pause, stop].into_iter().zip(expected) {
                 assert!((ratio(colour, strip) * 100. - f64::from(hundredths)).abs() < 0.5);
             }
@@ -284,9 +290,9 @@ mod tests {
                 }
             }
             assert!(ratio(panel.bright, panel.hover) >= 7.);
-            let [face, over, _, _, ink] = panel.button;
+            let ([face, over], ink) = (panel.key, panel.ink);
             assert!(ratio(ink, face) >= 7. && ratio(ink, over) >= 7.);
-            for row in panel.load.into_iter().chain([panel.cap, panel.alert]) {
+            for row in panel.load.into_iter().chain([panel.cap.unwrap(), panel.warn]) {
                 assert!(ratio(row, panel.screen) >= 3.9);
             }
             assert!(ratio(panel.ok, panel.slate) >= 1.7);

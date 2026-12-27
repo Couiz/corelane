@@ -5,7 +5,7 @@ use super::{Action, Display, Pattern, Rect, Shape, Sign, Style, Target, Text, pi
 use crate::model::Status;
 use crate::palette::{Colour, Palette};
 use crate::scene::{Bank, Mark, Owner, Repair, Review, Scene};
-use crate::spectrum::ROWS;
+use crate::spectrum::{Level, ROWS};
 use corelane_core::meter::{Finding, Load};
 
 /// Every title bar, for the test that looks for missing letters.
@@ -121,7 +121,7 @@ struct Builder<'a> {
 
 /// Lay out the panel in client coordinates.
 pub fn layout(scene: &Scene, dpi: u32, input: Interaction, measure: &dyn Measure) -> Display {
-    let theme = scene.appearance.panel();
+    let theme = scene.appearance.panel(&scene.look);
     let mut b = Builder {
         out: Display {
             width: scale(WIDTH, dpi),
@@ -201,11 +201,13 @@ impl Builder<'_> {
     /// A display let into the metal.
     fn screen(&mut self, r: Rect, dotted: bool) {
         self.fill(r, self.theme.screen);
-        if dotted {
-            self.shape(r, self.theme.dots, Pattern::Screen);
+        if let Some(dots) = self.theme.dots.filter(|_| dotted) {
+            self.shape(r, dots, Pattern::Screen);
         }
-        let around = inset(r, -self.px(1));
-        self.bevel(around, self.theme.shade, self.theme.shine);
+        if self.theme.style.raised {
+            let around = inset(r, -self.px(1));
+            self.bevel(around, self.theme.shade, self.theme.shine);
+        }
     }
 
     /// A small picture, centred on a line.
@@ -320,6 +322,19 @@ impl Builder<'_> {
     /// Starts a window with its title bar. What follows lies on its metal.
     fn open(&mut self, name: &str, ink: Colour, ends: (i32, i32)) {
         self.start = (self.out.shapes.len(), self.y);
+        let after = self.px(if self.theme.style.raised { 8 } else { 3 });
+        if self.theme.style.stripes {
+            self.stripes(name, ink, ends);
+        } else {
+            // Beside the sign of the program in the first window.
+            let left = if self.y == 0 { ends.0 + 7 } else { LEFT };
+            self.letters(name, self.px(left), self.y + self.px(8), ink);
+        }
+        self.y = self.head(self.y) + after;
+    }
+
+    /// A title in the middle of its stripes.
+    fn stripes(&mut self, name: &str, ink: Colour, ends: (i32, i32)) {
         let one = self.px(1);
         let top = self.y + self.px(4);
         let height = pixel::HEIGHT * one;
@@ -356,7 +371,6 @@ impl Builder<'_> {
             }
             x += step(c);
         }
-        self.y = self.head(self.y) + self.px(8);
     }
 
     /// Where the line under a title bar is.
@@ -377,6 +391,15 @@ impl Builder<'_> {
         self.shape(frame, side, Pattern::Metal(middle));
         if self.plain() {
             self.bevel(frame, shine, shine);
+        } else if !self.theme.style.raised {
+            // One line between two windows is enough.
+            self.bevel(frame, side, shine);
+            for x in [0, frame.w - one] {
+                self.fill(Rect::new(x, top, one, frame.h), shine);
+            }
+            if top == 0 {
+                self.fill(Rect::new(0, 0, frame.w, one), shine);
+            }
         } else {
             // Raised: light from above on the left, and a dark edge all round.
             self.bevel(inset(frame, one), shine, shade);
@@ -402,21 +425,18 @@ impl Builder<'_> {
         self.y = end;
     }
 
-    /// A gold cross on a dark plate, as far from the edge as the stripes.
+    /// A cross on a plate, as far from the edge as the stripes.
     fn close(&mut self) {
         let action = Action::Close;
         let size = 9 * self.px(1);
         let top = self.px(4) - self.px(1);
         let plate = Rect::new(self.out.width - self.px(5) - size, top, size, size);
-        let [gold, light, ..] = self.theme.gold;
+        let [still, under] = self.theme.close;
         let ink = match self.input.hover {
-            Some(Action::Close) => light,
-            _ if self.plain() => self.theme.fg,
-            _ => mix(gold, mix(gold, self.theme.shade)),
+            Some(Action::Close) => self.theme.bright,
+            _ => still,
         };
-        if !self.plain() {
-            self.fill(plate, mix(self.theme.shade, 0x5a_57_1a));
-        }
+        self.fill(plate, under);
         self.shape(plate, ink, Pattern::Cross);
         let rect = inset(plate, -self.px(2));
         self.focus(rect, action, 0, self.theme.bright);
@@ -442,7 +462,11 @@ impl Builder<'_> {
         self.open(NAME, self.theme.fg, (19, 293));
         let one = self.px(1);
         let [gold, ..] = self.theme.gold;
-        let ink = if self.plain() { self.theme.fg } else { gold };
+        let ink = if self.theme.style.stripes {
+            gold
+        } else {
+            self.theme.lit
+        };
         let center = self.px(4) + 7 * one / 2;
         self.sign(Sign::Mark, self.px(6), center, ink);
         self.clock(scene);
@@ -610,8 +634,7 @@ impl Builder<'_> {
             for (core, &level) in bank.cores.iter().zip(&bank.levels) {
                 if !core.parked {
                     let cell = Rect::new(x, top, pitch - gap, height);
-                    let check = check.min(one);
-                    self.shape(cell, self.theme.cap, Pattern::Bar { level, rows, check });
+                    self.bar(cell, level, (rows, check.min(one)), 0);
                 }
                 x += pitch;
             }
@@ -626,21 +649,37 @@ impl Builder<'_> {
         self.shape(along, ink, Pattern::Axis(other));
     }
 
+    fn bar(&mut self, cell: Rect, level: Level, (rows, check): ([Colour; 16], i32), gap: i32) {
+        let cap = self.theme.cap;
+        let level = Level {
+            cap: if cap.is_some() { level.cap } else { 0 },
+            ..level
+        };
+        let pattern = Pattern::Bar {
+            level,
+            rows,
+            check,
+            gap,
+        };
+        self.shape(cell, cap.unwrap_or_default(), pattern);
+    }
+
     /// The rows of the bars of a bank, and their checkers.
     fn inks(&self, bank: &Bank) -> ([Colour; 16], i32) {
         if !bank.alert {
             (self.theme.load, 0)
         } else if self.plain() {
-            ([self.theme.alert; 16], self.px(2))
+            ([self.theme.warn; 16], self.px(2))
         } else {
-            ([self.theme.alert; 16], 0)
+            ([self.theme.warn; 16], 0)
         }
     }
 
-    /// The face of a silver key.
+    /// The face of a key.
     fn key(&mut self, rect: Rect, down: bool, hover: bool) {
         let one = self.px(1);
-        let [face, over, light, shade, _] = self.theme.button;
+        let [face, over] = self.theme.key;
+        let [light, middle, low, shade] = self.theme.rim;
         if self.plain() {
             self.fill(rect, face);
             self.bevel(rect, light, shade);
@@ -649,9 +688,16 @@ impl Builder<'_> {
             }
             return;
         }
-        let low = 0x7b_84_94;
-        let middle = mix(face, 0x9d_9c_b6);
-        if down {
+        if !self.theme.style.raised {
+            let [on, _] = self.theme.led;
+            let (face, edge) = match (down, hover) {
+                (true, _) => (mix(on, face), on),
+                (_, true) => (over, light),
+                _ => (face, light),
+            };
+            self.fill(rect, face);
+            self.bevel(rect, edge, edge);
+        } else if down {
             self.fill(rect, mix(face, low));
             self.bevel(inset(rect, one), shade, mix(face, low));
             self.bevel(rect, self.theme.shade, middle);
@@ -667,22 +713,28 @@ impl Builder<'_> {
     /// A small lamp let into a key.
     fn led(&mut self, x: i32, center: i32, colour: Colour) {
         let one = self.px(1);
-        let [_, over, _, shade, _] = self.theme.button;
+        let ([_, over], [.., shade]) = (self.theme.key, self.theme.rim);
         let lamp = Rect::new(x, center - self.px(2), self.px(4), self.px(3));
-        self.bevel(
-            inset(lamp, -one),
-            shade,
-            if self.plain() { shade } else { over },
-        );
+        if self.theme.style.raised {
+            let light = if self.plain() { shade } else { over };
+            self.bevel(inset(lamp, -one), shade, light);
+        }
         self.fill(lamp, colour);
     }
 
-    /// The colour of a lamp that is off.
-    fn off(&self) -> Colour {
-        if self.plain() {
-            self.theme.screen
+    /// The colour of a lamp that is on or off.
+    fn led_ink(&self, on: bool) -> Colour {
+        let [lit, dark] = self.theme.led;
+        if on { lit } else { dark }
+    }
+
+    /// The lettering on a key that does nothing now.
+    fn idle_ink(&self) -> Colour {
+        let ([face, _], [.., shade]) = (self.theme.key, self.theme.rim);
+        if self.theme.style.raised {
+            shade
         } else {
-            0x18_4a_18
+            mix(self.theme.ink, face)
         }
     }
 
@@ -713,16 +765,11 @@ impl Builder<'_> {
         let shown = !scene.banks.is_empty();
         let waiting = scene.repair.is_some() || scene.note.is_some() || scene.failure.is_some();
         let lamp = |hidden: bool, waits: bool| match (shown, hidden, waits) {
-            (true, false, _) => self.theme.led,
             (true, true, true) => self.theme.warn,
-            _ => self.off(),
+            _ => self.led_ink(shown && !hidden),
         };
         let cores = lamp(self.input.hide_cores, false);
-        let pin = if self.input.pinned {
-            self.theme.led
-        } else {
-            self.off()
-        };
+        let pin = self.led_ink(self.input.pinned);
         let alerts = lamp(self.input.hide_alerts, waiting);
         let mut right = self.px(RIGHT);
         let first = self.keys.len();
@@ -752,14 +799,14 @@ impl Builder<'_> {
 
     /// A key that does something if it works. Returns the ink for its face.
     fn press(&mut self, rect: Rect, action: Action, down: bool, works: bool) -> Colour {
-        let [.., shade, ink] = self.theme.button;
+        let ink = self.theme.ink;
         self.key(rect, down, works && self.input.hover == Some(action));
         if works {
             self.focus(rect, action, 3, ink);
             self.keys.push(Target { rect, action });
         }
         // The one held down says what is going on, and is not grey.
-        if works || down { ink } else { shade }
+        if works || down { ink } else { self.idle_ink() }
     }
 
     /// The least of the game's time that ran where it should.
@@ -854,7 +901,7 @@ impl Builder<'_> {
             let lamp = Rect::new(x, center - size / 2, size, size);
             self.fill(lamp, ink.unwrap_or(self.theme.screen));
             self.bevel(lamp, self.theme.fg, self.theme.fg);
-        } else if let Some(ink) = ink {
+        } else if let Some(ink) = ink.filter(|_| self.theme.style.glow) {
             let height = pixel::HEIGHT * one;
             let around = Rect::new(word, center - height / 2, self.caption_width(text), height);
             // Orange on orange is harder to read than green on green.
@@ -971,22 +1018,23 @@ impl Builder<'_> {
     fn bars(&mut self, bank: &Bank, height: i32) {
         let contrast = self.plain();
         let cells = self.cells(bank.levels.len(), height);
-        let (rows, check) = self.inks(bank);
+        let inks = self.inks(bank);
+        let gap = if self.theme.split { self.px(1) } else { 0 };
         for (cell, (core, &level)) in cells.into_iter().zip(bank.cores.iter().zip(&bank.levels)) {
             if core.parked {
                 let (width, dash) = (self.px(1), self.px(3));
-                self.shape(cell, self.theme.alert, Pattern::Outline { width, dash });
+                self.shape(cell, self.theme.warn, Pattern::Outline { width, dash });
                 let wide = Sign::Parked.size().0 * self.px(1);
                 if wide + 2 * width <= cell.w {
                     self.sign(
                         Sign::Parked,
                         cell.x + (cell.w - wide) / 2,
                         cell.y + cell.h / 2,
-                        self.theme.alert,
+                        self.theme.warn,
                     );
                 }
             } else {
-                self.shape(cell, self.theme.cap, Pattern::Bar { level, rows, check });
+                self.bar(cell, level, inks, gap);
                 if contrast {
                     let (width, dash) = (self.px(1), self.px(1));
                     self.shape(cell, self.theme.fg, Pattern::Outline { width, dash });
@@ -1019,7 +1067,7 @@ impl Builder<'_> {
                 let around = Rect::new(x, center - height / 2, width, height);
                 if self.plain() {
                     self.bevel(inset(around, -2 * one), colour, colour);
-                } else {
+                } else if self.theme.style.glow {
                     self.shape(inset(around, -self.px(4)), colour, Pattern::Glow(4));
                 }
             }
@@ -1094,7 +1142,6 @@ impl Builder<'_> {
     /// A silver key with its lamp, as wide as its words.
     fn button(&mut self, repair: &Repair) {
         let action = Action::Fix;
-        let [.., shade, ink] = self.theme.button;
         let room = self.px(RIGHT) - self.px(LEFT);
         let (before, after) = (self.px(17), self.px(8));
         // Shorten the name, not the end, so the button still says what it
@@ -1116,13 +1163,12 @@ impl Builder<'_> {
         self.key(rect, false, hover);
         let center = rect.y + rect.h / 2;
         // Lit while it can be pressed.
-        let lamp = if repair.enabled {
-            self.theme.led
+        self.led(rect.x + self.px(8), center, self.led_ink(repair.enabled));
+        let colour = if repair.enabled {
+            self.theme.ink
         } else {
-            self.off()
+            self.idle_ink()
         };
-        self.led(rect.x + self.px(8), center, lamp);
-        let colour = if repair.enabled { ink } else { shade };
         let left = rect.x + before;
         if skin {
             self.letters(&label, left, center, colour);
@@ -1131,7 +1177,7 @@ impl Builder<'_> {
             self.text(&label, rect, Style::Bold, colour);
         }
         if repair.enabled {
-            self.focus(rect, action, 3, ink);
+            self.focus(rect, action, 3, self.theme.ink);
             self.out.targets.push(Target { rect, action });
         }
         self.y += rect.h;
@@ -1217,6 +1263,7 @@ pub(super) mod tests {
         self, BenchView,
         tests::{frame, reading, take},
     };
+    use corelane_core::skin::BuiltIn;
     use std::time::Instant;
 
     pub(super) struct Fixed(pub(super) u32);
@@ -1352,7 +1399,7 @@ pub(super) mod tests {
                 .any(|s| matches!(s.pattern, Pattern::Bar { level, .. } if level.bar == 8))
         );
         // Every number of the lower bank glows and none of the upper.
-        let theme = scene.appearance.panel();
+        let theme = scene.appearance.panel(&scene.look);
         let glows = |ink| {
             let glow = |s: &&Shape| s.colour == ink && s.pattern == Pattern::Glow(4);
             display.shapes.iter().filter(glow).count()
@@ -1418,11 +1465,11 @@ pub(super) mod tests {
             };
             display.shapes.iter().filter_map(ink).collect::<Vec<_>>()
         };
-        let theme = crate::palette::Appearance::default().panel();
+        let theme = crate::palette::Appearance::default().panel(&BuiltIn::Classic.skin().look);
         assert_eq!(
             inks(&live),
             // The small bars under the clock come first.
-            [[theme.load; 8], [[theme.alert; 16]; 8]].concat().repeat(2)
+            [[theme.load; 8], [[theme.warn; 16]; 8]].concat().repeat(2)
         );
         assert_eq!(live.height, 362);
         assert_eq!(
@@ -1551,16 +1598,17 @@ pub(super) mod tests {
             let lamp = |s: &&Shape| s.colour == ink && (s.rect.w, s.rect.h) == (4, 3);
             display.shapes.iter().filter(lamp).count()
         };
-        let theme = scene.appearance.panel();
+        let theme = scene.appearance.panel(&scene.look);
+        let [on, _] = theme.led;
         let all = show(&scene, false, false);
         assert_eq!(all, panel(&scene));
-        assert_eq!((all.height, lamps(&all, theme.led)), (346, 2));
+        assert_eq!((all.height, lamps(&all, on)), (346, 2));
         assert!(says(&all, NO_ALERTS));
         let few = show(&scene, true, false);
-        assert_eq!((few.height, lamps(&few, theme.led)), (142, 1));
+        assert_eq!((few.height, lamps(&few, on)), (142, 1));
         assert_eq!(loads(&few), []);
         let least = show(&scene, true, true);
-        assert_eq!((least.height, lamps(&least, theme.led)), (98, 0));
+        assert_eq!((least.height, lamps(&least, on)), (98, 0));
         // The keys stay, in the order they are seen, and the cross is last.
         let actions: Vec<_> = least.targets.iter().map(|t| t.action).collect();
         let (reload, cores, alerts) = (Action::Reload, Action::Cores, Action::Alerts);
@@ -1619,7 +1667,8 @@ pub(super) mod tests {
             let [(lamp, _)] = changed.as_slice() else {
                 panic!("{changed:?}");
             };
-            assert_eq!(lamp.colour, scene.appearance.panel().led);
+            let [on, _] = scene.appearance.panel(&scene.look).led;
+            assert_eq!(lamp.colour, on);
             assert_eq!(lamp.rect.within(key), lamp.rect);
         }
     }
@@ -1773,7 +1822,7 @@ pub(super) mod tests {
         let mut show = |seconds| {
             scene.played = Some(std::time::Duration::from_secs(seconds));
             let display = panel(&scene);
-            let lit = scene.appearance.panel().lit;
+            let lit = scene.appearance.panel(&scene.look).lit;
             // Only the digits of the clock, which are the first ones.
             let on = |s: &&Shape| {
                 s.pattern == Pattern::Solid && s.rect.x > 40 && s.rect.x < 104 && s.rect.w > 0

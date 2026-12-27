@@ -9,6 +9,7 @@ use corelane_core::meter::{
     Share, Split, Why,
 };
 use corelane_core::process::ProcessKey;
+use corelane_core::skin::{BuiltIn, Look};
 use std::time::{Duration, Instant, SystemTime};
 
 /// A quick look at the cores for the moving bars, between two readings.
@@ -254,6 +255,8 @@ pub struct Scene {
     pub status: Status,
     /// Theme of both surfaces.
     pub appearance: Appearance,
+    /// The skin of both surfaces.
+    pub look: Look,
     /// First line.
     pub title: String,
     /// Reason for stopping or for showing only one bank.
@@ -451,6 +454,7 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
     let mut scene = Scene {
         status: status.clone(),
         appearance: bench.appearance,
+        look: BuiltIn::default().skin().look,
         title: title.into(),
         subtitle: match status {
             Status::Stopped(why) => why.lines().next().map(corelane_core::text::plain),

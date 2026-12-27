@@ -747,7 +747,11 @@ impl App {
             );
         }
         let size = self.icon_size.get();
-        let pixels = icon::pixels(&icon::picture(&scene), size, &scene.appearance.icon());
+        let pixels = icon::pixels(
+            &icon::picture(&scene),
+            size,
+            &scene.appearance.icon(&scene.look),
+        );
         let tip = scene::tooltip(&scene);
         // Nobody sees the icon behind a game that fills the screen. It is
         // brought up to date by the first sample after that.

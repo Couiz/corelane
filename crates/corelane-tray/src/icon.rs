@@ -111,7 +111,7 @@ type Pixel = [u8; 4];
 struct Ink {
     background: Pixel,
     load: [Colour; 16],
-    cap: Colour,
+    cap: Option<Colour>,
     alert: Colour,
     game: Colour,
     pause: Colour,
@@ -142,7 +142,7 @@ impl From<&IconPalette> for Ink {
             IconPalette::Contrast(c) => Self {
                 background: bgra(c.canvas, 255),
                 load: [c.text; 16],
-                cap: c.text,
+                cap: Some(c.text),
                 alert: c.text,
                 game: c.text,
                 pause: c.text,
@@ -275,8 +275,10 @@ impl Raster<'_> {
                     }
                 }
                 let cap = pixel(level.cap);
-                for up in bar.max(cap.saturating_sub(unit))..cap {
-                    self.dot(x, y(up), self.ink.cap);
+                if let Some(ink) = self.ink.cap {
+                    for up in bar.max(cap.saturating_sub(unit))..cap {
+                        self.dot(x, y(up), ink);
+                    }
                 }
             }
         }
@@ -441,7 +443,7 @@ mod tests {
     use crate::palette::{Appearance, Contrast};
 
     fn dark() -> IconPalette {
-        Appearance::default().icon()
+        Appearance::default().icon(&corelane_core::skin::BuiltIn::Classic.skin().look)
     }
     fn row(n: usize, bar: u8) -> Row {
         Row {

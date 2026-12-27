@@ -28,6 +28,8 @@ pub enum Pattern {
         rows: [Colour; 16],
         /// Width of each checker, or zero for solid.
         check: i32,
+        /// Height of the gap between two rows, or zero for none.
+        gap: i32,
     },
     /// Diagonal stripes with a thin outline.
     Extra,
@@ -206,10 +208,17 @@ impl Shape {
             let odd = self.along(x, y) / (2 * dot) % 2 == 1;
             return Some(if odd { other } else { self.colour });
         }
-        let Pattern::Bar { level, rows, .. } = self.pattern else {
+        let Pattern::Bar {
+            level, rows, gap, ..
+        } = self.pattern
+        else {
             return Some(self.colour);
         };
         let up = self.rect.h.saturating_sub(1).saturating_sub(y);
+        let high = (self.rect.h / i32::from(ROWS)).max(1);
+        if up % high >= high.saturating_sub(gap) {
+            return None;
+        }
         let row = up.saturating_mul(ROWS.into()) / self.rect.h.max(1);
         let row = u8::try_from(row).ok()?;
         if row < level.bar {
@@ -319,6 +328,7 @@ mod tests {
                 level,
                 rows,
                 check: 0,
+                gap: 0,
             };
             shape(Rect::new(x, 2, 8, 48), pattern)
         };
