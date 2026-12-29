@@ -20,7 +20,7 @@ use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
+use windows_sys::Win32::Foundation::{GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::Security::{
     EqualSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, PSID,
     SID_AND_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TokenElevation,
@@ -29,10 +29,11 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-    GetCurrentProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    OpenProcess, OpenProcessToken, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, PROCESS_CREATE_PROCESS,
-    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOEXW, STARTUPINFOW,
-    UpdateProcThreadAttribute,
+    GetCurrentProcess, GetExitCodeProcess, InitializeProcThreadAttributeList,
+    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, OpenProcessToken,
+    PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, PROCESS_CREATE_PROCESS, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
 
@@ -91,7 +92,54 @@ pub(crate) fn open(file: &Path) -> Result<(), OpenError> {
     let windows = windows_directory()?;
     // Windows Explorer, given a file, opens it the way a double click does.
     let explorer = windows.join("explorer.exe");
-    start_under(&shell, &explorer, file.as_os_str(), &windows).map(drop)
+    start_under(&shell, &explorer, &[file.as_os_str()], &windows).map(drop)
+}
+
+/// How long [`corelane`] waits for the program to end.
+const PATIENCE: u32 = 10_000;
+
+/// Runs the `corelane.exe` beside this program with these arguments, as the
+/// person and without administrator rights, and waits for it to end. Returns
+/// whether it did what it was asked.
+///
+/// This is how something is written in the person's own folders, where a
+/// program of theirs could put a link in the way.
+pub(crate) fn corelane(arguments: &[&OsStr]) -> Result<bool, OpenError> {
+    let program = std::env::current_exe().map_err(|error| OpenError::Os {
+        doing: "asking where corelane is",
+        code: error.raw_os_error().unwrap_or(0).cast_unsigned(),
+    })?;
+    run(&program.with_file_name("corelane.exe"), arguments)
+}
+
+fn run(program: &Path, arguments: &[&OsStr]) -> Result<bool, OpenError> {
+    let process = start_under(&shell()?, program, arguments, &windows_directory()?)?;
+    exit_code(&process, PATIENCE).map(|code| code == 0)
+}
+
+/// Waits this many milliseconds for a program to end, and returns its exit
+/// code.
+fn exit_code(process: &OwnedHandle, patience: u32) -> Result<u32, OpenError> {
+    const DOING: &str = "waiting for a program to end";
+
+    let handle = process.as_raw_handle();
+    // SAFETY: the handle is open.
+    match unsafe { WaitForSingleObject(handle, patience) } {
+        WAIT_OBJECT_0 => {}
+        WAIT_TIMEOUT => {
+            return Err(OpenError::Os {
+                doing: DOING,
+                code: WAIT_TIMEOUT,
+            });
+        }
+        _ => return Err(failed(DOING)),
+    }
+    let mut code = 0;
+    // SAFETY: the handle is open and `code` is valid for a write.
+    if unsafe { GetExitCodeProcess(handle, &raw mut code) } == 0 {
+        return Err(failed(DOING));
+    }
+    Ok(code)
 }
 
 /// The id of the process that owns the desktop: the shell the person
@@ -367,7 +415,7 @@ fn wide_path(path: &Path) -> Option<Vec<u16>> {
     (!text.contains(&0)).then(|| text.into_iter().chain([0]).collect())
 }
 
-/// Starts `program` with one `argument` as a child of `parent`, with the
+/// Starts `program` with `arguments` as a child of `parent`, with the
 /// rights `parent` has, in `directory`, and returns the new process.
 ///
 /// The directory is named so that nothing depends on where corelane was
@@ -376,14 +424,14 @@ fn wide_path(path: &Path) -> Option<Vec<u16>> {
 fn start_under(
     parent: &OwnedHandle,
     program: &Path,
-    argument: &OsStr,
+    arguments: &[&OsStr],
     directory: &Path,
 ) -> Result<OwnedHandle, OpenError> {
     const DOING: &str = "starting a program";
 
     let application = wide_path(program).ok_or(OpenError::Path)?;
     let directory = wide_path(directory).ok_or(OpenError::Path)?;
-    let mut line = command_line(program.as_os_str(), argument).map_err(|_| OpenError::Path)?;
+    let mut line = command_line(program.as_os_str(), arguments).map_err(|_| OpenError::Path)?;
 
     // Declared before the list, which keeps a pointer to it.
     let parent: HANDLE = parent.as_raw_handle();
@@ -445,10 +493,8 @@ mod tests {
     use std::process::{Command, Stdio};
 
     use corelane_core::process::{Image, System};
-    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, GetProcessId, TerminateProcess, WaitForSingleObject,
-    };
+    use corelane_test_support::TempDir;
+    use windows_sys::Win32::System::Threading::{GetProcessId, TerminateProcess};
 
     use super::*;
 
@@ -487,15 +533,7 @@ mod tests {
 
         /// Waits for it to end and returns its exit code.
         fn exit_code(&self) -> u32 {
-            let handle = self.0.as_raw_handle();
-            // SAFETY: the handle is open.
-            let waited = unsafe { WaitForSingleObject(handle, 30_000) };
-            assert_eq!(waited, WAIT_OBJECT_0, "the program did not end");
-            let mut code = 0;
-            // SAFETY: the handle is open and `code` is valid for a write.
-            let read = unsafe { GetExitCodeProcess(handle, &raw mut code) };
-            assert_ne!(read, 0);
-            code
+            exit_code(&self.0, 30_000).unwrap()
         }
     }
 
@@ -508,15 +546,6 @@ mod tests {
             // after this.
             // SAFETY: the handle is open.
             unsafe { WaitForSingleObject(self.0.as_raw_handle(), 5_000) };
-        }
-    }
-
-    /// A folder for a test, removed when the test is over.
-    struct Folder(PathBuf);
-
-    impl Drop for Folder {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
@@ -563,7 +592,7 @@ mod tests {
             start_under(
                 &handle,
                 &system32("ping.exe"),
-                OsStr::new("127.0.0.1"),
+                &[OsStr::new("127.0.0.1")],
                 &windows(),
             )
             .unwrap(),
@@ -579,10 +608,8 @@ mod tests {
 
     #[test]
     fn an_argument_with_spaces_reaches_the_program_as_one() {
-        let folder =
-            Folder(std::env::temp_dir().join(format!("corelane tray test {}", std::process::id())));
-        std::fs::create_dir_all(&folder.0).unwrap();
-        std::fs::write(folder.0.join("it is here.txt"), "").unwrap();
+        let folder = TempDir::new("a name with spaces");
+        std::fs::write(folder.path().join("it is here.txt"), "").unwrap();
         let this = process(std::process::id());
         // `where` looks in a folder for a name when it is given both with
         // a colon between them, and says by its exit code what came of it:
@@ -590,10 +617,10 @@ mod tests {
         // sense of. Taken apart at the spaces, this request is one of
         // those.
         let look_for = |name: &str| {
-            let mut request = folder.0.clone().into_os_string();
+            let mut request = folder.path().as_os_str().to_owned();
             request.push(":");
             request.push(name);
-            Started(start_under(&this, &system32("where.exe"), &request, &windows()).unwrap())
+            Started(start_under(&this, &system32("where.exe"), &[&request], &windows()).unwrap())
                 .exit_code()
         };
 
@@ -606,7 +633,7 @@ mod tests {
         let this = process(std::process::id());
         let missing = system32("corelane-no-such-program.exe");
         assert_eq!(
-            start_under(&this, &missing, OsStr::new("x"), &windows()).unwrap_err(),
+            start_under(&this, &missing, &[OsStr::new("x")], &windows()).unwrap_err(),
             OpenError::Os {
                 doing: "starting a program",
                 code: 2
@@ -616,7 +643,7 @@ mod tests {
             start_under(
                 &this,
                 &system32("where.exe"),
-                OsStr::new("a\"b"),
+                &[OsStr::new("a\"b")],
                 &windows()
             )
             .unwrap_err(),
@@ -698,7 +725,7 @@ mod tests {
             start_under(
                 &shell,
                 &system32("ping.exe"),
-                OsStr::new("127.0.0.1"),
+                &[OsStr::new("127.0.0.1")],
                 &windows(),
             )
             .unwrap(),
@@ -740,6 +767,15 @@ mod tests {
         assert!(!theirs.same_account);
         assert!(theirs.trust > ORDINARY_TRUST);
         assert_eq!(theirs.fit_as_parent(), Err(OpenError::Elevated));
+    }
+
+    #[test]
+    #[ignore = "needs a desktop that has no administrator rights"]
+    fn a_program_that_is_run_says_whether_it_did_what_it_was_asked() {
+        let find = |name: &str| run(&system32("where.exe"), &["/q", name].map(OsStr::new));
+        assert_eq!(find("cmd.exe"), Ok(true));
+        assert_eq!(find("corelane-no-such-program.exe"), Ok(false));
+        assert!(run(&system32("corelane-no-such-program.exe"), &[]).is_err());
     }
 
     #[test]

@@ -5,9 +5,11 @@ mod draw;
 mod layout;
 mod pixel;
 mod place;
+mod visitor;
+mod visitor_large;
 
 pub use draw::{Pattern, Shape, paint, repaint};
-pub use layout::{Interaction, Measure, layout, scale};
+pub use layout::{Interaction, Measure, layout, layout_within, scale};
 pub use pixel::Sign;
 pub use place::{Toggle, drag, place, stay};
 
@@ -46,6 +48,11 @@ impl Rect {
         let w = self.right().min(other.right()).saturating_sub(x);
         let h = self.bottom().min(other.bottom()).saturating_sub(y);
         Self::new(x, y, w.max(0), h.max(0))
+    }
+    /// Whether the two boxes have a point in common.
+    pub fn meets(self, other: Self) -> bool {
+        let both = self.within(other);
+        both.w > 0 && both.h > 0
     }
     /// Whether this point is inside the box.
     pub fn contains(self, x: i32, y: i32) -> bool {
@@ -95,8 +102,6 @@ pub enum Action {
     Pause,
     /// Open the configuration.
     Open,
-    /// Read the configuration again.
-    Reload,
     /// Keep the core map on the screen, or let it close again.
     Pin,
     /// Show or hide the banks.
@@ -138,25 +143,38 @@ pub struct Display {
 }
 
 impl Display {
-    /// What to paint again when only bars and the title moved since another
-    /// picture, or nothing if more than that changed.
+    /// What to paint again after another picture with the same shapes, or
+    /// nothing if that is not enough: when the window itself changed, or
+    /// something under a text that Windows wrote, which would be lost.
     pub fn damage(&self, old: &Self) -> Option<Vec<Rect>> {
         let same = (self.width, self.height, self.panel) == (old.width, old.height, old.panel)
             && self.shapes.len() == old.shapes.len()
             && self.strip == old.strip
-            && self.texts == old.texts
-            && self.targets == old.targets;
+            && self.texts == old.texts;
         if !same {
             return None;
         }
-        let bar = |s: &Shape| matches!(s.pattern, Pattern::Bar { .. });
-        self.shapes
-            .iter()
-            .zip(&old.shapes)
-            .filter(|(new, old)| new != old)
-            .map(|(new, old)| (new.rect == old.rect && bar(new) && bar(old)).then_some(new.rect))
-            .chain((self.song != old.song).then_some(Some(self.strip)))
-            .collect()
+        let mut parts = Vec::new();
+        for (new, old) in self.shapes.iter().zip(&old.shapes) {
+            if new == old {
+                continue;
+            }
+            parts.push(new.damage(old));
+            if new.rect != old.rect {
+                parts.push(old.rect);
+            }
+        }
+        if self.song != old.song {
+            parts.push(self.strip);
+        }
+        parts.retain(|r| r.w > 0 && r.h > 0);
+        let written = self.texts.iter().any(|text| {
+            // A line may be taller than its box.
+            let Rect { x, y, w, h } = text.rect;
+            let around = Rect::new(x, y - h, w, 3 * h);
+            parts.iter().any(|part| part.meets(around))
+        });
+        (!written).then_some(parts)
     }
 
     /// The enabled row under the pointer.

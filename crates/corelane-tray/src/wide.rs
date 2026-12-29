@@ -32,16 +32,16 @@ pub fn field<const N: usize>(text: &str) -> [u16; N] {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unquotable;
 
-/// A command line that starts `program` with one `argument`, as Windows
+/// A command line that starts `program` with these arguments, as Windows
 /// and the programs it starts take it apart again.
 ///
 /// # Errors
 ///
 /// Returns [`Unquotable`] for a part with a quotation mark in it, which no
 /// path has, or one that is not text.
-pub fn command_line(program: &OsStr, argument: &OsStr) -> Result<Vec<u16>, Unquotable> {
+pub fn command_line(program: &OsStr, arguments: &[&OsStr]) -> Result<Vec<u16>, Unquotable> {
     let mut line = String::new();
-    for part in [program, argument] {
+    for part in std::iter::once(program).chain(arguments.iter().copied()) {
         let part = part.to_str().ok_or(Unquotable)?;
         if part.contains('"') {
             return Err(Unquotable);
@@ -93,10 +93,12 @@ mod tests {
     }
 
     #[test]
-    fn a_command_line_quotes_both_parts() {
+    fn a_command_line_quotes_every_part() {
         let line = command_line(
             OsStr::new(r"C:\Windows\explorer.exe"),
-            OsStr::new(r"C:\Users\Some One\AppData\Roaming\corelane\config.toml"),
+            &[OsStr::new(
+                r"C:\Users\Some One\AppData\Roaming\corelane\config.toml",
+            )],
         )
         .unwrap();
         assert_eq!(
@@ -107,14 +109,17 @@ mod tests {
 
     #[test]
     fn backslashes_at_the_end_do_not_swallow_the_quotation_mark() {
-        let line = command_line(OsStr::new("a.exe"), OsStr::new(r"C:\folder\")).unwrap();
+        let line = command_line(OsStr::new("a.exe"), &[OsStr::new(r"C:\folder\")]).unwrap();
         assert_eq!(text(&line), r#""a.exe" "C:\folder\\""#);
+        let arguments = [r"C:\folder\", "", "my skin"].map(OsStr::new);
+        let line = command_line(OsStr::new("a.exe"), &arguments).unwrap();
+        assert_eq!(text(&line), r#""a.exe" "C:\folder\\" "" "my skin""#);
     }
 
     #[test]
     fn a_quotation_mark_cannot_be_passed_on() {
         assert_eq!(
-            command_line(OsStr::new("a.exe"), OsStr::new(r#"x" /evil"#)),
+            command_line(OsStr::new("a.exe"), &[OsStr::new(r#"x" /evil"#)]),
             Err(Unquotable)
         );
     }

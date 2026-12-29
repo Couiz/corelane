@@ -6,6 +6,8 @@ use crate::topology::{CpuSetId, Group, Topology};
 /// One physical core.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Core {
+    /// Counted from 0 over all physical cores of the processor.
+    pub number: u8,
     /// Indices into Windows' processor counters.
     pub processors: Vec<u8>,
     /// CPU Sets of the same siblings.
@@ -22,9 +24,19 @@ pub struct Bank {
 impl Bank {
     fn of(topology: &Topology, group: Group) -> Option<Self> {
         let selection = topology.resolve(group.into()).ok()?;
+        // By their first logical processors, in the order of Windows. What
+        // Windows calls a core does not have to follow that, and leaves out
+        // every other number where a core has two.
+        let mut numbers = BTreeMap::new();
+        for p in topology.processors() {
+            let next = u8::try_from(numbers.len()).ok()?;
+            numbers.entry((p.group, p.core)).or_insert(next);
+        }
         let mut cores = BTreeMap::new();
         for p in selection.processors() {
-            let core = cores.entry((p.group, p.core)).or_insert_with(Core::default);
+            let number = *numbers.get(&(p.group, p.core))?;
+            let core = cores.entry(number).or_insert_with(Core::default);
+            core.number = number;
             core.processors.push(p.index);
             core.ids.push(p.id);
         }
@@ -169,6 +181,36 @@ mod tests {
             found.sort_unstable();
             wanted.sort_unstable();
             assert_eq!(found, wanted);
+        }
+    }
+
+    #[test]
+    fn cores_are_counted_over_the_whole_processor() {
+        let numbers = |topology: &Topology| -> Vec<Vec<u8>> {
+            let map = CoreMap::of(topology).unwrap();
+            let of = |bank: &Bank| bank.cores.iter().map(|c| c.number).collect();
+            map.banks().map(of).collect()
+        };
+        let counted = |banks: [std::ops::Range<u8>; 2]| banks.map(Vec::from_iter).to_vec();
+        assert_eq!(numbers(&cpu::ryzen_9950x3d()), counted([0..8, 8..16]));
+        // The larger cache may be on the cores that come later.
+        let later = cpu::dual_ccd(32768, 98304);
+        assert_eq!(numbers(&later), counted([8..16, 0..8]));
+        // One logical processor in each E core, two in each P core.
+        assert_eq!(numbers(&cpu::intel_8p_16e()), counted([0..8, 8..24]));
+        // Whatever Windows calls them.
+        let mut odd = later.processors().to_vec();
+        for p in &mut odd {
+            p.core = 100 - p.core;
+        }
+        let odd = Topology::new("odd", odd).unwrap();
+        assert_eq!(numbers(&odd), counted([8..16, 0..8]));
+        for topology in cpu::all().into_iter().filter(|t| !t.is_multi_group()) {
+            let map = CoreMap::of(&topology).unwrap();
+            let cores = map.banks().flat_map(|b| &b.cores);
+            let first: BTreeMap<_, _> = cores.map(|c| (c.processors[0], c.number)).collect();
+            let count = first.len();
+            assert!(first.into_values().eq((0..).take(count)));
         }
     }
 

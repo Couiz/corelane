@@ -28,6 +28,8 @@ pub enum Pattern {
         rows: [Colour; 16],
         /// Width of each checker, or zero for solid.
         check: i32,
+        /// Height of the gap between two rows, or zero for none.
+        gap: i32,
     },
     /// Diagonal stripes with a thin outline.
     Extra,
@@ -96,6 +98,9 @@ fn inside(x: f64, y: f64, radius: f64) -> f64 {
 /// the shades, of which there are only a few.
 fn metal(rect: Rect, side: Colour, middle: Colour, x: i32, y: i32) -> Colour {
     const GRAIN: [i32; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+    if side == middle {
+        return side;
+    }
     let near = |at: i32, size: i32| 1024 * (size - (2 * at - size).abs()) / size.max(1);
     let across = near(x, rect.w).clamp(0, 1024);
     let down = near(y, rect.h).clamp(0, 1024);
@@ -109,13 +114,53 @@ fn metal(rect: Rect, side: Colour, middle: Colour, x: i32, y: i32) -> Colour {
         let parts = (from * 1024 + (to - from) * light) * 16 + grain * 1024;
         *channel = u8::try_from((parts / 16384).clamp(0, 255)).unwrap_or_default();
     }
-    if side == middle {
-        return side;
-    }
     Colour::from_le_bytes(mixed)
 }
 
 impl Shape {
+    /// What to paint again in the box of this shape after another one in its
+    /// place. Of a bar, only the rows between the first and the last one that
+    /// changed.
+    pub(super) fn damage(&self, old: &Self) -> Rect {
+        let (Pattern::Bar { level, .. }, Pattern::Bar { level: was, .. }) =
+            (self.pattern, old.pattern)
+        else {
+            return self.rect;
+        };
+        let mut same = *old;
+        if let Pattern::Bar { level: other, .. } = &mut same.pattern {
+            *other = level;
+        }
+        if same != *self {
+            return self.rect;
+        }
+        let mut rows = Vec::new();
+        if level.bar != was.bar {
+            rows.extend([level.bar, was.bar]);
+        }
+        if level.cap != was.cap {
+            let caps = [level.cap, was.cap].into_iter().filter(|cap| *cap > 0);
+            rows.extend(caps.flat_map(|cap| [cap - 1, cap]));
+        }
+        let end = |row: Option<&u8>| self.rect.h * i32::from(*row.unwrap_or(&0));
+        let (low, high) = (end(rows.iter().min()), end(rows.iter().max()));
+        // Whole pixels, also where they are not the same number for each row.
+        let all = i32::from(ROWS);
+        let (low, high) = (low / all, (high + all - 1) / all);
+        Rect::new(
+            self.rect.x,
+            self.rect.bottom() - high,
+            self.rect.w,
+            high - low,
+        )
+    }
+
+    /// Whether nothing under this shape can be seen in a part of the picture.
+    fn hides(&self, part: Rect) -> bool {
+        let filled = matches!(self.pattern, Pattern::Solid | Pattern::Metal(_));
+        filled && self.radius == 0 && part.within(self.rect) == part
+    }
+
     /// How far along a line a point is, from the left or from below.
     fn along(&self, x: i32, y: i32) -> i32 {
         if self.rect.w > self.rect.h {
@@ -206,10 +251,17 @@ impl Shape {
             let odd = self.along(x, y) / (2 * dot) % 2 == 1;
             return Some(if odd { other } else { self.colour });
         }
-        let Pattern::Bar { level, rows, .. } = self.pattern else {
+        let Pattern::Bar {
+            level, rows, gap, ..
+        } = self.pattern
+        else {
             return Some(self.colour);
         };
         let up = self.rect.h.saturating_sub(1).saturating_sub(y);
+        let high = (self.rect.h / i32::from(ROWS)).max(1);
+        if gap > 0 && up % high >= high.saturating_sub(gap) {
+            return None;
+        }
         let row = up.saturating_mul(ROWS.into()) / self.rect.h.max(1);
         let row = u8::try_from(row).ok()?;
         if row < level.bar {
@@ -267,10 +319,13 @@ pub fn repaint(display: &Display, part: Rect, pixels: &mut [[u8; 4]]) {
         pattern: Pattern::Solid,
         dpi: 96,
     };
-    for shape in std::iter::once(&panel)
-        .chain(&display.shapes)
-        .chain(&display.song)
-    {
+    // From the last shape on that hides all those before it.
+    let first = display.shapes.iter().rposition(|shape| shape.hides(part));
+    if first.is_none() {
+        panel.draw(display, part, pixels);
+    }
+    let shapes = display.shapes.iter().skip(first.unwrap_or(0));
+    for shape in shapes.chain(&display.song) {
         shape.draw(display, part, pixels);
     }
 }
@@ -319,6 +374,7 @@ mod tests {
                 level,
                 rows,
                 check: 0,
+                gap: 0,
             };
             shape(Rect::new(x, 2, 8, 48), pattern)
         };
@@ -369,7 +425,8 @@ mod tests {
         let [kept, _] = levels;
         let new = bars([kept, Level { bar: 1, cap: 7 }]);
         assert_eq!(new.damage(&new), Some(vec![]));
-        assert_eq!(new.damage(&old), Some(vec![Rect::new(12, 2, 8, 48)]));
+        // From the second row, where the old bar went on, to the new cap.
+        assert_eq!(new.damage(&old), Some(vec![Rect::new(12, 29, 8, 18)]));
         let mut pixels = paint(&old);
         for part in new.damage(&old).unwrap() {
             repaint(&new, part, &mut pixels);

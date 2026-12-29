@@ -317,34 +317,15 @@ mod windows {
 
     #[cfg(test)]
     mod tests {
-        use std::path::PathBuf;
         use std::process::{Child, Command, Stdio};
 
         use corelane_core::apply::Applied;
         use corelane_core::process::{PriorityClass, ProcessKey, Processes as _, Property, Value};
         use corelane_core::text::SETTLING_A_RECORD_SET_ASIDE;
+        use corelane_test_support::TempDir;
 
         use super::super::{LEFTOVER_SESSION, NOTHING};
         use super::*;
-
-        /// A directory of its own for one test, removed when the test ends.
-        struct TempDir(PathBuf);
-
-        impl TempDir {
-            fn new(name: &str) -> Self {
-                let path = std::env::temp_dir()
-                    .join(format!("corelane-cli-test-{}-{name}", std::process::id()));
-                let _ = std::fs::remove_dir_all(&path);
-                std::fs::create_dir_all(&path).unwrap();
-                Self(path)
-            }
-        }
-
-        impl Drop for TempDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
 
         /// A process of our own that waits to be killed.
         struct Waiting(Child);
@@ -398,7 +379,7 @@ mod windows {
         #[test]
         fn an_empty_directory_has_nothing_to_put_back() {
             let temp = TempDir::new("empty");
-            assert_eq!(reset(&temp.0), Ok(Outcome::nothing()));
+            assert_eq!(reset(temp.path()), Ok(Outcome::nothing()));
         }
 
         #[test]
@@ -406,24 +387,24 @@ mod windows {
             let temp = TempDir::new("left-behind");
             let waiting = Waiting::start();
             let process = System.key(waiting.0.id()).unwrap();
-            let before = leave_changed(&temp.0, process);
+            let before = leave_changed(temp.path(), process);
 
-            let outcome = reset(&temp.0).unwrap();
+            let outcome = reset(temp.path()).unwrap();
             assert_eq!(outcome.text, "Put back 1 setting of 1 program.\n");
             assert!(outcome.complete);
             assert_eq!(System.read(process, Property::Priority), Ok(before));
 
             // Once is enough.
-            assert_eq!(reset(&temp.0).unwrap().text, NOTHING);
+            assert_eq!(reset(temp.path()).unwrap().text, NOTHING);
         }
 
         #[test]
         fn a_running_corelane_is_not_interfered_with() {
             let temp = TempDir::new("in-use");
-            let _running = Journal::open(&temp.0).unwrap();
+            let _running = Journal::open(temp.path()).unwrap();
             // Its session is not one that was left behind, and is not
             // looked for.
-            let error = run_in(&temp.0, || -> Result<bool, String> {
+            let error = run_in(temp.path(), || -> Result<bool, String> {
                 panic!("the session of a corelane that runs was to be stopped")
             })
             .unwrap_err();
@@ -433,10 +414,10 @@ mod windows {
         #[test]
         fn a_record_that_cannot_be_read_is_no_clean_slate_until_it_is_deleted() {
             let temp = TempDir::new("damaged");
-            let set_aside = temp.0.join("journal.damaged");
-            std::fs::write(temp.0.join("journal"), "not a journal\n").unwrap();
+            let set_aside = temp.path().join("journal.damaged");
+            std::fs::write(temp.path().join("journal"), "not a journal\n").unwrap();
 
-            let outcome = reset(&temp.0).unwrap();
+            let outcome = reset(temp.path()).unwrap();
             assert!(!outcome.complete);
             assert_eq!(
                 outcome.text,
@@ -455,7 +436,7 @@ mod windows {
             // The record that took its place lists nothing. That is not
             // taken for nothing being left, however often reset is run.
             for _ in 0..2 {
-                let outcome = reset(&temp.0).unwrap();
+                let outcome = reset(temp.path()).unwrap();
                 assert!(!outcome.complete);
                 assert_eq!(
                     outcome.text,
@@ -476,18 +457,18 @@ mod windows {
 
             // It is settled by whoever deletes the file.
             std::fs::remove_file(&set_aside).unwrap();
-            assert_eq!(reset(&temp.0), Ok(Outcome::nothing()));
+            assert_eq!(reset(temp.path()), Ok(Outcome::nothing()));
         }
 
         #[test]
         fn what_a_later_run_left_is_put_back_next_to_a_record_that_was_set_aside() {
             let temp = TempDir::new("set-aside-and-left-behind");
-            std::fs::write(temp.0.join("journal.damaged"), "not a journal\n").unwrap();
+            std::fs::write(temp.path().join("journal.damaged"), "not a journal\n").unwrap();
             let waiting = Waiting::start();
             let process = System.key(waiting.0.id()).unwrap();
-            let before = leave_changed(&temp.0, process);
+            let before = leave_changed(temp.path(), process);
 
-            let outcome = reset(&temp.0).unwrap();
+            let outcome = reset(temp.path()).unwrap();
             assert_eq!(System.read(process, Property::Priority), Ok(before));
             assert!(
                 outcome.text.starts_with(
@@ -511,18 +492,18 @@ mod windows {
             ] {
                 let temp = TempDir::new(name);
                 if let Some(text) = journal {
-                    std::fs::write(temp.0.join("journal"), text).unwrap();
+                    std::fs::write(temp.path().join("journal"), text).unwrap();
                 }
                 if let Some(text) = set_aside {
-                    std::fs::write(temp.0.join("journal.damaged"), text).unwrap();
+                    std::fs::write(temp.path().join("journal.damaged"), text).unwrap();
                 }
                 let mut asked = false;
-                let outcome = run_in(&temp.0, || -> Result<bool, String> {
+                let outcome = run_in(temp.path(), || -> Result<bool, String> {
                     asked = true;
                     // A corelane that starts now is kept out, so the
                     // session that is stopped cannot be its own.
                     assert!(
-                        matches!(Journal::open(&temp.0), Err(JournalError::InUse)),
+                        matches!(Journal::open(temp.path()), Err(JournalError::InUse)),
                         "{name}: the journal was let go of before the session was stopped"
                     );
                     Ok(true)
@@ -535,7 +516,7 @@ mod windows {
                 );
                 assert_eq!(outcome.complete, journal.is_none() && set_aside.is_none());
                 // And let go of afterwards.
-                assert!(Journal::open(&temp.0).is_ok(), "{name}");
+                assert!(Journal::open(temp.path()).is_ok(), "{name}");
             }
         }
 
@@ -544,9 +525,9 @@ mod windows {
             let temp = TempDir::new("session-failed");
             let waiting = Waiting::start();
             let process = System.key(waiting.0.id()).unwrap();
-            let before = leave_changed(&temp.0, process);
+            let before = leave_changed(temp.path(), process);
 
-            let outcome = run_in(&temp.0, || Err::<bool, _>("Windows said no")).unwrap();
+            let outcome = run_in(temp.path(), || Err::<bool, _>("Windows said no")).unwrap();
             assert_eq!(System.read(process, Property::Priority), Ok(before));
             assert_eq!(
                 outcome.text,

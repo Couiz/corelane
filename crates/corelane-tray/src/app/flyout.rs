@@ -32,14 +32,15 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA,
-    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, RegisterClassExW,
-    SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
+    RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_sys::core::w;
 
@@ -413,6 +414,21 @@ fn in_front() -> u32 {
     process
 }
 
+/// Whether the window in front fills the screen that has the notification
+/// area, which is the main one.
+fn fills_main_screen() -> bool {
+    // SAFETY: no arguments.
+    let window = unsafe { GetForegroundWindow() };
+    let mut area = RECT::default();
+    // SAFETY: null is refused by the call, and the rectangle is writable.
+    if unsafe { GetWindowRect(window, &raw mut area) } == 0 {
+        return false;
+    }
+    let area = rect(area);
+    // The main screen starts at the origin.
+    monitor(Rect::new(0, 0, 1, 1)).is_some_and(|(_, screen)| screen.within(area) == screen)
+}
+
 struct Frame {
     display: Display,
     buffer: Rc<Buffer>,
@@ -497,14 +513,14 @@ impl Flyout {
         self.input.set(self.input.get().fresh());
         self.opened.set(Some(Instant::now()));
         let scene = app.scene();
-        let mut display = flyout::layout(&scene, dpi, self.input.get(), fonts.as_ref());
+        let mut display = self.lay_out(&scene, dpi, self.input.get(), &fonts, work);
         if keyboard {
             let focus = display.tab(None, false);
             self.input.set(Interaction {
                 focus,
                 ..self.input.get()
             });
-            display = flyout::layout(&scene, dpi, self.input.get(), fonts.as_ref());
+            display = self.lay_out(&scene, dpi, self.input.get(), &fonts, work);
         }
         let buffer = Rc::new(Buffer::new(&display, &fonts)?);
         let bounds = self.bounds(anchor, work, &display, dpi);
@@ -531,6 +547,22 @@ impl Flyout {
         Some(())
     }
 
+    /// Lays out the window for the height there is where it goes.
+    fn lay_out(
+        &self,
+        scene: &Scene,
+        dpi: u32,
+        input: Interaction,
+        fonts: &Fonts,
+        work: Rect,
+    ) -> Display {
+        let most = match self.spot.get().and_then(monitor) {
+            Some((_, screen)) => screen.h,
+            None => work.h - 2 * scale(12, dpi),
+        };
+        flyout::layout_within(scene, dpi, input, fonts, most)
+    }
+
     fn bounds(&self, anchor: Rect, work: Rect, display: &Display, dpi: u32) -> Rect {
         let size = (display.width, display.height);
         if let Some(spot) = self.spot.get()
@@ -548,7 +580,7 @@ impl Flyout {
         // SAFETY: the popup is this thread's own.
         let dpi = unsafe { GetDpiForWindow(self.window.get()) }.clamp(48, 768);
         let fonts = Rc::new(Fonts::new(dpi)?);
-        let display = flyout::layout(scene, dpi, self.input.get(), fonts.as_ref());
+        let display = self.lay_out(scene, dpi, self.input.get(), &fonts, old.work);
         let buffer = Rc::new(Buffer::new(&display, &fonts)?);
         let bounds = self.bounds(old.anchor, old.work, &display, dpi);
         self.present(
@@ -675,7 +707,7 @@ impl Flyout {
             let steps = at.elapsed().as_millis() / SCROLL_EVERY.as_millis();
             usize::try_from(steps).unwrap_or_default()
         });
-        let display = flyout::layout(scene, dpi, input, old.fonts.as_ref());
+        let display = self.lay_out(scene, dpi, input, &old.fonts, old.work);
         input.focus = input
             .focus
             .filter(|a| display.targets.iter().any(|t| t.action == *a));
@@ -714,8 +746,7 @@ impl Flyout {
         );
     }
 
-    /// Shows a frame in which only bars and the title moved, in the same
-    /// bitmap.
+    /// Shows a frame in which only some parts changed, in the same bitmap.
     fn touch(&self, old: &Frame, display: Display, parts: &[Rect]) {
         if parts.is_empty() {
             return;
@@ -843,9 +874,6 @@ fn wanted(key: Action, status: &Status) -> Option<model::Action> {
         (Action::Play | Action::Pause, Status::Paused) => Some(model::Action::Resume),
         (Action::Pause, Status::Starting | Status::Running) => Some(model::Action::Pause),
         (Action::Open, _) => Some(model::Action::Edit),
-        (Action::Reload, Status::Starting | Status::Running | Status::Paused) => {
-            Some(model::Action::Reload)
-        }
         _ => None,
     }
 }
@@ -886,6 +914,17 @@ impl App {
         }
     }
 
+    fn game_in_front(&self) -> bool {
+        let front = in_front();
+        let bench = self.shared.bench();
+        bench.roster.games.iter().any(|g| g.process.pid == front)
+    }
+
+    /// Whether a game covers the notification area, and with it the icon.
+    pub(super) fn icon_is_covered(&self) -> bool {
+        self.game_in_front() && fills_main_screen()
+    }
+
     /// Keeps a pinned map above a game, out of the way of its clicks.
     fn watch_front(&self) {
         let popup = &self.flyout;
@@ -894,9 +933,7 @@ impl App {
             return;
         }
         popup.watched.set(Some(Instant::now()));
-        let front = in_front();
-        let games = |b: &super::meter::Bench| b.roster.games.iter().any(|g| g.process.pid == front);
-        let game = games(&self.shared.bench());
+        let game = self.game_in_front();
         popup.let_through(game);
         if game {
             popup.release();
@@ -955,7 +992,7 @@ impl App {
         }
         match action {
             Action::Close => self.hide_map(false),
-            Action::Play | Action::Pause | Action::Open | Action::Reload => {
+            Action::Play | Action::Pause | Action::Open => {
                 // The status may have changed since the key was drawn.
                 let status = self.shared.status();
                 if let Some(wanted) = wanted(action, &status) {
@@ -1107,6 +1144,8 @@ unsafe extern "system" fn procedure(
 
 #[cfg(test)]
 mod tests {
+    use corelane_core::skin::files::Choice;
+
     use super::*;
     use crate::flyout::Text;
     use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
@@ -1210,8 +1249,8 @@ mod tests {
     fn keys_ask_only_for_what_the_menu_offers() {
         let stopped = Status::Stopped("why".into());
         for status in [Status::Starting, Status::Running, Status::Paused, stopped] {
-            let offered = model::menu(&status);
-            for key in [Action::Play, Action::Pause, Action::Open, Action::Reload] {
+            let offered = model::menu(&status, &[], &Choice::default(), None);
+            for key in [Action::Play, Action::Pause, Action::Open] {
                 if let Some(action) = wanted(key, &status) {
                     assert!(
                         offered.contains(&model::Entry::Item(action)),

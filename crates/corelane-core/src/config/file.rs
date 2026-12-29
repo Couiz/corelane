@@ -45,8 +45,8 @@ pub enum ReadError {
     /// rights this process has, in the place where the account keeps its
     /// own configuration.
     Protected,
-    /// It is larger than a configuration may be.
-    TooLarge,
+    /// It is larger than such a file may be, which is this many bytes.
+    TooLarge(usize),
     /// It is not UTF-8 text.
     NotText,
     /// It could not be opened or read.
@@ -59,7 +59,7 @@ impl fmt::Display for ReadError {
             Self::NotFound => f.write_str("there is no such file"),
             Self::NotAFile => f.write_str("it is not an ordinary file"),
             Self::Protected => f.write_str("it cannot be read without administrator rights"),
-            Self::TooLarge => write!(f, "it is larger than {} KiB", MAX_CONFIG_BYTES / 1024),
+            Self::TooLarge(most) => write!(f, "it is larger than {} KiB", most / 1024),
             Self::NotText => f.write_str("it is not UTF-8 text; save it as UTF-8"),
             Self::Io(error) => error.fmt(f),
         }
@@ -77,7 +77,17 @@ impl std::error::Error for ReadError {}
 /// is not an ordinary file, when it is too large or not text, or when it
 /// cannot be read.
 pub fn read(path: &Path) -> Result<String, ReadError> {
-    read_from(path, false)
+    read_up_to(path, MAX_CONFIG_BYTES)
+}
+
+/// Reads another text file that was named by whoever runs corelane, by the
+/// rules of [`read`], but gives up once it is larger than `most` bytes.
+///
+/// # Errors
+///
+/// As for [`read`].
+pub fn read_up_to(path: &Path, most: usize) -> Result<String, ReadError> {
+    read_from(path, false, most)
 }
 
 /// Reads the configuration of the account this process runs as, from the
@@ -103,10 +113,20 @@ pub fn read(path: &Path) -> Result<String, ReadError> {
 /// As for [`read`], and [`ReadError::Protected`] when the file is beyond
 /// what the account can read by itself.
 pub fn read_own(path: &Path) -> Result<String, ReadError> {
-    read_from(path, true)
+    read_own_up_to(path, MAX_CONFIG_BYTES)
 }
 
-fn read_from(path: &Path, own: bool) -> Result<String, ReadError> {
+/// Reads another text file from among the settings of the account, by the
+/// rules of [`read_own`], but gives up once it is larger than `most` bytes.
+///
+/// # Errors
+///
+/// As for [`read_own`].
+pub fn read_own_up_to(path: &Path, most: usize) -> Result<String, ReadError> {
+    read_from(path, true, most)
+}
+
+fn read_from(path: &Path, own: bool, most: usize) -> Result<String, ReadError> {
     let file = open(path).map_err(|error| {
         if says_absent(&error, path) {
             ReadError::NotFound
@@ -120,13 +140,13 @@ fn read_from(path: &Path, own: bool) -> Result<String, ReadError> {
     if own && !readable_without_elevation(&file).map_err(ReadError::Io)? {
         return Err(ReadError::Protected);
     }
-    let limit = u64::try_from(MAX_CONFIG_BYTES).unwrap_or(u64::MAX);
+    let limit = u64::try_from(most).unwrap_or(u64::MAX);
     let mut bytes = Vec::new();
     file.take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(ReadError::Io)?;
-    if bytes.len() > MAX_CONFIG_BYTES {
-        return Err(ReadError::TooLarge);
+    if bytes.len() > most {
+        return Err(ReadError::TooLarge(most));
     }
     String::from_utf8(bytes).map_err(|_| ReadError::NotText)
 }
@@ -471,7 +491,7 @@ mod tests {
             // many.
             let large = dir.path().join("large.toml");
             fs::write(&large, "#".repeat(MAX_CONFIG_BYTES + 1)).unwrap();
-            assert!(matches!(read(&large), Err(ReadError::TooLarge)));
+            assert!(matches!(read(&large), Err(ReadError::TooLarge(_))));
             fs::write(&large, "#".repeat(MAX_CONFIG_BYTES)).unwrap();
             assert_eq!(read(&large).unwrap().len(), MAX_CONFIG_BYTES);
 
@@ -748,7 +768,7 @@ mod tests {
             "it cannot be read without administrator rights"
         );
         assert_eq!(
-            ReadError::TooLarge.to_string(),
+            ReadError::TooLarge(MAX_CONFIG_BYTES).to_string(),
             "it is larger than 1024 KiB"
         );
         assert_eq!(

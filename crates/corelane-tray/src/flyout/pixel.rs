@@ -1,5 +1,8 @@
 //! The lettering and the signs of the panel, drawn pixel by pixel for it.
 
+use super::{visitor, visitor_large};
+use corelane_core::skin::Letters;
+
 /// Height of a capital in pixels of the skin.
 pub(super) const HEIGHT: i32 = 6;
 
@@ -82,6 +85,7 @@ fn lower(c: char) -> Option<Rows> {
         'e' => ".... .... .##. #.## ##.. .##.",
         'f' => ".## #.. ### #.. #.. #..",
         'g' => ".... .... .### #..# #..# .### ...# .##.",
+        'h' => "#... #... ###. #..# #..# #..#",
         'i' => "# . # # # #",
         'k' => "#... #... #.#. ##.. #.#. #..#",
         'l' => "# # # # # #",
@@ -98,8 +102,69 @@ fn lower(c: char) -> Option<Rows> {
     })
 }
 
+/// A letter to draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Letter {
+    /// Its rows.
+    pub(super) rows: Rows,
+    /// How many of them are above a line of [`HEIGHT`].
+    pub(super) above: i32,
+}
+
+/// A set of letters in one size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Set {
+    /// Mostly four pixels by six.
+    Classic,
+    /// Five pixels by five.
+    Visitor,
+    /// The same letters, seven pixels by seven.
+    Large,
+}
+
+impl Set {
+    /// The set for the letters of a skin. Only one kind comes in two sizes.
+    pub(super) fn of(letters: Letters, large: bool) -> Self {
+        match letters {
+            Letters::Classic => Self::Classic,
+            Letters::Visitor if large => Self::Large,
+            Letters::Visitor => Self::Visitor,
+        }
+    }
+
+    /// The next one with narrower letters, if there is one.
+    pub(super) fn narrower(self) -> Option<Self> {
+        match self {
+            Self::Large => Some(Self::Visitor),
+            Self::Visitor => Some(Self::Classic),
+            Self::Classic => None,
+        }
+    }
+}
+
+/// Which letters to use: a set, and whether small ones are wanted. Without
+/// them, or where the set has none, capitals stand for them.
+pub(super) type Face = (Set, bool);
+
+/// The letter of a set.
+pub(super) fn letter((set, small): Face, c: char) -> Option<Letter> {
+    match set {
+        Set::Classic => {
+            let rows = if small { metal(c) } else { rows(c) }?;
+            Some(Letter { rows, above: 0 })
+        }
+        // One row less than a line has, which is left free at the top.
+        Set::Visitor => visitor::letter(c).map(|(above, rows)| Letter {
+            rows,
+            above: above - 1,
+        }),
+        // One row more, which goes below the line.
+        Set::Large => visitor_large::letter(c).map(|(above, rows)| Letter { rows, above }),
+    }
+}
+
 /// The rows of a letter on the metal.
-pub(super) fn metal(c: char) -> Option<Rows> {
+fn metal(c: char) -> Option<Rows> {
     lower(c).or_else(|| rows(c))
 }
 
@@ -120,10 +185,10 @@ pub(super) fn down(rows: Rows) -> i32 {
 }
 
 /// How wide a text is in pixels of the skin, or none if a letter is missing.
-pub(super) fn width(text: &str, letter: fn(char) -> Option<Rows>) -> Option<i32> {
+pub(super) fn width(text: &str, face: Face) -> Option<i32> {
     let mut sum = 0;
     for c in text.chars() {
-        sum += across(letter(c)?) + 1;
+        sum += across(letter(face, c)?.rows) + 1;
     }
     Some(sum.max(1) - 1)
 }
@@ -133,17 +198,17 @@ pub(super) fn lit(rows: Rows, x: i32, y: i32) -> bool {
     let (Ok(x), Ok(y)) = (usize::try_from(x), usize::try_from(y)) else {
         return false;
     };
-    rows.split(' ')
-        .nth(y)
-        .and_then(|row| row.as_bytes().get(x))
-        .is_some_and(|b| *b == b'#')
+    // All rows are as long as the first, and a space ends each.
+    let rows = rows.as_bytes();
+    let width = rows.iter().position(|b| *b == b' ').unwrap_or(rows.len());
+    x < width && rows.get(y * (width + 1) + x) == Some(&b'#')
 }
 
 /// Small pictures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sign {
-    /// The mark of the program: a load that comes and goes.
-    Mark,
+    /// The mark of the program: a processor.
+    Chip,
     /// The game runs.
     Play,
     /// Paused.
@@ -167,7 +232,9 @@ pub enum Sign {
 impl Sign {
     pub(super) fn rows(self) -> Rows {
         match self {
-            Self::Mark => "..###.... ..#.#.... ..#.#.... ###.#.### ....#.#.. ....#.#.. ....###..",
+            Self::Chip => {
+                "..#.#.#.. .#######. ##.....## .#.###.#. ##.###.## .#.###.#. ##.....## .#######. ..#.#.#.."
+            }
             Self::Play => "#.... ##... ###.. ####. ##### ####. ###.. ##... #....",
             Self::Pause => {
                 "###..### ###..### ###..### ###..### ###..### ###..### ###..### ###..###"
@@ -197,14 +264,15 @@ impl Sign {
 /// How wide a letter of a title is, where capitals are six high.
 pub(super) fn title_width(c: char) -> f64 {
     match c {
-        'A' => 6.6,
+        'A' | 'V' => 6.6,
         'C' | 'P' | 'T' => 5.6,
         'E' => 4.8,
-        'G' | 'O' | 'N' | 'H' => 6.2,
-        'L' => 4.6,
+        'F' | 'L' => 4.6,
+        'G' | 'O' | 'Q' | 'N' | 'H' => 6.2,
         'M' => 7.6,
         'R' => 6.,
         'S' => 5.4,
+        '-' => 3.,
         _ => 2.4,
     }
 }
@@ -240,6 +308,7 @@ pub(super) fn title(c: char, x: f64, y: f64) -> bool {
         }
         'C' => ring(0., 6.) && !(x > w / 2. && (2.1..3.9).contains(&y)),
         'E' => x < STEM || y < BAR || y > 6. - BAR || ((y - 3.).abs() < BAR / 2. && x < w - 0.4),
+        'F' => x < STEM || y < BAR || ((y - 3.).abs() < BAR / 2. && x < w - 0.4),
         'G' => {
             (ring(0., 6.) && !(x > w / 2. && (1.9..3.).contains(&y)))
                 || ((2.9..3.95).contains(&y) && x > 3.3)
@@ -253,6 +322,7 @@ pub(super) fn title(c: char, x: f64, y: f64) -> bool {
         }
         'N' => x < 1.75 || x > w - 1.75 || (x - 0.9 - (w - 1.8) * y / 6.).abs() < 1.15,
         'O' => ring(0., 6.),
+        'Q' => ring(0., 6.) || (y > 3.7 && (x - 3.8 - (y - 3.7) * 0.7).abs() < 0.85),
         'P' => x < STEM || bowl(),
         'R' => x < STEM || bowl() || (y > 3.4 && (x - 3.1 - (y - 3.4) * 0.8).abs() < 1.05),
         'S' => {
@@ -260,6 +330,12 @@ pub(super) fn title(c: char, x: f64, y: f64) -> bool {
                 || (ring(2.45, 6.) && !(x < w / 2. && (3.1..4.5).contains(&y)))
         }
         'T' => y < BAR || (x - w / 2.).abs() < STEM / 2.,
+        'V' => {
+            let half = 1.05 + (6. - y) * 0.375;
+            let off = (x - w / 2.).abs();
+            off <= half && off > half - 1.9
+        }
+        '-' => (y - 3.).abs() < 0.6,
         _ => false,
     }
 }
@@ -307,9 +383,10 @@ mod tests {
                 assert_eq!((other, c), ('0', 'O'));
             }
         }
-        assert!(rows('ż').is_none() && width("aż", rows).is_none());
-        assert_eq!(width("Tie", rows), Some(5 + 1 + 3 + 1 + 4));
-        assert_eq!(width("Tie", metal), Some(5 + 1 + 1 + 1 + 4));
+        assert!(rows('ż').is_none() && width("aż", (Set::Classic, false)).is_none());
+        assert_eq!(width("Tie", (Set::Classic, false)), Some(5 + 1 + 3 + 1 + 4));
+        assert_eq!(width("Tie", (Set::Classic, true)), Some(5 + 1 + 1 + 1 + 4));
+        assert_eq!(width("Tiż", (Set::Visitor, true)), Some(3 * 5 + 2));
         for c in 'a'..='z' {
             let Some(rows) = lower(c) else { continue };
             // Only tails go below the line.
@@ -325,7 +402,7 @@ mod tests {
     #[test]
     fn signs_are_rectangles() {
         for sign in [
-            Sign::Mark,
+            Sign::Chip,
             Sign::Play,
             Sign::Pause,
             Sign::Parked,
@@ -346,13 +423,13 @@ mod tests {
         for c in super::super::layout::TITLES
             .concat()
             .chars()
-            .filter(|c| *c != ' ')
+            .filter(|c| !" -".contains(*c))
         {
             let ink = (0..60)
                 .flat_map(|y| (0..80).map(move |x| (f64::from(x) / 10., f64::from(y) / 10.)))
                 .filter(|(x, y)| title(c, *x, *y))
                 .count();
-            // Heavy, but not a block.
+            // Heavy, but not a block. A hyphen is only a bar.
             let room = title_width(c) * 6. * 100.;
             let part = f64::from(u32::try_from(ink).unwrap()) / room;
             assert!((0.3..0.85).contains(&part), "{c} {part}");

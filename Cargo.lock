@@ -14,6 +14,7 @@ dependencies = [
 name = "corelane-core"
 version = "0.1.2"
 dependencies = [
+ "corelane-test-support",
  "toml",
  "windows-sys",
 ]

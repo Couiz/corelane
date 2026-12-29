@@ -8,9 +8,9 @@
 //! The window's thread is the one that hears a request to leave, from the
 //! menu or from Windows when the person signs out, and leaving is what
 //! puts everything back. So it never waits for anything that may not come:
-//! the configuration is in the person's folders, which may be on another
-//! machine, and is read on a thread of its own that hands back what it
-//! found.
+//! the configuration and the skins are in the person's folders, which may be
+//! on another machine, and are read on threads of their own that hand back
+//! what they found.
 //!
 //! The process runs with administrator rights on a desktop where programs
 //! without them run too, so what it takes from that desktop is kept small.
@@ -31,10 +31,12 @@
 
 mod flyout;
 mod meter;
+mod skins;
 mod unelevated;
 
 use std::cell::{Cell, RefCell};
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -48,6 +50,7 @@ use corelane_core::datadir::DataDir;
 use corelane_core::logfile::{self, LogFile};
 use corelane_core::output::Lines;
 use corelane_core::run::{self, Inbox, Recovered, Remote, RunError, Served};
+use corelane_core::skin::files::Choice;
 use corelane_core::topology::{self, Topology};
 use corelane_core::{paths, text};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -63,18 +66,18 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreateIconFromResourceEx, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
-    FindWindowW, GWLP_USERDATA, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HICON,
+    FindWindowW, GWLP_USERDATA, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HICON, HMENU,
     IDI_APPLICATION, IsWindow, KillTimer, LR_DEFAULTCOLOR, LoadIconW, MB_ICONERROR,
     MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MESSAGEBOX_STYLE,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-    WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_NULL,
-    WM_QUERYENDSESSION, WM_TIMER, WNDCLASSEXW,
+    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, MessageBoxW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY,
+    WM_NULL, WM_QUERYENDSESSION, WM_TIMER, WNDCLASSEXW,
 };
 
 use crate::model::{
-    self, Action, Board, Entry, Notice, Parting, Press, Registrar, Status, Step, Throttle,
+    self, Action, Board, Chosen, Entry, Notice, Parting, Press, Registrar, Status, Step, Throttle,
 };
 use crate::spectrum::Spectrum;
 use crate::wide::{field, wide};
@@ -102,10 +105,19 @@ const ICON: u32 = 1;
 const RETRY: usize = 1;
 /// How long it waits between two tries, in milliseconds.
 const RETRY_EVERY: u32 = 2000;
+/// The timer that moves the icon with the bars when it had just been moved.
+const MOVE: usize = 2;
+/// How long that timer waits, in milliseconds.
+const MOVE_AFTER: u32 = 100;
 /// How far apart, at least, the times are at which the news that a taskbar
 /// was made has the icon put in place again at once. Any program can send
 /// that news, and each time costs several exchanges with the taskbar.
 const REMAKE_APART: Duration = Duration::from_secs(2);
+
+/// How far apart, at least, the icon is moved with the bars of the open core
+/// map. Each change has Explorer draw the notification area again, which
+/// costs far more than drawing the map does.
+const ICON_APART: Duration = Duration::from_millis(100);
 
 /// How long leaving waits for everything to be put back.
 const LEAVING: Duration = Duration::from_secs(5);
@@ -269,10 +281,8 @@ impl Shared {
 }
 
 /// Where the person's configuration is, or why that cannot be told.
-fn config_file() -> Result<std::path::PathBuf, String> {
-    paths::config_file().map_err(|code| {
-        format!("Windows would not say where your application settings are (error {code:#010x})")
-    })
+fn config_file() -> Result<PathBuf, String> {
+    paths::config_file().map_err(text::no_settings_folder)
 }
 
 /// Reads the person's configuration, or says why it cannot be used.
@@ -297,7 +307,7 @@ fn load() -> Result<Config, String> {
 
 /// What a thread is sent away to do, so that the window's thread does not
 /// wait for it.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Errand {
     /// Read the configuration and the processor, to start serving.
     Start,
@@ -305,17 +315,40 @@ enum Errand {
     Reload(By),
     /// Open the configuration in the person's editor.
     Edit,
+    /// Make a skin that looks like the one of this name, and open it there.
+    NewSkin {
+        from: String,
+        /// How many times a skin was chosen before.
+        chosen: u64,
+    },
+    /// Open the folder of the skins.
+    SkinsFolder,
 }
 
 /// What came of an errand.
 enum Back {
     Start(Result<(Config, Topology), String>),
     Reload(Result<Config, String>, By),
-    /// What to tell the person, if anything.
-    Edit(Option<(Kind, String)>),
+    /// Something was opened.
+    Opened {
+        /// The skin that was made for it, if one was, and how many times one
+        /// was chosen before.
+        made: Option<(String, u64)>,
+        /// What to tell the person, if anything.
+        told: Option<(Kind, String)>,
+    },
 }
 
+/// What came of an errand, and whether that was about skins.
+type Found = (bool, Back);
+
 impl Errand {
+    /// Whether this is about skins. Their folder may lead to somewhere that
+    /// does not answer, which must not keep corelane from serving.
+    fn is_for_skins(&self) -> bool {
+        matches!(self, Self::NewSkin { .. } | Self::SkinsFolder)
+    }
+
     fn run(self, shared: &Shared) -> Back {
         match self {
             Self::Start => {
@@ -334,7 +367,20 @@ impl Errand {
                 Back::Start(found)
             }
             Self::Reload(by) => Back::Reload(load(), by),
-            Self::Edit => Back::Edit(edit()),
+            Self::Edit => Back::Opened {
+                made: None,
+                told: edit(),
+            },
+            Self::NewSkin { from, chosen } => {
+                let (made, opened) = skins::make(&from);
+                let told = opened.err().map(|why| (Kind::Warning, why));
+                let made = made.map(|name| (name, chosen));
+                Back::Opened { made, told }
+            }
+            Self::SkinsFolder => Back::Opened {
+                made: None,
+                told: skins::open_folder().err().map(|why| (Kind::Warning, why)),
+            },
         }
     }
 }
@@ -394,13 +440,17 @@ fn edit() -> Option<(Kind, String)> {
             ),
         ));
     }
-    unelevated::open(&path).err().map(|error| {
-        (
-            Kind::Warning,
-            format!(
-                "The configuration could not be opened: {error}.\n\nIt is {}",
-                path.display()
-            ),
+    let opened = open("The configuration", &path);
+    opened.err().map(|why| (Kind::Warning, why))
+}
+
+/// Opens a file or a folder of the person's with a program of theirs, or says
+/// that it could not be opened and where it is.
+fn open(what: &str, path: &Path) -> Result<(), String> {
+    unelevated::open(path).map_err(|error| {
+        format!(
+            "{what} could not be opened: {error}.\n\nIt is {}",
+            path.display()
         )
     })
 }
@@ -552,28 +602,65 @@ struct Shown {
     icon: Icon,
 }
 
-/// Shows a menu at a place on the screen and returns what was chosen.
-fn choose(window: HWND, entries: &[Entry], keys: &Hotkeys, x: i32, y: i32) -> Option<Action> {
+/// Makes a menu of these entries. There is none if Windows will not make it.
+fn popup(entries: &[Entry], keys: &Hotkeys) -> Option<HMENU> {
     // SAFETY: the call takes no arguments.
     let menu = unsafe { CreatePopupMenu() };
     if menu.is_null() {
         return None;
     }
+    let number = |chosen: Chosen| usize::try_from(chosen.id()).unwrap_or(0);
     for entry in entries {
+        let mut inner = None;
         let (flags, id, label) = match entry {
-            Entry::Title(title) => (MF_STRING | MF_GRAYED, 0, Some(wide(title))),
-            Entry::Separator => (MF_SEPARATOR, 0, None),
+            Entry::Title(title) => (MF_STRING | MF_GRAYED, 0, title.clone()),
+            Entry::Separator => (MF_SEPARATOR, 0, String::new()),
             Entry::Item(action) => (
                 MF_STRING,
-                usize::try_from(action.id()).unwrap_or(0),
-                Some(wide(&model::label(*action, keys))),
+                number(Chosen::Action(*action)),
+                model::label(*action, keys),
             ),
+            Entry::Skin { at, name, worn } => {
+                let mark = if *worn { MF_CHECKED } else { 0 };
+                (MF_STRING | mark, number(Chosen::Skin(*at)), name.clone())
+            }
+            Entry::LargeLetters(large) => {
+                let mark = match large {
+                    None => MF_GRAYED,
+                    Some(true) => MF_CHECKED,
+                    Some(false) => 0,
+                };
+                let action = Action::LargeLetters;
+                (
+                    MF_STRING | mark,
+                    number(Chosen::Action(action)),
+                    action.label().to_owned(),
+                )
+            }
+            Entry::More(label, entries) => {
+                inner = popup(entries, keys);
+                let Some(inner) = inner else {
+                    continue;
+                };
+                (MF_POPUP, inner.expose_provenance(), (*label).to_owned())
+            }
         };
-        let label = label.as_ref().map_or(null(), Vec::as_ptr);
-        // SAFETY: the menu was just made, and the label is null or text
-        // that ends with a zero, which the menu copies.
-        unsafe { AppendMenuW(menu, flags, id, label) };
+        let label = wide(&label);
+        // SAFETY: the menu was just made, and the label is text that ends
+        // with a zero, which the menu copies. A menu in it belongs to it from
+        // here on.
+        let added = unsafe { AppendMenuW(menu, flags, id, label.as_ptr()) };
+        if let Some(inner) = inner.filter(|_| added == 0) {
+            // SAFETY: nobody took this menu, which was made here.
+            unsafe { DestroyMenu(inner) };
+        }
     }
+    Some(menu)
+}
+
+/// Shows a menu at a place on the screen and returns what was chosen.
+fn choose(window: HWND, entries: &[Entry], keys: &Hotkeys, x: i32, y: i32) -> Option<Chosen> {
+    let menu = popup(entries, keys)?;
     // A menu only closes when something else is clicked if its window is
     // in front.
     // SAFETY: the call takes no pointers.
@@ -594,9 +681,10 @@ fn choose(window: HWND, entries: &[Entry], keys: &Hotkeys, x: i32, y: i32) -> Op
     // SAFETY: posting takes no pointers. Windows asks for a message after
     // a menu of this kind, or the next one may not close as it should.
     unsafe { PostMessageW(window, WM_NULL, 0, 0) };
-    // SAFETY: the menu was made here and is destroyed once.
+    // SAFETY: the menu was made for this and is destroyed once, and those in
+    // it with it.
     unsafe { DestroyMenu(menu) };
-    u32::try_from(chosen).ok().and_then(Action::from_id)
+    u32::try_from(chosen).ok().and_then(Chosen::from_id)
 }
 
 /// What the window's thread keeps.
@@ -604,9 +692,12 @@ struct App {
     window: HWND,
     shared: Arc<Shared>,
     flyout: flyout::Flyout,
+    skins: skins::Skins,
     /// The motion of the bars, for the icon and the core map alike.
     spectrum: RefCell<Spectrum>,
     icon_size: Cell<u32>,
+    /// Keeps the icon from moving with every frame of the open core map.
+    moves: Cell<Throttle>,
     meter: RefCell<Option<JoinHandle<()>>>,
     /// The message Windows sends to every window when the taskbar was
     /// made anew, and every icon with it is gone.
@@ -619,11 +710,12 @@ struct App {
     serving: RefCell<Option<JoinHandle<Served>>>,
     /// Where a thread on an errand leaves what it found, and where that is
     /// picked up.
-    errands: (Sender<Back>, Receiver<Back>),
-    /// Whether a thread is away on an errand. One goes at a time: they all
-    /// read the same file, and one that does not come back is not followed
-    /// by more.
+    errands: (Sender<Found>, Receiver<Found>),
+    /// Whether a thread is away on an errand. One goes at a time, and one
+    /// that does not come back is not followed by more.
     away: Cell<bool>,
+    /// The same for errands about skins, which go by themselves.
+    away_for_skins: Cell<bool>,
     /// The hotkeys Windows has given this window. They are had while
     /// corelane serves and given back when it has stopped.
     bound: Cell<Hotkeys>,
@@ -695,6 +787,10 @@ impl App {
         };
         let now = Instant::now();
         let mut scene = scene::compose(&status, &view, now);
+        scene.look = self.skins.look();
+        scene.large = self.skins.large();
+        scene.flaw = self.skins.flaw();
+        self.watch_skin();
         scene.time(SystemTime::now());
         let mut spectrum = self.spectrum.borrow_mut();
         // The bars only move while the core map is open. The rest of the
@@ -710,16 +806,53 @@ impl App {
     /// Draws the next frame of the moving bars, if its time has come.
     fn frame(&self) {
         let now = Instant::now();
-        if self.over.get() || !self.spectrum.borrow().due(now) {
+        if self.over.get() {
             return;
         }
-        if self.placed.get() && !self.flyout.is_over_game() {
+        self.watch_skin();
+        if !self.spectrum.borrow().due(now) {
+            return;
+        }
+        if self.placed.get() && !self.flyout.is_over_game() && self.moves.get().due(now) {
             self.show();
         } else {
-            // Nobody sees the icon behind a game: once a second will do.
-            // Putting a lost icon back is left to its own timer.
+            // Behind a game, once a second will do for the icon. Putting a
+            // lost icon back is left to its own timer.
             self.flyout.refresh(&self.scene());
         }
+    }
+
+    /// What to paint on the icon, or nothing if it can stay as it is for now.
+    fn picture(&self, scene: &scene::Scene, tip: &str) -> Option<Vec<[u8; 4]>> {
+        let mut shown = self.shown.borrow_mut();
+        let shown = shown.as_mut().filter(|_| self.placed.get());
+        // That corelane was stopped is never put off: it may be the last
+        // thing there is to say.
+        if shown.as_ref().is_some_and(|s| s.status == scene.status) {
+            // Nobody sees the icon behind a game that fills the screen. It is
+            // brought up to date by the first sample after that.
+            if self.icon_is_covered() {
+                return None;
+            }
+            let mut moves = self.moves.get();
+            let due = moves.admit(Instant::now());
+            self.moves.set(moves);
+            if !due {
+                // SAFETY: the call takes no pointers.
+                unsafe { SetTimer(self.window, MOVE, MOVE_AFTER, None) };
+                return None;
+            }
+        }
+        let pixels = icon::pixels(
+            &icon::picture(scene),
+            self.icon_size.get(),
+            &scene.appearance.icon(&scene.look),
+        );
+        if let Some(shown) = shown.filter(|s| s.pixels == pixels && s.tip == tip) {
+            shown.status = scene.status.clone();
+            return None;
+        }
+        Some(pixels)
     }
 
     /// Hand over a changed icon before taking any waiting notification.
@@ -736,17 +869,9 @@ impl App {
                     .unwrap_or(16),
             );
         }
-        let size = self.icon_size.get();
-        let pixels = icon::pixels(&icon::picture(&scene), size, &scene.appearance.icon());
         let tip = scene::tooltip(&scene);
-        let same = self.placed.get()
-            && self
-                .shown
-                .borrow()
-                .as_ref()
-                .is_some_and(|s| s.pixels == pixels && s.tip == tip);
-        if !same {
-            let icon = Icon::new(&pixels, size);
+        if let Some(pixels) = self.picture(&scene, &tip) {
+            let icon = Icon::new(&pixels, self.icon_size.get());
             let mut notice = self.notice(icon.handle, &tip);
             let ok = if self.placed.get() {
                 // SAFETY: notice and its icon are alive throughout the call.
@@ -769,8 +894,6 @@ impl App {
                 icon,
             }));
             drop(old);
-        } else if let Some(shown) = self.shown.borrow_mut().as_mut() {
-            shown.status = scene.status;
         }
         loop {
             let Some(step) = self.shared.board().step() else {
@@ -861,10 +984,18 @@ impl App {
             return;
         }
         let status = self.shared.status();
-        let chosen = choose(self.window, &model::menu(&status), &self.bound.get(), x, y);
+        let skins = self.skins.all();
+        let entries = model::menu(&status, &skins, &self.skins.choice(), self.skins.size());
+        let chosen = choose(self.window, &entries, &self.bound.get(), x, y);
         self.busy.set(false);
-        if let Some(action) = chosen {
-            self.act(action, &status, By::Menu);
+        match chosen {
+            Some(Chosen::Action(action)) => self.act(action, &status, By::Menu),
+            Some(Chosen::Skin(at)) => {
+                if let Some(skin) = skins.into_iter().nth(at) {
+                    self.wear(skin);
+                }
+            }
+            None => {}
         }
     }
 
@@ -890,7 +1021,10 @@ impl App {
                 self.ask(by, Remote::resume);
             }
             Action::Start => self.send(Errand::Start),
-            Action::Reload => self.send(Errand::Reload(by)),
+            Action::Reload => {
+                self.send(Errand::Reload(by));
+                self.reload_skin(by);
+            }
             Action::Why => {
                 if let Status::Stopped(why) = status {
                     let why = model::brief(why, MOST_LINES);
@@ -898,6 +1032,12 @@ impl App {
                 }
             }
             Action::Edit => self.send(Errand::Edit),
+            Action::LargeLetters => self.resize_letters(),
+            Action::NewSkin => self.send(Errand::NewSkin {
+                from: self.skins.choice().id().to_owned(),
+                chosen: self.skins.chosen(),
+            }),
+            Action::SkinsFolder => self.send(Errand::SkinsFolder),
             Action::Activity => self.activity(),
             Action::Exit => self.leave(LEAVING),
         }
@@ -925,6 +1065,7 @@ impl App {
             return;
         }
         self.back();
+        self.skins_back();
         self.changed();
     }
 
@@ -982,23 +1123,33 @@ impl App {
         }
     }
 
+    fn away(&self, for_skins: bool) -> &Cell<bool> {
+        if for_skins {
+            &self.away_for_skins
+        } else {
+            &self.away
+        }
+    }
+
     /// Sends a thread on an errand. What it finds is left for
     /// [`App::back`], and the window's thread is woken to take it.
     fn send(&self, errand: Errand) {
         let by = match errand {
             Errand::Reload(by) => by,
-            Errand::Start | Errand::Edit => By::Menu,
+            _ => By::Menu,
         };
-        if self.away.replace(true) {
+        let for_skins = errand.is_for_skins();
+        if self.away(for_skins).replace(true) {
             self.complain(
                 by,
-                "corelane is still reading the configuration. Try again in a moment.",
+                "corelane is still at work on what you asked for before. Try again in a moment.",
             );
             return;
         }
         // Only now that the errand is under way: a start that was turned
         // down must leave the status as it was.
-        if matches!(errand, Errand::Start) {
+        let start = matches!(errand, Errand::Start);
+        if start {
             self.shared.set(Status::Starting);
         }
         let found = self.errands.0.clone();
@@ -1007,23 +1158,24 @@ impl App {
             .name("corelane-errand".to_owned())
             .spawn(move || {
                 // If nobody waits for it any more, there is nobody to tell.
-                let _ = found.send(errand.run(&shared));
+                let _ = found.send((for_skins, errand.run(&shared)));
                 shared.wake();
             });
         if let Err(error) = sent {
-            self.away.set(false);
+            self.away(for_skins).set(false);
             let why = format!("could not start a thread: {error}");
-            match errand {
-                Errand::Start => self.not_started(why),
-                Errand::Reload(_) | Errand::Edit => self.complain(by, &format!("{why}.")),
+            if start {
+                self.not_started(why);
+            } else {
+                self.complain(by, &format!("{why}."));
             }
         }
     }
 
     /// Takes what the threads that were away have found.
     fn back(&self) {
-        while let Ok(found) = self.errands.1.try_recv() {
-            self.away.set(false);
+        while let Ok((for_skins, found)) = self.errands.1.try_recv() {
+            self.away(for_skins).set(false);
             match found {
                 Back::Start(Ok((config, topology))) => {
                     self.bind(*config.hotkeys());
@@ -1054,8 +1206,15 @@ impl App {
                         ),
                     );
                 }
-                Back::Edit(Some((kind, text))) => self.tell(kind, &text),
-                Back::Edit(None) => {}
+                Back::Opened { made, told } => {
+                    // Unless another one was chosen while it was made.
+                    if let Some((name, _)) = made.filter(|(_, n)| *n == self.skins.chosen()) {
+                        self.wear(Choice::Own(name));
+                    }
+                    if let Some((kind, text)) = told {
+                        self.tell(kind, &text);
+                    }
+                }
             }
         }
     }
@@ -1213,6 +1372,12 @@ impl App {
                 // takes after each of them is not taken. The timer comes
                 // round then too.
                 self.look();
+                self.show();
+                Some(0)
+            }
+            WM_TIMER if wparam == MOVE => {
+                // SAFETY: the call takes no pointers.
+                unsafe { KillTimer(self.window, MOVE) };
                 self.show();
                 Some(0)
             }
@@ -1417,14 +1582,17 @@ pub fn run() -> ExitCode {
         window,
         shared: Arc::clone(&shared),
         flyout: flyout::Flyout::default(),
+        skins: skins::Skins::remembered(shared.data.path()),
         spectrum: RefCell::default(),
         icon_size: Cell::new(16),
+        moves: Cell::new(Throttle::new(ICON_APART)),
         meter: RefCell::new(meter::start(&shared)),
         taskbar_created,
         remote: RefCell::new(None),
         serving: RefCell::new(None),
         errands: channel(),
         away: Cell::new(false),
+        away_for_skins: Cell::new(false),
         bound: Cell::new(Hotkeys::default()),
         placed: Cell::new(false),
         remakes: Cell::new(Throttle::new(REMAKE_APART)),
@@ -1442,6 +1610,7 @@ pub fn run() -> ExitCode {
         // to what it points to mutably.
         let app = unsafe { &*app };
         app.show();
+        app.skins.read_again(&app.shared);
         app.send(Errand::Start);
     }
 

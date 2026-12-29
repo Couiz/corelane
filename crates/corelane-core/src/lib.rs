@@ -27,6 +27,7 @@ pub mod process;
 pub mod release;
 #[cfg(windows)]
 pub mod run;
+pub mod skin;
 #[cfg(test)]
 mod testing;
 pub mod text;

@@ -27,8 +27,8 @@ pub struct Tick<'a> {
 /// What one physical core did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CoreReading {
-    /// Its first logical processor, as Windows and the configuration count.
-    pub cpu: u8,
+    /// Counted from 0 over all physical cores of the processor.
+    pub number: u8,
     /// Sum over siblings before rounding.
     pub load: Load,
     /// How many logical processors contributed.
@@ -199,7 +199,7 @@ impl Bank {
             bounds.min = bounds.min.checked_add(inner)?;
             bounds.max = bounds.max.checked_add(outer)?;
             readings.push(CoreReading {
-                cpu: core.processors.first().copied()?,
+                number: core.number,
                 load,
                 siblings: u8::try_from(core.ids.len()).ok()?,
                 parked: core.ids.iter().all(|id| tick.parked.contains(id)),
@@ -471,6 +471,7 @@ mod tests {
     fn bank(index: u8) -> Bank {
         Bank {
             cores: vec![Core {
+                number: index / 2,
                 processors: vec![index, index + 1],
                 ids: vec![CpuSetId(u32::from(index)), CpuSetId(u32::from(index) + 1)],
             }],

@@ -5,9 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::Path;
 
-use corelane_core::config::STARTER;
-
-/// Why `init` must not write from this process, if it must not.
+/// Why `command` must not write from this process, if it must not.
 /// `elevated_from_limited` is whether the process was elevated, or why
 /// that could not be told.
 ///
@@ -19,27 +17,26 @@ use corelane_core::config::STARTER;
 /// Control switched off or under the built-in Administrator account,
 /// whatever could put a link there could write to where it leads as well,
 /// and there is no ordinary terminal to send anyone to.
-pub(crate) fn refusal(elevated_from_limited: io::Result<bool>) -> Option<String> {
+pub(crate) fn refusal(command: &str, elevated_from_limited: io::Result<bool>) -> Option<String> {
     match elevated_from_limited {
         Ok(false) => None,
-        Ok(true) => Some(
-            "init writes to your own settings and must not run from a terminal that was \
+        Ok(true) => Some(format!(
+            "{command} writes to your own settings and must not run from a terminal that was \
              elevated; use an ordinary one"
-                .to_owned(),
-        ),
+        )),
         // Not known is no leave to write.
         Err(error) => Some(format!(
-            "init writes to your own settings and must not run from a terminal that was \
+            "{command} writes to your own settings and must not run from a terminal that was \
              elevated, and whether this one was could not be told: {error}"
         )),
     }
 }
 
-/// Creates a configuration to start from at `path`, and the folders above
-/// it if they are missing. A file that is there already is left as it is,
+/// Creates a file with this text at `path`, and the folders above it if
+/// they are missing. A file that is there already is left as it is,
 /// and one that cannot be written whole is not left behind.
-pub(crate) fn create(path: &Path) -> Result<(), String> {
-    create_with(path, |file| file.write_all(STARTER.as_bytes()))
+pub(crate) fn create(path: &Path, text: &str) -> Result<(), String> {
+    create_with(path, |file| file.write_all(text.as_bytes()))
 }
 
 /// Creates a file at `path` as [`create`] does, with what goes into it
@@ -63,8 +60,8 @@ fn create_with(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> 
         return Ok(());
     };
     // The file is this call's own: it was not there before. Empty or cut
-    // short, it would be the account's configuration to everything that
-    // looks for one, and "there already" to the next `init`. It is the
+    // short, it would be a configuration or a skin to everything that looks
+    // for one, and "there already" to the next attempt. It is the
     // account's own file in the account's own folder, so going by its path
     // once more takes nothing from anyone. A folder that was made for it
     // stays: it is where the file goes next time.
@@ -74,7 +71,7 @@ fn create_with(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> 
         let _ = write!(
             message,
             "; what was written of it could not be removed either ({left}): delete it before \
-             running init again"
+             trying again"
         );
     }
     Err(message)
@@ -91,40 +88,18 @@ pub(crate) fn created(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
-    use corelane_core::config::Config;
+    use corelane_core::config::{Config, STARTER};
+    use corelane_test_support::TempDir;
 
     use super::*;
 
-    /// A folder of its own for one test, removed when the test ends.
-    struct Folder(PathBuf);
-
-    impl Folder {
-        fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "corelane-cli-test-{}-init-{name}",
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for Folder {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[test]
     fn the_configuration_to_start_from_is_valid_and_does_nothing() {
-        let folder = Folder::new("starter");
+        let folder = TempDir::new("starter");
         // In a folder that is not there yet either.
-        let path = folder.0.join("corelane").join("config.toml");
+        let path = folder.path().join("corelane").join("config.toml");
 
-        create(&path).unwrap();
+        create(&path, STARTER).unwrap();
 
         let text = fs::read_to_string(&path).unwrap();
         assert_eq!(text, STARTER);
@@ -153,11 +128,11 @@ mod tests {
 
     #[test]
     fn a_configuration_that_is_there_is_not_touched() {
-        let folder = Folder::new("existing");
-        let path = folder.0.join("config.toml");
+        let folder = TempDir::new("existing");
+        let path = folder.path().join("config.toml");
         fs::write(&path, "schema = 1\n").unwrap();
 
-        let error = create(&path).unwrap_err();
+        let error = create(&path, STARTER).unwrap_err();
 
         assert!(error.contains("is there already"), "{error}");
         assert_eq!(fs::read_to_string(&path).unwrap(), "schema = 1\n");
@@ -165,8 +140,8 @@ mod tests {
 
     #[test]
     fn a_file_that_could_not_be_written_whole_is_not_left_behind() {
-        let folder = Folder::new("cut-short");
-        let path = folder.0.join("corelane").join("config.toml");
+        let folder = TempDir::new("cut-short");
+        let path = folder.path().join("corelane").join("config.toml");
 
         // The disk fills up with a part of the file written.
         let error = create_with(&path, |file| {
@@ -183,7 +158,7 @@ mod tests {
         assert!(!path.exists());
         // So the next attempt is not told that a configuration is there
         // already, and creates it whole.
-        create(&path).unwrap();
+        create(&path, STARTER).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), STARTER);
     }
 
@@ -196,8 +171,8 @@ mod tests {
         /// delete it.
         const SHARE_READ_AND_WRITE: u32 = 0x1 | 0x2;
 
-        let folder = Folder::new("held");
-        let path = folder.0.join("config.toml");
+        let folder = TempDir::new("held");
+        let path = folder.path().join("config.toml");
         let mut holder = None;
 
         let error = create_with(&path, |_| {
@@ -215,10 +190,7 @@ mod tests {
             error.contains("; what was written of it could not be removed either ("),
             "{error}"
         );
-        assert!(
-            error.ends_with("delete it before running init again"),
-            "{error}"
-        );
+        assert!(error.ends_with("delete it before trying again"), "{error}");
         assert!(path.exists());
         drop(holder);
     }
@@ -228,14 +200,18 @@ mod tests {
         // A process with no more rights than the rest of its account:
         // without administrator rights, or with them where every program
         // of the account has them.
-        assert_eq!(refusal(Ok(false)), None);
+        assert_eq!(refusal("init", Ok(false)), None);
         assert_eq!(
-            refusal(Ok(true)).unwrap(),
+            refusal("init", Ok(true)).unwrap(),
             "init writes to your own settings and must not run from a terminal that was \
              elevated; use an ordinary one"
         );
         // Not known is not taken for a "no".
-        let untold = refusal(Err(io::Error::from(io::ErrorKind::PermissionDenied))).unwrap();
+        let untold = refusal(
+            "init",
+            Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+        )
+        .unwrap();
         assert!(
             untold.contains("whether this one was could not be told: "),
             "{untold}"

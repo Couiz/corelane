@@ -64,7 +64,7 @@ What keeps those rights from reaching further:
 - **Sign-in.** `install` registers a task that starts corelane with administrator rights when you sign in, without asking each time. It is for the account that installed it, and runs only while that account is signed in.
 - **The program folder.** Whoever could replace a program in `C:\Program Files\corelane` would have administrator rights at your next sign-in. So corelane makes that folder one that only administrators can change, and refuses to install into one that is not. If a task is there already that starts corelane from such a folder, `install` removes it, as `uninstall` would, or says that it could not. With the task gone, corelane no longer starts when you sign in, until the folder is put right and `install` has run again.
 - **Programs moved out of the way.** A program that is still running can be neither replaced nor removed, so `install` and `uninstall` move it to a folder next to the one for the programs, as a rule `C:\Program Files\corelane.old`. corelane makes that folder, too, one that only administrators can change, and uses it only if it finds it that way: a program that still runs with administrator rights must not lie where anyone else could replace it. `install` and `uninstall` remove what is in it once nothing uses it, and the folder with the last of it.
-- **What you open from the menu.** Edit configuration starts your editor without corelane's rights. Where that cannot be had, the file is not opened, and corelane says where it is.
+- **What you open from the menu.** Edit configuration, New skin and Open skins folder start your programs without corelane's rights, and a new skin is written without them too. Where that cannot be had, the file is not opened, and corelane says where it is.
 - **Your configuration** is read as untrusted text. Nothing in it is run: all it can do is place programs on cores, set a priority and claim hotkeys ([more](configuration.md#sharing-a-configuration)).
 - **Other programs** are opened with the narrowest rights that do the job, which is also what anti-cheat software is least likely to object to.
 - **The privilege to debug programs**, which an administrator holds switched off, is left as corelane finds it: corelane never switches it on for itself. A few processes Windows makes without an executable file, such as `vmmemWSL` for WSL 2, refuse to be opened without it. When a process refuses, corelane asks once more with the privilege on for that one call, on one thread, and only with the narrow rights it asked for the first time. If the process then turns out to have an executable file, corelane closes it again at once without reading or changing anything else, and it stays refused. Only a process without a file is kept open that way.
@@ -75,11 +75,12 @@ What keeps those rights from reaching further:
 | ----- | ---- | --------------- |
 | `C:\Program Files\corelane` | `corelane.exe` and `corelane-tray.exe` | Every user of this PC. Only administrators can change it. |
 | `C:\Program Files\corelane.old` | A program that was still in use when it was replaced or removed, until Windows is next started | Every user of this PC. Only administrators can change it. |
-| `C:\ProgramData\corelane` | The record of changes and the log | Administrators only. |
+| `C:\ProgramData\corelane` | The record of changes, the log and the name of the [skin](skins.md) you chose | Administrators only. |
 | Task Scheduler | A task named `corelane` that starts it at sign-in | — |
 | `%APPDATA%\corelane\config.toml` | Your configuration | You. corelane only reads it, except for `init`, which creates it and [is refused](commands.md#the-configuration-file) in an elevated terminal wherever there is another kind. |
+| `%APPDATA%\corelane\skins` | Your [skins](skins.md) | You. corelane only reads them, except for `skin new`, which goes by the same rule as `init`. |
 
-The first three paths are the usual ones: Windows says where programs and their data go. `uninstall` removes all of these but your configuration; what it has to keep, [it says](commands.md#removing).
+The first three paths are the usual ones: Windows says where programs and their data go. `uninstall` removes all of these but your configuration and skins; what it has to keep, [it says](commands.md#removing).
 
 ## The log
 

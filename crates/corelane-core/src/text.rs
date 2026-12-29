@@ -345,11 +345,21 @@ pub fn unreadable(path: &Path, error: &ReadError) -> String {
     match error {
         ReadError::NotFound | ReadError::Io(_) => format!("cannot read {name}: {error}"),
         // These begin with "it is".
-        ReadError::NotAFile | ReadError::Protected | ReadError::TooLarge | ReadError::NotText => {
+        ReadError::NotAFile
+        | ReadError::Protected
+        | ReadError::TooLarge(_)
+        | ReadError::NotText => {
             let what = error.to_string();
             format!("{name} {}", what.strip_prefix("it ").unwrap_or(&what))
         }
     }
+}
+
+/// That Windows gave this code when it was asked for the folder of the
+/// person's settings, which is where the configuration and the skins are.
+#[must_use]
+pub fn no_settings_folder(code: u32) -> String {
+    format!("Windows would not say where your application settings are (error {code:#010x})")
 }
 
 /// Lists the problems of a file that is not a valid configuration.

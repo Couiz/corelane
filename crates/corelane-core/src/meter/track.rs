@@ -1,4 +1,4 @@
-use super::{Alert, Finding, Reading, judge};
+use super::{Alert, Finding, Reading, Split, judge};
 
 /// Local time at the end of an alert.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -30,6 +30,7 @@ pub struct Monitor {
     past: [Option<Past>; 2],
     latest: Option<usize>,
     reviewed: bool,
+    split: Option<Split>,
 }
 
 impl Finding {
@@ -63,6 +64,7 @@ impl Finding {
 impl Monitor {
     /// Counts an interval unless a missing game delta leaves it undecided.
     pub fn take(&mut self, reading: &Reading, now: Clock) {
+        self.split = reading.split.or(self.split);
         let Some(game) = &reading.game else {
             self.fixed(now);
             return;
@@ -97,6 +99,11 @@ impl Monitor {
     /// The finding to display.
     pub fn shown(&self) -> &Finding {
         &self.shown
+    }
+
+    /// What told the banks apart that the alerts are about.
+    pub fn split(&self) -> Option<Split> {
+        self.split
     }
 
     /// Latest resolved alert of this bank, including one under review.

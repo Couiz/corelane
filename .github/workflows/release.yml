@@ -149,11 +149,12 @@ jobs:
         with:
           persist-credentials: false
           path: source
-          # These three, at the top of the repository, and nothing else.
+          # These four, at the top of the repository, and nothing else.
           sparse-checkout: |
             /Cargo.toml
             /LICENSE-MIT
             /LICENSE-APACHE
+            /NOTICE.txt
           sparse-checkout-cone-mode: false
 
       # Without a number, every artifact of the run would be taken.
@@ -183,11 +184,11 @@ jobs:
           $found = @(Get-ChildItem -Force release | ForEach-Object Name)
           if (Compare-Object $found $programs -CaseSensitive) { throw "the build left: $($found -join ', ')" }
 
-          # The archive is made here, of those two and the licences as they
-          # are in the sources.
+          # The archive is made here, of those two, the licences and the notice as
+          # they are in the sources.
           $archive = "corelane-$version-windows-x64.zip"
           Compress-Archive -DestinationPath "release/$archive" -Path `
-            release/corelane.exe, release/corelane-tray.exe, source/LICENSE-MIT, source/LICENSE-APACHE
+            release/corelane.exe, release/corelane-tray.exe, source/LICENSE-MIT, source/LICENSE-APACHE, source/NOTICE.txt
 
           $lines = @('corelane-release 1', "version $version")
           foreach ($name in $programs + $archive) {

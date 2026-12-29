@@ -1,0 +1,79 @@
+# Classic: in the manner of the players of the late nineties.
+# Everything is explained in docs/skins.md of the corelane repository.
+
+[colors]
+# The window. Two colours are metal: at the edges and in the middle.
+window = ["#1a1a28", "#38385a"]
+# Its edge. Two colours are the side in the light and the side in the shade.
+edge = ["#666674", "#0f0f17"]
+# Words on the window, and words that are switched off.
+title = "#ffffff"
+muted = "#8c8c9c"
+# The stripes of a title bar, from the top.
+stripes = ["#ecce7a", "#ffffff", "#45413c", "#a3946a", "#ecce7a"]
+# The cross that closes the map, and the plate under it.
+close = ["#b49e61", "#343318"]
+
+# A display, and the dots on it.
+screen = "#000000"
+dots = "#181829"
+# Words and digits on a display, chosen words, and the row under the pointer.
+text = "#00e200"
+selected = "#ffffff"
+hover = "#0000c6"
+# Marks of the game and of managed apps, alerts, and the stop sign.
+game = "#00e200"
+apps = "#5c8fff"
+alert = "#ff9958"
+stopped = "#ff7c72"
+# The figures beside the bars, the dotted lines, and the numbers of cores
+# that are not assigned.
+scale = "#d8a818"
+axis = ["#005284", "#5e95ea"]
+number = "#6e6e84"
+
+# A key, and a key under the pointer.
+key = ["#bdced6", "#d5def2"]
+# Its edges, from the light to the shade.
+key-edge = ["#efffff", "#adb5c6", "#7b8494", "#4a5a6b"]
+key-text = "#2f374d"
+# The lamp on a key, on and off.
+lamp = ["#00d600", "#184a18"]
+
+[bars]
+# From the bottom. One to sixteen colours, spread over the sixteen rows.
+colors = [
+  "#188408", "#299400", "#319c08", "#39b510",
+  "#32be10", "#29ce10", "#94de21", "#bdde29",
+  "#d6b521", "#dea518", "#c67b08", "#d67300",
+  "#d66600", "#d65a00", "#ce2910", "#ef3110",
+]
+# What a falling bar leaves behind for a moment, or "none".
+cap = "#969696"
+# "solid", or "split" for a gap between the rows.
+rows = "solid"
+# The dashed lines behind the bars at 50% and 100%, or "none".
+lines = "none"
+
+[style]
+# "flat" or "raised".
+edges = "raised"
+# "plain" or "stripes".
+title = "stripes"
+# Whether lit words glow.
+glow = true
+# "classic" or "visitor".
+letters = "classic"
+
+# The icon on a light taskbar. What is left out is worked out from the
+# colours above.
+[light-taskbar]
+bars = [
+  "#188408", "#289100", "#2e9107", "#2e910d",
+  "#26900c", "#1d920b", "#5c8a14", "#718519",
+  "#927b17", "#a07711", "#b26f07", "#be6600",
+  "#c96000", "#d25800", "#ce2910", "#ef3110",
+]
+cap = "#606060"
+alert = "#8a2800"
+stopped = "#b51e33"

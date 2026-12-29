@@ -14,6 +14,9 @@ workspace = true
 [dependencies]
 toml.workspace = true
 
+[dev-dependencies]
+corelane-test-support.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
   "Wdk_Foundation",
