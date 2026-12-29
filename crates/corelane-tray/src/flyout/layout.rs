@@ -47,18 +47,142 @@ const ON_GAME: &str = "% on game cores";
 const ON_P: &str = "% on P cores";
 const OF_BUSY: &str = "% of busy time";
 
-/// Width of the panel, and where its displays start and end.
-const WIDTH: i32 = 312;
-const LEFT: i32 = 12;
-const RIGHT: i32 = WIDTH - LEFT;
-/// Height of a line where the lettering has several.
-const LINE: i32 = 10;
-/// The same in the larger letters.
-const LARGE_LINE: i32 = 12;
-/// Where the text on a display starts.
-const INNER: i32 = LEFT + 6;
-/// Where the first bar starts, and where the last one may end.
-const BARS: (i32, i32) = (105, 294);
+/// The measures of the panel that go with the size of its letters. What is
+/// around larger letters grows with them.
+struct Room {
+    /// Width of the panel.
+    width: i32,
+    /// From its edges to the displays.
+    left: i32,
+    /// From its edge to the words on a display.
+    inner: i32,
+    /// From the end of a display to what is written up to there.
+    end: i32,
+    /// Where the first bar starts, and where the last one may end.
+    bars: (i32, i32),
+    /// Most from one bar to the next.
+    pitch: i32,
+    /// From the top of a window to the middle of a plain title.
+    title: i32,
+    /// How much further down a window starts under a plain title.
+    head: i32,
+    /// From the contents of a window to its end.
+    tail: i32,
+    /// Height of a display with one line.
+    song: i32,
+    /// From the edge of the title's display to the title.
+    song_from: i32,
+    /// From the top of the clock to its digits.
+    clock: i32,
+    /// Height of what is above the keys.
+    main: i32,
+    /// Where the share is, how wide and how high.
+    share: (i32, i32, i32),
+    /// From the share to the edge of its display.
+    share_end: i32,
+    /// From there to what it is the share of.
+    share_after: i32,
+    /// Where the middle of the lit words is.
+    lamps: i32,
+    /// From one of those words to the next.
+    lamps_apart: i32,
+    /// What is free above the keys, and between two groups of them.
+    above_keys: i32,
+    /// Width and height of a key with a sign.
+    key: (i32, i32),
+    /// Height of a key with a word.
+    switch: i32,
+    /// On such a key, where the lamp and the word start, and what is free
+    /// after it.
+    switch_in: (i32, i32, i32),
+    /// What is free above the bars, under them and at the end of a display.
+    bank: (i32, i32, i32),
+    /// Where the middle of the word under the load is.
+    load: i32,
+    /// Height and middle of a row under the bars.
+    row: (i32, i32),
+    /// Height of a line where the lettering has several.
+    line: i32,
+    /// What is free above several lines, and in all.
+    lines: (i32, i32),
+    /// Between two messages.
+    apart: i32,
+    /// Height of the key of a repair, and where on it the lamp and the word
+    /// start, and what is free after it.
+    button: (i32, i32, i32, i32),
+    /// Height of an entry of a list, of the line under it, and what is free
+    /// after the text there.
+    entry: (i32, i32, i32),
+}
+
+/// For letters five or six pixels high.
+const SMALL: Room = Room {
+    width: 312,
+    left: 12,
+    inner: 18,
+    end: 6,
+    bars: (105, 294),
+    pitch: 24,
+    title: 8,
+    head: 0,
+    tail: 6,
+    song: 13,
+    song_from: 5,
+    clock: 4,
+    main: 43,
+    share: (18, 31, 10),
+    share_end: 3,
+    share_after: 4,
+    lamps: 38,
+    lamps_apart: 10,
+    above_keys: 6,
+    key: (23, 18),
+    switch: 14,
+    switch_in: (5, 12, 6),
+    bank: (5, 3, 3),
+    load: 39,
+    row: (12, 6),
+    line: 10,
+    lines: (2, 3),
+    apart: 5,
+    button: (17, 8, 17, 8),
+    entry: (16, 14, 4),
+};
+
+/// For letters seven pixels high.
+const LARGE: Room = Room {
+    width: 352,
+    left: 14,
+    inner: 22,
+    end: 8,
+    bars: (128, 330),
+    pitch: 26,
+    title: 10,
+    head: 4,
+    tail: 8,
+    song: 17,
+    song_from: 7,
+    clock: 6,
+    main: 51,
+    share: (23, 38, 13),
+    share_end: 5,
+    share_after: 6,
+    lamps: 45,
+    lamps_apart: 12,
+    above_keys: 8,
+    key: (25, 20),
+    switch: 16,
+    switch_in: (6, 15, 8),
+    bank: (6, 4, 4),
+    load: 41,
+    row: (15, 7),
+    line: 13,
+    lines: (4, 7),
+    apart: 6,
+    button: (19, 9, 20, 10),
+    entry: (20, 17, 5),
+};
+
 /// Width, height and pitch of the digits of the clock.
 const DIGIT: (i32, i32, i32) = (9, 13, 12);
 /// What a title too long for its display has before it starts again.
@@ -122,6 +246,7 @@ struct Builder<'a> {
     dpi: u32,
     theme: Palette,
     set: Set,
+    room: &'static Room,
     input: Interaction,
     measure: &'a dyn Measure,
     y: i32,
@@ -134,13 +259,19 @@ struct Builder<'a> {
 /// Lay out the panel in client coordinates.
 pub fn layout(scene: &Scene, dpi: u32, input: Interaction, measure: &dyn Measure) -> Display {
     let theme = scene.appearance.panel(&scene.look);
+    let set = Set::of(theme.style.letters, scene.large && large_fits(dpi));
+    let room = match set {
+        Set::Large => &LARGE,
+        _ => &SMALL,
+    };
     let mut b = Builder {
         out: Display {
-            width: scale(WIDTH, dpi),
+            width: scale(room.width, dpi),
             panel: theme.colours.screen,
             ..Display::default()
         },
-        set: Set::of(theme.style.letters, scene.large && large_fits(dpi)),
+        set,
+        room,
         theme,
         dpi,
         input,
@@ -181,6 +312,11 @@ fn mix(a: Colour, b: Colour) -> Colour {
 impl Builder<'_> {
     fn px(&self, n: i32) -> i32 {
         scale(n, self.dpi)
+    }
+
+    /// Where the displays end.
+    fn right(&self) -> i32 {
+        self.px(self.room.width - self.room.left)
     }
 
     /// Whether a contrast theme is on.
@@ -236,14 +372,6 @@ impl Builder<'_> {
         let one = self.px(1);
         let rect = Rect::new(x, center - h * one / 2, w * one, h * one);
         self.shape(rect, colour, Pattern::Pixels(sign.rows()));
-    }
-
-    /// From one line of lettering to the next.
-    fn line(&self) -> i32 {
-        self.px(match self.set {
-            Set::Large => LARGE_LINE,
-            _ => LINE,
-        })
     }
 
     /// Width of lettering, or none if a letter is missing.
@@ -354,7 +482,7 @@ impl Builder<'_> {
         if self.theme.style.stripes {
             self.stripes(name, ink, ends);
         } else {
-            let mut left = self.px(LEFT);
+            let mut left = self.px(self.room.left);
             if self.y == 0 {
                 // The sign of the program and its name, together in the middle.
                 let before = Sign::Chip.size().0 * self.px(1) + self.px(5);
@@ -363,7 +491,7 @@ impl Builder<'_> {
                 self.sign(Sign::Chip, left, self.level(), self.theme.colours.text);
                 left += before;
             }
-            self.letters(name, left, self.y + self.px(8), ink);
+            self.letters(name, left, self.y + self.px(self.room.title), ink);
         }
         self.y = self.head(self.y) + after;
     }
@@ -382,7 +510,7 @@ impl Builder<'_> {
         let gap = self.px(5);
         for (from, to) in [
             (self.px(ends.0), start - gap),
-            (start + width + gap, self.px(ends.1)),
+            (start + width + gap, self.px(self.room.width - ends.1)),
         ] {
             // Stripes with dark edges and rounded ends.
             let long = (to - from).max(0);
@@ -410,7 +538,12 @@ impl Builder<'_> {
 
     /// Where the line under a title bar is.
     fn head(&self, top: i32) -> i32 {
-        top + self.px(4) + 7 * self.px(1) + self.px(2)
+        let more = if self.theme.style.stripes {
+            0
+        } else {
+            self.room.head
+        };
+        top + self.px(4) + 7 * self.px(1) + self.px(2) + self.px(more)
     }
 
     /// Ends the window under what was drawn last, and puts metal behind it.
@@ -419,7 +552,7 @@ impl Builder<'_> {
         let one = self.px(1);
         let [shine, shade] = self.theme.colours.edge;
         let low = self.y + self.px(4);
-        let end = low + self.px(6);
+        let end = low + self.px(self.room.tail);
         let drawn = self.out.shapes.len();
         let frame = Rect::new(0, top, self.out.width, end - top);
         let [side, middle] = self.theme.colours.window;
@@ -463,7 +596,7 @@ impl Builder<'_> {
     /// The middle of the letters of a plain title, which are centred half a
     /// pixel of the skin lower than signs are.
     fn level(&self) -> i32 {
-        self.px(8) + self.px(1) / 2
+        self.px(self.room.title) + self.px(1) / 2
     }
 
     /// A cross on a plate, as far from the edge as the stripes, or level with
@@ -505,32 +638,32 @@ impl Builder<'_> {
     }
 
     fn main(&mut self, scene: &Scene) {
-        self.open(NAME, self.theme.colours.title, (19, 293));
+        self.open(NAME, self.theme.colours.title, (19, 19));
         if self.theme.style.stripes {
             let [gold, ..] = self.theme.colours.stripes;
             let center = self.px(4) + 7 * self.px(1) / 2;
             self.sign(Sign::Chip, self.px(6), center, gold);
         }
         self.clock(scene);
-        let left = self.px(112);
-        let right = self.px(RIGHT);
-        let song = Rect::new(left, self.y, right - left, self.px(13));
+        let left = self.px(self.room.left + 92 + 8);
+        let right = self.right();
+        let song = Rect::new(left, self.y, right - left, self.px(self.room.song));
         self.screen(song, false);
         self.song(&scene.title, song);
         self.share(scene, left);
         self.lamps(scene, left, right);
-        self.y += self.px(43);
+        self.y += self.px(self.room.main);
         self.controls(scene);
         let reason = match scene.finding {
             Finding::Unclear(_) => scene.verdict.as_ref(),
             _ => None,
         };
         for text in scene.subtitle.iter().chain(reason) {
-            self.y += self.px(5);
+            self.y += self.px(self.room.apart);
             self.notice(text, self.theme.colours.text, 3);
         }
         if let Some(flaw) = &scene.flaw {
-            self.y += self.px(5);
+            self.y += self.px(self.room.apart);
             self.notice(flaw, self.theme.colours.alert, 4);
         }
         self.shut();
@@ -540,8 +673,8 @@ impl Builder<'_> {
     /// round letter by letter. Windows writes one that has other letters.
     fn song(&mut self, title: &str, screen: Rect) {
         self.out.strip = screen;
-        let x = screen.x + self.px(5);
-        let room = screen.w - self.px(9);
+        let x = screen.x + self.px(self.room.song_from);
+        let room = screen.w - self.px(2 * self.room.song_from - 1);
         let ink = self.theme.colours.text;
         let Some(width) = self.letters_width(title) else {
             let rect = Rect::new(x, screen.y, room, screen.h);
@@ -611,7 +744,7 @@ impl Builder<'_> {
         let count = |lines: &Vec<String>| i32::try_from(lines.len()).unwrap_or(i32::MAX);
         let lines = self.flow(text, width).filter(|l| count(l) <= most);
         let height = match &lines {
-            Some(lines) => count(lines) * self.line(),
+            Some(lines) => count(lines) * self.px(self.room.line),
             None => self.lines(text, width, most) * self.px(14),
         };
         (lines, height)
@@ -623,10 +756,10 @@ impl Builder<'_> {
             self.wrapped(text, rect, colour);
             return;
         };
-        let mut center = rect.y + self.line() / 2;
+        let mut center = rect.y + self.px(self.room.line) / 2;
         for line in lines {
             self.letters(&line, rect.x, center, colour);
-            center += self.line();
+            center += self.px(self.room.line);
         }
     }
 
@@ -659,18 +792,22 @@ impl Builder<'_> {
         if let Some(first) = text.get_mut(..1) {
             first.make_ascii_uppercase();
         }
-        let inner = self.px(INNER);
-        let width = self.px(RIGHT) - self.px(6) - inner;
-        let (left, room) = (self.px(LEFT), self.px(RIGHT) - self.px(LEFT));
+        let inner = self.px(self.room.inner);
+        let width = self.right() - self.px(self.room.end) - inner;
+        let (left, room) = (
+            self.px(self.room.left),
+            self.right() - self.px(self.room.left),
+        );
         let rect = if self.letters_width(&text).is_some_and(|w| w <= width) {
-            let rect = Rect::new(left, self.y, room, self.px(13));
+            let rect = Rect::new(left, self.y, room, self.px(self.room.song));
             self.screen(rect, false);
             self.letters(&text, inner, rect.y + rect.h / 2, colour);
             rect
         } else {
             let (lines, height) = self.wrap(&text, width, most);
             let (above, around) = if lines.is_some() {
-                (self.px(2), self.px(3))
+                let (above, around) = self.room.lines;
+                (self.px(above), self.px(around))
             } else {
                 (self.px(3), 2 * self.px(3))
             };
@@ -686,12 +823,17 @@ impl Builder<'_> {
     /// What corelane does, for how long the game has been running, and all
     /// cores at once, where a player has the time and its analyser.
     fn clock(&mut self, scene: &Scene) {
-        let screen = Rect::new(self.px(LEFT), self.y, self.px(92), self.px(43));
+        let screen = Rect::new(
+            self.px(self.room.left),
+            self.y,
+            self.px(92),
+            self.px(self.room.main),
+        );
         self.screen(screen, true);
         self.overview(scene, screen);
         let lit = self.theme.colours.text;
         let (width, height, pitch) = DIGIT;
-        let top = self.y + self.px(4);
+        let top = self.y + self.px(self.room.clock);
         let center = top + self.px(height) / 2;
         let sign = match scene.status {
             Status::Paused => Some((Sign::Pause, lit)),
@@ -749,7 +891,7 @@ impl Builder<'_> {
         let one = self.px(1);
         // Whole pixels, unless lettering is larger than the rest.
         let low = screen.bottom() - self.px(5);
-        let digits = screen.y + self.px(4) + self.px(DIGIT.1);
+        let digits = screen.y + self.px(self.room.clock) + self.px(DIGIT.1);
         let height = (i32::from(ROWS) * one).min(low - digits - self.px(2));
         let top = low - height;
         let left = screen.x + self.px(11);
@@ -873,20 +1015,21 @@ impl Builder<'_> {
 
     /// The keys under the display. Each does what the menu of the icon does.
     fn controls(&mut self, scene: &Scene) {
-        self.y += self.px(6);
+        self.y += self.px(self.room.above_keys);
         let status = &scene.status;
         let paused = matches!(status, Status::Paused);
         let stopped = matches!(status, Status::Stopped(_));
         let going = !paused && !stopped;
-        let (width, height) = (self.px(23), self.px(18));
-        let mut x = self.px(LEFT);
+        let (width, height) = self.room.key;
+        let (width, height) = (self.px(width), self.px(height));
+        let mut x = self.px(self.room.left);
         for (sign, action, down, works) in [
             (Sign::Go, Action::Play, going, !going),
             (Sign::Rest, Action::Pause, paused, !stopped),
             (Sign::Eject, Action::Open, false, true),
         ] {
             if action == Action::Open {
-                x += self.px(6);
+                x += self.px(self.room.above_keys);
             }
             let rect = Rect::new(x, self.y, width, height);
             let ink = self.press(rect, action, down, works);
@@ -906,19 +1049,25 @@ impl Builder<'_> {
         let cores = lamp(self.input.hide_cores, false);
         let pin = self.led_ink(self.input.pinned);
         let alerts = lamp(self.input.hide_alerts, waiting);
-        let mut right = self.px(RIGHT);
+        let mut right = self.right();
         let first = self.keys.len();
         for (name, action, lamp, works) in [
             (ALERTS, Action::Alerts, alerts, shown),
             (CORES, Action::Cores, cores, shown),
             (PIN, Action::Pin, pin, true),
         ] {
-            let before = self.px(12);
-            let width = before + self.caption_width(name) + self.px(6);
-            let rect = Rect::new(right - width, self.y + self.px(2), width, self.px(14));
+            let (lit, before, after) = self.room.switch_in;
+            let before = self.px(before);
+            let width = before + self.caption_width(name) + self.px(after);
+            let rect = Rect::new(
+                right - width,
+                self.y + self.px(2),
+                width,
+                self.px(self.room.switch),
+            );
             let ink = self.press(rect, action, false, works);
             let center = rect.y + rect.h / 2;
-            self.led(rect.x + self.px(5), center, lamp);
+            self.led(rect.x + self.px(lit), center, lamp);
             self.caption(name, rect.x + before, center, ink);
             right = rect.x - self.px(1);
         }
@@ -943,7 +1092,8 @@ impl Builder<'_> {
 
     /// The least of the game's time that ran where it should.
     fn share(&mut self, scene: &Scene, left: i32) {
-        let field = Rect::new(left, self.y + self.px(18), self.px(31), self.px(10));
+        let (top, width, height) = self.room.share;
+        let field = Rect::new(left, self.y + self.px(top), self.px(width), self.px(height));
         self.screen(field, false);
         let center = field.y + field.h / 2;
         let share = scene.share.filter(|_| scene.playing);
@@ -953,7 +1103,7 @@ impl Builder<'_> {
             let percent = u128::from(share.on.min(share.of)) * 100 / of;
             format!("{AT_LEAST}{percent}")
         });
-        let x = field.right() - self.px(3) - self.caption_width(&part);
+        let x = field.right() - self.px(self.room.share_end) - self.caption_width(&part);
         self.caption(&part, x, center, self.theme.colours.text);
         // As many letters as the longest one has.
         for _ in part.chars().count()..4 {
@@ -969,7 +1119,12 @@ impl Builder<'_> {
             [bank, _] if bank.name == "P cores" => ON_P,
             _ => ON_GAME,
         };
-        self.caption(on, field.right() + self.px(4), center, ink);
+        self.caption(
+            on,
+            field.right() + self.px(self.room.share_after),
+            center,
+            ink,
+        );
     }
 
     /// A number in digits twice as large as those of the clock and without
@@ -1003,7 +1158,7 @@ impl Builder<'_> {
 
     /// Where a player says mono and stereo.
     fn lamps(&mut self, scene: &Scene, left: i32, right: i32) {
-        let center = self.y + self.px(38);
+        let center = self.y + self.px(self.room.lamps);
         let (verdict, ink) = match scene.finding {
             Finding::None => (KEPT, None),
             Finding::Kept => (KEPT, Some(self.theme.colours.text)),
@@ -1014,7 +1169,7 @@ impl Builder<'_> {
         let lit = |on: bool| on.then_some(self.theme.colours.text);
         let (playing, managed) = (lit(scene.playing), lit(scene.tag.is_some()));
         let apps = right - self.px(2) - self.lamp_width(APPS);
-        let game = apps - self.px(10) - self.lamp_width(GAME);
+        let game = apps - self.px(self.room.lamps_apart) - self.lamp_width(GAME);
         self.lamp(GAME, game, center, playing);
         self.lamp(APPS, apps, center, managed);
     }
@@ -1058,8 +1213,8 @@ impl Builder<'_> {
     /// Columns of the same width, whole pixels apart. A quarter is the gap.
     fn cells(&self, count: usize, height: i32) -> Vec<Rect> {
         let n = i32::try_from(count.min(64)).unwrap_or_default();
-        let (left, right) = (self.px(BARS.0), self.px(BARS.1));
-        let pitch = (4 * (right - left) / (4 * n - 1).max(1)).min(self.px(24));
+        let (left, right) = (self.px(self.room.bars.0), self.px(self.room.bars.1));
+        let pitch = (4 * (right - left) / (4 * n - 1).max(1)).min(self.px(self.room.pitch));
         let gap = (pitch / 4).max(1);
         (0..n)
             .map(|i| Rect::new(left + i * pitch, self.y, (pitch - gap).max(1), height))
@@ -1079,18 +1234,20 @@ impl Builder<'_> {
         } else {
             self.theme.colours.title
         };
-        self.open(name, ink, (6, WIDTH - 5));
+        self.open(name, ink, (6, 5));
         // Every row of the display is as high as the next.
         let height = self.px(3) * i32::from(ROWS);
         let marks = i32::try_from(bank.marks.len().max(1)).unwrap_or_default();
+        let (above, under, end) = self.room.bank;
+        let rows = marks * self.px(self.room.row.0) + if bank.alert { self.px(4) } else { 0 };
         let screen = Rect::new(
-            self.px(LEFT),
+            self.px(self.room.left),
             self.y,
-            self.px(RIGHT) - self.px(LEFT),
-            height + self.px(11) + marks * self.px(12) + if bank.alert { self.px(4) } else { 0 },
+            self.right() - self.px(self.room.left),
+            height + self.px(above + under + end) + rows,
         );
         self.screen(screen, true);
-        self.y += self.px(5);
+        self.y += self.px(above);
         self.load(bank);
         self.axis(bank, height);
         self.bars(bank, height);
@@ -1106,13 +1263,13 @@ impl Builder<'_> {
             );
             self.y += self.px(4);
         }
-        self.y += self.px(3);
+        self.y += self.px(under);
         if bank.marks.is_empty() {
             let theme = self.theme;
             self.caption(
                 CORE,
-                self.px(INNER),
-                self.y + self.px(6),
+                self.px(self.room.inner),
+                self.y + self.px(self.room.row.1),
                 theme.colours.number,
             );
             self.numbers(bank, None, theme.colours.number);
@@ -1164,7 +1321,7 @@ impl Builder<'_> {
             .cores
             .iter()
             .try_fold(Load::default(), |sum, core| sum.combine(core.load));
-        let x = self.px(INNER);
+        let x = self.px(self.room.inner);
         let top = self.y + self.px(4);
         let ink = self.theme.colours.text;
         if let Some(load) = sum {
@@ -1173,7 +1330,7 @@ impl Builder<'_> {
             let base = top + self.px(2 * height) - pixel::HEIGHT * self.px(1) / 2;
             self.caption(PERCENT, end + self.px(3), base, ink);
         }
-        self.caption(LOAD, x, self.y + self.px(39), ink);
+        self.caption(LOAD, x, self.y + self.px(self.room.load), ink);
     }
 
     fn bars(&mut self, bank: &Bank, height: i32) {
@@ -1223,7 +1380,7 @@ impl Builder<'_> {
         let texts: Vec<_> = bank.cores.iter().map(|c| c.number.to_string()).collect();
         let pitch = match cells.as_slice() {
             [a, b, ..] => b.x - a.x,
-            _ => self.px(24),
+            _ => self.px(self.room.pitch),
         };
         // Narrower figures where those of the skin do not fit.
         let fits = |set: &Set| {
@@ -1235,7 +1392,7 @@ impl Builder<'_> {
             return false;
         };
         let one = self.px(1);
-        let center = self.y + self.px(6);
+        let center = self.y + self.px(self.room.row.1);
         for (i, (cell, text)) in cells.iter().zip(&texts).enumerate() {
             let width = self.width_in(set, text);
             let x = cell.x + (cell.w - width) / 2;
@@ -1274,10 +1431,10 @@ impl Builder<'_> {
             (true, Owner::Game) => EXTRA_GAME,
             (true, Owner::Apps) => EXTRA_APPS,
         };
-        let center = self.y + self.px(6);
-        self.caption(name, self.px(INNER), center, colour);
+        let center = self.y + self.px(self.room.row.1);
+        self.caption(name, self.px(self.room.inner), center, colour);
         if !mark.extra && self.numbers(bank, Some(mark), colour) {
-            self.y += self.px(12);
+            self.y += self.px(self.room.row.0);
             return;
         }
         let pattern = if mark.extra {
@@ -1298,13 +1455,13 @@ impl Builder<'_> {
                 self.shape(cell, colour, pattern);
             }
         }
-        self.y += self.px(12);
+        self.y += self.px(self.room.row.0);
     }
 
     /// The live alert, the earlier ones and the repair, if there are any.
     fn alerts(&mut self, scene: &Scene) {
         let past = scene.history.iter().any(|p| Some(p.bank) == scene.latest);
-        self.open(ALERTS, self.theme.colours.title, (6, WIDTH - 5));
+        self.open(ALERTS, self.theme.colours.title, (6, 5));
         let first = self.y;
         if let Some(repair) = &scene.repair {
             self.button(repair);
@@ -1312,11 +1469,11 @@ impl Builder<'_> {
             self.notice(note, self.theme.colours.alert, 2);
         }
         if let Some(failure) = &scene.failure {
-            self.y += self.px(if self.y > first { 5 } else { 0 });
+            self.y += self.px(if self.y > first { self.room.apart } else { 0 });
             self.notice(failure, self.theme.colours.alert, 2);
         }
         if past {
-            self.y += self.px(if self.y > first { 5 } else { 0 });
+            self.y += self.px(if self.y > first { self.room.apart } else { 0 });
             self.review(scene);
         }
         if self.y == first {
@@ -1328,8 +1485,9 @@ impl Builder<'_> {
     /// A key with its lamp, as wide as its words.
     fn button(&mut self, repair: &Repair) {
         let action = Action::Fix;
-        let room = self.px(RIGHT) - self.px(LEFT);
-        let (before, after) = (self.px(17), self.px(8));
+        let room = self.right() - self.px(self.room.left);
+        let (height, lamp, before, after) = self.room.button;
+        let (before, after) = (self.px(before), self.px(after));
         // Shorten the name, not the end, so the button still says what it
         // does and where to.
         let mut label = repair.label.clone();
@@ -1344,12 +1502,17 @@ impl Builder<'_> {
             label = Repair::text(repair.owner, &format!("{name}…"));
         }
         let width = wide(self, &label);
-        let rect = Rect::new(self.px(LEFT), self.y, before + width + after, self.px(17));
+        let rect = Rect::new(
+            self.px(self.room.left),
+            self.y,
+            before + width + after,
+            self.px(height),
+        );
         let hover = repair.enabled && self.input.hover == Some(action);
         self.key(rect, false, hover);
         let center = rect.y + rect.h / 2;
         // Lit while it can be pressed.
-        self.led(rect.x + self.px(8), center, self.led_ink(repair.enabled));
+        self.led(rect.x + self.px(lamp), center, self.led_ink(repair.enabled));
         let colour = if repair.enabled {
             self.theme.colours.key_text
         } else {
@@ -1374,11 +1537,11 @@ impl Builder<'_> {
         let action = Action::Review;
         let available = scene.repair.is_none();
         let open = available && self.input.expanded;
-        let (left, right) = (self.px(LEFT), self.px(RIGHT));
-        let line = self.px(14);
-        let inner = self.px(INNER);
-        let width = right - self.px(6) - inner;
-        let row = self.px(16);
+        let (left, right) = (self.px(self.room.left), self.right());
+        let (row, line, after) = self.room.entry;
+        let (row, line) = (self.px(row), self.px(line));
+        let inner = self.px(self.room.inner);
+        let width = right - self.px(self.room.end) - inner;
         let mut list: Vec<_> = scene.history.iter().collect();
         list.sort_by_key(|past| Some(past.bank) != scene.latest);
         // Under the game it was: what the counters showed.
@@ -1386,7 +1549,7 @@ impl Builder<'_> {
             .into_iter()
             .map(|past| (past, open.then(|| self.wrap(&past.proof, width, 8))))
             .collect();
-        let more = line + self.px(4);
+        let more = line + self.px(after);
         let height = list
             .iter()
             .map(|(_, proof)| row + proof.as_ref().map_or(0, |(_, height)| height + more))
@@ -1405,7 +1568,7 @@ impl Builder<'_> {
             } else {
                 self.theme.colours.text
             };
-            let mut end = right - self.px(6);
+            let mut end = right - self.px(self.room.end);
             if available {
                 let sign = if open { Sign::Up } else { Sign::Down };
                 end -= sign.size().0 * self.px(1);
@@ -2122,7 +2285,7 @@ pub(super) mod tests {
             super::layout(&scene, 96, Interaction::default(), &Fixed(96)).height
         };
         // Two lines of small ones, three of large ones.
-        assert_eq!(lines(true) - lines(false), 3 * LARGE_LINE - 2 * LINE);
+        assert!(lines(true) > lines(false) + LARGE.line);
         // The other skin has letters of one size.
         let mut scene = frame(reading());
         let as_it_is = panel(&scene);

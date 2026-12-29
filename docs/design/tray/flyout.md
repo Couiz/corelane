@@ -1,4 +1,4 @@
-312 px, drawn as a stack of classic Winamp windows. Everything is drawn in code, from the colors and switches of a [skin](skins.md). Two are built in:
+312 px, or 352 with larger letters, drawn as a stack of classic Winamp windows. Everything is drawn in code, from the colors and switches of a [skin](skins.md). Two are built in:
 
 - **corelane**, the default: flat slate windows with thin lines, cyan bars in split rows, white caps, no dots, no glow, the letters of Visitor TT2 BRK. The measure is how well it reads and how little it costs to draw.
 - **Classic**: metal, bevels, gold stripes, glowing words. Nothing is copied from a skin of Winamp. The measure is the 2.91 base skin, never general taste: a change has to bring a proportion, weight or color closer to it.
@@ -11,7 +11,7 @@ All skins have the same windows, contents and keys in the same order. One look f
 | One per bank | Mean load in digits, bars with a gold scale, numbers of the cores, Assigned and Extra marks |
 | ALERTS | “No alerts”, or repair as a silver button with a green lamp, live alert, earlier alerts as a list with the time on the right |
 
-The parts of Classic. The corelane skin has the same measures, without what its switches turn off:
+The parts of Classic. The corelane skin has the same measures, without what its switches turn off. With larger letters, displays, keys, rows and what is free around words grow too:
 
 | Part | Measure in pixels of the skin |
 |---|---|

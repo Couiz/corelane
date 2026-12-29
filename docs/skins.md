@@ -4,7 +4,7 @@ A skin says what corelane's icon and its [core map](commands.md#the-icon-and-its
 
 | corelane | Classic |
 | -------- | ------- |
-| <img src="../assets/skins/corelane.png" width="312" alt="The core map in the corelane skin: flat and dark, with cyan bars"> | <img src="../assets/skins/classic.png" width="312" alt="The core map in the Classic skin: metal windows with green and red bars"> |
+| <img src="../assets/skins/corelane.png" width="352" alt="The core map in the corelane skin: flat and dark, with cyan bars"> | <img src="../assets/skins/classic.png" width="312" alt="The core map in the Classic skin: metal windows with green and red bars"> |
 
 To change the skin, right-click the icon and choose one under **Skin**.
 
@@ -94,7 +94,7 @@ The icon has darker colours on a light taskbar. They are worked out from the oth
 
 ## Size of the letters
 
-Right-click the icon and choose **Skin**, **Large letters** to change between the larger and the smaller letters. The larger ones are what you get at first. The choice is yours and not that of a skin: it stays when you change skins, and holds for every skin with `letters = "visitor"`. The classic letters have one size.
+Right-click the icon and choose **Skin**, **Large letters** to change between the larger and the smaller letters. The map gets larger with them. They are what you get at first. The choice is yours and not that of a skin: it stays when you change skins, and holds for every skin with `letters = "visitor"`. The classic letters have one size.
 
 At some scales of the screen, such as 150%, the letters are as large as there is room for either way. Numbers of cores are smaller where many cores are in one row.
 
