@@ -468,28 +468,29 @@ fn folder() -> Result<PathBuf, String> {
     paths::skins_folder().map_err(text::no_settings_folder)
 }
 
-/// Why `corelane skin` did not do something.
-struct Refusal {
-    said: String,
-    /// Whether it only took too long, and may have done it.
-    late: bool,
-}
-
 /// Has `corelane skin` do something in the person's folder, without
 /// administrator rights, or says why it was not done.
-fn ask(command: &str, arguments: &[&str], what: &str) -> Result<(), Refusal> {
+fn ask(command: &str, arguments: &[&str], what: &str) -> Result<(), String> {
     let mut all = vec!["skin", command];
     all.extend(arguments);
     let all: Vec<_> = all.into_iter().map(OsStr::new).collect();
-    let (why, late) = match unelevated::corelane(&all) {
+    let why = match unelevated::corelane(&all) {
         Ok(true) => return Ok(()),
-        Ok(false) => ("corelane.exe could not do it".to_owned(), false),
-        Err(error) => (error.to_string(), error.is_late()),
+        Ok(false) => "corelane.exe could not do it".to_owned(),
+        // As it can with a folder on a server. Whether it was done after all
+        // shows in the folder. A file that is there by now may be somebody
+        // else's, so none is taken for the one that was asked for.
+        Err(error) if error.is_late() => {
+            return Err(format!(
+                "{what}: corelane.exe takes too long. It may still be done in a moment. Look \
+                 in the menu under Skin."
+            ));
+        }
+        Err(error) => error.to_string(),
     };
-    let said = format!(
+    Err(format!(
         "{what}: {why}.\n\nIt can be done in a terminal instead:\n\ncorelane skin {command}"
-    );
-    Err(Refusal { said, late })
+    ))
 }
 
 /// Makes a skin that looks like the one of this name and opens it in the
@@ -499,18 +500,11 @@ fn ask(command: &str, arguments: &[&str], what: &str) -> Result<(), Refusal> {
 pub(super) fn make(from: &str) -> (Option<String>, Result<(), String>) {
     let made = folder().and_then(|folder| {
         let name = files::free_name(&folder);
-        let asked = ask(
+        ask(
             "new",
             &[&name, "--from", from],
             "A new skin could not be made",
-        );
-        // It may be there although corelane.exe took too long to say so, as
-        // it can with a folder on a server.
-        if let Err(refusal) = asked
-            && !(refusal.late && files::read(&folder, &name).is_ok())
-        {
-            return Err(refusal.said);
-        }
+        )?;
         Ok((files::path(&folder, &name), name))
     });
     match made {
@@ -524,8 +518,7 @@ pub(super) fn make(from: &str) -> (Option<String>, Result<(), String>) {
 pub(super) fn open_folder() -> Result<(), String> {
     let folder = folder()?;
     if !folder.is_dir() {
-        ask("folder", &[], "The folder of the skins could not be made")
-            .map_err(|refusal| refusal.said)?;
+        ask("folder", &[], "The folder of the skins could not be made")?;
     }
     open("The folder of the skins", &folder)
 }

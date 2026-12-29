@@ -1,11 +1,13 @@
 //! The program somebody is working with, and what it uses. It is looked for
 //! only while the core map is open and no main program runs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ptr::null_mut;
+use std::time::{Duration, SystemTime};
 
 use corelane_core::meter::{CoreMap, CpuTimes, Front, processor_times, program_name};
 use corelane_core::process::{Image, ProcessError, ProcessKey, System};
+use corelane_core::topology::Cpus;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -32,6 +34,9 @@ const SHELL: &[&str] = &[
 const FRAME: &str = "ApplicationFrameWindow";
 /// How far down the pile of windows to look.
 const DEEPEST: usize = 1000;
+/// In how many looks every process is asked again what it is. Its id may
+/// have passed to another one, or it did not answer the first time.
+const ROUNDS: u32 = 32;
 
 fn class(window: HWND) -> String {
     let mut name = [0; 64];
@@ -75,8 +80,7 @@ fn program_of(window: HWND) -> Option<u32> {
     if SHELL.contains(&class.as_str()) {
         return None;
     }
-    let mut process = owner(window)?;
-    if class == FRAME {
+    let process = if class == FRAME {
         // SAFETY: the class name is terminated, and the rest may be null.
         let inside = unsafe {
             FindWindowExW(
@@ -86,14 +90,26 @@ fn program_of(window: HWND) -> Option<u32> {
                 std::ptr::null(),
             )
         };
-        process = owner(inside).unwrap_or(process);
-    }
+        // Without it the app is not there yet, or no more.
+        owner(inside)?
+    } else {
+        owner(window)?
+    };
     (process != std::process::id()).then_some(process)
 }
 
 fn in_front() -> Option<u32> {
     // SAFETY: no arguments.
     program_of(unsafe { GetForegroundWindow() })
+}
+
+/// Whether a window of another program has a title.
+///
+/// Not for one of this program: Windows would ask the thread of that window,
+/// which may be waiting for this one to end.
+fn titled(window: HWND) -> bool {
+    // SAFETY: this takes any window, also one that is gone by now.
+    unsafe { GetWindowTextLengthW(window) > 0 }
 }
 
 /// The process of the uppermost window of a program. The click that opened
@@ -113,16 +129,14 @@ fn uppermost() -> Option<u32> {
         // SAFETY: as above.
         let small = unsafe { IsIconic(window) } != 0;
         // SAFETY: as above.
-        let titled = unsafe { GetWindowTextLengthW(window) } > 0;
-        // SAFETY: as above.
         let style = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) };
         let has = |bit: u32| isize::try_from(bit).is_ok_and(|bit| style & bit != 0);
         if visible
             && !small
-            && titled
             && !has(WS_EX_TOOLWINDOW)
             && !cloaked(window)
             && let Some(process) = program_of(window)
+            && titled(window)
         {
             if !has(WS_EX_TOPMOST) {
                 return Some(process);
@@ -138,8 +152,36 @@ fn uppermost() -> Option<u32> {
 /// What was read about a program the last time.
 struct Before {
     image: Image,
+    /// When, in the ticks in which Windows counts.
+    taken: u64,
     processors: Vec<CpuTimes>,
     times: BTreeMap<ProcessKey, u64>,
+    /// Where it was allowed to run.
+    cpus: Option<Cpus>,
+}
+
+impl Before {
+    /// How long the processes ran since then. One that is new spent all of
+    /// its time since. What one took that has ended is lost with it.
+    fn spent(&self, now: &BTreeMap<ProcessKey, u64>) -> Option<u64> {
+        now.iter().try_fold(0_u64, |sum, (key, time)| {
+            let then = match self.times.get(key) {
+                Some(then) => *then,
+                None if key.created >= self.taken => 0,
+                // It was there and could not be read.
+                None => return None,
+            };
+            sum.checked_add(time.checked_sub(then)?)
+        })
+    }
+}
+
+/// Now, in the 100-nanosecond ticks since 1601 in which Windows counts.
+fn ticks() -> u64 {
+    const EPOCH: Duration = Duration::from_hours(134_774 * 24);
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let now = now.unwrap_or_default() + EPOCH;
+    u64::try_from(now.as_nanos() / 100).unwrap_or_default()
 }
 
 /// Follows the program in front from one look to the next.
@@ -147,8 +189,10 @@ struct Before {
 pub(super) struct Watch {
     /// Its process, which stays the answer while the desktop is in front.
     process: Option<u32>,
-    /// What every process is, as far as Windows says. Asked once for each.
+    /// What every process is, as far as Windows says.
     known: BTreeMap<u32, Option<(ProcessKey, Image)>>,
+    /// Counts the looks.
+    round: u32,
     before: Option<Before>,
 }
 
@@ -167,19 +211,26 @@ impl Watch {
     }
 
     fn read(&mut self, map: &CoreMap, process: u32) -> Option<(Front, bool)> {
-        let listed = System.list().ok()?;
+        let listed: BTreeSet<_> = System.list().ok()?.into_iter().collect();
         self.known.retain(|id, _| listed.contains(id));
+        self.round = (self.round + 1) % ROUNDS;
         for id in listed {
-            self.known.entry(id).or_insert_with(|| {
-                let details = System.details(id).ok()?;
-                Some((details.process, details.image?))
-            });
+            // Ids are multiples of four.
+            let due = id == process || id / 4 % ROUNDS == self.round;
+            if due || !self.known.contains_key(&id) {
+                let details = System.details(id).ok();
+                let found = details.and_then(|found| Some((found.process, found.image?)));
+                self.known.insert(id, found);
+            }
         }
         let (key, image) = self.known.get(&process)?.clone()?;
+        // Before anything is read: what starts in between is new next time.
+        let taken = ticks();
         let processors = processor_times().ok()?;
         let mut times = BTreeMap::new();
         let mut limits = Vec::new();
         let mut gone = Vec::new();
+        let mut whole = true;
         for (key, other) in self.known.values().flatten() {
             if *other != image {
                 continue;
@@ -190,26 +241,29 @@ impl Watch {
                     limits.push((read.cpu_sets, read.affinity));
                 }
                 Err(ProcessError::Gone) => gone.push(key.pid),
-                Err(_) => {}
+                Err(_) => whole = false,
             }
         }
         // Another process may have the id by now.
-        for id in gone {
-            self.known.remove(&id);
+        for id in &gone {
+            self.known.remove(id);
+        }
+        if gone.contains(&process) {
+            return None;
         }
         let before = self.before.take().filter(|before| before.image == image);
         let first = before.is_none();
-        let time = before.as_ref().and_then(|before| {
-            let spent = |(key, now): (&ProcessKey, &u64)| now.checked_sub(*before.times.get(key)?);
-            times.iter().filter_map(spent).reduce(u64::saturating_add)
-        });
-        let start = before.map_or_else(Vec::new, |before| before.processors);
-        let usage = map.usage(
-            limits.iter().map(|(sets, affinity)| (sets, *affinity)),
-            time,
-            &start,
-            &processors,
-        );
+        let limits = limits.iter().map(|(sets, affinity)| (sets, *affinity));
+        let mut usage = map.usage(limits).filter(|_| whole);
+        let cpus = usage.map(|usage| usage.cpus);
+        if let (Some(usage), Some(before)) = (&mut usage, &before)
+            // Time spent elsewhere says nothing about where it is now.
+            && before.cpus == cpus
+        {
+            let spent = before.spent(&times);
+            usage.load =
+                spent.and_then(|time| usage.cpus.load(time, &before.processors, &processors));
+        }
         let front = Front {
             name: program_name(Some(&image)),
             since: key.created,
@@ -217,8 +271,10 @@ impl Watch {
         };
         self.before = Some(Before {
             image,
+            taken,
             processors,
             times,
+            cpus,
         });
         Some((front, first))
     }
@@ -265,11 +321,79 @@ mod tests {
     }
 
     #[test]
+    fn new_processes_count_in_full_and_unknown_ones_make_it_unknown() {
+        let key = |pid, created| ProcessKey { pid, created };
+        let before = Before {
+            image: Image::Name("a.exe".into()),
+            taken: 100,
+            processors: Vec::new(),
+            times: BTreeMap::from([(key(4, 1), 50), (key(8, 2), 70)]),
+            cpus: None,
+        };
+        let spent = |now: &[(ProcessKey, u64)]| before.spent(&now.iter().copied().collect());
+        assert_eq!(spent(&[(key(4, 1), 60), (key(8, 2), 75)]), Some(15));
+        assert_eq!(spent(&[(key(4, 1), 60)]), Some(10));
+        assert_eq!(spent(&[(key(4, 1), 50), (key(12, 130), 90)]), Some(90));
+        // The id of one that ended, taken by a new one.
+        assert_eq!(spent(&[(key(4, 120), 30)]), Some(30));
+        assert_eq!(spent(&[(key(4, 1), 60), (key(12, 90), 5)]), None);
+        assert_eq!(spent(&[(key(4, 1), 40)]), None);
+    }
+
+    #[test]
+    fn an_id_that_changed_hands_is_noticed() {
+        let Some(map) = CoreMap::of(&topology::detect().unwrap()) else {
+            return;
+        };
+        let own = std::process::id();
+        let mut watch = Watch::default();
+        // It did not answer before, and it was another program before that.
+        for wrong in [
+            None,
+            Some((
+                ProcessKey {
+                    pid: own,
+                    created: 1,
+                },
+                Image::Name("other.exe".into()),
+            )),
+        ] {
+            watch.known.insert(own, wrong);
+            let (front, _) = watch.read(&map, own).unwrap();
+            assert!(front.name.starts_with("corelane"), "{}", front.name);
+        }
+        // Others get their turn.
+        let other = watch
+            .known
+            .iter()
+            .find(|(id, known)| **id != own && known.is_some());
+        let id = *other.unwrap().0;
+        watch.known.insert(id, None);
+        for _ in 0..ROUNDS {
+            watch.read(&map, own).unwrap();
+        }
+        assert!(watch.known.get(&id).is_none_or(Option::is_some));
+    }
+
+    #[test]
     fn neither_this_program_nor_the_desktop_is_in_front() {
         for process in [in_front(), uppermost()].into_iter().flatten() {
             assert_ne!(process, std::process::id());
         }
         assert_eq!(program_of(null_mut()), None);
+        // SAFETY: the class name is terminated, and the rest may be null.
+        let taskbar = unsafe {
+            FindWindowExW(
+                null_mut(),
+                null_mut(),
+                w!("Shell_TrayWnd"),
+                std::ptr::null(),
+            )
+        };
+        if !taskbar.is_null() {
+            assert!(owner(taskbar).is_some());
+            assert_eq!(program_of(taskbar), None);
+        }
     }
 
     /// Run by hand for the figures: what a look costs.

@@ -111,7 +111,7 @@ impl Cpus {
         self.numbers().count()
     }
 
-    fn numbers(self) -> impl Iterator<Item = usize> {
+    pub(crate) fn numbers(self) -> impl Iterator<Item = usize> {
         (0..64).filter(move |n| self.0 >> n & 1 == 1)
     }
 

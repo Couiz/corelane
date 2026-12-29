@@ -779,9 +779,7 @@ impl App {
             } else {
                 meter::Bars::Still
             };
-            if std::mem::replace(&mut bench.bars, bars) != bars {
-                // The program in front is only looked for while it is open.
-                bench.poke |= open;
+            if bench.follow(bars) {
                 self.shared.bench_wake.notify_one();
             }
             (bench.view.clone(), bars == meter::Bars::Moving)

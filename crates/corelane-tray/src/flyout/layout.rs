@@ -257,9 +257,21 @@ pub fn layout_within(
         scene.large = false;
         shown = layout(&scene, dpi, input, measure);
     }
-    if shown.height > most && !input.hide_cores {
+    // Also while they are hidden: the key could not show them.
+    let high = if input.hide_cores {
         let mut scene = scene.clone();
         scene.large = false;
+        let input = Interaction {
+            hide_cores: false,
+            ..input
+        };
+        layout(&scene, dpi, input, measure).height
+    } else {
+        shown.height
+    };
+    if high > most {
+        let mut scene = scene.clone();
+        scene.large &= shown.width != scale(SMALL.width, dpi);
         let input = Interaction {
             cramped: true,
             ..input
@@ -1431,7 +1443,12 @@ impl Builder<'_> {
                 let height = pixel::HEIGHT * one;
                 let around = Rect::new(x, center - height / 2, width, height);
                 if self.plain() {
-                    self.bevel(inset(around, -2 * one), colour, colour);
+                    // Clear of the row below.
+                    let free = (self.px(self.room.row.0) - height) / 2;
+                    let around = inset(around, -free.min(2 * one));
+                    let apps = mark.is_some_and(|m| m.owner == Owner::Apps);
+                    let dash = if apps { one } else { 0 };
+                    self.shape(around, colour, Pattern::Outline { width: one, dash });
                 } else if self.theme.style.glow {
                     self.shape(inset(around, -self.px(4)), colour, Pattern::Glow(4));
                 }
@@ -2413,9 +2430,22 @@ pub(super) mod tests {
         // Then the cores give way, and there is nothing smaller than that.
         let least = show(&scene, small.height - 1);
         assert!(least.height < small.height);
-        // The key for them would do nothing that shows.
+        // The key for them would do nothing that shows, also if they are
+        // hidden already.
         let has = |d: &Display| d.targets.iter().any(|t| t.action == Action::Cores);
         assert!(has(&small) && !has(&least));
+        let hidden = |most| {
+            let input = Interaction {
+                hide_cores: true,
+                ..Interaction::default()
+            };
+            layout_within(&scene, 96, input, &Fixed(96), most)
+        };
+        let closed = hidden(small.height);
+        assert!(has(&closed) && closed.width == LARGE.width);
+        let stuck = hidden(small.height - 1);
+        assert!(!has(&stuck));
+        assert_eq!((stuck.width, stuck.height), (closed.width, closed.height));
         assert_eq!(show(&scene, 1), least);
     }
 
@@ -2487,6 +2517,43 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn two_rows_of_numbers_can_be_told_apart_in_a_contrast_theme() {
+        let mut scene = look(BuiltIn::Corelane, &frame(reading()));
+        scene.appearance.contrast = Some(Contrast {
+            canvas: 0x10_10_10,
+            text: 0xff_ff_ff,
+            highlight: 0x20_c0_ff,
+        });
+        let bank = scene.banks.first_mut().unwrap();
+        let mut apps = bank.marks.first().unwrap().clone();
+        apps.owner = Owner::Apps;
+        bank.marks.push(apps);
+        scene.banks.truncate(1);
+        for (large, dpi) in [true, false]
+            .into_iter()
+            .flat_map(|large| [96, 120, 144, 192, 288].map(|dpi| (large, dpi)))
+        {
+            scene.large = large;
+            let shown = super::layout(&scene, dpi, Interaction::default(), &Fixed(dpi));
+            let last = shown
+                .shapes
+                .iter()
+                .rposition(|s| matches!(s.pattern, Pattern::Bar { .. }));
+            let boxes = shown.shapes[last.unwrap() + 2..]
+                .iter()
+                .filter_map(|s| match s.pattern {
+                    Pattern::Outline { dash, .. } => Some((s.rect, dash > 0)),
+                    _ => None,
+                });
+            let (dashed, whole): (Vec<_>, Vec<_>) = boxes.partition(|(_, dash)| *dash);
+            assert_eq!((whole.len(), dashed.len()), (8, 8), "at {dpi}");
+            for ((above, _), (below, _)) in whole.iter().zip(&dashed) {
+                assert!(above.bottom() <= below.y, "at {dpi}: {above:?} {below:?}");
+            }
+        }
+    }
+
+    #[test]
     fn the_pin_tells_its_state_in_a_contrast_theme() {
         let mut scene = look(BuiltIn::Corelane, &frame(reading()));
         scene.appearance.contrast = Some(Contrast {
@@ -2515,6 +2582,8 @@ pub(super) mod tests {
     #[test]
     fn only_what_changed_is_painted_again() {
         use crate::scene::tests::contention;
+        use corelane_core::meter::Usage;
+        use corelane_core::topology::Cpus;
         let mut bench = BenchView::default();
         for r in [contention(0), reading()] {
             take(&mut bench, r);
@@ -2526,6 +2595,7 @@ pub(super) mod tests {
             let mut show = |seconds, busy, hover, parked| {
                 scene.played = Some(std::time::Duration::from_secs(seconds));
                 scene.share = Some(Share { on: busy, of: 100 });
+                scene.usage.as_mut().unwrap().load = Some(Load { busy, total: 100 });
                 for bank in &mut scene.banks {
                     for core in &mut bank.cores {
                         core.load = Load { busy, total: 100 };
@@ -2555,6 +2625,37 @@ pub(super) mod tests {
                     crate::flyout::repaint(&new, part, &mut pixels);
                 }
                 assert_eq!(pixels, crate::flyout::paint(&new));
+            }
+            // Whatever comes and goes on the line of the threads.
+            let usage = |cpus: &[u8], load: Option<u64>| {
+                let mut scene = scene.clone();
+                scene.usage = Some(Usage {
+                    cpus: Cpus::of(cpus.iter().copied()).unwrap(),
+                    cores: None,
+                    load: load.map(|busy| Load { busy, total: 100 }),
+                });
+                super::layout(&scene, dpi, Interaction::default(), &Fixed(dpi))
+            };
+            let all: Vec<u8> = (0..32).collect();
+            let odd: Vec<u8> = (1..32).step_by(2).collect();
+            let looks = [
+                usage(&all, None),
+                usage(&all, Some(9)),
+                usage(&all, Some(74)),
+                usage(&all, Some(100)),
+                usage(&[0, 1, 16], Some(9)),
+                usage(&odd, None),
+            ];
+            for pair in looks.windows(2) {
+                let (old, new) = (&pair[0], &pair[1]);
+                let Some(parts) = new.damage(old) else {
+                    continue;
+                };
+                let mut pixels = crate::flyout::paint(old);
+                for part in parts {
+                    crate::flyout::repaint(new, part, &mut pixels);
+                }
+                assert_eq!(pixels, crate::flyout::paint(new));
             }
             // Text that Windows wrote would be painted over.
             scene.title = "Ведьмак".into();

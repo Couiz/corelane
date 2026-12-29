@@ -342,49 +342,6 @@ fn issue(alert: &Alert, names: Names, program: &str) -> String {
     }
 }
 
-/// The cores the program of the title is held to, if there are any in this
-/// bank.
-fn held(usage: Option<Usage>, cores: &[CoreReading]) -> Option<Mark> {
-    let to = usage?.cores?;
-    let cells: Vec<_> = cores.iter().map(|core| to.has(core.number)).collect();
-    cells.contains(&true).then_some(Mark {
-        owner: Owner::Game,
-        extra: false,
-        cells,
-    })
-}
-
-fn placed(game: &GameReading, bank: usize, finding: &Finding) -> Vec<Mark> {
-    let mut marks = Vec::new();
-    let home = Some(bank) != game.aside.bank();
-    let (own, other, owner, visitor) = if home {
-        (&game.game_sets, &game.app_sets, Owner::Game, Owner::Apps)
-    } else {
-        (&game.app_sets, &game.game_sets, Owner::Apps, Owner::Game)
-    };
-    if let Assignment::Known { assigned, .. } = own {
-        marks.push(Mark {
-            owner,
-            extra: false,
-            cells: assigned.clone(),
-        });
-    }
-    if matches!(
-        (home, finding),
-        (true, Finding::Alert(Alert::Contention { .. }))
-            | (false, Finding::Alert(Alert::Spill { .. }))
-    ) && let Assignment::Known { extra, .. } = other
-        && extra.contains(&true)
-    {
-        marks.push(Mark {
-            owner: visitor,
-            extra: true,
-            cells: extra.clone(),
-        });
-    }
-    marks
-}
-
 /// The marks of a bank: its number and its cores.
 fn marks(
     game: Option<&GameReading>,
@@ -392,18 +349,46 @@ fn marks(
     (bank, cores): (usize, &[CoreReading]),
     finding: &Finding,
 ) -> Vec<Mark> {
-    let mut marks = game.map_or_else(Vec::new, |game| placed(game, bank, finding));
-    let Some(mark) = held(usage, cores) else {
-        return marks;
-    };
-    if game.is_none_or(|g| g.game_sets == Assignment::Absent) {
-        // The program in front, or a main one without a bank of its own.
-        marks.insert(0, mark);
-    } else if let Some(own) = marks.first_mut().filter(|m| m.owner == Owner::Game) {
-        // A hard affinity may leave less than the CPU Sets do.
-        for (lit, held) in own.cells.iter_mut().zip(&mark.cells) {
-            *lit &= held;
+    let mut marks = Vec::new();
+    let mut mark = |owner, extra: bool, cells: Vec<bool>| {
+        if !extra || cells.contains(&true) {
+            marks.push(Mark {
+                owner,
+                extra,
+                cells,
+            });
         }
+    };
+    let aside = game.is_some_and(|game| Some(bank) == game.aside.bank());
+    // What the main program has on the wrong bank, while that is a problem.
+    let astray = game.and_then(|game| match (&game.game_sets, finding) {
+        (Assignment::Known { extra, .. }, Finding::Alert(Alert::Spill { .. })) if aside => {
+            Some(extra.clone()).filter(|extra| extra.contains(&true))
+        }
+        _ => None,
+    });
+    // Where the program of the title may run, if that is not everywhere. The
+    // one in front is marked like a main one.
+    if astray.is_none()
+        && let Some(to) = usage.and_then(|usage| usage.cores)
+    {
+        let cells: Vec<_> = cores.iter().map(|core| to.has(core.number)).collect();
+        if cells.contains(&true) {
+            mark(Owner::Game, false, cells);
+        }
+    }
+    if let Some(Assignment::Known {
+        assigned, extra, ..
+    }) = game.map(|game| &game.app_sets)
+    {
+        if aside {
+            mark(Owner::Apps, false, assigned.clone());
+        } else if matches!(finding, Finding::Alert(Alert::Contention { .. })) {
+            mark(Owner::Apps, true, extra.clone());
+        }
+    }
+    if let Some(extra) = astray {
+        mark(Owner::Game, true, extra);
     }
     marks
 }
@@ -969,6 +954,11 @@ pub(crate) mod tests {
         game.home = Home::Lower;
         game.aside = Home::Upper;
         game.name = "Editor".into();
+        game.usage = Some(Usage {
+            cpus: Cpus::of(16..32).unwrap(),
+            cores: Some(Cores::of(8..16)),
+            load: None,
+        });
         r
     }
 
@@ -1054,14 +1044,52 @@ pub(crate) mod tests {
                 vec![(Owner::Game, only(1)), (Owner::Apps, vec![true; 8])],
             ]
         );
-        // Less than its CPU Sets allow.
-        let mut r = reading();
-        let usage = r.game.as_mut().unwrap().usage.as_mut().unwrap();
-        usage.cores = Some(Cores::of([3]));
+        // What counts is where it may run, not what its rule asks for: a hard
+        // affinity may leave less, or even the other bank.
+        let marked = |cores| {
+            let mut r = reading();
+            r.game.as_mut().unwrap().usage.as_mut().unwrap().cores = cores;
+            frame(r).banks.iter().map(of).collect::<Vec<_>>()
+        };
+        let apps = (Owner::Apps, vec![true; 8]);
         assert_eq!(
-            of(frame(r).banks.first().unwrap()),
-            [(Owner::Game, only(3))]
+            marked(Some(Cores::of([3]))),
+            [vec![(Owner::Game, only(3))], vec![apps.clone()]]
         );
+        assert_eq!(
+            marked(Some(Cores::of([9]))),
+            [vec![], vec![(Owner::Game, only(1)), apps.clone()]]
+        );
+        assert_eq!(marked(None), [vec![], vec![apps]]);
+    }
+
+    #[test]
+    fn extra_marks_are_those_the_repair_is_about() {
+        let known = |extra: Vec<bool>| Assignment::Known {
+            assigned: vec![true; 8],
+            extra,
+            offenders: vec![],
+        };
+        for apps in [Assignment::Absent, known(vec![false; 8])] {
+            let mut r = reading();
+            let game = r.game.as_mut().unwrap();
+            game.a = Bounds { min: 80, max: 80 };
+            game.game_sets = known([vec![true; 2], vec![false; 6]].concat());
+            game.app_sets = apps;
+            game.usage.as_mut().unwrap().cores = Some(Cores::of([0, 8]));
+            let scene = frame(r);
+            let lower = scene.banks.last().unwrap();
+            let own: Vec<_> = lower
+                .marks
+                .iter()
+                .filter(|m| m.owner == Owner::Game)
+                .collect();
+            let [extra] = own.as_slice() else {
+                panic!("{own:?}");
+            };
+            assert!(extra.extra);
+            assert_eq!(extra.cells, [vec![true; 2], vec![false; 6]].concat());
+        }
     }
 
     #[test]

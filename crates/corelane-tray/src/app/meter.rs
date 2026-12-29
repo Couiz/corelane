@@ -99,6 +99,7 @@ pub(super) enum Bars {
 }
 
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)] // Each is a request of its own.
 pub(super) struct Bench {
     pub(super) view: BenchView,
     pub(super) roster: Roster,
@@ -113,6 +114,9 @@ pub(super) struct Bench {
     pub(super) stale: bool,
     /// Whether to look at the cores between two samples.
     pub(super) bars: Bars,
+    /// The core map was opened, and nobody has looked for the program in
+    /// front since.
+    unseen: bool,
 }
 
 impl Bench {
@@ -140,6 +144,20 @@ impl Bench {
         {
             self.roster = roster;
         }
+    }
+
+    /// Follows whether the core map is open. Returns whether that is new.
+    pub(super) fn follow(&mut self, bars: Bars) -> bool {
+        if std::mem::replace(&mut self.bars, bars) == bars {
+            return false;
+        }
+        if bars == Bars::Moving {
+            // What was in front the last time may not be by now.
+            self.view.front = None;
+            self.unseen = true;
+            self.poke = true;
+        }
+        true
     }
 
     /// Takes a new roster. The engine lets go of every process when it
@@ -332,6 +350,9 @@ fn run(shared: &Shared) {
         }
         let mode = bench.mode;
         let open = bench.bars == Bars::Moving;
+        if std::mem::take(&mut bench.unseen) {
+            watch.rest();
+        }
         let roster = if mode == Mode::Running {
             bench.roster.clone()
         } else {
@@ -380,7 +401,8 @@ fn run(shared: &Shared) {
             // How much it uses takes a second look, which need not wait.
             let first = front.as_ref().is_some_and(|(_, first)| *first);
             bench.poke |= first;
-            let front = front.map(|(front, _)| front);
+            // Opened again in the meantime: the next look finds it.
+            let front = front.map(|(front, _)| front).filter(|_| !bench.unseen);
             changed |= bench.view.front != front;
             bench.view.front = front;
         }
@@ -448,6 +470,19 @@ mod tests {
         assert!(bench.settle(Err(())));
         assert!(bench.view.reading.is_none());
         assert!(!bench.settle(Err(())));
+    }
+
+    #[test]
+    fn a_map_opened_again_starts_with_nobody_in_front() {
+        let mut bench = Bench::default();
+        assert!(!bench.follow(Bars::Still));
+        assert!(bench.follow(Bars::Moving) && bench.unseen && bench.poke);
+        assert!(!bench.follow(Bars::Moving));
+        bench.unseen = false;
+        bench.view.front = Some(crate::scene::tests::front());
+        assert!(bench.follow(Bars::Still) && !bench.unseen);
+        assert!(bench.follow(Bars::Moving) && bench.unseen);
+        assert_eq!(bench.view.front, None);
     }
 
     #[test]

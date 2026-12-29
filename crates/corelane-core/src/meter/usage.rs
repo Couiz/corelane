@@ -36,7 +36,7 @@ pub struct Usage {
     /// it has neither.
     pub cpus: Cpus,
     /// The cores those are on, if the program is held to a part of the
-    /// processors and Windows said so.
+    /// processors.
     pub cores: Option<Cores>,
     /// Its time out of the time of those processors, if both are known.
     pub load: Option<Load>,
@@ -60,15 +60,12 @@ pub fn program_name(image: Option<&Image>) -> String {
 }
 
 impl CoreMap {
-    /// What processes with these CPU Sets and hard affinities use, which took
-    /// this much time between two snapshots. Nothing if there are no
-    /// processes.
+    /// Where processes with these CPU Sets and hard affinities may run.
+    /// Nothing if there are no processes. How much they take is not known
+    /// yet: see [`Cpus::load`].
     pub fn usage<'a>(
         &self,
         limits: impl IntoIterator<Item = (&'a CpuSetIds, Option<u64>)>,
-        time: Option<u64>,
-        before: &[CpuTimes],
-        after: &[CpuTimes],
     ) -> Option<Usage> {
         let cores = || self.banks().flat_map(|bank| &bank.cores);
         let mask = |sets: Option<&CpuSetIds>| {
@@ -92,21 +89,32 @@ impl CoreMap {
         let cpus = Cpus::of(processors.copied().filter(within))?;
         let on = cores().filter(|core| core.processors.iter().any(within));
         let on = (allowed != all).then(|| Cores::of(on.map(|core| core.number)));
-        // The same time went by on each of them. A counter that went back
-        // does not say how much.
-        let mut spans = before.iter().zip(after);
-        let span = spans.find_map(|(before, after)| Some(after.since(*before)?.total));
-        let load = time.zip(span).and_then(|(time, span)| {
-            let total = span.checked_mul(u64::try_from(cpus.count()).ok()?)?;
-            (total > 0).then_some(Load {
-                busy: time.min(total),
-                total,
-            })
-        });
         Some(Usage {
             cpus,
             cores: on,
-            load,
+            load: None,
+        })
+    }
+}
+
+impl Cpus {
+    /// How much of these processors a program took that ran for this long
+    /// between two snapshots.
+    pub fn load(self, time: u64, before: &[CpuTimes], after: &[CpuTimes]) -> Option<Load> {
+        // Windows now and then takes some time back from a counter. About
+        // as much went by on that processor as on the others.
+        let mut spans = self.numbers().filter_map(|at| {
+            let span = after.get(at)?.since(*before.get(at)?)?.total;
+            (span > 0).then_some(span)
+        });
+        let (known, sum) = spans.try_fold((0_u64, 0_u64), |(known, sum), span| {
+            Some((known + 1, sum.checked_add(span)?))
+        })?;
+        let all = u128::from(sum) * u128::try_from(self.count()).ok()?;
+        let total = u64::try_from(all.checked_div(u128::from(known))?).ok()?;
+        (total > 0).then_some(Load {
+            busy: time.min(total),
+            total,
         })
     }
 }
@@ -131,26 +139,46 @@ mod tests {
             user: 30,
         }; 32];
         let of = |sets: &[CpuSetIds], time| {
-            let usage = map.usage(sets.iter().map(|s| (s, None)), time, &before, &after)?;
-            let load = usage.load.map(|load| (load.busy, load.total));
+            let usage = map.usage(sets.iter().map(|s| (s, None)))?;
+            assert_eq!(usage.load, None);
+            let load = usage.cpus.load(time, &before, &after);
+            let load = load.map(|load| (load.busy, load.total));
             Some((usage.cpus.to_string(), load))
         };
         let shown = |cpus: &str, load| Some((cpus.to_owned(), load));
-        assert_eq!(
-            of(&[ids("2-15")], Some(700)),
-            shown("2-15", Some((700, 1400)))
-        );
+        assert_eq!(of(&[ids("2-15")], 700), shown("2-15", Some((700, 1400))));
         // Several processes, and one that may be anywhere.
         let two = [ids("0-1"), ids("16-23")];
-        assert_eq!(of(&two, Some(1)), shown("0-1,16-23", Some((1, 1000))));
+        assert_eq!(of(&two, 1), shown("0-1,16-23", Some((1, 1000))));
         let free = [ids("0-1"), CpuSetIds::default()];
-        assert_eq!(of(&free, Some(1)), shown("0-31", Some((1, 3200))));
+        assert_eq!(of(&free, 1), shown("0-31", Some((1, 3200))));
         // Never more than there is, and no guess about what is not known.
-        assert_eq!(of(&[ids("4")], Some(900)), shown("4", Some((100, 100))));
-        assert_eq!(of(&[ids("4")], None), shown("4", None));
-        assert_eq!(of(&[], Some(1)), None);
-        let usage = map.usage([(&ids("4"), None)], Some(1), &after, &before);
-        assert_eq!(usage.unwrap().load, None);
+        assert_eq!(of(&[ids("4")], 900), shown("4", Some((100, 100))));
+        assert_eq!(of(&[], 1), None);
+        let four = map.usage([(&ids("4"), None)]).unwrap().cpus;
+        assert_eq!(four.load(1, &after, &before), None);
+        assert_eq!(four.load(1, &before, &before), None);
+        assert_eq!(four.load(1, &[], &[]), None);
+    }
+
+    #[test]
+    fn only_the_processors_of_the_program_say_how_much_time_went_by() {
+        let took = |user| CpuTimes {
+            user,
+            ..CpuTimes::default()
+        };
+        let before = [took(50); 4];
+        let after = [took(130), took(150), took(0), took(150)];
+        let of = |cpus: &[u8], time| {
+            let cpus = Cpus::of(cpus.iter().copied()).unwrap();
+            let load = cpus.load(time, &before, &after)?;
+            Some((load.busy, load.total))
+        };
+        assert_eq!(of(&[1], 90), Some((90, 100)));
+        assert_eq!(of(&[0, 1], 90), Some((90, 180)));
+        // One went back. The others stand for it.
+        assert_eq!(of(&[1, 2, 3], 90), Some((90, 300)));
+        assert_eq!(of(&[2], 90), None);
     }
 
     #[test]
@@ -163,7 +191,7 @@ mod tests {
         };
         let free = CpuSetIds::default();
         let of = |limits: &[(&CpuSetIds, Option<u64>)]| {
-            let usage = map.usage(limits.iter().copied(), None, &[], &[]).unwrap();
+            let usage = map.usage(limits.iter().copied()).unwrap();
             let on = |cores: Cores| (0..16).filter(|n| cores.has(*n)).collect::<Vec<u8>>();
             (usage.cpus.to_string(), usage.cores.map(on))
         };

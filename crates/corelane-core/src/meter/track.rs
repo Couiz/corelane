@@ -9,6 +9,7 @@ pub struct Monitor {
     count: u8,
     home: Home,
     program: Option<Image>,
+    since: u64,
 }
 
 impl Finding {
@@ -46,12 +47,14 @@ impl Monitor {
             self.fixed();
             return;
         };
-        if game.home != self.home || game.root != self.program {
-            // Another program, or one that belongs elsewhere now: what was
-            // found before says nothing about it.
+        if game.home != self.home || game.root != self.program || game.since != self.since {
+            // Another program, the same one started again, or one that
+            // belongs elsewhere now: what was found before says nothing
+            // about it.
             self.fixed();
             self.home = game.home;
             self.program.clone_from(&game.root);
+            self.since = game.since;
         }
         let next = judge(reading);
         if game.g.is_none() && !matches!(next, Finding::Alert(Alert::Parked { .. })) {
@@ -163,6 +166,12 @@ mod tests {
         m.take(&both);
         assert_eq!(m.shown(), &Finding::Alert(Alert::Spill { percent: 50 }));
         m.take(&spill("Second", 50, None));
+        assert_eq!(m.shown(), &Finding::None);
+        // The same one started again is another one too.
+        three(&mut m, &spill("Second", 50, Some(100)));
+        let mut again = spill("Second", 50, None);
+        again.game.as_mut().unwrap().since = 1;
+        m.take(&again);
         assert_eq!(m.shown(), &Finding::None);
         // Nor do its samples count for the next.
         m.take(&spill("Editor", 50, Some(100)));

@@ -296,6 +296,8 @@ struct Baseline {
     times: BTreeMap<ProcessKey, u64>,
     games: BTreeSet<ProcessKey>,
     home: Home,
+    /// Where the games may run.
+    usage: Option<Usage>,
 }
 
 impl Baseline {
@@ -363,33 +365,18 @@ impl Sampler {
         })
     }
 
-    /// What the games use. Where Windows says nothing about one, its rule
-    /// has to do.
-    fn usage(
-        &self,
-        roster: &Roster,
-        time: Option<u64>,
-        before: &[CpuTimes],
-        after: &[CpuTimes],
-    ) -> Option<Usage> {
-        let anywhere = CpuSetIds::default();
-        let mut guessed = false;
+    /// Where the games may run. Nothing if Windows does not say so of each:
+    /// a rule only tells what was asked for.
+    fn usage(&self, roster: &Roster) -> Option<Usage> {
         let mut limits = Vec::new();
         for member in &roster.games {
-            limits.push(match self.latest.get(&member.process) {
-                Some(Ok(read)) => (&read.cpu_sets, read.affinity),
-                Some(Err(ProcessError::Gone)) => continue,
-                _ => {
-                    guessed = true;
-                    (member.target.as_ref().unwrap_or(&anywhere), None)
-                }
-            });
+            match self.latest.get(&member.process) {
+                Some(Ok(read)) => limits.push((&read.cpu_sets, read.affinity)),
+                Some(Err(ProcessError::Gone)) => {}
+                _ => return None,
+            }
         }
-        let mut usage = self.map.usage(limits, time, before, after)?;
-        if guessed {
-            usage.cores = None;
-        }
-        Some(usage)
+        self.map.usage(limits)
     }
 
     fn home(&self, roster: &Roster) -> Home {
@@ -459,11 +446,12 @@ impl Sampler {
             .iter()
             .map(|m| m.process)
             .collect::<BTreeSet<_>>();
-        let current = Baseline {
+        let mut current = Baseline {
             before: tick.before.to_vec(),
             after: tick.after.to_vec(),
             games,
             home: self.home(tick.roster),
+            usage: None,
             times: tick
                 .measured
                 .iter()
@@ -488,6 +476,7 @@ impl Sampler {
             !current.games.contains(key) || matches!(value, Err(ProcessError::Denied))
         });
         self.latest.extend(tick.measured.clone());
+        current.usage = self.usage(tick.roster);
         let previous = self.previous.replace(current)?;
         let current = self.previous.as_ref()?;
         let (upper, lower, split) = match &self.map {
@@ -511,7 +500,13 @@ impl Sampler {
         };
         let game = games_in_interval(&previous, current, &tick, a, b).map(|mut game| {
             game.home = home;
-            game.usage = self.usage(tick.roster, game.g, &previous.before, tick.before);
+            game.usage = current.usage.map(|mut usage| {
+                // Time spent elsewhere says nothing about where it is now.
+                let stayed = previous.usage.is_some_and(|then| then.cpus == usage.cpus);
+                let time = game.g.filter(|_| stayed);
+                usage.load = time.and_then(|g| usage.cpus.load(g, &previous.before, tick.before));
+                usage
+            });
             let sides = self.sides(home, tick.roster);
             if let (Some((own, other)), Some(lower)) = (sides, lower) {
                 game.aside = if std::ptr::eq(other, lower) {
@@ -722,6 +717,29 @@ mod tests {
         }
         // Busy time never goes back.
         assert!(look((380, 30), (380, 29)).is_none());
+    }
+
+    #[test]
+    fn a_share_needs_an_interval_on_the_same_processors() {
+        let mut s = sampler();
+        let r = roster();
+        let mut show = |t, affinity| {
+            let read = Measured {
+                affinity,
+                ..read(t, &[])
+            };
+            let measured = BTreeMap::from([(key(1), Ok(read))]);
+            let usage = tick(&mut s, t, &r, &measured)?.game?.usage?;
+            Some((usage.cpus.to_string(), usage.load.map(|load| load.busy)))
+        };
+        assert_eq!(show(0, None), None);
+        assert_eq!(show(10, None), Some(("0-3".into(), Some(10))));
+        assert_eq!(show(20, Some(1)), Some(("0".into(), None)));
+        assert_eq!(show(30, Some(1)), Some(("0".into(), Some(10))));
+        // What a rule asks for is not what Windows says.
+        let denied = BTreeMap::from([(key(1), Err(ProcessError::Denied))]);
+        let reading = tick(&mut s, 40, &r, &denied).unwrap();
+        assert_eq!(reading.game.unwrap().usage, None);
     }
 
     #[test]
