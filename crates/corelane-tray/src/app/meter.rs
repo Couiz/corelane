@@ -239,8 +239,12 @@ impl Bench {
     /// the next one: a game that starts or ends changes the roster several
     /// times a second, and dropping those samples left the map without
     /// cores.
+    ///
+    /// Nor is one kept from after a pause until every program is back on its
+    /// cores, which the first roster tells.
     fn keeps(&self, mode: Mode) -> bool {
-        !self.reset && !self.stale && self.mode == mode
+        let resuming = self.resuming && mode == Mode::Running;
+        !self.reset && !self.stale && !resuming && self.mode == mode
     }
 
     /// Shows what a pass found. One without a result, because the counters
@@ -656,8 +660,8 @@ mod tests {
         bench.begin();
         assert!(bench.lapsed);
         bench.prepare(&mut None, &mut None);
-        assert!(!bench.lapsed && bench.keeps(Mode::Running));
-        // Only now is every program where it belongs again.
+        // However many are taken before every program is where it belongs.
+        assert!(!bench.lapsed && !bench.keeps(Mode::Running));
         bench.enrol(Roster::default());
         assert!(bench.lapsed && !bench.keeps(Mode::Running));
         bench.begin();

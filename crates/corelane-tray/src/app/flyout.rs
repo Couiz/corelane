@@ -1004,10 +1004,9 @@ impl App {
         self.show();
     }
 
-    fn activate(&self, action: Option<Action>) {
-        let Some(action) = action else {
-            return;
-        };
+    /// Does what a key is for. What it asks of corelane is what it stood for
+    /// when that was looked at: the status may have changed since.
+    fn activate(&self, action: Action, wanted: Option<model::Action>) {
         let Some(frame) = self.flyout.current() else {
             return;
         };
@@ -1017,10 +1016,8 @@ impl App {
         match action {
             Action::Close => self.hide_map(false),
             Action::Play | Action::Pause | Action::Open => {
-                // The status may have changed since the key was drawn.
-                let status = self.shared.status();
-                if let Some(wanted) = wanted(action, &status) {
-                    self.act(wanted, &status, super::By::Menu);
+                if let Some(wanted) = wanted {
+                    self.act(wanted, &self.shared.status(), super::By::Menu);
                 }
             }
             Action::Pin => self.pin(&frame),
@@ -1042,7 +1039,11 @@ impl App {
         let mut input = self.flyout.input.get();
         match key {
             VK_ESCAPE => self.hide_map(false),
-            VK_RETURN | VK_SPACE => self.activate(input.focus),
+            VK_RETURN | VK_SPACE => {
+                if let Some(action) = input.focus {
+                    self.activate(action, wanted(action, &self.shared.status()));
+                }
+            }
             VK_TAB => {
                 // SAFETY: the shift virtual key takes no pointers.
                 let back = unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0;
@@ -1140,8 +1141,8 @@ impl App {
             WM_LBUTTONUP if popup.release() => {}
             WM_LBUTTONUP => {
                 let before = popup.pressed.take();
-                if before.is_some() && before == pressed() {
-                    self.activate(hit());
+                if let Some(key) = before.filter(|key| pressed().as_ref() == Some(key)) {
+                    self.activate(key.action, key.wanted);
                 }
             }
             WM_SETCURSOR => {

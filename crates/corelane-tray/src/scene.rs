@@ -436,7 +436,13 @@ fn marks(
     }) = game.map(|game| &game.app_sets)
     {
         if aside && apart.is_none() {
-            mark(Owner::Apps, false, assigned.clone());
+            // Not what a program on parts of both banks may use as well.
+            let theirs = game.filter(|game| game.home == Home::Both);
+            let theirs = theirs.and_then(|game| game.usage?.cores);
+            let free = |core: &CoreReading| !theirs.is_some_and(|cores| cores.has(core.number));
+            let cells = assigned.iter().zip(cores);
+            let cells = cells.map(|(lit, core)| *lit && free(core)).collect();
+            mark(Owner::Apps, false, cells);
         } else if finding == Finding::Alert(Alert::Contention) {
             mark(Owner::Apps, true, extra.clone());
         }
@@ -1089,7 +1095,10 @@ pub(crate) mod tests {
             banks.iter().map(of).collect::<Vec<_>>(),
             [
                 vec![(Owner::Game, only(0))],
-                vec![(Owner::Game, only(1)), (Owner::Apps, vec![true; 8])],
+                vec![
+                    (Owner::Game, only(1)),
+                    (Owner::Apps, (0..8).map(|i| i != 1).collect())
+                ],
             ]
         );
         // The rest has what it leaves on its own bank as well.
