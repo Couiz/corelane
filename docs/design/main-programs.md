@@ -112,6 +112,9 @@ Each is a pull request of its own, tested and useful by itself.
      cores".
    - Home is both: no check and no alert, because there is nothing to compare.
      The map shows the share of busy time, as with a single group.
+   - Built differently in the end: the map shows the threads of the program
+     and what it takes of them. The verdict is in the tooltip, and the program
+     in front stands in while no main program runs.
    - The words lose the game: the lamp **game** becomes **main**, and alerts
      name the program.
 4. **README and examples** for rendering, video and music next to games. Only

@@ -97,6 +97,20 @@ impl Cpus {
         Some(Self(mask))
     }
 
+    /// These numbers, unless there are none or one is above 63.
+    pub fn of(numbers: impl IntoIterator<Item = u8>) -> Option<Self> {
+        let mut mask = 0_u64;
+        for number in numbers {
+            mask |= 1_u64.checked_shl(number.into())?;
+        }
+        (mask != 0).then_some(Self(mask))
+    }
+
+    /// How many there are.
+    pub fn count(self) -> usize {
+        self.numbers().count()
+    }
+
     fn numbers(self) -> impl Iterator<Item = usize> {
         (0..64).filter(move |n| self.0 >> n & 1 == 1)
     }

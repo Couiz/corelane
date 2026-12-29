@@ -181,6 +181,7 @@ pub(super) fn interval(a: u64, b: u64, g: Option<u64>) -> Reading {
             more: 0,
             since: 0,
             g,
+            usage: None,
             x: None,
             inconsistent: false,
             game_sets: Assignment::Known {

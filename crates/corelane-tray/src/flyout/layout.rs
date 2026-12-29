@@ -7,7 +7,7 @@ use crate::model::Status;
 use crate::palette::{Colour, Palette};
 use crate::scene::{Bank, Mark, Owner, Repair, Scene};
 use crate::spectrum::{Level, ROWS};
-use corelane_core::meter::{Finding, Home, Load};
+use corelane_core::meter::{Finding, Load, Why};
 
 /// Every title bar, for the test that looks for missing letters.
 #[cfg(test)]
@@ -30,11 +30,9 @@ const ALL_CORES: &str = "ALL CORES";
 const ASSIGNED: &str = "ASSIGNED";
 const EXTRA_APPS: &str = "EXTRA APPS";
 const EXTRA_MAIN: &str = "EXTRA MAIN";
-const MAIN: &str = "main";
+const MAIN: &str = "main program";
+const FRONT: &str = "in focus";
 const APPS: &str = "apps";
-const KEPT: &str = "kept";
-const ALERT: &str = "alert";
-const UNCLEAR: &str = "unclear";
 const LOAD: &str = "LOAD";
 const HOURS: &str = "H";
 const CORE: &str = "CORE";
@@ -42,12 +40,7 @@ const PIN: &str = "PIN";
 const CORES: &str = "CORES";
 const NO_ALERTS: &str = "No alerts";
 const PERCENT: &str = "%";
-const AT_LEAST: &str = "≥";
-const ON_CACHE: &str = "% on V-Cache cores";
-const ON_FREQ: &str = "% on freq cores";
-const ON_P: &str = "% on P cores";
-const ON_E: &str = "% on E cores";
-const OF_BUSY: &str = "% of busy time";
+const OF_THREADS: &str = "% of threads";
 
 /// The measures of the panel that go with the size of its letters. What is
 /// around larger letters grows with them.
@@ -86,8 +79,6 @@ struct Room {
     share_after: i32,
     /// Where the middle of the lit words is.
     lamps: i32,
-    /// From one of those words to the next.
-    lamps_apart: i32,
     /// What is free above the keys, and between two groups of them.
     above_keys: i32,
     /// Width and height of a key with a sign.
@@ -136,7 +127,6 @@ const SMALL: Room = Room {
     share_end: 3,
     share_after: 4,
     lamps: 38,
-    lamps_apart: 10,
     above_keys: 6,
     key: (23, 18),
     switch: 14,
@@ -170,7 +160,6 @@ const LARGE: Room = Room {
     share_end: 5,
     share_after: 6,
     lamps: 45,
-    lamps_apart: 12,
     above_keys: 8,
     key: (25, 20),
     switch: 16,
@@ -695,12 +684,14 @@ impl Builder<'_> {
         let song = Rect::new(left, self.y, right - left, self.px(self.room.song));
         self.screen(song, false);
         self.song(&scene.title, song);
-        self.share(scene, left);
+        self.usage(scene, left, right);
         self.lamps(scene, left, right);
         self.y += self.px(self.room.main);
         self.controls(scene);
+        // The other reasons for no verdict change nothing for anybody. They
+        // are in the tooltip.
         let reason = match scene.finding {
-            Finding::Unclear(_) => scene.verdict.as_ref(),
+            Finding::Unclear(Why::GameUnrestricted) => scene.verdict.as_ref(),
             _ => None,
         };
         for text in scene.subtitle.iter().chain(reason) {
@@ -891,7 +882,7 @@ impl Builder<'_> {
         let sign = match scene.status {
             Status::Paused => Some((Sign::Pause, lit)),
             Status::Stopped(_) => Some((Sign::Stop, self.theme.colours.stopped)),
-            Status::Running if scene.playing => Some((Sign::Play, lit)),
+            Status::Running if scene.playing || scene.front => Some((Sign::Play, lit)),
             Status::Starting | Status::Running => None,
         };
         if let Some((sign, ink)) = sign {
@@ -1159,48 +1150,36 @@ impl Builder<'_> {
         if works || down { ink } else { self.idle_ink() }
     }
 
-    /// The least of the program's time that ran where it should, or of all
-    /// busy time if it may run anywhere.
-    fn share(&mut self, scene: &Scene, left: i32) {
+    /// Which threads the program of the title runs on, and how much of them
+    /// it takes.
+    fn usage(&mut self, scene: &Scene, left: i32, right: i32) {
         let (top, width, height) = self.room.share;
         let field = Rect::new(left, self.y + self.px(top), self.px(width), self.px(height));
         self.screen(field, false);
         let center = field.y + field.h / 2;
-        let share = scene.share.filter(|_| scene.playing);
-        let part = share.map_or_else(String::new, |share| {
-            // Never more than was measured, so rounded down.
-            let of = u128::from(share.of.max(1));
-            let percent = u128::from(share.on.min(share.of)) * 100 / of;
-            format!("{AT_LEAST}{percent}")
-        });
+        let load = scene.usage.and_then(|usage| usage.load);
+        let part = load.map_or_else(String::new, |load| load.percent().to_string());
         let x = field.right() - self.px(self.room.share_end) - self.caption_width(&part);
         self.caption(&part, x, center, self.theme.colours.text);
         // As many letters as the longest one has.
-        for _ in part.chars().count()..4 {
+        for _ in part.chars().count()..3 {
             self.nothing();
         }
-        let ink = if share.is_some() {
-            self.theme.colours.title
-        } else {
-            self.theme.colours.muted
+        let x = field.right() + self.px(self.room.share_after);
+        let (text, ink) = match scene.usage.map(|usage| usage.cpus) {
+            Some(cpus) => {
+                let whole = format!("{OF_THREADS} {cpus}");
+                // A long list, as without the second thread of each core.
+                let text = if self.caption_width(&whole) <= right - x {
+                    whole
+                } else {
+                    format!("% of {} threads", cpus.count())
+                };
+                (text, self.theme.colours.title)
+            }
+            None => (OF_THREADS.to_owned(), self.theme.colours.muted),
         };
-        let home = scene.home.bank().and_then(|bank| scene.banks.get(bank));
-        let on = match (home.map(|bank| bank.name), scene.banks.len()) {
-            // Nothing was measured, so there is no telling of what.
-            (_, 0) => PERCENT,
-            (_, 1) => OF_BUSY,
-            (Some("Freq cores"), _) => ON_FREQ,
-            (Some("P cores"), _) => ON_P,
-            (Some("E cores"), _) => ON_E,
-            _ if scene.home == Home::Both => OF_BUSY,
-            _ => ON_CACHE,
-        };
-        self.caption(
-            on,
-            field.right() + self.px(self.room.share_after),
-            center,
-            ink,
-        );
+        self.caption(&text, x, center, ink);
     }
 
     /// A number in digits twice as large as those of the clock and without
@@ -1232,21 +1211,15 @@ impl Builder<'_> {
         x - gap
     }
 
-    /// Where a player says mono and stereo.
+    /// Where a player says mono and stereo: what the title is, and whether
+    /// other programs were moved out of its way.
     fn lamps(&mut self, scene: &Scene, left: i32, right: i32) {
         let center = self.y + self.px(self.room.lamps);
-        let (verdict, ink) = match scene.finding {
-            Finding::None => (KEPT, None),
-            Finding::Kept => (KEPT, Some(self.theme.colours.text)),
-            Finding::Alert(_) => (ALERT, Some(self.theme.colours.alert)),
-            Finding::Unclear(_) => (UNCLEAR, Some(self.theme.colours.title)),
-        };
-        self.lamp(verdict, left + self.px(2), center, ink);
         let lit = |on: bool| on.then_some(self.theme.colours.text);
-        let (playing, managed) = (lit(scene.playing), lit(scene.tag.is_some()));
+        let (what, managed) = (lit(scene.playing || scene.front), lit(scene.tag.is_some()));
+        let name = if scene.front { FRONT } else { MAIN };
+        self.lamp(name, left + self.px(2), center, what);
         let apps = right - self.px(2) - self.lamp_width(APPS);
-        let main = apps - self.px(self.room.lamps_apart) - self.lamp_width(MAIN);
-        self.lamp(MAIN, main, center, playing);
         self.lamp(APPS, apps, center, managed);
     }
 
@@ -1792,7 +1765,7 @@ pub(super) mod tests {
         assert_eq!(panel(&frame(r)).height, 244);
         let mut r = reading();
         r.split = None;
-        assert_eq!(panel(&frame(r)).height, 262);
+        assert_eq!(panel(&frame(r)).height, 244);
         let (play, pause, open) = (Action::Play, Action::Pause, Action::Open);
         let (pin, close) = (Action::Pin, Action::Close);
         for (status, height, wanted) in [
@@ -2233,8 +2206,22 @@ pub(super) mod tests {
     #[test]
     fn the_lettering_has_every_caption() {
         for text in [
-            ASSIGNED, EXTRA_APPS, EXTRA_MAIN, MAIN, APPS, KEPT, ALERT, UNCLEAR, LOAD, HOURS, CORE,
-            PIN, CORES, ALERTS, PERCENT, AT_LEAST, ON_CACHE, ON_FREQ, ON_P, ON_E, OF_BUSY, AGAIN,
+            ASSIGNED,
+            EXTRA_APPS,
+            EXTRA_MAIN,
+            MAIN,
+            FRONT,
+            APPS,
+            LOAD,
+            HOURS,
+            CORE,
+            PIN,
+            CORES,
+            ALERTS,
+            PERCENT,
+            OF_THREADS,
+            "0123456789,-",
+            AGAIN,
             NO_ALERTS,
         ] {
             for set in [Set::Classic, Set::Visitor, Set::Large] {
@@ -2517,6 +2504,30 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn threads_are_listed_while_there_is_room() {
+        use corelane_core::meter::Usage;
+        use corelane_core::topology::Cpus;
+        let words = |skin, cpus: &[u8]| {
+            let mut scene = look(skin, &frame(reading()));
+            let cpus = Cpus::of(cpus.iter().copied()).unwrap();
+            scene.usage = Some(Usage { cpus, load: None });
+            let shown =
+                |scene: &Scene| super::layout(scene, 96, Interaction::default(), &Fixed(96));
+            let last = shown(&scene);
+            // Nothing leaves the window.
+            assert!(last.shapes.iter().all(|s| s.rect.right() <= last.width));
+            last.shapes.len()
+        };
+        let every: Vec<u8> = (0..16).collect();
+        let half: Vec<u8> = (0..32).step_by(2).collect();
+        for skin in [BuiltIn::Corelane, BuiltIn::Classic] {
+            // "0-15" and "of 16 threads", not sixteen numbers.
+            let (short, long) = (words(skin, &every), words(skin, &half));
+            assert!(long.abs_diff(short) < 10, "{short} {long}");
+        }
+    }
+
+    #[test]
     fn letters_get_smaller_before_the_end_is_off_the_screen() {
         let scene = look(BuiltIn::Corelane, &frame(reading()));
         let show = |scene: &Scene, most| {
@@ -2740,9 +2751,9 @@ mod unchanged {
     use crate::palette::Contrast;
     use crate::scene::{
         self, BenchView, Fix,
-        tests::{contention, reading, take},
+        tests::{contention, front, reading, take},
     };
-    use corelane_core::meter::{Assignment, Bounds};
+    use corelane_core::meter::{Assignment, Bounds, Home, Reading};
     use corelane_core::skin::BuiltIn;
     use std::time::{Duration, Instant};
 
@@ -2753,6 +2764,14 @@ mod unchanged {
         bytes.fold(0xcbf2_9ce4_8422_2325, |sum: u64, byte| {
             (sum ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
         })
+    }
+
+    /// Somebody at work, without a main program.
+    fn working(reading: &Reading) -> BenchView {
+        let mut bench = BenchView::default();
+        bench.front = Some(front());
+        take(&mut bench, reading.clone());
+        bench
     }
 
     fn scenes() -> Vec<(&'static str, Scene, Interaction)> {
@@ -2785,6 +2804,7 @@ mod unchanged {
         let mut r = reading();
         r.game = None;
         out.push(("no game", of(r.clone()), still));
+        out.push(("in front", show(&Status::Running, &working(&r)), still));
         r.split = None;
         out.push(("one bank", of(r), still));
         let mut r = reading();

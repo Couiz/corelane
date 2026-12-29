@@ -82,19 +82,15 @@ For example “Render on V-Cache cores” during a game. Other work accounts for
 
 At least one process of the main program has no default CPU Sets, although its rule gives it some. Another program may have taken them back. Look in recent activity for a change Windows refused.
 
-### The core map says “Uses both groups of cores”
-
-Nothing is wrong. The rule of the main program names cores in both groups, as with `cores = "all"`, or does nothing on this processor. Two main programs in different groups say the same. There is no right place to compare with, so there is no check and no alert.
-
-### The core map says “Freq cores too busy to tell”
+### The tooltip of the icon says “Freq cores too busy to tell”
 
 The main program and the programs corelane moved have the cores they should, but the other cores were busy enough that the counters cannot show the main program's time stayed on its own. Windows counts busy time per core, not per program on each core, so corelane only shows the check when it can prove it. Nothing needs to change; the check returns when the other cores are quieter.
 
-### The core map says “Placement unclear”
+### The tooltip of the icon says “Placement unclear”
 
 Wait for more samples. The main program may be idle, or Windows may have refused a reading. The counters can also leave several placements possible. A missing check alone does not establish a problem.
 
-### The core map says “App assignments unknown”
+### The tooltip of the icon says “App assignments unknown”
 
 The defaults of at least one managed program could not be read. The map hides its group’s assignment marks until it has a complete reading.
 

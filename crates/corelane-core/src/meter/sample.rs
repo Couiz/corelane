@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use super::{Bank, Bounds, CoreMap, CpuTimes, Home, Load, Split};
+use super::{Bank, Bounds, CoreMap, CpuTimes, Home, Load, Split, Usage};
 use crate::engine::{Member, Roster};
 use crate::process::{CpuSetIds, Image, Measured, ProcessError, ProcessKey};
 use crate::text;
@@ -107,6 +107,8 @@ pub struct GameReading {
     pub since: u64,
     /// Time of all the games, including their children.
     pub g: Option<u64>,
+    /// Where they run, and how much of that they take.
+    pub usage: Option<Usage>,
     /// Time of managed apps with unexpected assignments.
     pub x: Option<u64>,
     /// Busy time on the games' own bank, or on all cores if they have none.
@@ -147,7 +149,7 @@ pub struct Reading {
     pub game: Option<GameReading>,
 }
 
-fn name(image: Option<&Image>) -> String {
+pub(super) fn name(image: Option<&Image>) -> String {
     let raw = match image {
         Some(Image::Name(name)) => name.as_ref(),
         Some(Image::Path(path)) => {
@@ -361,6 +363,28 @@ impl Sampler {
         })
     }
 
+    /// What the games use. Where Windows says nothing about one, its rule
+    /// has to do.
+    fn usage(
+        &self,
+        roster: &Roster,
+        time: Option<u64>,
+        before: &[CpuTimes],
+        after: &[CpuTimes],
+    ) -> Option<Usage> {
+        let anywhere = CpuSetIds::default();
+        let sets =
+            roster
+                .games
+                .iter()
+                .filter_map(|member| match self.latest.get(&member.process) {
+                    Some(Ok(read)) => Some(&read.cpu_sets),
+                    Some(Err(ProcessError::Gone)) => None,
+                    _ => Some(member.target.as_ref().unwrap_or(&anywhere)),
+                });
+        self.map.usage(sets, time, before, after)
+    }
+
     fn home(&self, roster: &Roster) -> Home {
         let CoreMap::Two { upper, lower, .. } = &self.map else {
             return Home::Both;
@@ -480,6 +504,7 @@ impl Sampler {
         };
         let game = games_in_interval(&previous, current, &tick, a, b).map(|mut game| {
             game.home = home;
+            game.usage = self.usage(tick.roster, game.g, &previous.before, tick.before);
             let sides = self.sides(home, tick.roster);
             if let (Some((own, other)), Some(lower)) = (sides, lower) {
                 game.aside = if std::ptr::eq(other, lower) {
@@ -537,6 +562,7 @@ fn games_in_interval(
         more,
         since,
         g,
+        usage: None,
         x: None,
         a,
         b,
@@ -636,6 +662,15 @@ mod tests {
         assert_eq!(reading.upper.first().unwrap().load.busy, 20);
         let game = reading.game.unwrap();
         assert_eq!(game.g, Some(10));
+        let usage = game.usage.unwrap();
+        assert_eq!(usage.cpus.to_string(), "0,2");
+        assert_eq!(
+            usage.load,
+            Some(Load {
+                busy: 10,
+                total: 20
+            })
+        );
         assert_eq!(game.x, Some(20));
         assert_eq!(game.a, Bounds { min: 16, max: 24 });
         assert_eq!(game.b, game.a);

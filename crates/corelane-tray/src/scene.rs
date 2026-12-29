@@ -5,8 +5,8 @@ use crate::palette::Appearance;
 use crate::spectrum::{Level, Spectrum};
 use corelane_core::engine::{Reasserted, Reassertion};
 use corelane_core::meter::{
-    Alert, Assignment, Clock, CoreReading, Finding, GameReading, Home, Load, Monitor, Past,
-    Reading, Share, Split, Why,
+    Alert, Assignment, Clock, CoreReading, Finding, Front, GameReading, Home, Load, Monitor, Past,
+    Reading, Share, Split, Usage, Why,
 };
 use corelane_core::process::ProcessKey;
 use corelane_core::skin::{BuiltIn, Look};
@@ -28,6 +28,8 @@ pub struct BenchView {
     pub reading: Option<Reading>,
     /// Newer loads, only while the core map is open.
     pub pulse: Option<Pulse>,
+    /// The program in front, only while the core map is open.
+    pub front: Option<Front>,
     /// Debounced verdict and earlier alerts.
     pub monitor: Monitor,
     /// Taskbar and system colours.
@@ -227,6 +229,7 @@ impl BenchView {
     /// taken for live when measuring starts again.
     pub fn rest(&mut self, now: Clock) {
         self.reading = None;
+        self.front = None;
         self.pulse = None;
         self.monitor.fixed(now);
     }
@@ -314,7 +317,7 @@ pub struct Scene {
     pub flaw: Option<String>,
     /// First line.
     pub title: String,
-    /// Reason for stopping or for showing only one bank.
+    /// Reason for stopping.
     pub subtitle: Option<String>,
     /// Tooltip and window verdict.
     pub verdict: Option<String>,
@@ -330,9 +333,13 @@ pub struct Scene {
     pub tag: Option<&'static str>,
     /// Whether a main program is running, even if time is missing.
     pub playing: bool,
+    /// Whether the title is the program in front, for want of a main one.
+    pub front: bool,
+    /// Where the program of the title runs, and how much of that it takes.
+    pub usage: Option<Usage>,
     /// Where the main programs belong.
     pub home: Home,
-    /// When the oldest one was started, as [`GameReading::since`] counts.
+    /// When the program of the title was started, as [`GameReading::since`] counts.
     pub since: u64,
     /// How long it has been running, once [`Scene::time`] was told.
     pub played: Option<Duration>,
@@ -345,6 +352,9 @@ pub struct Scene {
     /// Bank of the last resolved alert.
     pub latest: Option<usize>,
 }
+
+/// What there is to say while no main program runs.
+const NO_MAIN: &str = "No main program";
 
 fn issue(alert: &Alert, names: Names, program: &str) -> String {
     match alert {
@@ -436,7 +446,7 @@ impl Scene {
         self.played = now
             .duration_since(SystemTime::UNIX_EPOCH)
             .ok()
-            .filter(|_| self.playing)
+            .filter(|_| self.playing || self.front)
             .and_then(|now| {
                 let seconds = self.since / 10_000_000;
                 (now + EPOCH).checked_sub(Duration::from_secs(seconds))
@@ -470,14 +480,13 @@ impl Scene {
         self.playing = true;
         self.since = game.since;
         self.home = game.home;
+        self.usage = game.usage;
         self.title = game.title();
         if !split {
-            self.subtitle = Some("No split needed".into());
             return;
         }
         self.tag = (game.app_sets != Assignment::Absent).then_some("Managed apps");
         if game.home == Home::Both {
-            self.subtitle = Some("Uses both groups of cores".into());
             return;
         }
         self.finding = match monitor.shown() {
@@ -536,6 +545,8 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
         failure: None,
         tag: None,
         playing: false,
+        front: false,
+        usage: None,
         home: Home::default(),
         since: 0,
         played: None,
@@ -579,7 +590,13 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
             scene.note = None;
         }
     } else if running {
-        "No main program".clone_into(&mut scene.title);
+        NO_MAIN.clone_into(&mut scene.title);
+        if let Some(front) = &bench.front {
+            scene.title.clone_from(&front.name);
+            scene.since = front.since;
+            scene.usage = front.usage;
+            scene.front = true;
+        }
     }
     if let Fix::Failed(why) = &bench.fix
         && running
@@ -613,7 +630,9 @@ pub fn tooltip(scene: &Scene) -> String {
     if scene.status != Status::Running {
         return model::tooltip(&scene.status);
     }
-    let mut tip = format!("corelane: {}", scene.title);
+    // It is about what corelane does. The program in front is on the map.
+    let title = if scene.front { NO_MAIN } else { &scene.title };
+    let mut tip = format!("corelane: {title}");
     if let Some(text) = &scene.verdict {
         tip.push_str(" · ");
         tip.push_str(text);
@@ -634,6 +653,7 @@ pub(crate) mod tests {
     use crate::icon::{self, Bars, Picture, Rows, Stripe};
     use crate::wide::field;
     use corelane_core::meter::{Bounds, Load};
+    use corelane_core::topology::Cpus;
 
     pub(crate) fn reading() -> Reading {
         let known = Assignment::Known {
@@ -663,6 +683,13 @@ pub(crate) mod tests {
                 more: 0,
                 since: 0,
                 g: Some(100),
+                usage: Some(Usage {
+                    cpus: Cpus::of(0..16).unwrap(),
+                    load: Some(Load {
+                        busy: 46,
+                        total: 200,
+                    }),
+                }),
                 x: None,
                 a: Bounds { min: 100, max: 100 },
                 b: Bounds { min: 5, max: 5 },
@@ -758,7 +785,7 @@ pub(crate) mod tests {
         r.split = None;
         r.game.as_mut().unwrap().home = Home::Both;
         let scene = frame(r.clone());
-        assert_eq!(scene.summary(), "Game +1 · No split needed");
+        assert_eq!(scene.summary(), "Game +1");
         assert_eq!(scene.banks.first().unwrap().name, "All cores");
         assert!(matches!(
             icon::picture(&scene),
@@ -861,6 +888,51 @@ pub(crate) mod tests {
         let mut scene = frame(r);
         scene.time(now);
         assert_eq!(scene.played, None);
+    }
+
+    pub(crate) fn front() -> Front {
+        Front {
+            name: "browser".into(),
+            since: 11_644_473_600 * 10_000_000,
+            usage: Some(Usage {
+                cpus: Cpus::of(0..32).unwrap(),
+                load: Some(Load { busy: 1, total: 20 }),
+            }),
+        }
+    }
+
+    #[test]
+    fn without_a_main_program_the_one_in_front_is_shown() {
+        let mut bench = BenchView {
+            front: Some(front()),
+            ..BenchView::default()
+        };
+        take(&mut bench, reading());
+        let show = |b: &BenchView, status| compose(&status, b, Instant::now());
+        // The main program comes first.
+        let scene = show(&bench, Status::Running);
+        assert!(scene.playing && !scene.front);
+        assert_eq!(scene.title, "Game");
+        assert_eq!(scene.usage.unwrap().cpus.to_string(), "0-15");
+
+        let mut r = reading();
+        r.game = None;
+        take(&mut bench, r);
+        let mut scene = show(&bench, Status::Running);
+        assert!(!scene.playing && scene.front);
+        assert_eq!(scene.title, "browser");
+        assert_eq!(scene.usage, front().usage);
+        scene.time(SystemTime::UNIX_EPOCH + Duration::from_secs(90));
+        assert_eq!(scene.played, Some(Duration::from_secs(90)));
+        // Nothing is placed or judged for it.
+        assert_eq!(scene.finding, Finding::None);
+        assert!(scene.share.is_none() && scene.tag.is_none());
+        assert_eq!(tooltip(&scene), "corelane: No main program");
+
+        let scene = show(&bench, Status::Paused);
+        assert_eq!((scene.title.as_str(), scene.front), ("Paused", false));
+        bench.front = None;
+        assert_eq!(show(&bench, Status::Running).title, "No main program");
     }
 
     #[test]
@@ -1051,7 +1123,7 @@ pub(crate) mod tests {
         // Parked cores are none of its trouble either.
         r.lower.first_mut().unwrap().parked = true;
         let scene = frame(r.clone());
-        assert_eq!(scene.summary(), "Game · Uses both groups of cores");
+        assert_eq!(scene.summary(), "Game");
         assert_eq!(scene.finding, Finding::None);
         assert_eq!(scene.share, Some(Share { on: 100, of: 400 }));
         assert_eq!(scene.tag, Some("Managed apps"));

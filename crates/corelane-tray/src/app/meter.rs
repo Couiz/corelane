@@ -23,6 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemPar
 use windows_sys::core::w;
 
 use super::Shared;
+use super::front::Watch;
 use crate::model::Status;
 use crate::palette::{Appearance, Colour, Contrast};
 use crate::scene::{BenchView, Pulse};
@@ -324,6 +325,7 @@ fn run(shared: &Shared) {
     let mut map = None;
     let mut glance: Option<Glance> = None;
     let mut beat = None;
+    let mut watch = Watch::default();
     loop {
         let (mut bench, sample) = shared.wait(last, beat);
         if bench.mode == Mode::Stop {
@@ -343,6 +345,7 @@ fn run(shared: &Shared) {
             sampler = map.clone().map(Sampler::new);
         }
         let mode = bench.mode;
+        let open = bench.bars == Bars::Moving;
         let roster = if mode == Mode::Running {
             bench.roster.clone()
         } else {
@@ -372,6 +375,15 @@ fn run(shared: &Shared) {
             }
             (None, _) => Err(()),
         };
+        let front = match &map {
+            Some(map) if open && mode == Mode::Running && roster.games.is_empty() => {
+                watch.look(map)
+            }
+            _ => {
+                watch.rest();
+                None
+            }
+        };
         let now = clock();
         let finished = Instant::now();
         let mut bench = shared.bench();
@@ -380,6 +392,12 @@ fn run(shared: &Shared) {
         let failure = bench.view.expire(finished);
         if bench.keeps(mode) {
             changed |= bench.settle(found, now);
+            // How much it uses takes a second look, which need not wait.
+            let first = front.as_ref().is_some_and(|(_, first)| *first);
+            bench.poke |= first;
+            let front = front.map(|(front, _)| front);
+            changed |= bench.view.front != front;
+            bench.view.front = front;
         }
         drop(bench);
         if let Some(why) = failure {
