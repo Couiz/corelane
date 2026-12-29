@@ -86,6 +86,11 @@ pub fn picture(scene: &crate::scene::Scene) -> Picture {
         past: b.past,
     };
     let rows = match scene.banks.as_slice() {
+        // The core map still shows the cores. The icon has room for one
+        // thing, and that nothing is placed matters more.
+        _ if scene.status != crate::model::Status::Running => {
+            return Picture::of_glyph(Glyph::of(&scene.status));
+        }
         [first, second] => Rows::Two {
             upper: row(first),
             lower: row(second),

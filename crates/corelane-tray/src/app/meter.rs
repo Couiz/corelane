@@ -23,6 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemPar
 use windows_sys::core::w;
 
 use super::Shared;
+use crate::model::Status;
 use crate::palette::{Appearance, Colour, Contrast};
 use crate::scene::{BenchView, Pulse};
 
@@ -91,7 +92,15 @@ pub(super) enum Mode {
     #[default]
     Idle,
     Running,
+    /// Nothing is placed. The cores are still measured, without a game.
+    Paused,
     Stop,
+}
+
+impl Mode {
+    fn measures(self) -> bool {
+        matches!(self, Self::Running | Self::Paused)
+    }
 }
 
 /// What the bars on the screen are doing.
@@ -106,6 +115,8 @@ pub(super) enum Bars {
 pub(super) struct Bench {
     pub(super) view: BenchView,
     pub(super) roster: Roster,
+    /// The roster that came in during a pause, for when it is over.
+    held: Option<Roster>,
     pub(super) map: Option<CoreMap>,
     pub(super) mode: Mode,
     pub(super) reset: bool,
@@ -118,6 +129,43 @@ pub(super) struct Bench {
 }
 
 impl Bench {
+    /// Follows a new status. Going into a pause and out of it keeps the
+    /// cores on the map. Any other status that is not running starts the
+    /// meter over.
+    pub(super) fn enter(&mut self, status: &Status, now: Clock) {
+        if self.mode != Mode::Stop {
+            self.mode = match status {
+                Status::Running => Mode::Running,
+                Status::Paused => Mode::Paused,
+                Status::Starting | Status::Stopped(_) => Mode::Idle,
+            };
+        }
+        match status {
+            Status::Running => {}
+            Status::Paused => self.view.pause(now),
+            Status::Starting | Status::Stopped(_) => {
+                self.reset = true;
+                self.view.rest(now);
+            }
+        }
+        if *status != Status::Paused
+            && let Some(roster) = self.held.take()
+        {
+            self.roster = roster;
+        }
+    }
+
+    /// Takes a new roster. The engine lets go of every process when it
+    /// pauses, but the games are still there, and a pinned map has to stay
+    /// above them.
+    pub(super) fn enrol(&mut self, roster: Roster) {
+        if self.mode == Mode::Paused {
+            self.held = Some(roster);
+        } else {
+            self.roster = roster;
+        }
+    }
+
     /// Starts a pass with what is known now. Returns whether it was asked
     /// for.
     fn begin(&mut self) -> bool {
@@ -133,7 +181,7 @@ impl Bench {
 
     /// Whether quick looks have a use now.
     fn beats(&self) -> bool {
-        self.bars == Bars::Moving && self.mode == Mode::Running && !self.reset
+        self.bars == Bars::Moving && self.mode.measures() && !self.reset
     }
 
     /// Whether a sample begun in this mode still stands. A pause, a new
@@ -183,7 +231,7 @@ impl Shared {
             };
             let interval = if bench.poke {
                 Duration::from_millis(250)
-            } else if bench.mode == Mode::Running {
+            } else if bench.mode.measures() {
                 Duration::from_secs(1)
             } else {
                 Duration::from_secs(5)
@@ -295,11 +343,15 @@ fn run(shared: &Shared) {
             sampler = map.clone().map(Sampler::new);
         }
         let mode = bench.mode;
-        let roster = bench.roster.clone();
+        let roster = if mode == Mode::Running {
+            bench.roster.clone()
+        } else {
+            Roster::default()
+        };
         drop(bench);
         last = Some(Instant::now());
         let appearance = Appearance::probe();
-        let found = match (&mut sampler, mode == Mode::Running) {
+        let found = match (&mut sampler, mode.measures()) {
             (Some(s), true) => match measure(s, &roster, poke) {
                 Ok(reading) => {
                     problem = None;
@@ -408,8 +460,51 @@ mod tests {
         bench.reset = true;
         assert!(!bench.beats());
         bench.reset = false;
+        bench.mode = Mode::Paused;
+        assert!(bench.beats());
         bench.mode = Mode::Idle;
         assert!(!bench.beats());
+    }
+
+    #[test]
+    fn a_pause_keeps_the_cores_and_the_games_but_a_stop_does_not() {
+        use corelane_core::engine::Member;
+        use corelane_core::process::ProcessKey;
+        let now = Clock { hour: 8, minute: 5 };
+        let game = Roster {
+            games: vec![Member {
+                process: ProcessKey { pid: 4, created: 2 },
+                image: None,
+                sequence: None,
+                root: None,
+                target: None,
+            }],
+            ..Roster::default()
+        };
+        let mut bench = Bench::default();
+        bench.enter(&Status::Running, now);
+        bench.enrol(game.clone());
+        assert!(bench.settle(Ok(Some(crate::scene::tests::reading())), now));
+        bench.enter(&Status::Paused, now);
+        assert!(bench.mode == Mode::Paused && !bench.reset);
+        assert!(bench.view.reading.is_some());
+        // The sample being taken still has the game in it.
+        assert!(!bench.keeps(Mode::Running));
+        // Gone on so soon that the engine has no new roster to tell.
+        bench.enter(&Status::Running, now);
+        assert_eq!(bench.roster, game);
+        bench.enter(&Status::Paused, now);
+        bench.enrol(Roster::default());
+        assert_eq!(bench.roster, game);
+        bench.enter(&Status::Running, now);
+        assert_eq!(bench.roster, Roster::default());
+        assert!(bench.view.reading.is_some() && !bench.reset);
+        bench.enter(&Status::Stopped("why".into()), now);
+        assert!(bench.mode == Mode::Idle && bench.reset);
+        assert!(bench.view.reading.is_none());
+        bench.mode = Mode::Stop;
+        bench.enter(&Status::Paused, now);
+        assert!(bench.mode == Mode::Stop);
     }
 
     #[test]

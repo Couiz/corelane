@@ -1326,6 +1326,13 @@ mod tests {
             let keys: Vec<_> = solo.targets.iter().map(|t| t.action).collect();
             assert_eq!(keys, wanted);
         }
+        // A pause leaves the cores where they were.
+        let mut bench = BenchView::default();
+        take(&mut bench, reading());
+        let paused = panel(&scene::compose(&Status::Paused, &bench, Instant::now()));
+        assert_eq!(paused.height, 346);
+        assert_eq!(loads(&paused), loads(&normal));
+        assert!(paused.targets.iter().any(|t| t.action == Action::Cores));
     }
 
     #[test]
