@@ -64,15 +64,17 @@ Hotkeys also work only for corelane in the notification area, not for `corelane 
 
 ## The core map
 
-### The core map says “Other cores parked”
+The map names the two groups after what the processor has there. **V-Cache cores** are the group `cache` of the configuration and **freq cores** the group `freq`. On hybrid processors it says **P cores** and **E cores** instead, also in the messages below.
+
+### The core map says “Freq cores parked”
 
 Windows parked one or more cores on the lower row. If you have an X3D processor, check [Game Mode and parked cores](how-it-works.md#game-mode-and-parked-cores). Run `corelane doctor` to check for AMD's optimizer.
 
-### The core map says “Game on other cores”
+### The core map says “Game on freq cores”
 
 At least 10% of game CPU time ran outside the upper bank. Look for **Extra** marks on the lower bank and check the game's rule and any other tool setting its cores.
 
-### The core map says “… on game cores”
+### The core map says “… on V-Cache cores”
 
 Other work accounts for at least 20% of busy time on the upper bank. This can happen even with a light game. A program is named only when its CPU time could not have fit on the other bank. Check its rule and any **Extra** marks. “Other work” means the counters could not identify a managed program.
 
@@ -80,7 +82,7 @@ Other work accounts for at least 20% of busy time on the upper bank. This can ha
 
 At least one game process has no target or no default CPU Sets. Run `corelane validate` to check the rule on this processor. Look in recent activity for a change Windows refused.
 
-### The core map says “Other cores too busy to tell”
+### The core map says “Freq cores too busy to tell”
 
 The game and the programs corelane moved have the cores they should, but the other cores were busy enough that the counters cannot show the game's time stayed on its own cores. Windows counts busy time per core, not per program on each core, so corelane only shows the check when it can prove it. Nothing needs to change; the check returns when the other cores are quieter.
 

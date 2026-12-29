@@ -85,6 +85,7 @@ fn lower(c: char) -> Option<Rows> {
         'e' => ".... .... .##. #.## ##.. .##.",
         'f' => ".## #.. ### #.. #.. #..",
         'g' => ".... .... .### #..# #..# .### ...# .##.",
+        'h' => "#... #... ###. #..# #..# #..#",
         'i' => "# . # # # #",
         'k' => "#... #... #.#. ##.. #.#. #..#",
         'l' => "# # # # # #",
@@ -263,14 +264,15 @@ impl Sign {
 /// How wide a letter of a title is, where capitals are six high.
 pub(super) fn title_width(c: char) -> f64 {
     match c {
-        'A' => 6.6,
+        'A' | 'V' => 6.6,
         'C' | 'P' | 'T' => 5.6,
         'E' => 4.8,
-        'G' | 'O' | 'N' | 'H' => 6.2,
-        'L' => 4.6,
+        'F' | 'L' => 4.6,
+        'G' | 'O' | 'Q' | 'N' | 'H' => 6.2,
         'M' => 7.6,
         'R' => 6.,
         'S' => 5.4,
+        '-' => 3.,
         _ => 2.4,
     }
 }
@@ -306,6 +308,7 @@ pub(super) fn title(c: char, x: f64, y: f64) -> bool {
         }
         'C' => ring(0., 6.) && !(x > w / 2. && (2.1..3.9).contains(&y)),
         'E' => x < STEM || y < BAR || y > 6. - BAR || ((y - 3.).abs() < BAR / 2. && x < w - 0.4),
+        'F' => x < STEM || y < BAR || ((y - 3.).abs() < BAR / 2. && x < w - 0.4),
         'G' => {
             (ring(0., 6.) && !(x > w / 2. && (1.9..3.).contains(&y)))
                 || ((2.9..3.95).contains(&y) && x > 3.3)
@@ -319,6 +322,7 @@ pub(super) fn title(c: char, x: f64, y: f64) -> bool {
         }
         'N' => x < 1.75 || x > w - 1.75 || (x - 0.9 - (w - 1.8) * y / 6.).abs() < 1.15,
         'O' => ring(0., 6.),
+        'Q' => ring(0., 6.) || (y > 3.7 && (x - 3.8 - (y - 3.7) * 0.7).abs() < 0.85),
         'P' => x < STEM || bowl(),
         'R' => x < STEM || bowl() || (y > 3.4 && (x - 3.1 - (y - 3.4) * 0.8).abs() < 1.05),
         'S' => {
@@ -326,6 +330,12 @@ pub(super) fn title(c: char, x: f64, y: f64) -> bool {
                 || (ring(2.45, 6.) && !(x < w / 2. && (3.1..4.5).contains(&y)))
         }
         'T' => y < BAR || (x - w / 2.).abs() < STEM / 2.,
+        'V' => {
+            let half = 1.05 + (6. - y) * 0.375;
+            let off = (x - w / 2.).abs();
+            off <= half && off > half - 1.9
+        }
+        '-' => (y - 3.).abs() < 0.6,
         _ => false,
     }
 }
@@ -413,13 +423,13 @@ mod tests {
         for c in super::super::layout::TITLES
             .concat()
             .chars()
-            .filter(|c| *c != ' ')
+            .filter(|c| !" -".contains(*c))
         {
             let ink = (0..60)
                 .flat_map(|y| (0..80).map(move |x| (f64::from(x) / 10., f64::from(y) / 10.)))
                 .filter(|(x, y)| title(c, *x, *y))
                 .count();
-            // Heavy, but not a block.
+            // Heavy, but not a block. A hyphen is only a bar.
             let room = title_width(c) * 6. * 100.;
             let part = f64::from(u32::try_from(ink).unwrap()) / room;
             assert!((0.3..0.85).contains(&part), "{c} {part}");

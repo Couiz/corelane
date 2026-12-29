@@ -14,16 +14,16 @@ use corelane_core::meter::{Finding, Load};
 pub(super) const TITLES: [&str; 7] = [
     NAME,
     ALERTS,
-    GAME_CORES,
-    OTHER_CORES,
+    CACHE_CORES,
+    FREQ_CORES,
     P_CORES,
     E_CORES,
     ALL_CORES,
 ];
 const NAME: &str = "CORELANE";
 const ALERTS: &str = "ALERTS";
-const GAME_CORES: &str = "GAME CORES";
-const OTHER_CORES: &str = "OTHER CORES";
+const CACHE_CORES: &str = "V-CACHE CORES";
+const FREQ_CORES: &str = "FREQ CORES";
 const P_CORES: &str = "P CORES";
 const E_CORES: &str = "E CORES";
 const ALL_CORES: &str = "ALL CORES";
@@ -43,7 +43,7 @@ const CORES: &str = "CORES";
 const NO_ALERTS: &str = "No alerts";
 const PERCENT: &str = "%";
 const AT_LEAST: &str = "≥";
-const ON_GAME: &str = "% on game cores";
+const ON_CACHE: &str = "% on V-Cache cores";
 const ON_P: &str = "% on P cores";
 const OF_BUSY: &str = "% of busy time";
 
@@ -1164,7 +1164,7 @@ impl Builder<'_> {
         let on = match scene.banks.as_slice() {
             [_] => OF_BUSY,
             [bank, _] if bank.name == "P cores" => ON_P,
-            _ => ON_GAME,
+            _ => ON_CACHE,
         };
         self.caption(
             on,
@@ -1270,8 +1270,8 @@ impl Builder<'_> {
 
     fn bank(&mut self, bank: &Bank) {
         let name = match bank.name {
-            "Game cores" => GAME_CORES,
-            "Other cores" => OTHER_CORES,
+            "V-Cache cores" => CACHE_CORES,
+            "Freq cores" => FREQ_CORES,
             "P cores" => P_CORES,
             "E cores" => E_CORES,
             _ => ALL_CORES,
@@ -1544,7 +1544,7 @@ impl Builder<'_> {
                 .unwrap_or_else(|| b.width(label, Style::Bold))
         };
         while wide(self, &label) > room - before - after && name.pop().is_some() {
-            label = Repair::text(repair.owner, &format!("{name}…"));
+            label = repair.text(&format!("{name}…"));
         }
         let width = wide(self, &label);
         let rect = Rect::new(
@@ -2134,24 +2134,24 @@ pub(super) mod tests {
         let mut scene = scene::compose(&Status::Running, &bench, Instant::now());
         let repair = scene.repair.as_mut().unwrap();
         repair.name = "a-very-long-name-of-a-background-program".into();
-        repair.label = Repair::text(repair.owner, &repair.name);
+        repair.label = repair.text(&repair.name);
         let shown = panel(&scene);
         let lines = written(&shown);
         let label = lines.iter().find(|l| l.starts_with("MOVE ")).unwrap();
-        assert!(label.ends_with("… TO OTHER CORES"), "{label}");
+        assert!(label.ends_with("… TO FREQ CORES"), "{label}");
         assert!(label.starts_with("MOVE A-VERY-LONG-"), "{label}");
         let button = shown.targets.first().unwrap().rect;
         assert!(button.right() <= 300);
         // Letters the panel does not have are left to Windows.
         let repair = scene.repair.as_mut().unwrap();
         repair.name = "Żółw".into();
-        repair.label = Repair::text(repair.owner, &repair.name);
+        repair.label = repair.text(&repair.name);
         let shown = panel(&scene);
         assert!(
             shown
                 .texts
                 .iter()
-                .any(|t| t.value == "Move Żółw to other cores")
+                .any(|t| t.value == "Move Żółw to freq cores")
         );
     }
 
@@ -2205,7 +2205,7 @@ pub(super) mod tests {
     fn the_lettering_has_every_caption() {
         for text in [
             ASSIGNED, EXTRA_APPS, EXTRA_GAME, GAME, APPS, KEPT, ALERT, UNCLEAR, LOAD, HOURS, CORE,
-            PIN, CORES, ALERTS, PERCENT, AT_LEAST, ON_GAME, ON_P, OF_BUSY, AGAIN, NO_ALERTS,
+            PIN, CORES, ALERTS, PERCENT, AT_LEAST, ON_CACHE, ON_P, OF_BUSY, AGAIN, NO_ALERTS,
         ] {
             for set in [Set::Classic, Set::Visitor, Set::Large] {
                 assert!(pixel::width(text, (set, true)).is_some(), "{text}");
@@ -2441,7 +2441,7 @@ pub(super) mod tests {
         use crate::scene::tests::contention;
         let mut scene = look(BuiltIn::Corelane, &frame(contention(1)));
         let repair = scene.repair.as_mut().unwrap();
-        repair.label = Repair::text(repair.owner, "Światło");
+        repair.label = repair.text("Światło");
         let input = Interaction {
             focus: Some(Action::Fix),
             ..Interaction::default()
