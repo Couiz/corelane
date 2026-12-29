@@ -907,10 +907,16 @@ impl Builder<'_> {
         // The colon, or the letter that says these are hours.
         let middle = screen.x + self.px(60);
         if long {
+            // The clock does not grow with the letters, so its own stays small.
+            let set = match self.set {
+                Set::Large => Set::Visitor,
+                set => set,
+            };
             // In the middle between the digits on its left and right.
             let from = screen.x + self.px(36) + self.px(pitch) + self.px(width);
-            let free = screen.x + self.px(66) - from - self.caption_width(HOURS);
-            self.caption(HOURS, from + (free + 1) / 2, center, lit);
+            let free = screen.x + self.px(66) - from - self.width_in(set, HOURS);
+            let at = (from + (free + 1) / 2, center);
+            self.write(HOURS, (set, true), at, lit);
             // The colon has two dots.
             self.nothing();
         } else {
@@ -2389,8 +2395,7 @@ pub(super) mod tests {
             let shown = show(3600);
             let clock = Rect::new(0, 0, scale(104, dpi), shown.height);
             let letter = |s: &&Shape| {
-                let set = Set::of(scene_letters(), large && large_fits(dpi));
-                let rows = pixel::letter((set, true), 'H').unwrap().rows;
+                let rows = pixel::letter((Set::Visitor, true), 'H').unwrap().rows;
                 s.pattern == Pattern::Pixels(rows) && s.rect.right() < clock.w
             };
             let hours = shown.shapes.iter().find(letter).unwrap().rect;
@@ -2403,10 +2408,6 @@ pub(super) mod tests {
             }
             assert_eq!(show(3599).shapes.len(), shown.shapes.len());
         }
-    }
-
-    fn scene_letters() -> corelane_core::skin::Letters {
-        BuiltIn::Corelane.look().style.letters
     }
 
     fn shown_ink(shown: &Display, at: Rect) -> Colour {
