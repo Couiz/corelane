@@ -2,10 +2,12 @@
 
 use crate::model::{self, Status};
 use crate::palette::Appearance;
+use corelane_core::engine::{Reasserted, Reassertion};
 use corelane_core::meter::{
     Alert, Assignment, Clock, CoreReading, Finding, GameReading, Monitor, Past, Reading, Share,
     Split, Why,
 };
+use corelane_core::process::ProcessKey;
 use std::time::{Duration, Instant};
 
 /// Meter state copied while holding the lock.
@@ -17,6 +19,143 @@ pub struct BenchView {
     pub monitor: Monitor,
     /// Taskbar and system colours.
     pub appearance: Appearance,
+    /// Last request to place again.
+    pub fix: Fix,
+    // Replies come in request order, including ones we stopped waiting for.
+    expired: usize,
+}
+
+/// A request stays pending until the engine has checked the result.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Fix {
+    /// Ready to ask.
+    #[default]
+    Idle,
+    /// Waiting for readback.
+    Asked {
+        /// When the button was pressed.
+        since: Instant,
+    },
+    /// The reason the change was not confirmed.
+    Failed(String),
+}
+
+impl BenchView {
+    /// Ask only for the processes shown on the button the user pressed.
+    pub fn begin(&mut self, button: &Repair, now: Instant) -> bool {
+        if !button.enabled || compose(&Status::Running, self, now).repair.as_ref() != Some(button) {
+            return false;
+        }
+        self.fix = Fix::Asked { since: now };
+        true
+    }
+
+    /// The engine did not accept the request.
+    pub fn refused(&mut self) -> &'static str {
+        let why = "corelane could not take that just now";
+        self.fix = Fix::Failed(why.into());
+        why
+    }
+
+    /// Let the user try again after five seconds without an answer.
+    pub fn expire(&mut self, now: Instant) -> Option<&'static str> {
+        if let Fix::Asked { since } = self.fix
+            && now.saturating_duration_since(since) > Duration::from_secs(5)
+        {
+            self.expired = self.expired.saturating_add(1);
+            let why = "corelane did not answer";
+            self.fix = Fix::Failed(why.into());
+            return Some(why);
+        }
+        None
+    }
+
+    /// Record the first failure for the log, or retire the verified alert.
+    pub fn answer(&mut self, results: &[Reasserted], now: Clock) -> Option<String> {
+        if self.expired != 0 {
+            self.expired -= 1;
+            return None;
+        }
+        if !matches!(self.fix, Fix::Asked { .. }) {
+            return None;
+        }
+        let failure = if results.is_empty() {
+            Some("nothing to change".into())
+        } else {
+            results.iter().find_map(|r| match r.outcome {
+                Reassertion::Verified => None,
+                Reassertion::Failed(e) => Some(e.to_string()),
+                Reassertion::NoTarget => Some("nothing to change".into()),
+                Reassertion::Differs => Some("the cores read back differ".into()),
+            })
+        };
+        if let Some(why) = &failure {
+            self.fix = Fix::Failed(why.clone());
+        } else {
+            self.monitor.fixed(now);
+            self.fix = Fix::Idle;
+        }
+        failure
+    }
+
+    /// Forget a visible error on closing the map. A pending request lives on.
+    pub fn dismiss(&mut self) {
+        self.monitor.dismiss();
+        if matches!(self.fix, Fix::Failed(_)) {
+            self.fix = Fix::Idle;
+        }
+    }
+
+    /// A new engine cannot answer requests left with the previous one.
+    pub fn reset_requests(&mut self) {
+        self.expired = 0;
+        self.fix = Fix::Idle;
+    }
+}
+
+/// The single repair offered for a live alert.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repair {
+    /// Whose defaults are wrong.
+    pub owner: Owner,
+    /// Button text.
+    pub label: String,
+    /// The program named in the text, which gives way first when the text
+    /// is too long.
+    pub name: String,
+    /// Only the processes responsible for the extra marks.
+    pub offenders: Vec<ProcessKey>,
+    /// False while an answer is outstanding.
+    pub enabled: bool,
+}
+
+impl Repair {
+    /// The button text for a program name, whole or shortened.
+    pub fn text(owner: Owner, name: &str) -> String {
+        match owner {
+            Owner::Apps => format!("Move {name} to other cores"),
+            Owner::Game => format!("Keep {name} on game cores"),
+        }
+    }
+}
+
+fn repair(scene: &Scene, game: &GameReading, fix: &Fix) -> Option<Repair> {
+    let (owner, name, sets) = match &scene.finding {
+        Finding::Alert(Alert::Contention { .. }) => {
+            (Owner::Apps, game.app_sets.source()?, &game.app_sets)
+        }
+        Finding::Alert(Alert::Spill { .. }) if !game.game_sets.offenders().is_empty() => {
+            (Owner::Game, scene.title.clone(), &game.game_sets)
+        }
+        _ => return None,
+    };
+    Some(Repair {
+        owner,
+        label: Repair::text(owner, &name),
+        name,
+        offenders: sets.offenders().iter().map(|o| o.process).collect(),
+        enabled: !matches!(fix, Fix::Asked { .. }),
+    })
 }
 
 impl BenchView {
@@ -104,6 +243,10 @@ pub struct Scene {
     pub finding: Finding,
     /// Live alert with the time qualifier, if needed.
     pub note: Option<String>,
+    /// Button in place of the live note.
+    pub repair: Option<Repair>,
+    /// An unsuccessful request, even if its process exited.
+    pub failure: Option<String>,
     /// Caption of the app symbol.
     pub tag: Option<&'static str>,
     /// Whether a game is running, even if time is missing.
@@ -253,6 +396,8 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
         verdict: None,
         finding: Finding::None,
         note: None,
+        repair: None,
+        failure: None,
         tag: None,
         playing: false,
         share: None,
@@ -283,8 +428,15 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
     if let Some(game) = &reading.game {
         scene.share = reading.share();
         scene.game(game, monitor, upper, reading.split.is_some());
+        scene.repair = repair(&scene, game, &bench.fix);
+        if scene.repair.is_some() {
+            scene.note = None;
+        }
     } else {
         "No game".clone_into(&mut scene.title);
+    }
+    if let Fix::Failed(why) = &bench.fix {
+        scene.failure = Some(format!("Not confirmed: {why}"));
     }
     for (i, (name, cores)) in [(upper, &reading.upper), (lower, &reading.lower)]
         .into_iter()
@@ -571,5 +723,136 @@ pub(crate) mod tests {
             proof(&Alert::Parked { cores: 4 }),
             "4 other cores were parked."
         );
+    }
+
+    pub(crate) fn contention(count: u32) -> Reading {
+        let mut r = reading();
+        let game = r.game.as_mut().unwrap();
+        game.a = Bounds { min: 150, max: 150 };
+        game.app_sets = Assignment::Known {
+            assigned: vec![true; 8],
+            extra: vec![count > 0; 8],
+            offenders: (1..=count)
+                .map(|pid| corelane_core::meter::Offender {
+                    process: ProcessKey {
+                        pid,
+                        created: u64::from(pid),
+                    },
+                    name: "Render".into(),
+                })
+                .collect(),
+        };
+        r
+    }
+
+    #[test]
+    fn only_a_matching_live_alert_can_offer_a_repair() {
+        let one = frame(contention(1)).repair.unwrap();
+        assert_eq!(one.label, "Move Render to other cores");
+        assert_eq!(one.owner, Owner::Apps);
+        assert_eq!(one.offenders, [ProcessKey { pid: 1, created: 1 }]);
+        assert_eq!(
+            frame(contention(2)).repair.unwrap().label,
+            "Move 2 apps to other cores"
+        );
+        assert_eq!(frame(contention(0)).repair, None);
+        let mut r = contention(1);
+        r.game.as_mut().unwrap().a = Bounds { min: 100, max: 100 };
+        assert_eq!(frame(r.clone()).repair, None);
+        let game = r.game.as_mut().unwrap();
+        game.a = Bounds { min: 75, max: 75 };
+        game.b.max = 30;
+        assert_eq!(frame(r.clone()).repair, None);
+        let game = r.game.as_mut().unwrap();
+        std::mem::swap(&mut game.app_sets, &mut game.game_sets);
+        let scene = frame(r.clone());
+        assert_eq!(scene.note, None);
+        assert_eq!(scene.repair.unwrap().label, "Keep Game on game cores");
+        r.lower.first_mut().unwrap().parked = true;
+        assert_eq!(frame(r).repair, None);
+    }
+
+    fn result(outcome: Reassertion) -> Reasserted {
+        Reasserted {
+            process: ProcessKey { pid: 1, created: 1 },
+            outcome,
+        }
+    }
+
+    #[test]
+    fn only_a_nonempty_verified_reply_retires_the_alert() {
+        use corelane_core::apply::ApplyError;
+        let mut bench = BenchView::default();
+        take(&mut bench, contention(1));
+        let now = Instant::now();
+        let clock = Clock {
+            hour: 12,
+            minute: 34,
+        };
+        let button = compose(&Status::Running, &bench, now).repair.unwrap();
+        let mut other = button.clone();
+        other.offenders.first_mut().unwrap().created = 2;
+        assert!(!bench.begin(&other, now));
+        assert!(!bench.begin(&button, now + Duration::from_secs(4)));
+        assert!(bench.begin(&button, now));
+        assert!(!bench.begin(&button, now));
+        assert_eq!(bench.refused(), "corelane could not take that just now");
+        let verified = result(Reassertion::Verified);
+        let differs = result(Reassertion::Differs);
+        let error = ApplyError::Interfered;
+        for (answers, why) in [
+            (vec![], "nothing to change".to_string()),
+            (
+                vec![result(Reassertion::NoTarget)],
+                "nothing to change".into(),
+            ),
+            (vec![verified, differs], "the cores read back differ".into()),
+            (
+                vec![result(Reassertion::Failed(error)), differs],
+                error.to_string(),
+            ),
+        ] {
+            assert!(bench.begin(&button, now));
+            assert_eq!(bench.answer(&answers, clock), Some(why.clone()));
+            assert_eq!(bench.fix, Fix::Failed(why));
+            assert_eq!(bench.monitor.latest(), None);
+        }
+        assert!(bench.begin(&button, now));
+        bench.dismiss();
+        assert_eq!(bench.answer(&[verified], clock), None);
+        assert_eq!(bench.fix, Fix::Idle);
+        assert_eq!(bench.monitor.past(0).unwrap().at, clock);
+        assert_eq!(bench.monitor.shown(), &Finding::None);
+        let scene = compose(&Status::Running, &bench, now);
+        assert_eq!(scene.repair, None);
+        assert_ne!(scene.finding, Finding::Kept);
+    }
+
+    #[test]
+    fn a_late_reply_cannot_confirm_a_retry() {
+        let mut bench = BenchView::default();
+        take(&mut bench, contention(1));
+        let now = Instant::now();
+        let button = compose(&Status::Running, &bench, now).repair.unwrap();
+        assert!(bench.begin(&button, now));
+        assert_eq!(bench.expire(now + Duration::from_secs(5)), None);
+        let later = now + Duration::from_secs(6);
+        assert_eq!(bench.expire(later), Some("corelane did not answer"));
+        assert_eq!(bench.expire(later), None);
+        bench.reading.as_mut().unwrap().taken = later;
+        assert!(bench.begin(&button, later));
+        let clock = Clock::default();
+        assert_eq!(bench.answer(&[result(Reassertion::Verified)], clock), None);
+        assert_eq!(bench.fix, Fix::Asked { since: later });
+        assert_eq!(bench.monitor.latest(), None);
+        bench.reading.as_mut().unwrap().game = None;
+        assert_eq!(bench.answer(&[], clock), Some("nothing to change".into()));
+        let scene = compose(&Status::Running, &bench, later);
+        assert_eq!(
+            scene.failure.as_deref(),
+            Some("Not confirmed: nothing to change")
+        );
+        bench.dismiss();
+        assert_eq!(bench.fix, Fix::Idle);
     }
 }

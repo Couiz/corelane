@@ -429,10 +429,27 @@ fn serve(config: Config, topology: &Topology, inbox: &Inbox, shared: &Shared) ->
         if let Some(status) = model::after(&report) {
             shared.set(status);
         }
-        if let run::Report::Roster(roster) = report {
-            shared.bench().roster = roster;
-            shared.poke();
-            shared.wake();
+        match report {
+            run::Report::Roster(roster) => {
+                shared.bench().roster = roster;
+                shared.poke();
+                shared.wake();
+            }
+            run::Report::Reasserted(results) => {
+                let now = meter::clock();
+                let failure = {
+                    let mut bench = shared.bench();
+                    // Discard any sample taken before this readback.
+                    bench.overtake();
+                    bench.view.answer(&results, now)
+                };
+                shared.bench_wake.notify_one();
+                shared.wake();
+                if let Some(why) = failure {
+                    shared.say(&format!("Not confirmed: {why}"));
+                }
+            }
+            _ => {}
         }
     });
     for error in &served.errors {
@@ -1032,6 +1049,7 @@ impl App {
         let map = corelane_core::meter::CoreMap::of(&topology);
         {
             let mut bench = self.shared.bench();
+            bench.view.reset_requests();
             bench.map = map;
             bench.roster = corelane_core::engine::Roster::default();
             bench.reset = true;

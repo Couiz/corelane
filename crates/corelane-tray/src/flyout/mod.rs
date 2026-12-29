@@ -87,6 +87,8 @@ pub struct Text {
 /// What activating a row does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    /// Request the configured cores for the displayed offenders.
+    Fix,
     /// Expand or collapse the proof.
     Review,
 }

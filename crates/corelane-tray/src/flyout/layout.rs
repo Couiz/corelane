@@ -1,7 +1,7 @@
 use super::{Action, Display, Glyph, Pattern, Rect, Shape, Style, Target, Text};
 use crate::model::Status;
 use crate::palette::{Colour, Palette};
-use crate::scene::{Bank, Mark, Owner, Scene};
+use crate::scene::{Bank, Mark, Owner, Repair, Scene};
 use corelane_core::meter::{Alert, Finding};
 
 /// Measures the same font that will draw the text.
@@ -409,7 +409,35 @@ impl Builder<'_> {
     fn rows(&mut self, scene: &Scene) {
         let left = self.px(41);
         let right = self.px(297);
-        if let Some(note) = &scene.note {
+        if let Some(repair) = &scene.repair {
+            let colour = if repair.enabled {
+                self.theme.warn
+            } else {
+                self.theme.dim
+            };
+            let row = self.row(repair.enabled.then_some(Action::Fix), colour);
+            let center = row.y + row.h / 2;
+            let glyph = match repair.owner {
+                Owner::Apps => Glyph::Windows,
+                Owner::Game => Glyph::Controller,
+            };
+            self.glyph(glyph, colour, self.px(15), center, 18);
+            let width = right - self.px(23) - left;
+            // Shorten the name, not the end, so the button still says what
+            // it does and where to.
+            let mut label = repair.label.clone();
+            let mut name = repair.name.clone();
+            while self.width(&label, Style::Bold) > width && name.pop().is_some() {
+                label = Repair::text(repair.owner, &format!("{name}…"));
+            }
+            self.text(
+                &label,
+                Rect::new(left, row.y, width, row.h),
+                Style::Bold,
+                colour,
+            );
+            self.glyph(Glyph::Arrow, colour, right - self.px(15), center, 15);
+        } else if let Some(note) = &scene.note {
             let row = self.row(None, self.theme.warn);
             let glyph = if matches!(scene.finding, Finding::Alert(Alert::Parked { .. })) {
                 Glyph::Pause
@@ -424,10 +452,32 @@ impl Builder<'_> {
                 self.theme.warn,
             );
         }
+        if let Some(failure) = &scene.failure {
+            let row = self.row(None, self.theme.warn);
+            self.glyph(
+                Glyph::Alert,
+                self.theme.warn,
+                self.px(15),
+                row.y + row.h / 2,
+                18,
+            );
+            self.wrapped(
+                failure,
+                Rect::new(left, row.y + self.px(3), right - left, row.h - self.px(6)),
+                self.theme.warn,
+            );
+        }
+        self.review(scene);
+    }
+
+    fn review(&mut self, scene: &Scene) {
+        let left = self.px(41);
+        let right = self.px(297);
         let Some(past) = scene.history.iter().find(|p| Some(p.bank) == scene.latest) else {
             return;
         };
-        let row = self.row(Some(Action::Review), self.theme.dim);
+        let available = scene.repair.is_none();
+        let row = self.row(available.then_some(Action::Review), self.theme.dim);
         let center = row.y + row.h / 2;
         self.glyph(Glyph::Back, self.theme.warn, self.px(15), center, 18);
         let time = self.width(&past.time, Style::Small).min(self.px(80));
@@ -440,10 +490,18 @@ impl Builder<'_> {
         let x = left + time + self.px(8);
         self.text(
             &past.issue,
-            Rect::new(x, row.y, right - self.px(23) - x, row.h),
+            Rect::new(
+                x,
+                row.y,
+                right - x - if available { self.px(23) } else { 0 },
+                row.h,
+            ),
             Style::Small,
             self.theme.dim,
         );
+        if !available {
+            return;
+        }
         self.glyph(
             Glyph::Chevron(self.input.expanded),
             self.theme.warn,
@@ -682,5 +740,82 @@ mod tests {
                 .iter()
                 .any(|s| matches!(s.pattern, Pattern::Load { check: 2, .. }))
         );
+    }
+
+    #[test]
+    fn repair_precedes_review_and_waiting_is_inert() {
+        use crate::scene::{Fix, tests::contention};
+        let mut bench = BenchView::default();
+        take(&mut bench, contention(0));
+        take(&mut bench, reading());
+        take(&mut bench, contention(1));
+        let show = |b: &BenchView| panel(&scene::compose(&Status::Running, b, Instant::now()));
+        let ready = show(&bench);
+        assert_eq!(ready.targets.len(), 1);
+        assert_eq!(ready.tab(None, false), Some(Action::Fix));
+        assert!(
+            ready
+                .shapes
+                .iter()
+                .any(|s| s.pattern == Pattern::Glyph(Glyph::Arrow))
+        );
+        assert!(
+            ready
+                .shapes
+                .iter()
+                .any(|s| s.pattern == Pattern::Glyph(Glyph::Back))
+        );
+        assert!(
+            !ready
+                .shapes
+                .iter()
+                .any(|s| matches!(s.pattern, Pattern::Glyph(Glyph::Chevron(_))))
+        );
+        bench.fix = Fix::Asked {
+            since: Instant::now(),
+        };
+        let waiting = show(&bench);
+        assert_eq!(waiting.targets, []);
+        assert_eq!(waiting.height, ready.height);
+        for why in [
+            "the cores read back differ",
+            "nothing to change",
+            "corelane did not answer",
+            "corelane could not take that just now",
+            "Windows denied access to the process",
+        ] {
+            bench.fix = Fix::Failed(why.into());
+            let failed = show(&bench);
+            assert_eq!(failed.tab(None, false), Some(Action::Fix));
+            assert_eq!(failed.height, ready.height + 42);
+            assert!(
+                failed
+                    .texts
+                    .iter()
+                    .any(|t| t.value == format!("Not confirmed: {why}"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_name_gives_way_before_where_the_repair_goes() {
+        use crate::scene::tests::contention;
+        let mut bench = BenchView::default();
+        for _ in 0..3 {
+            take(&mut bench, contention(1));
+        }
+        let mut scene = scene::compose(&Status::Running, &bench, Instant::now());
+        let repair = scene.repair.as_mut().unwrap();
+        repair.name = "a-very-long-background-program".into();
+        repair.label = Repair::text(repair.owner, &repair.name);
+        let shown = panel(&scene);
+        let label = shown
+            .texts
+            .iter()
+            .find(|t| t.value.starts_with("Move "))
+            .unwrap();
+        assert!(label.value.ends_with("… to other cores"), "{}", label.value);
+        assert!(label.value.len() < "Move a-very-long-background-program to other cores".len());
+        assert!(i32::try_from(label.value.chars().count()).unwrap() * 7 <= label.rect.w);
     }
 }
