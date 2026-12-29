@@ -17,7 +17,7 @@ use crate::config::{ReadError, read_own_up_to};
 use crate::text;
 
 /// Most skins of a person's own in the menu, besides the one in use.
-const MENU_FILES: usize = 40;
+pub const MENU_FILES: usize = 40;
 
 /// Most entries of the folder that are looked at for the menu.
 const MENU_ENTRIES: usize = 1000;
@@ -129,21 +129,28 @@ pub fn list(folder: &Path) -> io::Result<Vec<String>> {
     names(folder, usize::MAX)
 }
 
-/// The names of the skins in the folder that the menu has room for, and
-/// among them always the one that is in use, if it is there.
+/// The names of the skins in the folder that the menu has room for: the first
+/// ones of those that were looked at, which in a very full folder is not all.
 ///
 /// # Errors
 ///
 /// As for [`list`].
-pub fn list_for_menu(folder: &Path, in_use: Option<&str>) -> io::Result<Vec<String>> {
+pub fn list_for_menu(folder: &Path) -> io::Result<Vec<String>> {
     let mut names = names(folder, MENU_ENTRIES)?;
-    let mut room = MENU_FILES;
-    names.retain(|name| {
-        let first = room > 0;
-        room = room.saturating_sub(1);
-        first || in_use == Some(name)
-    });
+    names.truncate(MENU_FILES);
     Ok(names)
+}
+
+/// Puts a skin among the names of a list, if it is not there.
+pub fn add(names: &mut Vec<String>, name: String) {
+    if !names.contains(&name) {
+        names.push(name);
+        sort(names);
+    }
+}
+
+fn sort(names: &mut [String]) {
+    names.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
 }
 
 fn names(folder: &Path, most: usize) -> io::Result<Vec<String>> {
@@ -160,7 +167,7 @@ fn names(folder: &Path, most: usize) -> io::Result<Vec<String>> {
             Some(name.to_owned())
         })
         .collect();
-    names.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
+    sort(&mut names);
     Ok(names)
 }
 
@@ -329,13 +336,15 @@ mod tests {
             fs::write(path(folder, &format!("many {i:03}")), "").unwrap();
         }
         assert_eq!(list(folder).unwrap().len(), MENU_FILES + 3);
-        let menu = |in_use| list_for_menu(folder, in_use).unwrap();
-        assert_eq!(menu(None).len(), MENU_FILES);
-        assert_eq!(menu(Some("b")), menu(None));
+        let mut menu = list_for_menu(folder).unwrap();
+        assert_eq!(menu, list(folder).unwrap()[..MENU_FILES]);
+        add(&mut menu, "b".into());
+        assert_eq!(menu.len(), MENU_FILES);
         let last = format!("many {:03}", MENU_FILES - 1);
-        assert_eq!(menu(Some(&last)).len(), MENU_FILES + 1);
-        assert_eq!(menu(Some(&last)).last(), Some(&last));
-        assert_eq!(menu(Some("gone")), menu(None));
+        add(&mut menu, last.clone());
+        add(&mut menu, "Aa".into());
+        assert_eq!(menu.len(), MENU_FILES + 2);
+        assert_eq!((menu[1].as_str(), menu.last()), ("Aa", Some(&last)));
     }
 
     #[test]

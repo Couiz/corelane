@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use corelane_core::config;
 use corelane_core::skin::files::{self, Choice};
-use corelane_core::skin::{Look, MAX_NAME_CHARS};
+use corelane_core::skin::{Look, MAX_BYTES, MAX_NAME_CHARS};
 use corelane_core::text;
 
 use crate::init;
@@ -139,7 +139,8 @@ pub(crate) fn check(folder: &Path, skin: Option<OsString>) -> Result<Checked, St
 
 /// Reads a file that was named by whoever runs this.
 fn read(file: &Path) -> Result<Look, Vec<String>> {
-    let text = config::read(file).map_err(|error| vec![text::unreadable(file, &error)])?;
+    let text = config::read_up_to(file, MAX_BYTES)
+        .map_err(|error| vec![text::unreadable(file, &error)])?;
     files::parse(&file.display().to_string(), &text)
 }
 
@@ -164,11 +165,23 @@ impl Checked {
 /// What is said once a new skin is there.
 pub(crate) fn created(path: &Path) -> String {
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
-    format!(
+    let listed = path.parent().map(files::list_for_menu);
+    let mut said = format!(
         "Created {}\n\
          Change it in an editor. To see it, right-click corelane's icon and choose Skin, {name}.\n",
         path.display()
-    )
+    );
+    if let Some(Ok(listed)) = listed
+        && !listed.iter().any(|other| *other == name)
+    {
+        let _ = writeln!(
+            said,
+            "The menu has room for {} skins, by name, and this one is not among them. Rename or \
+             move some to see it there.",
+            files::MENU_FILES
+        );
+    }
+    said
 }
 
 #[cfg(test)]
@@ -245,7 +258,11 @@ mod tests {
         assert!(why("nul", None).contains("cannot be called"));
         assert!(why("x", Some("nothing")).contains("no skin called nothing"));
         assert!(why("x", Some("../x")).contains("no skin called ../x"));
-        assert!(created(&first).contains("choose Skin, My skin.\n"));
+        assert!(created(&first).ends_with("choose Skin, My skin.\n"));
+        for i in 0..files::MENU_FILES {
+            fs::write(skins.join(format!("a{i}.toml")), "").unwrap();
+        }
+        assert!(created(&first).contains("is not among them"));
     }
 
     #[test]
@@ -280,6 +297,12 @@ mod tests {
         assert_eq!(one("wrong".into()).bad, all.bad);
         assert_eq!(one("corelane".into()).good, "corelane can be used.\n");
         assert_eq!(one("other".into()).bad, "there is no skin called other\n");
+        // No larger than one the tray would read, whichever way it is named.
+        let large = folder.path().join("large.toml");
+        fs::write(&large, vec![b'#'; MAX_BYTES + 1]).unwrap();
+        for bad in [one("large".into()).bad, one(large.into()).bad] {
+            assert!(bad.contains("is larger than 64 KiB"), "{bad}");
+        }
         // By its path, from anywhere.
         let file = folder.path().join("wrong.toml");
         let bad = one(file.clone().into()).bad;

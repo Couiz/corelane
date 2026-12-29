@@ -18,7 +18,7 @@ The name of the file is the name of the skin. Rename the file to rename the skin
 
 ## Share and add skins
 
-**Skin**, **Open skins folder** opens `%APPDATA%\corelane\skins`. Copy a `.toml` file from there to give it to somebody, or put one in to add it. It is in the menu the next time you open it. The menu shows the first 40 of your skins in alphabetical order, and always the one in use.
+**Skin**, **Open skins folder** opens `%APPDATA%\corelane\skins`. Copy a `.toml` file from there to give it to somebody, or put one in to add it. It is in the menu the next time you open it. The menu shows the first 40 of your skins in alphabetical order, and always the one in use. In a folder with more than 1000 files it does not look at all of them.
 
 A skin cannot do anything but change colours and the settings below: it has no pictures, no fonts and no code.
 

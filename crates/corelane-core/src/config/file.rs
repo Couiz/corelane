@@ -77,7 +77,17 @@ impl std::error::Error for ReadError {}
 /// is not an ordinary file, when it is too large or not text, or when it
 /// cannot be read.
 pub fn read(path: &Path) -> Result<String, ReadError> {
-    read_from(path, false, MAX_CONFIG_BYTES)
+    read_up_to(path, MAX_CONFIG_BYTES)
+}
+
+/// Reads another text file that was named by whoever runs corelane, by the
+/// rules of [`read`], but gives up once it is larger than `most` bytes.
+///
+/// # Errors
+///
+/// As for [`read`].
+pub fn read_up_to(path: &Path, most: usize) -> Result<String, ReadError> {
+    read_from(path, false, most)
 }
 
 /// Reads the configuration of the account this process runs as, from the

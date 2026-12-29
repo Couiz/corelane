@@ -828,7 +828,7 @@ impl App {
         let shown = shown.as_mut().filter(|_| self.placed.get());
         // That corelane was stopped is never put off: it may be the last
         // thing there is to say.
-        if let Some(shown) = shown.as_ref().filter(|s| s.status == scene.status) {
+        if shown.as_ref().is_some_and(|s| s.status == scene.status) {
             // Nobody sees the icon behind a game that fills the screen. It is
             // brought up to date by the first sample after that.
             if self.icon_is_covered() {
@@ -837,7 +837,7 @@ impl App {
             let mut moves = self.moves.get();
             let due = moves.admit(Instant::now());
             self.moves.set(moves);
-            if !due && shown.tip == tip {
+            if !due {
                 // SAFETY: the call takes no pointers.
                 unsafe { SetTimer(self.window, MOVE, MOVE_AFTER, None) };
                 return None;

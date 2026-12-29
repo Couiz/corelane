@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use super::{CpuTimes, Load};
 use crate::topology::{CpuSetId, Group, Topology};
@@ -24,15 +24,19 @@ pub struct Bank {
 impl Bank {
     fn of(topology: &Topology, group: Group) -> Option<Self> {
         let selection = topology.resolve(group.into()).ok()?;
-        // Windows numbers a core after its first logical processor, so with
-        // two in each it has only even numbers.
-        let all = topology.processors().iter().map(|p| (p.group, p.core));
-        let all: BTreeSet<_> = all.collect();
-        let numbers: BTreeMap<_, _> = all.into_iter().zip(0..).collect();
+        // By their first logical processors, in the order of Windows. What
+        // Windows calls a core does not have to follow that, and leaves out
+        // every other number where a core has two.
+        let mut numbers = BTreeMap::new();
+        for p in topology.processors() {
+            let next = u8::try_from(numbers.len()).ok()?;
+            numbers.entry((p.group, p.core)).or_insert(next);
+        }
         let mut cores = BTreeMap::new();
         for p in selection.processors() {
-            let core = cores.entry((p.group, p.core)).or_insert_with(Core::default);
-            core.number = *numbers.get(&(p.group, p.core))?;
+            let number = *numbers.get(&(p.group, p.core))?;
+            let core = cores.entry(number).or_insert_with(Core::default);
+            core.number = number;
             core.processors.push(p.index);
             core.ids.push(p.id);
         }
@@ -194,7 +198,13 @@ mod tests {
         assert_eq!(numbers(&later), counted([8..16, 0..8]));
         // One logical processor in each E core, two in each P core.
         assert_eq!(numbers(&cpu::intel_8p_16e()), counted([0..8, 8..24]));
-        // By the order of Windows, whatever it calls them.
+        // Whatever Windows calls them.
+        let mut odd = later.processors().to_vec();
+        for p in &mut odd {
+            p.core = 100 - p.core;
+        }
+        let odd = Topology::new("odd", odd).unwrap();
+        assert_eq!(numbers(&odd), counted([8..16, 0..8]));
         for topology in cpu::all().into_iter().filter(|t| !t.is_multi_group()) {
             let map = CoreMap::of(&topology).unwrap();
             let cores = map.banks().flat_map(|b| &b.cores);

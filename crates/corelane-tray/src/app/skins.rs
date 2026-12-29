@@ -19,7 +19,7 @@ use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -59,8 +59,9 @@ enum Why {
     /// It was chosen, and is put on if it can be used and nothing else was
     /// chosen since. This is which choice it was.
     Chosen(u64),
-    /// The map is open, and the file may have changed.
-    Watched,
+    /// The map is open, and the file may have changed. This is which watch it
+    /// was.
+    Watched(u64),
 }
 
 /// A skin that was read, or what is wrong with it.
@@ -139,6 +140,8 @@ pub(super) struct Skins {
     listing: RefCell<Option<Receiver<Vec<String>>>>,
     /// The skin whose file is watched. The thread ends when this goes.
     watched: RefCell<Option<(String, Sender<()>)>>,
+    /// How many watches there were. What an earlier one finds comes too late.
+    watches: Cell<u64>,
     /// When no thread could be had to watch a file.
     unwatched: Cell<Option<Instant>>,
     /// Every thread that is away holds one of these.
@@ -181,6 +184,7 @@ impl Skins {
             names: RefCell::default(),
             listing: RefCell::default(),
             watched: RefCell::default(),
+            watches: Cell::new(0),
             unwatched: Cell::new(None),
             away: Arc::default(),
         }
@@ -296,6 +300,8 @@ impl Skins {
             return;
         }
         *watched = None;
+        let watch = self.watches.get().wrapping_add(1);
+        self.watches.set(watch);
         let recent = |at: Instant| at.elapsed() < WATCH_EVERY;
         let Some(name) = wanted.filter(|_| !self.unwatched.get().is_some_and(recent)) else {
             return;
@@ -304,7 +310,7 @@ impl Skins {
         let (reader, of) = (self.reader.clone(), name.clone());
         let sent = self.send(move || {
             changes(&reader, &of, &gone, |read| {
-                reader.leave(&of, read, Why::Watched);
+                reader.leave(&of, read, Why::Watched(watch));
                 wake();
             });
         });
@@ -319,12 +325,11 @@ impl Skins {
     /// All skins there are to choose from, in the order of the menu.
     pub(super) fn all(&self) -> Vec<Choice> {
         let late = self.listing.take().or_else(|| {
-            let (folder, in_use) = (Arc::clone(&self.reader.folder), self.own());
+            let folder = Arc::clone(&self.reader.folder);
             let (found, listing) = channel();
             let sent = self.send(move || {
-                let names = folder().ok().and_then(|folder| {
-                    let names = files::list_for_menu(&folder, in_use.as_deref());
-                    names.ok()
+                let names = folder().and_then(|folder| {
+                    files::list_for_menu(&folder).map_err(|error| error.to_string())
                 });
                 // A folder that cannot be listed has nothing to choose from.
                 let _ = found.send(names.unwrap_or_default());
@@ -338,8 +343,12 @@ impl Skins {
                 Err(RecvTimeoutError::Disconnected) => {}
             }
         }
-        let own = self.names.borrow();
-        let own = own.iter().cloned().map(Choice::Own);
+        // The list may be older than the choice, or not reach that far.
+        let mut own = self.names.borrow().clone();
+        if let Some(in_use) = self.own() {
+            files::add(&mut own, in_use);
+        }
+        let own = own.into_iter().map(Choice::Own);
         let built_in = BuiltIn::ALL.map(Choice::BuiltIn);
         built_in.into_iter().chain(own).collect()
     }
@@ -363,7 +372,8 @@ impl Skins {
         let in_use = self.own().as_ref() == Some(&name);
         let wanted = match why {
             Why::Chosen(which) => which == self.chosen.get(),
-            Why::Again | Why::Watched => in_use,
+            Why::Again => in_use,
+            Why::Watched(watch) => in_use && watch == self.watches.get(),
         };
         if !wanted || in_use && at < self.taken.get() {
             return Left::Nothing;
@@ -374,11 +384,11 @@ impl Skins {
                 self.put_on(Choice::Own(name), &look);
                 return match why {
                     Why::Chosen(_) => Left::Remember,
-                    Why::Again | Why::Watched => Left::Nothing,
+                    Why::Again | Why::Watched(_) => Left::Nothing,
                 };
             }
             (Err(lines), Why::Chosen(_)) => return Left::Refuse(lines),
-            (Err(lines), Why::Again | Why::Watched) => lines,
+            (Err(lines), Why::Again | Why::Watched(_)) => lines,
         };
         self.taken.set(at);
         let more = lines.len().saturating_sub(1);
@@ -392,6 +402,10 @@ impl Skins {
         // Not while somebody is at work on it, who sees it on the map and
         // would fill the log.
         if why == Why::Again {
+            // Whoever watches the file may have read it without trouble, and
+            // would wait for it to change. The next watch begins with a
+            // reading, and tries again until that works.
+            self.watched.replace(None);
             Left::Log(flaw)
         } else {
             Left::Nothing
@@ -420,6 +434,10 @@ fn changes(
         // is found the next time.
         let folder = (reader.folder)().ok();
         let now = folder.and_then(|folder| stamp(&files::path(&folder, name)));
+        // That may have taken long enough for nobody to want it any more.
+        if gone.try_recv() == Err(TryRecvError::Disconnected) {
+            return;
+        }
         let changed = last.as_ref().is_none_or(|(then, _)| *then != now);
         // What went wrong may have passed without a trace on the file: an
         // editor had it to itself for a moment, or a server was away.
@@ -645,6 +663,9 @@ mod tests {
         assert_eq!(skins.all(), [corelane, classic, own("Ember"), own("Moss")]);
         fs::remove_file(files::path(folder.path(), "Moss")).unwrap();
         assert_eq!(skins.all().len(), 3);
+        // The one in use has its place there, whatever was listed.
+        skins.put_on(own("Coal"), BuiltIn::Corelane.look());
+        assert_eq!(skins.all()[2..], [own("Coal"), own("Ember")]);
     }
 
     #[test]
@@ -662,22 +683,22 @@ mod tests {
         assert_eq!(skins.flaw().as_deref(), Some(said));
         assert_eq!(skins.look(), classic);
         // Whoever is at work on it sees it on the map.
-        let seen = read("Ember", 2, Why::Watched, wrong());
+        let seen = read("Ember", 2, Why::Watched(0), wrong());
         assert_eq!(skins.take(seen), Left::Nothing);
         assert!(skins.flaw().is_some());
         // What was read about another skin has no part in this.
         let corelane = *BuiltIn::Corelane.look();
         skins.take(read("Moss", 3, Why::Again, Ok(corelane)));
         assert_eq!(skins.look(), classic);
-        skins.take(read("Ember", 4, Why::Watched, Ok(corelane)));
+        skins.take(read("Ember", 4, Why::Watched(0), Ok(corelane)));
         assert_eq!((skins.look(), skins.flaw()), (corelane, None));
         // Another skin has no part in the mistake.
-        skins.take(read("Ember", 5, Why::Watched, wrong()));
+        skins.take(read("Ember", 5, Why::Watched(0), wrong()));
         skins.put_on(Choice::default(), &corelane);
         assert_eq!(skins.flaw(), None);
         let many = Err(vec!["no".into(); MAX_PROBLEMS + 1]);
         skins.put_on(Choice::Own("Ember".into()), &classic);
-        skins.take(read("Ember", 6, Why::Watched, many));
+        skins.take(read("Ember", 6, Why::Watched(0), many));
         assert_eq!(skins.flaw().unwrap(), "no (and many more)");
     }
 
@@ -709,14 +730,80 @@ mod tests {
         assert_eq!(skins.take(found), Left::Remember);
         assert_eq!((skins.choice(), skins.look()), (own("Moss"), corelane));
         // Of two readings of one skin, the later one holds.
-        for why in [Why::Again, Why::Watched, moss] {
+        for why in [Why::Again, Why::Watched(0), moss] {
             for look in [Ok(classic), Err(vec!["no".into()])] {
                 assert_eq!(skins.take(read("Moss", 3, why, look)), Left::Nothing);
                 assert_eq!((skins.look(), skins.flaw()), (corelane, None));
             }
         }
-        skins.take(read("Moss", 5, Why::Watched, Ok(classic)));
+        skins.take(read("Moss", 5, Why::Watched(0), Ok(classic)));
         assert_eq!(skins.look(), classic);
+    }
+
+    /// Reads what threads leave until the skin is as wanted.
+    fn until(skins: &Skins, fine: bool) {
+        for _ in 0..200 {
+            skins.watch(true, || {});
+            if let Ok(read) = skins.found.recv_timeout(Duration::from_millis(50)) {
+                skins.take(read);
+            }
+            if skins.flaw().is_none() == fine {
+                return;
+            }
+        }
+        panic!("{:?}", skins.flaw());
+    }
+
+    #[test]
+    fn a_watch_goes_on_after_trouble_that_it_did_not_see() {
+        let folder = TempDir::new("skin-trouble");
+        let skins = kept(&folder);
+        put(&folder, "Ember", "base = \"classic\"");
+        skins.put_on(Choice::Own("Ember".into()), BuiltIn::Corelane.look());
+        skins.watch(true, || {});
+        let found = skins.found.recv_timeout(Duration::from_secs(20)).unwrap();
+        skins.take(found);
+        assert_eq!(skins.look(), *BuiltIn::Classic.look());
+        // Reload finds the folder away for a moment. The file does not change.
+        let away = Err(vec!["away".to_owned()]);
+        skins.take(read("Ember", 1000, Why::Again, away));
+        assert!(skins.flaw().is_some());
+        skins.reader.begun.store(1000, Ordering::Relaxed);
+        until(&skins, true);
+        skins.watch(false, || {});
+    }
+
+    #[test]
+    fn a_watch_that_ended_has_no_say() {
+        let folder = TempDir::new("skin-retired");
+        let skins = kept(&folder);
+        put(&folder, "Ember", "");
+        skins.put_on(Choice::Own("Ember".into()), BuiltIn::Corelane.look());
+        skins.watch(true, || {});
+        let old = Why::Watched(skins.watches.get());
+        skins.watch(false, || {});
+        skins.watch(true, || {});
+        let wrong = Err(vec!["no".to_owned()]);
+        skins.take(read("Ember", 1000, old, wrong));
+        assert_eq!(skins.flaw(), None);
+        // Nor does it read once more when the folder answers at last.
+        let (stay, gone) = channel();
+        let (answer, waiting) = channel::<()>();
+        let waiting = std::sync::Mutex::new(waiting);
+        let there = at(&folder);
+        let reader = Reader {
+            folder: Arc::new(move || {
+                let _ = waiting.lock().unwrap().recv();
+                there()
+            }),
+            ..kept(&folder).reader
+        };
+        let begun = Arc::clone(&reader.begun);
+        let thread = thread::spawn(move || changes(&reader, "Ember", &gone, |_| panic!()));
+        drop(stay);
+        drop(answer);
+        thread.join().unwrap();
+        assert_eq!(begun.load(Ordering::Relaxed), 0);
     }
 
     #[test]

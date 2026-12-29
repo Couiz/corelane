@@ -35,7 +35,7 @@ mod plan;
 pub use error::{ConfigError, ConfigErrorKind, Section};
 #[cfg(windows)]
 pub use file::elevated_from_limited;
-pub use file::{ReadError, read, read_own, read_own_up_to};
+pub use file::{ReadError, read, read_own, read_own_up_to, read_up_to};
 pub use hotkey::{Hotkey, HotkeyError, Hotkeys, Key, Modifiers, Named};
 pub use pattern::{Matcher, Pattern, PatternError};
 pub use plan::{Placement, Plan};
