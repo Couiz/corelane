@@ -60,7 +60,7 @@ A colour is written as on the web: `"#ffb066"`, or `"#fb6"` for short.
 | `screen` | 1 | The displays. |
 | `dots` | 1 or `"none"` | The dots on a display. |
 | `text` | 1 | Words and digits on a display. |
-| `selected` | 1 | The cross and the pin under the pointer, and the line around what the keyboard is on. |
+| `selected` | 1 | The cross and the pin under the pointer, and the line around them, or around the key of an alert in new letters, when the keyboard is on it. |
 | `main`, `apps` | 1 | Marks of the main program, and of managed apps. |
 | `alert`, `stopped` | 1 | Alerts, and the stop sign. |
 | `scale`, `axis`, `number` | 1, `axis` up to 2 | The figures beside the bars, the dotted lines beside and under them, and the numbers of cores that are not assigned. |

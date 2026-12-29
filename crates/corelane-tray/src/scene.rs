@@ -55,11 +55,22 @@ pub enum Fix {
     },
     /// The change was not confirmed.
     Failed {
-        /// The reason.
-        why: String,
-        /// What the button said.
-        what: Repair,
+        /// The program the button named.
+        name: String,
+        /// The reason for each process it was not confirmed for.
+        whys: Vec<(ProcessKey, String)>,
     },
+}
+
+impl Fix {
+    /// A request that failed as a whole.
+    pub fn failed(what: &Repair, why: &str) -> Self {
+        let all = what.offenders.iter();
+        Self::Failed {
+            name: what.name.clone(),
+            whys: all.map(|process| (*process, why.to_owned())).collect(),
+        }
+    }
 }
 
 impl BenchView {
@@ -77,27 +88,23 @@ impl BenchView {
 
     fn fail(&mut self, why: &str) {
         if let Fix::Asked { what, .. } = std::mem::take(&mut self.fix) {
-            self.fix = Fix::Failed {
-                why: why.into(),
-                what,
-            };
+            self.fix = Fix::failed(&what, why);
         }
     }
 
     /// What to say of the last request, beside the button there is now.
     fn failure(&self, button: Option<&Repair>) -> Option<String> {
-        let Fix::Failed { why, what } = &self.fix else {
+        let Fix::Failed { name, whys } = &self.fix else {
             return None;
         };
-        match button {
-            None => Some(format!("Not confirmed: {why} ({})", what.name)),
-            Some(now) => {
-                let mut offenders = now.offenders.iter();
-                // It is not about the programs of another button.
-                let same = offenders.any(|process| what.offenders.contains(process));
-                same.then(|| format!("Not confirmed: {why}"))
-            }
-        }
+        let Some(button) = button else {
+            let (_, why) = whys.first()?;
+            return Some(format!("Not confirmed: {why} ({name})"));
+        };
+        // Not what went wrong with a program that the button is not about.
+        let mut whys = whys.iter();
+        let (_, why) = whys.find(|(process, _)| button.offenders.contains(process))?;
+        Some(format!("Not confirmed: {why}"))
     }
 
     /// The engine did not accept the request.
@@ -126,26 +133,30 @@ impl BenchView {
             self.expired -= 1;
             return None;
         }
-        if !matches!(self.fix, Fix::Asked { .. }) {
+        let Fix::Asked { what, .. } = &self.fix else {
             return None;
-        }
-        let failure = if results.is_empty() {
-            Some("nothing to change".into())
-        } else {
-            results.iter().find_map(|r| match r.outcome {
-                Reassertion::Verified => None,
-                Reassertion::Failed(e) => Some(e.to_string()),
-                Reassertion::NoTarget => Some("nothing to change".into()),
-                Reassertion::Differs => Some("the cores read back differ".into()),
-            })
         };
-        if let Some(why) = &failure {
+        if results.is_empty() {
+            let why = "nothing to change";
             self.fail(why);
+            return Some(why.into());
+        }
+        let why = |r: &Reasserted| match r.outcome {
+            Reassertion::Verified => None,
+            Reassertion::Failed(e) => Some((r.process, e.to_string())),
+            Reassertion::NoTarget => Some((r.process, "nothing to change".into())),
+            Reassertion::Differs => Some((r.process, "the cores read back differ".into())),
+        };
+        let whys: Vec<_> = results.iter().filter_map(why).collect();
+        let first = whys.first().map(|(_, why)| why.clone());
+        self.fix = if first.is_some() {
+            let name = what.name.clone();
+            Fix::Failed { name, whys }
         } else {
             self.monitor.fixed();
-            self.fix = Fix::Idle;
-        }
-        failure
+            Fix::Idle
+        };
+        first
     }
 
     /// Forget a visible error on closing the map. A pending request lives on.
@@ -358,15 +369,13 @@ pub struct Scene {
 /// What there is to say while no main program runs.
 const NO_MAIN: &str = "No main program";
 
+/// What an alert says of a main program. Who else is on its cores is not
+/// known: a button names those that could be.
 fn issue(alert: &Alert, names: Names, program: &str) -> String {
     match alert {
         Alert::Parked { .. } => format!("{} parked", names.first),
         Alert::Spill { .. } => format!("{program} on {}", names.other),
-        Alert::Contention { source, .. } => format!(
-            "{} on {}",
-            source.as_deref().unwrap_or("Other work"),
-            names.home
-        ),
+        Alert::Contention { .. } => format!("Other work on {}", names.home),
     }
 }
 
@@ -379,7 +388,7 @@ fn marks(
 ) -> Vec<Mark> {
     let mut marks = Vec::new();
     let mut mark = |owner, extra: bool, cells: Vec<bool>| {
-        if !extra || cells.contains(&true) {
+        if cells.contains(&true) {
             marks.push(Mark {
                 owner,
                 extra,
@@ -391,7 +400,7 @@ fn marks(
     // What the main program has on the wrong bank, while that is a problem.
     let astray = game.and_then(|game| match (&game.game_sets, finding) {
         (Assignment::Known { extra, .. }, Finding::Alert(Alert::Spill { .. })) if aside => {
-            Some(extra.clone()).filter(|extra| extra.contains(&true))
+            Some(extra.clone())
         }
         _ => None,
     });
@@ -404,9 +413,7 @@ fn marks(
             .enumerate()
             .map(|(at, core)| to.has(core.number) && !extra(at))
             .collect();
-        if cells.contains(&true) {
-            mark(Owner::Game, false, cells);
-        }
+        mark(Owner::Game, false, cells);
     }
     if let Some(Assignment::Known {
         assigned, extra, ..
@@ -564,16 +571,13 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
         let names = Names::of(reading.split, game.home);
         scene.game(game, monitor, names, reading.split.is_some());
         scene.repair = repair(&scene, game, &bench.fix, names);
-        scene.note = scene
-            .repair
-            .as_ref()
-            .and_then(|repair| match &scene.finding {
-                // That it was this one is not shown, only that it could be.
-                Finding::Alert(Alert::Contention { source: None, .. }) => {
-                    Some(format!("{} may use {}", repair.name, names.home))
-                }
-                _ => scene.verdict.clone(),
-            });
+        if let Some(repair) = &scene.repair {
+            // What the button is about, from the same reading.
+            if repair.owner == Owner::Apps {
+                scene.verdict = Some(format!("{} may use {}", repair.name, names.home));
+            }
+            scene.note.clone_from(&scene.verdict);
+        }
     } else if running {
         NO_MAIN.clone_into(&mut scene.title);
         if let Some(front) = &bench.front {
@@ -1087,6 +1091,12 @@ pub(crate) mod tests {
             [vec![], vec![(Owner::Game, only(1)), apps.clone()]]
         );
         assert_eq!(marked(None), [vec![], vec![apps]]);
+        // One without cores there has no row.
+        let mut r = reading();
+        if let Assignment::Known { assigned, .. } = &mut r.game.as_mut().unwrap().app_sets {
+            assigned.fill(false);
+        }
+        assert_eq!(frame(r).banks[1].marks.len(), 0);
     }
 
     #[test]
@@ -1179,8 +1189,27 @@ pub(crate) mod tests {
         let one = scene.repair.unwrap();
         let mut proven = contention(1);
         proven.game.as_mut().unwrap().x = Some(50);
-        let note = frame(proven).note;
-        assert_eq!(note.as_deref(), Some("Render on V-Cache cores"));
+        let scene = frame(proven);
+        assert_eq!(scene.note.as_deref(), Some("Render may use V-Cache cores"));
+        assert_eq!(scene.note, scene.verdict);
+        // Another one has the wrong cores now. The text and the button are
+        // about the same program, whatever the alert was raised for, and also
+        // while it is not sure that it is over.
+        for (a, g) in [(150, Some(100)), (100, Some(100)), (150, None)] {
+            let mut bench = BenchView::default();
+            take(&mut bench, contention(1));
+            let mut r = contention(1);
+            let game = r.game.as_mut().unwrap();
+            (game.a, game.g) = (Bounds { min: a, max: a }, g);
+            if let Assignment::Known { offenders, .. } = &mut game.app_sets {
+                offenders[0].name = "Encode".into();
+            }
+            bench.monitor.take(&r);
+            bench.reading = Some(r);
+            let scene = compose(&Status::Running, &bench, Instant::now());
+            assert_eq!(scene.repair.unwrap().label, "Move Encode to freq cores");
+            assert_eq!(scene.note.as_deref(), Some("Encode may use V-Cache cores"));
+        }
         assert_eq!(one.label, "Move Render to freq cores");
         assert_eq!(one.owner, Owner::Apps);
         assert_eq!(one.offenders, [ProcessKey { pid: 1, created: 1 }]);
@@ -1249,8 +1278,8 @@ pub(crate) mod tests {
         ] {
             assert!(bench.begin(&button, now));
             assert_eq!(bench.answer(&answers), Some(why.clone()));
-            let what = button.clone();
-            assert_eq!(bench.fix, Fix::Failed { why, what });
+            let failure = compose(&Status::Running, &bench, now).failure;
+            assert_eq!(failure, Some(format!("Not confirmed: {why}")));
             assert_ne!(bench.monitor.shown(), &Finding::None);
         }
         assert!(bench.begin(&button, now));
@@ -1301,6 +1330,26 @@ pub(crate) mod tests {
         assert_eq!(failure(1, 1), same);
         assert_eq!(failure(2, 1), same);
         assert_eq!(failure(1, 7), None);
+        // Each process has a reason of its own.
+        let mut bench = BenchView::default();
+        take(&mut bench, contention(2));
+        let now = Instant::now();
+        let button = compose(&Status::Running, &bench, now).repair.unwrap();
+        assert!(bench.begin(&button, now));
+        let differs = Reasserted {
+            process: ProcessKey { pid: 2, created: 2 },
+            outcome: Reassertion::Differs,
+        };
+        bench.answer(&[result(Reassertion::NoTarget), differs]);
+        let mut r = contention(2);
+        if let Assignment::Known { offenders, .. } = &mut r.game.as_mut().unwrap().app_sets {
+            offenders.remove(0);
+        }
+        take(&mut bench, r);
+        assert_eq!(
+            compose(&Status::Running, &bench, now).failure.as_deref(),
+            Some("Not confirmed: the cores read back differ")
+        );
         bench.dismiss();
         assert_eq!(bench.fix, Fix::Idle);
     }

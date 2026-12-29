@@ -1430,24 +1430,31 @@ impl Builder<'_> {
             [a, b, ..] => b.x - a.x,
             _ => self.px(self.room.pitch),
         };
-        // Narrower figures where those of the skin do not fit.
-        let room = pitch - self.px(2);
+        let one = self.px(1);
+        // Narrower figures where those of the skin do not fit, with the line
+        // of a box on both sides in a contrast theme.
+        let room = pitch - self.px(2).max(if self.plain() { 2 * one } else { 0 });
         let fits = |set: &Set| texts.iter().all(|t| self.width_in(*set, t) <= room);
         let mut sets = std::iter::successors(Some(self.set), |set| set.narrower());
         let Some(set) = sets.find(fits) else {
             return false;
         };
-        let one = self.px(1);
         let center = self.y + self.px(self.room.row.1);
         for (i, (cell, text)) in cells.iter().zip(&texts).enumerate() {
             let width = self.width_in(set, text);
-            let x = cell.x + (cell.w - width) / 2;
+            // Boxes stay inside their column, so they do not meet.
+            let column = cell.x - (pitch - cell.w) / 2;
+            let x = if self.plain() {
+                column + (pitch - width) / 2
+            } else {
+                cell.x + (cell.w - width) / 2
+            };
             let lit = mark.is_some_and(|m| m.cells.get(i) == Some(&true));
             if lit {
                 let height = pixel::HEIGHT * one;
                 let around = Rect::new(x, center - height / 2, width, height);
                 if self.plain() {
-                    // Clear of the row below and of the number beside it.
+                    // Clear of the row below.
                     let above = ((self.px(self.room.row.0) - height) / 2).min(2 * one);
                     let beside = ((pitch - width) / 2).min(2 * one);
                     let around = Rect::new(
@@ -1901,10 +1908,7 @@ pub(super) mod tests {
             "corelane could not take that just now",
             "Windows denied access to the process",
         ] {
-            bench.fix = Fix::Failed {
-                why: why.into(),
-                what: what.clone(),
-            };
+            bench.fix = Fix::failed(&what, why);
             let failed = show(&bench);
             assert_eq!(failed.tab(None, false), Some(Action::Fix));
             assert!(failed.height > ready.height);
@@ -2571,31 +2575,76 @@ pub(super) mod tests {
                 assert!(above.bottom() <= below.y, "at {dpi}: {above:?} {below:?}");
             }
         }
-        // Sixteen numbers of two digits stand close together.
-        let bank = scene.banks.first_mut().unwrap();
-        bank.cores.extend(bank.cores.clone());
-        for (number, core) in (8..).zip(&mut bank.cores) {
-            core.number = number;
-        }
-        bank.levels.extend(bank.levels.clone());
-        bank.marks.truncate(1);
-        bank.marks[0].cells = vec![true; 16];
+        // Many numbers of two digits stand close together.
+        let core = scene.banks[0].cores[0].clone();
+        let level = scene.banks[0].levels[0];
         let mut numbers = 0;
-        for dpi in [96, 120, 144, 168, 192, 240, 288] {
-            let shown = super::layout(&scene, dpi, Interaction::default(), &Fixed(dpi));
-            let boxes: Vec<_> = (shown.shapes.iter())
-                .filter(|s| matches!(s.pattern, Pattern::Outline { dash: 0, .. }))
-                .map(|s| s.rect)
-                .filter(|r| r.h < scale(16, dpi) && r.w < scale(16, dpi))
+        for (first, count) in [(0, 16), (8, 15), (8, 16), (8, 24)] {
+            let bank = scene.banks.first_mut().unwrap();
+            bank.cores = (first..first + count)
+                .map(|number| corelane_core::meter::CoreReading { number, ..core })
                 .collect();
-            // Where they do not fit there are blocks.
-            assert!([0, 16].contains(&boxes.len()), "at {dpi}");
-            numbers += boxes.len() / 16;
-            for pair in boxes.windows(2) {
-                assert!(pair[0].right() <= pair[1].x, "at {dpi}: {pair:?}");
+            bank.levels = vec![level; usize::from(count)];
+            bank.marks.truncate(1);
+            bank.marks[0].cells = vec![true; usize::from(count)];
+            for dpi in (96..=288).step_by(12) {
+                let shown = super::layout(&scene, dpi, Interaction::default(), &Fixed(dpi));
+                let line = scale(1, dpi);
+                let last = (shown.shapes.iter())
+                    .rposition(|s| matches!(s.pattern, Pattern::Bar { .. }))
+                    .unwrap();
+                let mut boxes: Vec<Rect> = Vec::new();
+                for shape in &shown.shapes[last + 2..] {
+                    match shape.pattern {
+                        Pattern::Outline { dash: 0, .. } => boxes.push(shape.rect),
+                        // The figures are clear of the line around them.
+                        // The signs of the title bar come after them.
+                        Pattern::Pixels(_)
+                            if let Some(around) = boxes.last()
+                                && shape.rect.y >= around.y =>
+                        {
+                            let inside = inset(*around, line);
+                            assert!(
+                                shape.rect.x >= inside.x && shape.rect.right() <= inside.right(),
+                                "at {dpi}: {around:?} {shape:?}"
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                // Where they do not fit there are blocks.
+                assert!([0, usize::from(count)].contains(&boxes.len()), "at {dpi}");
+                numbers += usize::from(!boxes.is_empty());
+                for pair in boxes.windows(2) {
+                    assert!(pair[0].right() <= pair[1].x, "at {dpi}: {pair:?}");
+                }
             }
         }
-        assert!(numbers >= 3);
+        assert!(numbers >= 20, "{numbers}");
+    }
+
+    #[test]
+    fn a_row_says_whose_cores_it_lights() {
+        let captions = |r: &corelane_core::meter::Reading, held| {
+            let mut bench = BenchView::default();
+            let mut front = crate::scene::tests::front();
+            front.usage.as_mut().unwrap().cores = held;
+            bench.front = Some(front);
+            take(&mut bench, r.clone());
+            let shown = panel(&scene::compose(&Status::Running, &bench, Instant::now()));
+            [ON_MAIN, ON_FRONT, ON_APPS, CORE].map(|text| {
+                let same = |line: &&String| line.as_str() == text;
+                written(&shown).iter().filter(same).count()
+            })
+        };
+        let mut r = reading();
+        assert_eq!(captions(&r, None), [1, 0, 1, 0]);
+        r.game = None;
+        // The words under the title say IN FOCUS as well, in small letters.
+        assert_eq!(captions(&r, None)[3], 2);
+        let held = captions(&r, Some(corelane_core::meter::Cores::of([0])));
+        assert_eq!((held[0], held[2], held[3]), (0, 0, 1));
+        assert_eq!(held[1], captions(&r, None)[1] + 1);
     }
 
     #[test]
@@ -2885,10 +2934,7 @@ mod unchanged {
         take(&mut bench, contention(1));
         out.push(("repair", show(&Status::Running, &bench), still));
         let what = show(&Status::Running, &bench).repair.unwrap();
-        bench.fix = Fix::Failed {
-            why: "nothing to change".into(),
-            what,
-        };
+        bench.fix = Fix::failed(&what, "nothing to change");
         out.push(("failed repair", show(&Status::Running, &bench), still));
         let input = Interaction {
             hide_cores: true,

@@ -240,12 +240,16 @@ impl Watch {
         let listed: BTreeSet<_> = System.list().ok()?.into_iter().collect();
         self.known.retain(|id, _| listed.contains(id));
         self.round = (self.round + 1) % ROUNDS;
+        // Whether it is known that the window is that of this very process.
+        let mut sure = false;
         for id in listed {
             // Ids are multiples of four.
             let due = id == process || id / 4 % ROUNDS == self.round;
             if due || !self.known.contains_key(&id) {
                 let known = self.known.remove(&id).flatten();
-                self.known.insert(id, renewed(known, System.details(id)));
+                let answer = System.details(id);
+                sure |= id == process && answer.is_ok();
+                self.known.insert(id, renewed(known, answer));
             }
         }
         let (key, image) = self.known.get(&process)?.clone()?;
@@ -273,7 +277,7 @@ impl Watch {
         for id in &gone {
             self.known.remove(id);
         }
-        if gone.contains(&process) {
+        if gone.contains(&process) || !(sure || times.contains_key(&key)) {
             return None;
         }
         let before = self.before.take().filter(|before| before.image == image);
@@ -398,6 +402,15 @@ mod tests {
         watch.process = Some(before);
         assert!(watch.follow(&map, None).is_none());
         assert_eq!(watch.process, None);
+        // Whoever has the id of a program that is gone and will not say what
+        // it is, as the system itself without administrator rights, is not
+        // shown as that program.
+        let gone = ProcessKey { pid: 4, created: 1 };
+        watch
+            .known
+            .insert(4, Some((gone, Image::Name("gone.exe".into()))));
+        let found = watch.read(&map, 4);
+        assert!(found.is_none_or(|(front, _)| front.since != gone.created));
         // With a window in front it is the one.
         watch.process = Some(before);
         assert!(watch.follow(&map, Some(own.pid)).is_some());

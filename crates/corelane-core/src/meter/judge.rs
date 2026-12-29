@@ -43,8 +43,6 @@ pub enum Alert {
     },
     /// Work other than the game on the game's bank.
     Contention {
-        /// Who provably contributed, if known.
-        source: Option<String>,
         /// Minimum percent of busy time attributable to that work.
         percent: u8,
     },
@@ -134,17 +132,17 @@ pub fn judge(reading: &Reading) -> Finding {
     }
     let crowd = game.a.min.saturating_sub(g);
     let proven = game.x.unwrap_or_default().saturating_sub(game.b.max);
-    let source = game.app_sets.source().filter(|_| proven > 0);
+    let astray = proven > 0 && !game.app_sets.offenders().is_empty();
     // Work that is allowed there is no trouble, unless it is shown to come
     // from a program that is not.
-    let wrong = !game.shared || source.is_some();
+    let wrong = !game.shared || astray;
     if wrong && game.a.min > 0 && 5 * u128::from(crowd) >= u128::from(game.a.min) {
-        let percent = if source.is_some() {
+        let percent = if astray {
             percent(proven, game.a.max)
         } else {
             percent(crowd, game.a.min)
         };
-        return Finding::Alert(Alert::Contention { source, percent });
+        return Finding::Alert(Alert::Contention { percent });
     }
     if game.app_sets == Assignment::Unknown {
         return Finding::Unclear(Why::AppsUnknown);
@@ -241,10 +239,7 @@ mod tests {
         );
         assert_eq!(
             judge(&shared),
-            Finding::Alert(Alert::Contention {
-                source: None,
-                percent: 32
-            })
+            Finding::Alert(Alert::Contention { percent: 32 })
         );
         let game = shared.game.as_mut().unwrap();
         game.x = Some(40_000_000);
@@ -258,10 +253,7 @@ mod tests {
         };
         assert_eq!(
             judge(&shared),
-            Finding::Alert(Alert::Contention {
-                source: Some("Render".into()),
-                percent: 21
-            })
+            Finding::Alert(Alert::Contention { percent: 21 })
         );
         let uncertain = sample(
             &[96, 127, 110, 93, 76, 88, 102, 108],
@@ -282,10 +274,7 @@ mod tests {
         assert_eq!(check(91, 20, 100), unclear);
         assert_eq!(
             check(100, 20, 80),
-            Finding::Alert(Alert::Contention {
-                source: None,
-                percent: 20
-            })
+            Finding::Alert(Alert::Contention { percent: 20 })
         );
         assert_eq!(check(100, 20, 81), unclear);
         assert_eq!(check(100, 10, 100), Finding::Kept);
@@ -319,10 +308,7 @@ mod tests {
         r.game.as_mut().unwrap().g = Some(10);
         assert_eq!(judge(&r), Finding::None);
         assert_eq!(r.share(), Some(Share { on: 10, of: 100 }));
-        let contention = Alert::Contention {
-            source: None,
-            percent: 20,
-        };
+        let contention = Alert::Contention { percent: 20 };
         let spill = Alert::Spill { percent: 20 };
         for (home, own, other) in [(Home::Upper, 0, 1), (Home::Lower, 1, 0)] {
             assert_eq!(contention.bank(home), own);
@@ -347,13 +333,7 @@ mod tests {
                 name: "Render".into(),
             }],
         };
-        assert_eq!(
-            judge(&r),
-            Finding::Alert(Alert::Contention {
-                source: Some("Render".into()),
-                percent: 20
-            })
-        );
+        assert_eq!(judge(&r), Finding::Alert(Alert::Contention { percent: 20 }));
     }
 
     #[test]

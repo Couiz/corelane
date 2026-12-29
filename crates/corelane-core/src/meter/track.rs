@@ -1,4 +1,4 @@
-use super::{Alert, Finding, GameReading, Home, Reading, judge};
+use super::{Alert, Finding, Home, Reading, judge};
 use crate::process::Image;
 
 /// After how many samples without the time of the program nothing is left of
@@ -11,8 +11,10 @@ pub struct Monitor {
     shown: Finding,
     candidate: Finding,
     count: u8,
-    /// Samples in a row that could not decide.
+    /// Samples in a row without the time of the program.
     silent: u8,
+    /// Samples in a row without a parked core.
+    unparked: u8,
     home: Home,
     program: Option<Image>,
     since: u64,
@@ -30,22 +32,6 @@ impl Finding {
 
     fn parked(&self) -> bool {
         matches!(self, Self::Alert(Alert::Parked { .. }))
-    }
-
-    /// Takes the newest evidence of the same kind. A program once shown to
-    /// be the source stays it while it is still the one with wrong cores:
-    /// the proof comes and goes from one second to the next.
-    fn refresh(&mut self, mut new: Self, game: &GameReading) {
-        if let (
-            Self::Alert(Alert::Contention { source: known, .. }),
-            Self::Alert(Alert::Contention { source, .. }),
-        ) = (&*self, &mut new)
-            && source.is_none()
-            && *known == game.app_sets.source()
-        {
-            source.clone_from(known);
-        }
-        *self = new;
     }
 }
 
@@ -67,26 +53,41 @@ impl Monitor {
             self.since = game.since;
         }
         let next = judge(reading);
-        let parking = [&next, &self.shown, &self.candidate];
-        if game.g.is_none() && !parking.iter().any(|finding| finding.parked()) {
-            self.silent = self.silent.saturating_add(1);
-            if self.silent >= SILENT {
-                self.fixed();
-            }
+        let count = |on: bool, so_far: u8| if on { so_far.saturating_add(1) } else { 0 };
+        self.silent = count(game.g.is_none(), self.silent);
+        self.unparked = count(!next.parked(), self.unparked);
+        self.weigh(next);
+        // These end by themselves, also while the samples cannot agree on
+        // what comes instead.
+        let over = if self.shown.parked() {
+            self.unparked >= 3
+        } else {
+            self.silent >= SILENT
+        };
+        if over {
+            self.shown = Finding::None;
+        }
+    }
+
+    fn weigh(&mut self, next: Finding) {
+        if self.candidate.parked() && !next.parked() {
+            self.candidate = Finding::None;
+            self.count = 0;
+        }
+        let parking = next.parked() || self.shown.parked();
+        if self.silent > 0 && !parking {
             return;
         }
-        self.silent = 0;
         if self.shown.same_kind(&next) {
+            // What it says is the newest.
+            self.shown = next;
             self.count = 0;
-            self.shown.refresh(next, game);
             return;
         }
         if self.count == 0 || !self.candidate.same_kind(&next) {
-            self.count = 1;
-            self.candidate = next;
-            return;
+            self.count = 0;
         }
-        self.candidate.refresh(next, game);
+        self.candidate = next;
         self.count = self.count.saturating_add(1);
         if self.count >= 3 {
             self.shown = std::mem::take(&mut self.candidate);
@@ -105,6 +106,7 @@ impl Monitor {
         self.candidate = Finding::None;
         self.count = 0;
         self.silent = 0;
+        self.unparked = 0;
     }
 }
 
@@ -141,39 +143,6 @@ mod tests {
     }
 
     #[test]
-    fn a_source_is_named_only_while_its_cores_are_wrong() {
-        use super::super::{Assignment, Offender};
-        use crate::process::ProcessKey;
-        let crowd = |a, x, name: &str| {
-            let mut r = interval(a, 0, Some(100));
-            let game = r.game.as_mut().unwrap();
-            game.x = Some(x);
-            game.app_sets = Assignment::Known {
-                assigned: vec![true],
-                extra: vec![true],
-                offenders: vec![Offender {
-                    process: ProcessKey { pid: 4, created: 1 },
-                    name: name.into(),
-                }],
-            };
-            r
-        };
-        let source = |m: &Monitor| match m.shown() {
-            Finding::Alert(Alert::Contention { source, .. }) => source.clone(),
-            other => panic!("{other:?}"),
-        };
-        let mut m = Monitor::default();
-        three(&mut m, &crowd(200, 100, "Render"));
-        assert_eq!(source(&m).as_deref(), Some("Render"));
-        // Not shown again, but it still has the wrong cores.
-        three(&mut m, &crowd(130, 0, "Render"));
-        assert_eq!(source(&m).as_deref(), Some("Render"));
-        // It is over. The next one has not been shown to be the source.
-        m.take(&crowd(130, 0, "Encode"));
-        assert_eq!(source(&m), None);
-    }
-
-    #[test]
     fn missing_time_neither_holds_up_parking_nor_keeps_an_alert_for_good() {
         use super::super::{CoreReading, Load};
         let parked = |parked, g| {
@@ -202,9 +171,26 @@ mod tests {
             m.take(&parked(false, None));
         }
         assert!(!m.shown().parked());
+        // Nor does it stay while the samples do not agree on anything else.
+        let mut m = Monitor::default();
+        three(&mut m, &parked(true, Some(100)));
+        assert!(m.shown().parked());
+        m.take(&parked(false, Some(100)));
+        m.take(&parked(false, None));
+        m.take(&parked(false, Some(100)));
+        assert!(!m.shown().parked());
 
+        // One core that comes and goes does not keep another alert.
         let mut m = Monitor::default();
         let spill = interval(80, 40, Some(100));
+        three(&mut m, &spill);
+        for on in [true, false].into_iter().cycle().take(usize::from(SILENT)) {
+            assert_ne!(m.shown(), &Finding::None);
+            m.take(&parked(on, None));
+        }
+        assert_eq!(m.shown(), &Finding::None);
+
+        let mut m = Monitor::default();
         three(&mut m, &spill);
         for _ in 1..SILENT {
             m.take(&interval(80, 40, None));
