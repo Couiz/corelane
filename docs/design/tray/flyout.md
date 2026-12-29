@@ -7,7 +7,7 @@ All skins have the same windows, contents and keys in the same order. One look f
 
 | Window | Contents |
 |---|---|
-| CORELANE | State sign and time since the oldest main program started (mm:ss, h:mm from an hour), main program, program in front or state as the song title, what it takes of its threads and their numbers, glowing words main program or in focus, and apps, all bars once more under the clock, keys, reason if any |
+| CORELANE | State sign and time since the oldest main program started (mm:ss, h:mm from an hour), main program, program in front or state as the song title, what it takes of its threads and their numbers, glowing words main program or in focus, all bars once more under the clock, keys, reason if any |
 | One per bank | Mean load in digits, bars with a gold scale, numbers of the cores, Assigned and Extra marks |
 | ALERTS | “No alerts”, or repair as a silver button with a green lamp, live alert, earlier alerts as a list with the time on the right |
 
@@ -34,7 +34,7 @@ Match the tray: the same bars at the same moment ([motion](icon.md#tray)), on th
 
 What follows says game for any main program. Its home is the group that holds the targets of all running games. Everything below is said of a game at home on the upper group; on the lower one the groups swap places in every check, name and mark. Targets in both groups, or none, give no home: no verdict, and only the marks of managed apps.
 
-The controller identifies “Hades” including children. Overlapping windows identify “Managed apps” only. “Assigned” numbers show each group’s exact union of GetProcessDefaultCpuSets at readback, one per physical core with any selected sibling. A program without a bank of its own, or the one in front, has the cores its usage is counted on, if those are not all. That includes a hard affinity, which is read with the CPU Sets of the same handle and never set. “Extra” stripes flag unexpected defaults. These indicate permission, never execution. Hide affected rows and withhold checks for “App assignments unknown” or “Not held to its cores”.
+The controller identifies “Hades” including children. “Assigned” numbers show each group’s exact union of GetProcessDefaultCpuSets at readback, one per physical core with any selected sibling. A program without a bank of its own, or the one in front, has the cores its usage is counted on, if those are not all. That includes a hard affinity, which is read with the CPU Sets of the same handle and never set. “Extra” stripes flag unexpected defaults. These indicate permission, never execution. Hide affected rows and withhold checks for “App assignments unknown” or “Not held to its cores”.
 
 Align GetProcessTimes game G and app X with upper/lower busy totals A/B. Widen bounds for skew. KEPT requires matching assignments (cache/freq or p-cores/e-cores), G>0 and G−B≥90% G. ALERT and the dashed bank flag G−A≥10% G (spill), A−G≥20% A (contention), or parking. When the configuration has other programs on the game’s group too, contention needs an offender that may use none of it. Another oldest game, or another home, starts over: no alert, count or interval carries on. “Placement unclear” covers inconclusive, missing, inconsistent or zero-game samples. The tray floors max(0,G−B)/G to pixels.
 

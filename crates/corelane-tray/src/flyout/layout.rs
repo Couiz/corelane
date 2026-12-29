@@ -32,7 +32,6 @@ const EXTRA_APPS: &str = "EXTRA APPS";
 const EXTRA_MAIN: &str = "EXTRA MAIN";
 const MAIN: &str = "main program";
 const FRONT: &str = "in focus";
-const APPS: &str = "apps";
 const LOAD: &str = "LOAD";
 const HOURS: &str = "H";
 const CORE: &str = "CORE";
@@ -712,7 +711,7 @@ impl Builder<'_> {
         self.screen(song, false);
         self.song(&scene.title, song);
         self.usage(scene, left, right);
-        self.lamps(scene, left, right);
+        self.kind(scene, left);
         self.y += self.px(self.room.main);
         self.controls(scene);
         // The other reasons for no verdict change nothing for anybody. They
@@ -1250,16 +1249,12 @@ impl Builder<'_> {
         x - gap
     }
 
-    /// Where a player says mono and stereo: what the title is, and whether
-    /// other programs were moved out of its way.
-    fn lamps(&mut self, scene: &Scene, left: i32, right: i32) {
+    /// Where a player says mono and stereo: what the title is.
+    fn kind(&mut self, scene: &Scene, left: i32) {
         let center = self.y + self.px(self.room.lamps);
-        let lit = |on: bool| on.then_some(self.theme.colours.text);
-        let (what, managed) = (lit(scene.playing || scene.front), lit(scene.tag.is_some()));
+        let lit = (scene.playing || scene.front).then_some(self.theme.colours.text);
         let name = if scene.front { FRONT } else { MAIN };
-        self.lamp(name, left + self.px(2), center, what);
-        let apps = right - self.px(2) - self.lamp_width(APPS);
-        self.lamp(APPS, apps, center, managed);
+        self.lamp(name, left + self.px(2), center, lit);
     }
 
     /// Room for the box that stands for light in a contrast theme.
@@ -1269,10 +1264,6 @@ impl Builder<'_> {
         } else {
             0
         }
-    }
-
-    fn lamp_width(&self, text: &str) -> i32 {
-        self.lamp_room() + self.caption_width(text)
     }
 
     /// A word that glows while it is true.
@@ -2250,7 +2241,6 @@ pub(super) mod tests {
             EXTRA_MAIN,
             MAIN,
             FRONT,
-            APPS,
             LOAD,
             HOURS,
             CORE,

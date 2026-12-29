@@ -329,8 +329,6 @@ pub struct Scene {
     pub repair: Option<Repair>,
     /// An unsuccessful request, even if its process exited.
     pub failure: Option<String>,
-    /// Caption of the app symbol.
-    pub tag: Option<&'static str>,
     /// Whether a main program is running, even if time is missing.
     pub playing: bool,
     /// Whether the title is the program in front, for want of a main one.
@@ -520,7 +518,6 @@ impl Scene {
         if !split {
             return;
         }
-        self.tag = (game.app_sets != Assignment::Absent).then_some("Managed apps");
         if game.home == Home::Both {
             return;
         }
@@ -578,7 +575,6 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
         note: None,
         repair: None,
         failure: None,
-        tag: None,
         playing: false,
         front: false,
         usage: None,
@@ -780,7 +776,6 @@ pub(crate) mod tests {
     fn playing_on_two_banks_or_one_and_then_leaving() {
         let mut r = reading();
         let scene = frame(r.clone());
-        assert_eq!(scene.tag, Some("Managed apps"));
         assert_eq!(
             scene.summary(),
             "Game · At least 90% of its CPU time on V-Cache cores"
@@ -961,7 +956,7 @@ pub(crate) mod tests {
         assert_eq!(scene.played, Some(Duration::from_secs(90)));
         // Nothing is placed or judged for it.
         assert_eq!(scene.finding, Finding::None);
-        assert!(scene.share.is_none() && scene.tag.is_none());
+        assert!(scene.share.is_none());
         assert_eq!(tooltip(&scene), "corelane: No main program");
 
         let scene = show(&bench, Status::Paused);
@@ -979,7 +974,7 @@ pub(crate) mod tests {
         bench.pause(Clock { hour: 9, minute: 0 });
         let mut scene = compose(&Status::Paused, &bench, Instant::now());
         assert_eq!(scene.summary(), "Paused");
-        assert!(!scene.playing && scene.share.is_none() && scene.tag.is_none());
+        assert!(!scene.playing && scene.share.is_none());
         assert_eq!(scene.finding, Finding::None);
         assert!(scene.repair.is_none() && scene.note.is_none());
         assert_eq!(scene.banks.len(), 2);
@@ -1162,7 +1157,6 @@ pub(crate) mod tests {
         assert_eq!(scene.summary(), "Game");
         assert_eq!(scene.finding, Finding::None);
         assert_eq!(scene.share, Some(Share { on: 100, of: 400 }));
-        assert_eq!(scene.tag, Some("Managed apps"));
         assert!(scene.banks.iter().all(|b| !b.alert));
         // What was moved out of its way is still shown.
         let marks: Vec<_> = scene.banks.iter().map(|b| b.marks.len()).collect();
