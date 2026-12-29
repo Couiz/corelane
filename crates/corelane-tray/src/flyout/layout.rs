@@ -27,7 +27,11 @@ const FREQ_CORES: &str = "FREQ CORES";
 const P_CORES: &str = "P CORES";
 const E_CORES: &str = "E CORES";
 const ALL_CORES: &str = "ALL CORES";
-const ASSIGNED: &str = "ASSIGNED";
+/// Whose cores the numbers of a row are, in the words of the configuration
+/// and of the lamps.
+const ON_MAIN: &str = "MAIN";
+const ON_FRONT: &str = "IN FOCUS";
+const ON_APPS: &str = "BACKGROUND";
 const EXTRA_APPS: &str = "EXTRA APPS";
 const EXTRA_MAIN: &str = "EXTRA MAIN";
 const MAIN: &str = "main program";
@@ -308,7 +312,7 @@ pub fn layout(scene: &Scene, dpi: u32, input: Interaction, measure: &dyn Measure
     b.main(scene);
     if !input.hide_cores && !input.cramped {
         for bank in &scene.banks {
-            b.bank(bank);
+            b.bank(bank, scene.front);
         }
     }
     if scene.repair.is_some() || scene.failure.is_some() {
@@ -1265,7 +1269,7 @@ impl Builder<'_> {
             .collect()
     }
 
-    fn bank(&mut self, bank: &Bank) {
+    fn bank(&mut self, bank: &Bank, front: bool) {
         let name = match bank.name {
             "V-Cache cores" => CACHE_CORES,
             "Freq cores" => FREQ_CORES,
@@ -1319,7 +1323,7 @@ impl Builder<'_> {
             self.numbers(bank, None, theme.colours.number);
         }
         for mark in &bank.marks {
-            self.mark(bank, mark);
+            self.mark(bank, mark, front);
         }
         self.y = screen.bottom();
         self.shut();
@@ -1469,7 +1473,7 @@ impl Builder<'_> {
         true
     }
 
-    fn mark(&mut self, bank: &Bank, mark: &Mark) {
+    fn mark(&mut self, bank: &Bank, mark: &Mark, front: bool) {
         let ink = match mark.owner {
             Owner::Game => self.theme.colours.main,
             Owner::Apps => self.theme.colours.apps,
@@ -1480,7 +1484,9 @@ impl Builder<'_> {
             ink
         };
         let name = match (mark.extra, mark.owner) {
-            (false, _) => ASSIGNED,
+            (false, Owner::Game) if front => ON_FRONT,
+            (false, Owner::Game) => ON_MAIN,
+            (false, Owner::Apps) => ON_APPS,
             (true, Owner::Game) => EXTRA_MAIN,
             (true, Owner::Apps) => EXTRA_APPS,
         };
@@ -2076,7 +2082,9 @@ pub(super) mod tests {
     #[test]
     fn the_lettering_has_every_caption() {
         for text in [
-            ASSIGNED,
+            ON_MAIN,
+            ON_FRONT,
+            ON_APPS,
             EXTRA_APPS,
             EXTRA_MAIN,
             MAIN,

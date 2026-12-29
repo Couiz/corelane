@@ -295,13 +295,6 @@ pub struct Mark {
     pub cells: Vec<bool>,
 }
 
-impl Mark {
-    /// Caption beside the marks.
-    pub fn label(&self) -> &'static str {
-        if self.extra { "Extra" } else { "Assigned" }
-    }
-}
-
 /// One row of loads and the marks under it.
 #[derive(Clone, Debug)]
 pub struct Bank {
@@ -733,10 +726,7 @@ pub(crate) mod tests {
             "Game · At least 90% of its CPU time on V-Cache cores"
         );
         assert_eq!(scene.banks.last().unwrap().name, "Freq cores");
-        assert_eq!(
-            scene.banks.first().unwrap().marks.first().unwrap().label(),
-            "Assigned"
-        );
+        assert!(!scene.banks.first().unwrap().marks.first().unwrap().extra);
         assert!(matches!(
             icon::picture(&scene),
             Picture::Bars(Bars {
