@@ -38,23 +38,21 @@
 //! as any program started that way does.)
 
 use std::ffi::c_void;
-use std::mem::{size_of, zeroed};
+use std::mem::size_of;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
-    ERROR_NO_MORE_FILES, ERROR_NO_TOKEN, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, LUID, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_NO_TOKEN, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, LUID, STILL_ACTIVE,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, ImpersonateSelf, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
     RevertToSelf, SE_DEBUG_NAME, SE_PRIVILEGE_ENABLED, SecurityImpersonation,
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-};
+use windows_sys::Win32::System::ProcessStatus::K32EnumProcesses;
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentThread, GetExitCodeProcess,
@@ -172,39 +170,33 @@ impl System {
     ///
     /// Returns a [`ProcessError`] when Windows will not list its processes.
     pub fn list(self) -> Result<Vec<u32>, ProcessError> {
-        // SAFETY: the call takes no pointers; a failure is handled.
-        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-        if snapshot == INVALID_HANDLE_VALUE {
-            return Err(last_error());
-        }
-        // Closed like any other handle when this goes out of scope.
-        let snapshot = Handle(snapshot);
-        // SAFETY: all zeroes is a valid value of this plain structure.
-        let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
-        entry.dwSize = ENTRY_BYTES;
-        let mut listed = Vec::new();
-        // SAFETY: the snapshot is open, and `entry` is valid for a write and
-        // says how large it is.
-        let mut more = unsafe { Process32FirstW(snapshot.0, &raw mut entry) };
-        while more != 0 {
-            listed.push(entry.th32ProcessID);
-            // SAFETY: as above.
-            more = unsafe { Process32NextW(snapshot.0, &raw mut entry) };
-        }
-        // SAFETY: the function has no preconditions.
-        match unsafe { GetLastError() } {
-            ERROR_NO_MORE_FILES => Ok(listed),
-            ERROR_ACCESS_DENIED => Err(ProcessError::Denied),
-            code => Err(ProcessError::Os(code)),
-        }
+        // Many times what a desktop runs, and only a few pages.
+        list_from(4096)
     }
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the structure is a few hundred bytes"
-)]
-const ENTRY_BYTES: u32 = size_of::<PROCESSENTRY32W>() as u32;
+/// The id of every process, asked for with room for `room` of them at
+/// first, which has to be more than none.
+fn list_from(room: usize) -> Result<Vec<u32>, ProcessError> {
+    let mut ids = vec![0_u32; room];
+    loop {
+        let bytes =
+            u32::try_from(size_of_val(ids.as_slice())).map_err(|_| ProcessError::Unsupported)?;
+        let mut written = 0;
+        // SAFETY: `ids` is valid for writes of the bytes it is said to
+        // have, and `written` for a write.
+        if unsafe { K32EnumProcesses(ids.as_mut_ptr(), bytes, &raw mut written) } == 0 {
+            return Err(last_error());
+        }
+        // Windows does not say when there was no room for all of them. A
+        // list with room to spare is whole.
+        if written < bytes {
+            ids.truncate(written as usize / size_of::<u32>());
+            return Ok(ids);
+        }
+        ids.resize(ids.len().saturating_mul(2), 0);
+    }
+}
 
 impl Processes for System {
     fn read(&self, process: ProcessKey, property: Property) -> Result<Value, ProcessError> {
@@ -777,10 +769,15 @@ impl Handle {
 #[cfg(test)]
 mod tests {
     use std::io::Read as _;
-
+    use std::mem::zeroed;
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Security::SecurityIdentification;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, OpenProcessToken, SetProcessAffinityMask,
     };
@@ -1348,7 +1345,7 @@ mod tests {
         let snapshot = Handle(snapshot);
         // SAFETY: all zeroes is a valid value of this plain structure.
         let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
-        entry.dwSize = ENTRY_BYTES;
+        entry.dwSize = u32::try_from(size_of::<PROCESSENTRY32W>()).unwrap();
         let mut found = Vec::new();
         // SAFETY: the snapshot is open, and `entry` is valid for a write and
         // says how large it is.
@@ -1478,6 +1475,8 @@ mod tests {
 
         assert!(listed.contains(&std::process::id()));
         assert!(listed.contains(&target.key.pid), "{listed:?}");
+        // Also when there was too little room for it at first.
+        assert!(list_from(1).unwrap().contains(&target.key.pid));
     }
 
     #[test]
