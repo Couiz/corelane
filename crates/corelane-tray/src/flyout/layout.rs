@@ -337,12 +337,15 @@ impl Builder<'_> {
         if self.theme.style.stripes {
             self.stripes(name, ink, ends);
         } else {
-            let left = if self.y == 0 {
-                // In the middle, between the sign of the program and the cross.
-                (self.out.width - self.letters_width(name).unwrap_or(0)) / 2
-            } else {
-                self.px(LEFT)
-            };
+            let mut left = self.px(LEFT);
+            if self.y == 0 {
+                // The sign of the program and its name, together in the middle.
+                let before = Sign::Chip.size().0 * self.px(1) + self.px(5);
+                let width = before + self.letters_width(name).unwrap_or(0);
+                left = (self.out.width - width) / 2;
+                self.sign(Sign::Chip, left, self.level(), self.theme.colours.text);
+                left += before;
+            }
             self.letters(name, left, self.y + self.px(8), ink);
         }
         self.y = self.head(self.y) + after;
@@ -490,10 +493,6 @@ impl Builder<'_> {
             let [gold, ..] = self.theme.colours.stripes;
             let center = self.px(4) + 7 * self.px(1) / 2;
             self.sign(Sign::Mark, self.px(6), center, gold);
-        } else {
-            // In the corner, as far from the edge as the cross.
-            let ink = self.theme.colours.text;
-            self.sign(Sign::Chip, self.px(5), self.level(), ink);
         }
         self.clock(scene);
         let left = self.px(112);
@@ -2077,23 +2076,23 @@ pub(super) mod tests {
             // The key that is held down is flat, so its sign does not sink.
             let (go, rest) = (sign(Sign::Go), sign(Sign::Rest));
             assert_eq!((go.y, go.h), (rest.y, rest.h), "at {dpi}");
-            // The processor and the cross are in the corners, level with the
-            // name between them.
+            // The processor and the name are in the middle, level with each
+            // other and with the cross.
             let chip = sign(Sign::Chip);
             let cross = |s: &&Shape| s.pattern == Pattern::Cross;
             let cross = shown.shapes.iter().find(cross).unwrap().rect;
             assert_eq!((chip.y, chip.h), (cross.y, cross.h), "at {dpi}");
-            assert_eq!(chip.x, shown.width - cross.right());
             let rows = pixel::letter((Letters::Visitor, false), 'C').unwrap().rows;
             let letter = |s: &&Shape| s.pattern == Pattern::Pixels(rows);
             let first = shown.shapes.iter().find(letter).unwrap().rect;
             assert_eq!(chip.y - first.y, first.bottom() - chip.bottom());
+            assert_eq!(first.x, chip.right() + scale(5, dpi));
             let last = (shown.shapes.iter())
                 .filter(|s| s.rect.y == first.y && s.rect.right() < cross.x)
                 .map(|s| s.rect.right())
                 .max()
                 .unwrap();
-            assert!((first.x - (shown.width - last)).abs() <= 1, "at {dpi}");
+            assert!((chip.x - (shown.width - last)).abs() <= 1, "at {dpi}");
         }
         let shown = panel(&frame(reading()));
         let chip = Pattern::Pixels(Sign::Chip.rows());

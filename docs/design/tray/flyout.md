@@ -28,7 +28,7 @@ The parts of Classic. The corelane skin has the same measures, without what its 
 
 What differs in the letters of the corelane skin: 5×5, capitals only, in lines of 10. They also write wrapped notices and the list. Two of its figures are 11 wide, so the narrower classic ones take over under many cores. Dashed lines behind the bars mark 50% and 100%, one pixel high, where a bar of that load ends. RELOAD would run into ⏏ at 150%, so it is a ↻ key beside it.
 
-A flat key does not sink, so the sign on one held down stays level with the others. The sign of the program beside a plain title is a processor, 9×9, in the corner opposite the cross. The name is in the middle, and all three are level. Between stripes it is still the thin load sign.
+A flat key does not sink, so the sign on one held down stays level with the others. The sign of the program beside a plain title is a processor, 9×9, in front of the name. Both stand in the middle together, level with the cross. Between stripes it is still the thin load sign.
 
 Match the tray: the same bars at the same moment ([motion](icon.md#tray)), on the display of the skin, 48 px high in rows of 3. “Game cores” above “Other cores” (“P cores”/“E cores” on hybrids). GetSystemCpuSetInformation maps siblings. Bars show “Total load”, exact mean sibling busy fraction from NtQuerySystemInformation(SystemProcessorPerformanceInformation) deltas: 100 ms while the flyout is open, falling as [the icon specification](icon.md#tray) says. Verdicts always use one-second deltas. Pause marks replace idle bars where every sibling reports Parked. “Other cores parked” explains the lower alert.
 
