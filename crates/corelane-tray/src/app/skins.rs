@@ -381,6 +381,12 @@ impl Skins {
         let lines = match (look, why) {
             (Ok(look), _) => {
                 self.taken.set(at);
+                if why == Why::Again {
+                    // Whoever watches the file may last have found it bad,
+                    // and would not say so again if it is once more. The
+                    // next watch begins afresh.
+                    self.watched.replace(None);
+                }
                 self.put_on(Choice::Own(name), &look);
                 return match why {
                     Why::Chosen(_) => Left::Remember,
@@ -485,11 +491,16 @@ fn ask(command: &str, arguments: &[&str], what: &str) -> Result<(), String> {
 pub(super) fn make(from: &str) -> (Option<String>, Result<(), String>) {
     let made = folder().and_then(|folder| {
         let name = files::free_name(&folder);
-        ask(
+        let asked = ask(
             "new",
             &[&name, "--from", from],
             "A new skin could not be made",
-        )?;
+        );
+        // It may be there although corelane.exe took too long to say so, as
+        // it can with a folder on a server.
+        if asked.is_err() && files::read(&folder, &name).is_err() {
+            asked?;
+        }
         Ok((files::path(&folder, &name), name))
     });
     match made {
@@ -770,6 +781,25 @@ mod tests {
         assert!(skins.flaw().is_some());
         skins.reader.begun.store(1000, Ordering::Relaxed);
         until(&skins, true);
+        skins.watch(false, || {});
+    }
+
+    #[test]
+    fn the_same_trouble_is_said_again_after_a_reload_that_worked() {
+        let folder = TempDir::new("skin-again");
+        let skins = kept(&folder);
+        let there = "base = \"classic\"";
+        put(&folder, "Ember", there);
+        skins.put_on(Choice::Own("Ember".into()), BuiltIn::Corelane.look());
+        fs::remove_file(files::path(&at(&folder)().unwrap(), "Ember")).unwrap();
+        until(&skins, false);
+        // It is back, a reload reads it, and it is gone before the watch
+        // looks once more.
+        let fine = Ok(*BuiltIn::Classic.look());
+        let begun = skins.reader.begun.fetch_add(1, Ordering::Relaxed) + 1;
+        skins.take(read("Ember", begun, Why::Again, fine));
+        assert_eq!(skins.flaw(), None);
+        until(&skins, false);
         skins.watch(false, || {});
     }
 

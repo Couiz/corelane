@@ -260,7 +260,8 @@ struct Builder<'a> {
 
 /// Lays out the panel as [`layout`] does, but with the smaller letters if it
 /// would be higher than `most` with the larger ones: its end would be off the
-/// screen.
+/// screen. Where even that is too high, as with a long history on a small
+/// screen, the windows of the cores give way to what is written.
 pub fn layout_within(
     scene: &Scene,
     dpi: u32,
@@ -268,13 +269,22 @@ pub fn layout_within(
     measure: &dyn Measure,
     most: i32,
 ) -> Display {
-    let shown = layout(scene, dpi, input, measure);
-    if shown.height <= most || shown.width == scale(SMALL.width, dpi) {
-        return shown;
+    let mut shown = layout(scene, dpi, input, measure);
+    if shown.height > most && shown.width != scale(SMALL.width, dpi) {
+        let mut scene = scene.clone();
+        scene.large = false;
+        shown = layout(&scene, dpi, input, measure);
     }
-    let mut scene = scene.clone();
-    scene.large = false;
-    layout(&scene, dpi, input, measure)
+    if shown.height > most && !input.hide_cores {
+        let mut scene = scene.clone();
+        scene.large = false;
+        let input = Interaction {
+            hide_cores: true,
+            ..input
+        };
+        shown = layout(&scene, dpi, input, measure);
+    }
+    shown
 }
 
 /// Lay out the panel in client coordinates.
@@ -651,12 +661,16 @@ impl Builder<'_> {
         self.out.targets.push(Target { rect, action });
     }
 
-    /// A dotted ring around what the keyboard would choose.
+    /// A dotted ring around what the keyboard would choose, this far inside.
     fn focus(&mut self, rect: Rect, action: Action, by: i32, ink: Colour) {
+        self.ring(inset(rect, self.px(by)), action, ink);
+    }
+
+    fn ring(&mut self, rect: Rect, action: Action, ink: Colour) {
         let hover = self.input.hover == Some(action) && self.plain();
         if self.input.focus == Some(action) || hover {
             self.shape(
-                inset(rect, self.px(by)),
+                rect,
                 self.theme.highlight.unwrap_or(ink),
                 Pattern::Outline {
                     width: self.px(1),
@@ -1132,7 +1146,10 @@ impl Builder<'_> {
         let ink = self.theme.colours.key_text;
         self.key(rect, down, works && self.input.hover == Some(action));
         if works {
-            self.focus(rect, action, 3, ink);
+            // Just inside the edge, and clear of the letters at every size:
+            // rounded down, where the letters are rounded up.
+            let by = i32::try_from(self.dpi / 96).unwrap_or(1).max(1);
+            self.ring(inset(rect, by), action, ink);
             self.keys.push(Target { rect, action });
         }
         // The one held down says what is going on, and is not grey.
@@ -1166,6 +1183,8 @@ impl Builder<'_> {
         };
         let home = scene.home.bank().and_then(|bank| scene.banks.get(bank));
         let on = match (home.map(|bank| bank.name), scene.banks.len()) {
+            // Nothing was measured, so there is no telling of what.
+            (_, 0) => PERCENT,
             (_, 1) => OF_BUSY,
             (Some("Freq cores"), _) => ON_FREQ,
             (Some("P cores"), _) => ON_P,
@@ -2506,8 +2525,63 @@ pub(super) mod tests {
         let small = show(&scene, large.height - 1);
         assert_eq!(small.width, SMALL.width);
         assert!(small.height < large.height);
-        // There is nothing smaller than that.
-        assert_eq!(show(&scene, 1), small);
+        // Then the cores give way, and there is nothing smaller than that.
+        let least = show(&scene, small.height - 1);
+        assert!(least.height < small.height);
+        assert_eq!(show(&scene, 1), least);
+    }
+
+    #[test]
+    fn the_ring_of_the_keyboard_is_clear_of_the_words_on_the_keys() {
+        let mut scene = frame(reading());
+        for skin in [BuiltIn::Corelane, BuiltIn::Classic] {
+            scene = look(skin, &scene);
+            for (large, dpi, focus) in [true, false].into_iter().flat_map(|large| {
+                [96, 120, 144, 168, 192, 288]
+                    .into_iter()
+                    .flat_map(move |dpi| {
+                        [
+                            Action::Pin,
+                            Action::Cores,
+                            Action::Alerts,
+                            Action::Pause,
+                            Action::Open,
+                        ]
+                        .map(|action| (large, dpi, action))
+                    })
+            }) {
+                scene.large = large;
+                let input = Interaction {
+                    focus: Some(focus),
+                    ..Interaction::default()
+                };
+                let shown = super::layout(&scene, dpi, input, &Fixed(dpi));
+                let ring = (shown.shapes.iter())
+                    .position(|s| matches!(s.pattern, Pattern::Outline { .. }))
+                    .unwrap();
+                let Pattern::Outline { width, .. } = shown.shapes[ring].pattern else {
+                    unreachable!()
+                };
+                let free = inset(shown.shapes[ring].rect, width);
+                let key = (shown.targets.iter()).find(|t| t.action == focus).unwrap();
+                for shape in &shown.shapes[ring + 1..] {
+                    let r = shape.rect;
+                    let on_key = r.x >= key.rect.x
+                        && r.right() <= key.rect.right()
+                        && r.y >= key.rect.y
+                        && r.bottom() <= key.rect.bottom();
+                    if on_key && r.w > 0 && r.h > 0 {
+                        assert!(
+                            r.x >= free.x
+                                && r.right() <= free.right()
+                                && r.y >= free.y
+                                && r.bottom() <= free.bottom(),
+                            "{skin:?} {dpi} {focus:?}: {r:?} in {free:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// It once had the colour of what lies under it.
