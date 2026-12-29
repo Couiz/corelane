@@ -19,6 +19,14 @@ impl CpuTimes {
         let busy = total.checked_sub(self.idle.checked_sub(earlier.idle)?)?;
         Some(Load { busy, total })
     }
+
+    /// Time spent working between two snapshots, however close together.
+    /// Windows now and then takes idle time back, from the idle and the
+    /// kernel counter alike, which leaves the difference as it was.
+    pub fn busy_since(self, earlier: Self) -> Option<u64> {
+        let busy = |t: Self| t.kernel.checked_add(t.user)?.checked_sub(t.idle);
+        busy(self)?.checked_sub(busy(earlier)?)
+    }
 }
 
 /// Busy time as a fraction of all processor time.
@@ -61,6 +69,13 @@ impl Core {
                 let at = usize::from(index);
                 sum.combine(after.get(at)?.since(*before.get(at)?)?)
             })
+    }
+
+    pub(super) fn busy(&self, before: &[CpuTimes], after: &[CpuTimes]) -> Option<u64> {
+        self.processors.iter().try_fold(0_u64, |sum, &index| {
+            let at = usize::from(index);
+            sum.checked_add(after.get(at)?.busy_since(*before.get(at)?)?)
+        })
     }
 }
 
@@ -109,6 +124,24 @@ mod tests {
             })
         );
         assert_eq!(core.load(&[a], &[b, b]), None);
+    }
+
+    #[test]
+    fn idle_time_taken_back_leaves_the_busy_time() {
+        let a = CpuTimes {
+            idle: 50,
+            kernel: 60,
+            user: 15,
+        };
+        let b = CpuTimes {
+            idle: 30,
+            kernel: 41,
+            user: 17,
+        };
+        assert_eq!(b.since(a), None);
+        assert_eq!(b.busy_since(a), Some(3));
+        assert_eq!(a.busy_since(b), None);
+        assert_eq!(CpuTimes { idle: 90, ..b }.busy_since(a), None);
     }
 
     #[test]
