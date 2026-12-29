@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use corelane_core::config::{self, Config, Hotkey, Hotkeys, Modifiers, ReadError};
 use corelane_core::datadir::DataDir;
@@ -76,6 +76,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::model::{
     self, Action, Board, Entry, Notice, Parting, Press, Registrar, Status, Step, Throttle,
 };
+use crate::spectrum::Spectrum;
 use crate::wide::{field, wide};
 use crate::{icon, scene};
 
@@ -617,6 +618,8 @@ struct App {
     window: HWND,
     shared: Arc<Shared>,
     flyout: flyout::Flyout,
+    /// The motion of the bars, for the icon and the core map alike.
+    spectrum: RefCell<Spectrum>,
     icon_size: Cell<u32>,
     meter: RefCell<Option<JoinHandle<()>>>,
     /// The message Windows sends to every window when the taskbar was
@@ -691,8 +694,46 @@ impl App {
 
     fn scene(&self) -> scene::Scene {
         let status = self.shared.status();
-        let view = self.shared.bench().view.clone();
-        scene::compose(&status, &view, Instant::now())
+        let open = self.flyout.is_open();
+        let (view, live) = {
+            let mut bench = self.shared.bench();
+            let bars = if open {
+                meter::Bars::Moving
+            } else {
+                meter::Bars::Still
+            };
+            if std::mem::replace(&mut bench.bars, bars) != bars {
+                self.shared.bench_wake.notify_one();
+            }
+            (bench.view.clone(), bars == meter::Bars::Moving)
+        };
+        let now = Instant::now();
+        let mut scene = scene::compose(&status, &view, now);
+        scene.time(SystemTime::now());
+        let mut spectrum = self.spectrum.borrow_mut();
+        // The bars only move while the core map is open. The rest of the
+        // time a game may be running, and the icon changes once a second.
+        if live {
+            scene.animate(&mut spectrum, view.pulse.as_ref(), now);
+        } else {
+            spectrum.rest();
+        }
+        scene
+    }
+
+    /// Draws the next frame of the moving bars, if its time has come.
+    fn frame(&self) {
+        let now = Instant::now();
+        if self.over.get() || !self.spectrum.borrow().due(now) {
+            return;
+        }
+        if self.placed.get() && !self.flyout.is_over_game() {
+            self.show();
+        } else {
+            // Nobody sees the icon behind a game: once a second will do.
+            // Putting a lost icon back is left to its own timer.
+            self.flyout.refresh(&self.scene());
+        }
     }
 
     /// Hand over a changed icon before taking any waiting notification.
@@ -1390,6 +1431,7 @@ pub fn run() -> ExitCode {
         window,
         shared: Arc::clone(&shared),
         flyout: flyout::Flyout::default(),
+        spectrum: RefCell::default(),
         icon_size: Cell::new(16),
         meter: RefCell::new(meter::start(&shared)),
         taskbar_created,

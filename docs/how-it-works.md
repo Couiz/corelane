@@ -23,7 +23,7 @@ Windows tells corelane the moment a program starts or exits. It takes a few mega
 
 Reports of starts and exits can get lost, and Windows does not always say so. So corelane does not rely on them alone: it looks over every running program when it starts, when it sees that reports came faster than it could take them, and every 30 seconds in any case.
 
-While running, the tray icon reads the busy time of each processor once a second. While a game runs it also reads processor time and default CPU Sets for the game, its children and the programs it manages on the other cores. It closes each process handle after reading the counters and saves none of these measurements to disk.
+While running, the tray icon reads the busy time of each processor once a second, and ten times a second while the core map is open. While a game runs it also reads processor time and default CPU Sets for the game, its children and the programs it manages on the other cores. It closes each process handle after reading the counters and saves none of these measurements to disk.
 
 It asks for each setting once. If you or another tool then give a program other cores, corelane does not fight over it.
 

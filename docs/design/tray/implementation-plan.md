@@ -134,7 +134,7 @@ If the thread cannot be started, corelane says so in the log and keeps the stati
 - The icon is redrawn on the window thread, in `App::show`, at most once per `NEWS`, and only when what it would show differs from what it shows: `shown` becomes `Option<Shown>` with `Shown { status, pixels: Vec<[u8; 4]>, tip: String }`. If neither pixels nor tip changed, no `Shell_NotifyIconW` call is made.
 - One `HICON` is alive at a time (`Icons` with three prebuilt icons goes away). A new one is made with the existing `CreateIconFromResourceEx` path, handed over with `NIM_MODIFY`, and the old one destroyed after the call returned, whether it succeeded or not.
 - Icon size: `GetSystemMetrics(SM_CXSMICON)` as today, read again whenever the icon is put in place (`NIM_ADD`), so a taskbar remade after a scale change gets the new size.
-- No animation and no tweening anywhere (decision D12): one frame per sample.
+- One frame per sample while the flyout is closed. While it is open the bars move (decision D12).
 - The flyout repaints on the same `NEWS` when it is visible: layout again, resize if the height changed (bottom edge stays where it is), `InvalidateRect`. `WM_ERASEBKGND` returns 1; `WM_PAINT` blits the back buffer.
 
 ### 1.5 The flyout window
@@ -561,7 +561,7 @@ Decisions where the specifications are silent or the code pulls another way:
 - **D9. Theme** follows `SystemUsesLightTheme` for the icon and the flyout alike, polled.
 - **D10. Time of a past alert** is when it ended (the mockup stamps the moment of the fix), from `GetLocalTime`.
 - **D11. Parked cores** show the pause mark whenever every sibling is parked, whatever load they report; the alert needs a game and at least one parked lower-bank core.
-- **D12. No animation.** The mockup's animation only varies demo data. Real data changes once a second; nothing moves in between, so reduced motion is respected by construction.
+- **D12. Animation (superseded).** First there was none. Now the bars move as [`icon.md`](icon.md) says while the flyout is open, also when Windows animations are off: they are a live meter. The icon geometry, sorting and load colours described in this plan are superseded with it.
 - **D13. Corner radius** is Windows' (8 DIP on Windows 11, square on Windows 10), not the mockup's 10 px.
 - **D15. The check's sentence** is in the tooltip and the window text, as in the mockup, not in the panel.
 - **D16. Left click** no longer opens the menu. `docs/commands.md` said either button did.
@@ -595,7 +595,7 @@ Cut or deferred, with reasons:
 
 **Manual script** (Windows 11 on a Ryzen 9 X3D with two complexes; run the release build from an elevated terminal; use a configuration with a game rule on `cache` and `[background]` on `freq`; a CPU load tool stands in for a game where that is easier):
 
-- **M1** Start: lanes, then two rows of bars within two seconds. Load one core: one column grows and moves to the left. Compare a bar with Task Manager's logical processors.
+- **M1** Start: lanes, then two rows of bars within two seconds. Load one core: one column grows in place, and the same one on the core map. With the map open both fall together and leave a cap behind, also with animation effects off in Windows. Compare a bar with Task Manager's logical processors.
 - **M2** Taskbar light and dark (Settings > Personalisation > Colours), a contrast theme, 100/125/150/200 % scale (sign out between): the icon is sharp, the right palette, opaque only in the contrast theme.
 - **M3** Start the game: rows shorten, the stripe appears and is mostly solid; pin the load tool to the game's cores at full load for five minutes: no alert appears.
 - **M4** Pause, resume, stop by a broken configuration, exit: pause pillars, bars again, square, icon gone. Restart Explorer: the icon returns live.

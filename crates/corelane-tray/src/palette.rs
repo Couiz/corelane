@@ -3,6 +3,18 @@
 /// A colour without an alpha channel.
 pub type Colour = u32;
 
+/// The rows of Winamp's own spectrum analyser, lowest first.
+const CLASSIC: [Colour; 16] = [
+    0x18_84_08, 0x29_94_00, 0x31_9c_08, 0x39_b5_10, 0x32_be_10, 0x29_ce_10, 0x94_de_21, 0xbd_de_29,
+    0xd6_b5_21, 0xde_a5_18, 0xc6_7b_08, 0xd6_73_00, 0xd6_66_00, 0xd6_5a_00, 0xce_29_10, 0xef_31_10,
+];
+
+/// The same, dark enough for a light taskbar.
+const DARKER: [Colour; 16] = [
+    0x18_84_08, 0x28_91_00, 0x2e_91_07, 0x2e_91_0d, 0x26_90_0c, 0x1d_92_0b, 0x5c_8a_14, 0x71_85_19,
+    0x92_7b_17, 0xa0_77_11, 0xb2_6f_07, 0xbe_66_00, 0xc9_60_00, 0xd2_58_00, 0xce_29_10, 0xef_31_10,
+];
+
 /// The three system colours used in a contrast theme.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Contrast {
@@ -28,10 +40,12 @@ pub struct Appearance {
 pub enum IconPalette {
     /// Transparent background.
     Normal {
-        /// Alternating load columns.
-        load: [Colour; 2],
-        /// Alternating columns of a live alert.
-        alert: [Colour; 2],
+        /// Rows of a bar, lowest first.
+        load: [Colour; 16],
+        /// Falling caps.
+        cap: Colour,
+        /// The bars of a live alert.
+        alert: Colour,
         /// Game stripe.
         game: Colour,
         /// Pause and lanes.
@@ -43,31 +57,57 @@ pub enum IconPalette {
     Contrast(Contrast),
 }
 
-/// Colours of the core map.
+/// Colours of the core map. It looks like a classic player on either
+/// taskbar, so there is one set and one for contrast themes.
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
-    /// Background.
-    pub panel: Colour,
-    /// Primary text.
+    /// The metal at the edges and in the middle.
+    pub metal: [Colour; 2],
+    /// Edges that catch the light, and those in the shade.
+    pub shine: Colour,
+    /// Edges in the shade.
+    pub shade: Colour,
+    /// The stripes of a title bar from the top.
+    pub gold: [Colour; 5],
+    /// The scale beside the bars.
+    pub axis: [Colour; 2],
+    /// Lettering on the metal.
     pub fg: Colour,
-    /// Secondary text.
+    /// Lettering that is switched off.
     pub dim: Colour,
-    /// Game marks.
-    pub ok: Colour,
+    /// Text and digits on a display.
+    pub lit: Colour,
+    /// Chosen text on a display.
+    pub bright: Colour,
     /// Alerts.
     pub warn: Colour,
     /// Stop sign.
     pub stop: Colour,
+    /// Game marks.
+    pub ok: Colour,
     /// Managed app marks.
     pub slate: Colour,
-    /// Filled part of a bar.
-    pub load: Colour,
-    /// Empty part of a bar.
-    pub track: Colour,
-    /// Row under the pointer.
+    /// Rows of a bar, lowest first.
+    pub load: [Colour; 16],
+    /// The figures of the scale.
+    pub scale: Colour,
+    /// The number of a core that is not assigned.
+    pub unlit: Colour,
+    /// Falling caps.
+    pub cap: Colour,
+    /// The bars of a live alert.
+    pub alert: Colour,
+    /// A display.
+    pub screen: Colour,
+    /// The dots on it.
+    pub dots: Colour,
+    /// The entry under the pointer.
     pub hover: Colour,
-    /// Borders.
-    pub edge: Colour,
+    /// A button: its face, its face under the pointer, the edge in the
+    /// light, the edge in the shade, and the lettering.
+    pub button: [Colour; 5],
+    /// Its lamp when it can be pressed.
+    pub led: Colour,
     /// Outline in a contrast theme.
     pub highlight: Option<Colour>,
 }
@@ -79,16 +119,18 @@ impl Appearance {
             IconPalette::Contrast(c)
         } else if self.light {
             IconPalette::Normal {
-                load: [0x74_81_95, 0x57_65_78],
-                alert: [0x8a_28_00, 0x60_1a_00],
+                load: DARKER,
+                cap: 0x60_60_60,
+                alert: 0x8a_28_00,
                 game: 0x00_09_0c,
                 pause: 0x3a_42_4e,
                 stop: 0xb5_1e_33,
             }
         } else {
             IconPalette::Normal {
-                load: [0x65_75_89, 0x82_92_a7],
-                alert: [0xff_99_58, 0xff_cb_85],
+                load: CLASSIC,
+                cap: 0x96_96_96,
+                alert: 0xff_99_58,
                 game: 0xff_ff_f0,
                 pause: 0xe7_ea_ef,
                 stop: 0xff_7c_72,
@@ -104,50 +146,58 @@ impl Appearance {
             highlight,
         }) = self.contrast
         {
-            Palette {
-                panel: canvas,
+            return Palette {
+                metal: [canvas; 2],
+                shine: text,
+                shade: text,
+                gold: [text, canvas, canvas, canvas, text],
+                axis: [canvas; 2],
                 fg: text,
                 dim: text,
-                ok: text,
+                lit: text,
+                bright: text,
                 warn: text,
                 stop: text,
+                ok: text,
                 slate: text,
-                load: text,
-                track: canvas,
+                load: [text; 16],
+                scale: text,
+                unlit: text,
+                cap: text,
+                alert: text,
+                screen: canvas,
+                dots: canvas,
                 hover: canvas,
-                edge: text,
+                button: [canvas, canvas, text, text, text],
+                led: text,
                 highlight: Some(highlight),
-            }
-        } else if self.light {
-            Palette {
-                panel: 0xee_ee_ee,
-                fg: 0x17_17_17,
-                dim: 0x45_53_67,
-                ok: 0x00_43_31,
-                warn: 0x8a_33_00,
-                stop: 0xb5_1e_33,
-                slate: 0x57_6a_8b,
-                load: 0x50_64_7c,
-                track: 0xd2_d7_dd,
-                hover: 0xe3_e3_e3,
-                edge: 0xce_ce_ce,
-                highlight: None,
-            }
-        } else {
-            Palette {
-                panel: 0x1c_1c_1c,
-                fg: 0xfa_fa_fa,
-                dim: 0xb5_c3_d6,
-                ok: 0x70_e6_bc,
-                warn: 0xff_b2_77,
-                stop: 0xff_7c_72,
-                slate: 0x82_95_b4,
-                load: 0x94_a9_c2,
-                track: 0x34_38_3d,
-                hover: 0x29_29_29,
-                edge: 0x3e_3e_3e,
-                highlight: None,
-            }
+            };
+        }
+        Palette {
+            metal: [0x1a_1a_28, 0x38_38_5a],
+            shine: 0x66_66_74,
+            shade: 0x0f_0f_17,
+            gold: [0xec_ce_7a, 0xff_ff_ff, 0x45_41_3c, 0xa3_94_6a, 0xec_ce_7a],
+            axis: [0x00_52_84, 0x5e_95_ea],
+            fg: 0xff_ff_ff,
+            dim: 0x8c_8c_9c,
+            lit: 0x00_e2_00,
+            bright: 0xff_ff_ff,
+            warn: 0xff_99_58,
+            stop: 0xff_7c_72,
+            ok: 0x00_e2_00,
+            slate: 0x5c_8f_ff,
+            load: CLASSIC,
+            scale: 0xd8_a8_18,
+            unlit: 0x6e_6e_84,
+            cap: 0x96_96_96,
+            alert: 0xff_99_58,
+            screen: 0,
+            dots: 0x18_18_29,
+            hover: 0x00_00_c6,
+            button: [0xbd_ce_d6, 0xd5_de_f2, 0xef_ff_ff, 0x4a_5a_6b, 0x2f_37_4d],
+            led: 0x00_d6_00,
+            highlight: None,
         }
     }
 }
@@ -178,18 +228,19 @@ mod tests {
     }
     #[test]
     fn contrast_on_both_taskbars_and_panels() {
-        for (light, expected, minimum) in [
-            (false, [362, 537, 807, 1147, 1689, 1413, 680], 3.09),
-            (true, [340, 512, 759, 1100, 1733, 875, 566], 3.08),
+        for (light, strip, hover, expected) in [
+            (false, 0x1c_1c_1c, 0x29_29_29, [576, 807, 1689, 1413, 680]),
+            (true, 0xee_ee_ee, 0xe3_e3_e3, [542, 759, 1733, 875, 566]),
         ] {
             let theme = Appearance {
                 light,
-                contrast: None,
+                ..Appearance::default()
             };
             let panel = theme.panel();
             let IconPalette::Normal {
-                load: [a, b],
-                alert: [c, d],
+                load,
+                cap,
+                alert,
                 game,
                 pause,
                 stop,
@@ -197,24 +248,48 @@ mod tests {
             else {
                 unreachable!()
             };
-            for (colour, hundredths) in [a, b, c, d, game, pause, stop].into_iter().zip(expected) {
-                assert!((ratio(colour, panel.panel) * 100. - f64::from(hundredths)).abs() < 0.5);
+            for (colour, hundredths) in [cap, alert, game, pause, stop].into_iter().zip(expected) {
+                assert!((ratio(colour, strip) * 100. - f64::from(hundredths)).abs() < 0.5);
             }
-            assert!(ratio(a, b) >= 1.48);
-            for load in [a, b] {
-                assert!(ratio(load, game) * 100. >= 314.);
-                assert!((ratio(load, panel.hover) * 100.).round() >= minimum * 100.);
+            for row in load {
+                assert!(ratio(row, strip) >= 3.2);
+                assert!(ratio(row, hover) >= 2.7);
+                assert!(ratio(row, game) >= 1.5);
             }
-            for alert in [c, d] {
-                for other in [a, b, game] {
-                    assert!(ratio(alert, other) >= 1.47);
+            // An alert changes the lowest row, which is always there.
+            let [lowest, ..] = load;
+            for other in [lowest, game] {
+                assert!(ratio(alert, other) >= 1.8);
+            }
+            for ink in [panel.lit, panel.bright, panel.ok, panel.warn, panel.stop] {
+                assert!(ratio(ink, panel.screen) >= 7.);
+            }
+            assert!(ratio(panel.slate, panel.screen) >= 6.);
+            assert!(ratio(panel.scale, panel.screen) >= 6.);
+            assert!(ratio(panel.unlit, panel.screen) >= 4.);
+            for metal in panel.metal {
+                assert!(ratio(panel.fg, metal) >= 7.);
+                assert!(ratio(panel.warn, metal) >= 4.5);
+                assert!(ratio(panel.lit, metal) >= 4.5);
+                assert!(ratio(panel.dim, metal) >= 3.);
+                // A lit word at the brightest point of its glow.
+                for (ink, most) in [(panel.lit, 3), (panel.warn, 1), (panel.fg, 3)] {
+                    let mut glow = metal.to_le_bytes();
+                    for (under, over) in glow.iter_mut().zip(ink.to_le_bytes()) {
+                        let mixed = u16::from(*under) * (16 - most) + u16::from(over) * most;
+                        *under = u8::try_from(mixed / 16).unwrap();
+                    }
+                    let glow = Colour::from_le_bytes(glow);
+                    assert!(ratio(ink, glow) >= 4.5, "{ink:06x} {}", ratio(ink, glow));
                 }
             }
-            for ink in [panel.ok, panel.slate, panel.warn] {
-                assert!(ratio(ink, panel.panel) >= 4.7);
+            assert!(ratio(panel.bright, panel.hover) >= 7.);
+            let [face, over, _, _, ink] = panel.button;
+            assert!(ratio(ink, face) >= 7. && ratio(ink, over) >= 7.);
+            for row in panel.load.into_iter().chain([panel.cap, panel.alert]) {
+                assert!(ratio(row, panel.screen) >= 3.9);
             }
-            assert!(ratio(panel.ok, panel.slate) >= 1.98);
-            assert!(ratio(panel.load, panel.track) >= 4.1);
+            assert!(ratio(panel.ok, panel.slate) >= 1.7);
         }
     }
 }
