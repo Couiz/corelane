@@ -5,8 +5,8 @@ use crate::palette::Appearance;
 use crate::spectrum::{Level, Spectrum};
 use corelane_core::engine::{Reasserted, Reassertion};
 use corelane_core::meter::{
-    Alert, Assignment, Clock, CoreReading, Finding, Front, GameReading, Home, Load, Monitor, Past,
-    Reading, Share, Split, Usage, Why,
+    Alert, Assignment, CoreReading, Finding, Front, GameReading, Home, Load, Monitor, Reading,
+    Share, Split, Usage, Why,
 };
 use corelane_core::process::ProcessKey;
 use corelane_core::skin::{BuiltIn, Look};
@@ -30,7 +30,7 @@ pub struct BenchView {
     pub pulse: Option<Pulse>,
     /// The program in front, only while the core map is open.
     pub front: Option<Front>,
-    /// Debounced verdict and earlier alerts.
+    /// Debounced verdict.
     pub monitor: Monitor,
     /// Taskbar and system colours.
     pub appearance: Appearance,
@@ -86,7 +86,7 @@ impl BenchView {
     }
 
     /// Record the first failure for the log, or retire the verified alert.
-    pub fn answer(&mut self, results: &[Reasserted], now: Clock) -> Option<String> {
+    pub fn answer(&mut self, results: &[Reasserted]) -> Option<String> {
         if self.expired != 0 {
             self.expired -= 1;
             return None;
@@ -107,7 +107,7 @@ impl BenchView {
         if let Some(why) = &failure {
             self.fix = Fix::Failed(why.clone());
         } else {
-            self.monitor.fixed(now);
+            self.monitor.fixed();
             self.fix = Fix::Idle;
         }
         failure
@@ -115,7 +115,6 @@ impl BenchView {
 
     /// Forget a visible error on closing the map. A pending request lives on.
     pub fn dismiss(&mut self) {
-        self.monitor.dismiss();
         if matches!(self.fix, Fix::Failed(_)) {
             self.fix = Fix::Idle;
         }
@@ -227,17 +226,17 @@ fn repair(scene: &Scene, game: &GameReading, fix: &Fix, names: Names) -> Option<
 impl BenchView {
     /// Nothing is measured any more: what was live ended now, and is not
     /// taken for live when measuring starts again.
-    pub fn rest(&mut self, now: Clock) {
+    pub fn rest(&mut self) {
         self.reading = None;
         self.front = None;
         self.pulse = None;
-        self.monitor.fixed(now);
+        self.monitor.fixed();
     }
 
     /// Nothing is placed any more, so nothing is judged: what was live
     /// ended now. The cores are still measured.
-    pub fn pause(&mut self, now: Clock) {
-        self.monitor.fixed(now);
+    pub fn pause(&mut self) {
+        self.monitor.fixed();
     }
 }
 
@@ -279,27 +278,8 @@ pub struct Bank {
     pub levels: Vec<Level>,
     /// Whether the live alert concerns this group.
     pub alert: bool,
-    /// Whether to show detached dashes.
-    pub past: bool,
     /// Assigned first, extra second.
     pub marks: Vec<Mark>,
-}
-
-/// Text for a resolved alert.
-#[derive(Clone, Debug)]
-pub struct Review {
-    /// Bank number.
-    pub bank: usize,
-    /// Local time.
-    pub time: String,
-    /// Short description.
-    pub issue: String,
-    /// Time and game for the expanded row.
-    pub heading: String,
-    /// What the counters showed.
-    pub proof: String,
-    /// Whether the alert still belongs in the tooltip.
-    pub unread: bool,
 }
 
 /// All the data to display for one frame.
@@ -323,9 +303,9 @@ pub struct Scene {
     pub verdict: Option<String>,
     /// Which badge to show.
     pub finding: Finding,
-    /// Live alert with the time qualifier, if needed.
+    /// What is wrong, if corelane can put it right.
     pub note: Option<String>,
-    /// Button in place of the live note.
+    /// The button that does.
     pub repair: Option<Repair>,
     /// An unsuccessful request, even if its process exited.
     pub failure: Option<String>,
@@ -345,10 +325,6 @@ pub struct Scene {
     pub share: Option<Share>,
     /// Upper then lower, or all.
     pub banks: Vec<Bank>,
-    /// Resolved alerts in bank order.
-    pub history: Vec<Review>,
-    /// Bank of the last resolved alert.
-    pub latest: Option<usize>,
 }
 
 /// What there is to say while no main program runs.
@@ -363,34 +339,6 @@ fn issue(alert: &Alert, names: Names, program: &str) -> String {
             source.as_deref().unwrap_or("Other work"),
             names.home
         ),
-    }
-}
-
-fn proof(alert: &Alert, names: Names) -> String {
-    let Names { home, other, .. } = names;
-    match alert {
-        Alert::Parked { cores: 1 } => format!("One of the {other} was parked."),
-        Alert::Parked { cores } => format!("{cores} {other} were parked."),
-        Alert::Spill { percent } => {
-            format!("At least {percent}% of its CPU time ran on {other}.")
-        }
-        Alert::Contention { source, percent } => format!(
-            "{} used at least {percent}% of busy time on {home}.",
-            source.as_deref().unwrap_or("Other work")
-        ),
-    }
-}
-
-fn review(bank: usize, past: &Past, unread: bool, split: Option<Split>) -> Review {
-    let names = Names::of(split, past.home);
-    let time = format!("{:02}:{:02}", past.at.hour, past.at.minute);
-    Review {
-        bank,
-        heading: format!("{time} · {}", past.game),
-        time,
-        issue: issue(&past.alert, names, &past.game),
-        proof: proof(&past.alert, names),
-        unread,
     }
 }
 
@@ -534,15 +482,7 @@ impl Scene {
         };
         self.verdict = Some(match &self.finding {
             Finding::Kept => format!("At least 90% of its CPU time on {}", names.home),
-            Finding::Alert(alert) => {
-                let text = issue(alert, names, &self.title);
-                self.note = Some(if self.history.is_empty() {
-                    text.clone()
-                } else {
-                    format!("Now · {text}")
-                });
-                text
-            }
+            Finding::Alert(alert) => issue(alert, names, &self.title),
             Finding::Unclear(Why::GameUnrestricted) => "Not held to its cores".into(),
             Finding::Unclear(Why::AppsUnknown) => "App assignments unknown".into(),
             Finding::Unclear(Why::OthersBusy) => format!("{} too busy to tell", names.first),
@@ -583,8 +523,6 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
         played: None,
         share: None,
         banks: Vec::new(),
-        history: Vec::new(),
-        latest: None,
     };
     let running = *status == Status::Running;
     // During a pause only the cores are shown. Nothing is placed, so there
@@ -593,13 +531,6 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
         return scene;
     }
     let monitor = &bench.monitor;
-    scene.latest = monitor.latest();
-    scene.history = (0..2)
-        .filter_map(|i| {
-            let (past, unread) = (monitor.past(i)?, monitor.unreviewed(i));
-            Some(review(i, past, unread, monitor.split()))
-        })
-        .collect();
     let Some(reading) = bench
         .reading
         .as_ref()
@@ -617,9 +548,16 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
         let names = Names::of(reading.split, game.home);
         scene.game(game, monitor, names, reading.split.is_some());
         scene.repair = repair(&scene, game, &bench.fix, names);
-        if scene.repair.is_some() {
-            scene.note = None;
-        }
+        scene.note = scene
+            .repair
+            .as_ref()
+            .and_then(|repair| match &scene.finding {
+                // That it was this one is not shown, only that it could be.
+                Finding::Alert(Alert::Contention { source: None, .. }) => {
+                    Some(format!("{} may use {}", repair.name, names.home))
+                }
+                _ => scene.verdict.clone(),
+            });
     } else if running {
         NO_MAIN.clone_into(&mut scene.title);
         if let Some(front) = &bench.front {
@@ -647,7 +585,6 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
             cores: cores.clone(),
             levels: cores.iter().map(|c| Level::of(c.load)).collect(),
             alert: matches!(&scene.finding,Finding::Alert(a) if a.bank(scene.home)==i),
-            past: monitor.unreviewed(i),
             marks: marks(apart, scene.usage, (i, cores), &scene.finding),
         });
     }
@@ -665,12 +602,6 @@ pub fn tooltip(scene: &Scene) -> String {
     if let Some(text) = &scene.verdict {
         tip.push_str(" · ");
         tip.push_str(text);
-    }
-    for past in scene.history.iter().filter(|p| p.unread) {
-        tip.push_str(" · ");
-        tip.push_str(&past.time);
-        tip.push_str(" · ");
-        tip.push_str(&past.issue);
     }
     tip
 }
@@ -732,7 +663,7 @@ pub(crate) mod tests {
 
     pub(crate) fn take(bench: &mut BenchView, r: Reading) {
         for _ in 0..3 {
-            bench.monitor.take(&r, Clock { hour: 8, minute: 5 });
+            bench.monitor.take(&r);
         }
         bench.reading = Some(r);
     }
@@ -803,10 +734,6 @@ pub(crate) mod tests {
         let show = |b: &BenchView| compose(&Status::Running, b, Instant::now());
         let label = show(&bench).repair.unwrap().label;
         assert_eq!(label, "Move Render to E cores");
-        // What is over keeps its names, though nothing is measured now.
-        bench.rest(Clock { hour: 9, minute: 0 });
-        let past = show(&bench).history.remove(0);
-        assert_eq!(past.issue, "Other work on P cores");
         assert_eq!(
             tooltip(&scene),
             "corelane: Game +1 · At least 90% of its CPU time on P cores"
@@ -855,51 +782,26 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn alerts_are_live_then_in_history_then_reviewed() {
+    fn an_alert_is_gone_when_it_is_over() {
         let mut bench = BenchView::default();
         let mut r = reading();
         r.game.as_mut().unwrap().a = Bounds { min: 80, max: 80 };
         take(&mut bench, r);
         let show = |b: &BenchView| compose(&Status::Running, b, Instant::now());
-        let scene = show(&bench);
-        assert_eq!(scene.note.as_deref(), Some("Game on freq cores"));
+        let mut scene = show(&bench);
         assert!(scene.banks.last().unwrap().alert);
-        let mut r = reading();
-        r.game.as_mut().unwrap().a = Bounds { min: 150, max: 150 };
-        take(&mut bench, r);
+        assert_eq!(tooltip(&scene), "corelane: Game · Game on freq cores");
+        scene.title = "x".repeat(150);
+        let tip = field::<128>(&tooltip(&scene));
+        assert_eq!(tip.iter().position(|v| *v == 0), Some(127));
+        take(&mut bench, reading());
         let scene = show(&bench);
-        assert_eq!(
-            scene.note.as_deref(),
-            Some("Now · Other work on V-Cache cores")
-        );
-        assert_eq!(
-            tooltip(&scene),
-            "corelane: Game · Other work on V-Cache cores · 08:05 · Game on freq cores"
-        );
-        assert_eq!(
-            scene.history.first().unwrap().proof,
-            "At least 20% of its CPU time ran on freq cores."
-        );
+        assert!(scene.banks.iter().all(|b| !b.alert));
+        assert_eq!(scene.finding, Finding::Kept);
         let mut r = reading();
         r.game = None;
         take(&mut bench, r);
-        let mut scene = show(&bench);
-        assert_eq!(
-            tooltip(&scene),
-            "corelane: No main program · 08:05 · Other work on V-Cache cores · 08:05 · Game on freq cores"
-        );
-        let past = scene.history.first().unwrap();
-        assert_eq!(past.heading, "08:05 · Game");
-        assert_eq!(
-            past.proof,
-            "Other work used at least 33% of busy time on V-Cache cores."
-        );
-        scene.title = "x".repeat(90);
-        let tip = field::<128>(&tooltip(&scene));
-        assert_eq!(tip.iter().position(|v| *v == 0), Some(127));
-        bench.monitor.review();
         assert_eq!(tooltip(&show(&bench)), "corelane: No main program");
-        assert!(show(&bench).banks.iter().all(|b| !b.past));
     }
 
     #[test]
@@ -971,7 +873,7 @@ pub(crate) mod tests {
         let mut r = reading();
         r.game.as_mut().unwrap().a = Bounds { min: 80, max: 80 };
         take(&mut bench, r);
-        bench.pause(Clock { hour: 9, minute: 0 });
+        bench.pause();
         let mut scene = compose(&Status::Paused, &bench, Instant::now());
         assert_eq!(scene.summary(), "Paused");
         assert!(!scene.playing && scene.share.is_none());
@@ -979,7 +881,6 @@ pub(crate) mod tests {
         assert!(scene.repair.is_none() && scene.note.is_none());
         assert_eq!(scene.banks.len(), 2);
         assert!(scene.banks.iter().all(|b| b.marks.is_empty() && !b.alert));
-        assert_eq!(scene.history.first().unwrap().heading, "09:00 · Game");
         // The bars go on moving, and the icon still says that it is paused.
         let pulse = Pulse {
             taken: Instant::now(),
@@ -1048,51 +949,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_pause_ends_the_live_alert_at_that_time() {
+    fn a_stop_ends_the_live_alert() {
         let mut bench = BenchView::default();
         let mut r = reading();
         r.game.as_mut().unwrap().a = Bounds { min: 80, max: 80 };
         take(&mut bench, r);
-        bench.rest(Clock { hour: 9, minute: 0 });
-        let later = Clock {
-            hour: 15,
-            minute: 0,
-        };
+        bench.rest();
         let healthy = reading();
-        bench.monitor.take(&healthy, later);
+        bench.monitor.take(&healthy);
         bench.reading = Some(healthy);
         let scene = compose(&Status::Running, &bench, Instant::now());
         assert!(!matches!(scene.finding, Finding::Alert(_)));
         assert!(scene.banks.iter().all(|b| !b.alert));
-        let past = scene.history.first().unwrap();
-        assert_eq!(past.heading, "09:00 · Game");
-        assert!(past.unread);
-    }
-
-    #[test]
-    fn proof_names_only_proven_work_and_counts_parked_cores() {
-        let names = Names::of(Some(Split::Cache), Home::Upper);
-        let alert = Alert::Contention {
-            source: Some("Render".into()),
-            percent: 21,
-        };
-        assert_eq!(issue(&alert, names, "Game"), "Render on V-Cache cores");
-        assert_eq!(
-            proof(&alert, names),
-            "Render used at least 21% of busy time on V-Cache cores."
-        );
-        assert_eq!(
-            issue(&Alert::Parked { cores: 1 }, names, "Game"),
-            "Freq cores parked"
-        );
-        assert_eq!(
-            proof(&Alert::Parked { cores: 1 }, names),
-            "One of the freq cores was parked."
-        );
-        assert_eq!(
-            proof(&Alert::Parked { cores: 4 }, names),
-            "4 freq cores were parked."
-        );
     }
 
     /// The same with the groups swapped, for a program on the lower one.
@@ -1121,7 +989,7 @@ pub(crate) mod tests {
         let mut astray = on_lower(reading());
         astray.game.as_mut().unwrap().a = Bounds { min: 80, max: 80 };
         let scene = frame(astray);
-        assert_eq!(scene.note.as_deref(), Some("Editor on V-Cache cores"));
+        assert_eq!(scene.verdict.as_deref(), Some("Editor on V-Cache cores"));
         assert_eq!(
             scene.banks.iter().map(|b| b.alert).collect::<Vec<_>>(),
             [true, false]
@@ -1139,7 +1007,9 @@ pub(crate) mod tests {
 
         let mut parked = on_lower(reading());
         parked.upper.first_mut().unwrap().parked = true;
-        assert_eq!(frame(parked).note.as_deref(), Some("V-Cache cores parked"));
+        let scene = frame(parked);
+        assert_eq!(scene.verdict.as_deref(), Some("V-Cache cores parked"));
+        assert_eq!((&scene.repair, &scene.note), (&None, &None));
     }
 
     #[test]
@@ -1240,7 +1110,13 @@ pub(crate) mod tests {
 
     #[test]
     fn only_a_matching_live_alert_can_offer_a_repair() {
-        let one = frame(contention(1)).repair.unwrap();
+        let scene = frame(contention(1));
+        assert_eq!(scene.note.as_deref(), Some("Render may use V-Cache cores"));
+        let one = scene.repair.unwrap();
+        let mut proven = contention(1);
+        proven.game.as_mut().unwrap().x = Some(50);
+        let note = frame(proven).note;
+        assert_eq!(note.as_deref(), Some("Render on V-Cache cores"));
         assert_eq!(one.label, "Move Render to freq cores");
         assert_eq!(one.owner, Owner::Apps);
         assert_eq!(one.offenders, [ProcessKey { pid: 1, created: 1 }]);
@@ -1248,7 +1124,13 @@ pub(crate) mod tests {
             frame(contention(2)).repair.unwrap().label,
             "Move 2 apps to freq cores"
         );
-        assert_eq!(frame(contention(0)).repair, None);
+        // Nothing to press, so the map says nothing. The tip does.
+        let scene = frame(contention(0));
+        assert_eq!((&scene.repair, &scene.note), (&None, &None));
+        assert_eq!(
+            tooltip(&scene),
+            "corelane: Game · Other work on V-Cache cores"
+        );
         let mut r = contention(1);
         r.game.as_mut().unwrap().a = Bounds { min: 100, max: 100 };
         assert_eq!(frame(r.clone()).repair, None);
@@ -1259,7 +1141,7 @@ pub(crate) mod tests {
         let game = r.game.as_mut().unwrap();
         std::mem::swap(&mut game.app_sets, &mut game.game_sets);
         let scene = frame(r.clone());
-        assert_eq!(scene.note, None);
+        assert_eq!(scene.note.as_deref(), Some("Game on freq cores"));
         assert_eq!(scene.repair.unwrap().label, "Keep Game on V-Cache cores");
         r.lower.first_mut().unwrap().parked = true;
         assert_eq!(frame(r).repair, None);
@@ -1278,10 +1160,6 @@ pub(crate) mod tests {
         let mut bench = BenchView::default();
         take(&mut bench, contention(1));
         let now = Instant::now();
-        let clock = Clock {
-            hour: 12,
-            minute: 34,
-        };
         let button = compose(&Status::Running, &bench, now).repair.unwrap();
         let mut other = button.clone();
         other.offenders.first_mut().unwrap().created = 2;
@@ -1306,15 +1184,14 @@ pub(crate) mod tests {
             ),
         ] {
             assert!(bench.begin(&button, now));
-            assert_eq!(bench.answer(&answers, clock), Some(why.clone()));
+            assert_eq!(bench.answer(&answers), Some(why.clone()));
             assert_eq!(bench.fix, Fix::Failed(why));
-            assert_eq!(bench.monitor.latest(), None);
+            assert_ne!(bench.monitor.shown(), &Finding::None);
         }
         assert!(bench.begin(&button, now));
         bench.dismiss();
-        assert_eq!(bench.answer(&[verified], clock), None);
+        assert_eq!(bench.answer(&[verified]), None);
         assert_eq!(bench.fix, Fix::Idle);
-        assert_eq!(bench.monitor.past(0).unwrap().at, clock);
         assert_eq!(bench.monitor.shown(), &Finding::None);
         let scene = compose(&Status::Running, &bench, now);
         assert_eq!(scene.repair, None);
@@ -1334,12 +1211,10 @@ pub(crate) mod tests {
         assert_eq!(bench.expire(later), None);
         bench.reading.as_mut().unwrap().taken = later;
         assert!(bench.begin(&button, later));
-        let clock = Clock::default();
-        assert_eq!(bench.answer(&[result(Reassertion::Verified)], clock), None);
+        assert_eq!(bench.answer(&[result(Reassertion::Verified)]), None);
         assert_eq!(bench.fix, Fix::Asked { since: later });
-        assert_eq!(bench.monitor.latest(), None);
         bench.reading.as_mut().unwrap().game = None;
-        assert_eq!(bench.answer(&[], clock), Some("nothing to change".into()));
+        assert_eq!(bench.answer(&[]), Some("nothing to change".into()));
         let scene = compose(&Status::Running, &bench, later);
         assert_eq!(
             scene.failure.as_deref(),

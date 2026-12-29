@@ -714,9 +714,6 @@ impl Flyout {
         input.hover = input
             .hover
             .filter(|a| display.targets.iter().any(|t| t.action == *a));
-        if scene.history.is_empty() || scene.repair.is_some() {
-            input.expanded = false;
-        }
         self.input.set(input);
         let summary = scene.summary();
         if let Some(parts) = display.damage(&old.display)
@@ -1000,13 +997,9 @@ impl App {
                 }
             }
             Action::Pin => self.pin(&frame),
-            Action::Cores | Action::Alerts => {
+            Action::Cores => {
                 let mut input = self.flyout.input.get();
-                if action == Action::Cores {
-                    input.hide_cores = !input.hide_cores;
-                } else {
-                    input.hide_alerts = !input.hide_alerts;
-                }
+                input.hide_cores = !input.hide_cores;
                 self.flyout.input.set(input);
                 self.flyout.refresh(&self.scene());
             }
@@ -1014,15 +1007,6 @@ impl App {
                 if let Some(button) = &frame.repair {
                     self.repair(button);
                 }
-            }
-            Action::Review => {
-                let mut input = self.flyout.input.get();
-                input.expanded = !input.expanded;
-                self.flyout.input.set(input);
-                if input.expanded {
-                    self.shared.bench().view.monitor.review();
-                }
-                self.show();
             }
         }
     }

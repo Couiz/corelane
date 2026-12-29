@@ -66,9 +66,9 @@ Hotkeys also work only for corelane in the notification area, not for `corelane 
 
 The map names the two groups after what the processor has there. **V-Cache cores** are the group `cache` of the configuration and **freq cores** the group `freq`. On hybrid processors it says **P cores** and **E cores** instead, also in the messages below.
 
-### The core map says “Freq cores parked”
+### The icon says “Freq cores parked”
 
-Windows parked one or more cores of the group the other programs were moved to. For a main program on the freq cores that is the other group, and the map says “V-Cache cores parked”. If you have an X3D processor, check [Game Mode and parked cores](how-it-works.md#game-mode-and-parked-cores). Run `corelane doctor` to check for AMD's optimizer.
+Windows parked one or more cores of the group the other programs were moved to. For a main program on the freq cores that is the other group, and it says “V-Cache cores parked”. If you have an X3D processor, check [Game Mode and parked cores](how-it-works.md#game-mode-and-parked-cores). Run `corelane doctor` to check for AMD's optimizer.
 
 ### The core map says that a main program is on the other cores
 

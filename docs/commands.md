@@ -104,17 +104,16 @@ Changes that are still on record, because a corelane was ended without the chanc
 | Bars | Total load of each core, in the same order and at the same height as on the core map. A light taskbar gets darker shades of the same colours. The upper row is the cache or P cores, the lower row the other cores. Similar cores share a single row. On a small icon, neighbours share a bar when there are more than eight cores in a row. |
 | Stripe | A [main program](configuration.md#main) is running, such as a game. The solid part shows the minimum share of its CPU time in the row its rule puts it in, also if the rule names only some cores of that row. If it names cores in both rows, or there is only one, it shows the program's share of busy time. A checkerboard fills the remainder. Diagonal ticks mean the time is unavailable. |
 | Dashed baseline | A live alert on that row. Rest the pointer on the icon to read it. |
-| Detached dashes | An earlier alert on that row. |
 | Two upright bars | Paused: everything is put back, and nothing is placed until you resume. |
 | A square | Not running. The menu says why. |
 
 Left-click the icon to open the core map. It is laid out like a classic music player, as a stack of small windows. What it looks like is up to its [skin](#skins):
 
-- **CORELANE** shows the running [main program](configuration.md#main), such as a game, where a player has the song, and how long it has been running where it has the time: minutes and seconds, and hours and minutes with an H between them from an hour on. The small bars under the time are all cores at once. During a pause it says **Paused** and nothing about a main program, and the bars go on showing the load of the cores. A name too long for its display goes round. The number below is what the program takes of the threads Windows runs it on, and on the display beside it are their numbers, as in Task Manager and in [`cores`](configuration.md#cpu-numbers): **46 % of threads 0-15**. A long list becomes their count. **main program** lights while one is running.
+- **CORELANE** shows the running [main program](configuration.md#main), such as a game, where a player has the song, and how long it has been running where it has the time: minutes and seconds, and hours and minutes with an H between them from an hour on. The small bars under the time are all cores at once. During a pause it says **Paused** and nothing about a main program, and the bars go on showing the load of the cores. A name too long for its display goes round. The number below is what the program takes of the threads Windows runs it on, and on the display beside it are their numbers, as in Task Manager and in [`cores`](configuration.md#cpu-numbers): **46% of threads 0-15**. A long list becomes their count. **main program** lights while one is running.
 
   Without a main program, the title is the program you are working with, and **in focus** lights. It is counted with every process of the same file, such as all tabs of a browser. corelane does nothing to it. It is only looked at while the map is open. Windows does not count which program ran on which thread, so the number is for all of the threads together, and they are the ones its CPU Sets and its hard affinity allow, not proof of where it ran.
 - **V-CACHE CORES** and **FREQ CORES**, which are the groups `cache` and `freq` of the configuration, or **P CORES** and **E CORES** on a hybrid processor, show the mean load of the group in the last second as a number, and the load of each core as a bar. The number under a bar is the number of that core, counted from 0 over the whole processor. Task Manager and the configuration count logical processors instead, so where every core has two of them, core 3 is CPUs 6 and 7 there.
-- **ALERTS** lists what went wrong, the last alert first, and offers the repair if there is one.
+- **ALERT** is there only while corelane can put something right. It says what is wrong and has the key that does it.
 
 The keys do the same as the menu of the icon:
 
@@ -123,18 +122,20 @@ The keys do the same as the menu of the icon:
 | ▶ | Resumes after a pause, or starts again after corelane stopped. It is held down while corelane is running. |
 | ⏸ | Pauses: every program gets back the cores it had before corelane changed them. It is held down during a pause, and then resumes. |
 | ⏏ | Opens the configuration in an editor. After saving, choose **Reload configuration** from the [menu](#the-menu). |
-| **CORES**, **ALERTS** | Show and hide those windows, until corelane is started again. The lamp is lit while a window shows, and orange when an alert waits in a hidden list. |
+| **CORES** | Shows and hides the windows of the cores, until corelane is started again. The lamp is lit while they show. |
 | The pin beside the cross | [Keeps the map on the screen](#keep-the-core-map-on-the-screen), or lets it close again. It is lit while the map is pinned. |
 
 The bars show total load in physical core order, the way Winamp's spectrum analyser showed music: with a cap that hangs in the air for a moment after a bar drops. While the map is open, its bars move about 30 times a second and those of the icon at most ten times. While it is closed, or pinned over a game, the icon changes once a second. Behind a game that fills the main screen it changes only when corelane pauses, goes on or stops, because nobody sees it. During a pause only the map has bars. During a live alert, the bars of that row turn orange, or dark brown in the icon on a light taskbar. A pause mark means every logical processor on that core is parked. **Assigned** shows where Windows allows programs to run by default: the numbers of those cores are lit, in one colour for the main program and its children and in another for managed apps. Without a main program they are those of the program in focus, if it is held to a part of the cores. A program can also be held to some by a hard affinity that something else has set, such as a shortcut or the program that started it. corelane never sets one, but its numbers and marks go by it as well. Where there are too many cores for numbers, they are blocks. The stripes of **Extra apps** and **Extra main** show unexpected defaults on the other bank. Both marks show permission, never execution. Cores that managed apps may share with the main program, as `free` allows beside `cores = "2-15"`, are not marked for them.
 
-When an alert and the **Extra** marks agree, **Move** or **Keep** asks corelane to apply the configured cores again to the programs with those marks. It checks what Windows reports back, then measures again. If it cannot confirm the change, the map and recent activity say why. The change is [undone like any other](how-it-works.md#undo).
+When an alert and the **Extra** marks agree, the window **ALERT** opens under the cores. **Move** or **Keep** asks corelane to apply the configured cores again to the programs with those marks. It checks what Windows reports back, then measures again. If it cannot confirm the change, the map and recent activity say why. The change is [undone like any other](how-it-works.md#undo).
 
-Open a timed alert to see the evidence and clear its detached dashes. The most recent alert on each bank stays available after the program closes, until you review it and close the map or exit corelane. Use Tab or Shift+Tab to move, Enter or Space to select, and Escape or the cross in the corner to close.
+An alert with nothing to press, such as parked cores, only turns the bars orange. Rest the pointer on the icon to read what it is. An alert that is over leaves nothing behind.
+
+Use Tab or Shift+Tab to move, Enter or Space to select, and Escape or the cross in the corner to close.
 
 ### Keep the core map on the screen
 
-The core map closes when you click something else. Press the pin beside the cross and it stays, above all other windows and above a game. Pull it by any part without a key to where you want it. It goes to an edge of the screen that is near. The icon and the cross still hide it, and it comes back pinned in the same place until corelane is started again. Turn **CORES** and **ALERTS** off to keep only the small window at the top.
+The core map closes when you click something else. Press the pin beside the cross and it stays, above all other windows and above a game. Pull it by any part without a key to where you want it. It goes to an edge of the screen that is near. The icon and the cross still hide it, and it comes back pinned in the same place until corelane is started again. Turn **CORES** off to keep only the small window at the top.
 
 While a game with a `main = true` rule is in front, clicks go through the map to the game, so press its keys before you play or after you switch away. A game in exclusive full-screen mode draws over every other window. If the map is not there, choose borderless or windowed mode in the game.
 

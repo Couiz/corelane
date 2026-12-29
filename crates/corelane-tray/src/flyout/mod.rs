@@ -94,8 +94,6 @@ pub struct Text {
 pub enum Action {
     /// Request the configured cores for the displayed offenders.
     Fix,
-    /// Expand or collapse the proof.
-    Review,
     /// Go on after a pause, or start again.
     Play,
     /// Put everything back for a while.
@@ -106,8 +104,6 @@ pub enum Action {
     Pin,
     /// Show or hide the banks.
     Cores,
-    /// Show or hide the alerts.
-    Alerts,
     /// Shut the core map.
     Close,
 }

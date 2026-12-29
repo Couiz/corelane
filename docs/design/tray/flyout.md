@@ -9,7 +9,7 @@ All skins have the same windows, contents and keys in the same order. One look f
 |---|---|
 | CORELANE | State sign and time since the oldest main program started (mm:ss, h:mm from an hour), main program, program in front or state as the song title, what it takes of its threads and their numbers, glowing words main program or in focus, all bars once more under the clock, keys, reason if any |
 | One per bank | Mean load in digits, bars with a gold scale, numbers of the cores, Assigned and Extra marks |
-| ALERTS | “No alerts”, or repair as a silver button with a green lamp, live alert, earlier alerts as a list with the time on the right |
+| ALERT | Only with a repair: what is wrong, the repair as a silver button with a green lamp, and why it failed |
 
 The parts of Classic. The corelane skin has the same measures, without what its switches turn off. With larger letters, displays, keys, rows and what is free around words grow too:
 
@@ -26,7 +26,7 @@ The parts of Classic. The corelane skin has the same measures, without what its 
 | Display | Dots every 2 px, blue dotted scale left of and under the bars, bars three quarters of their pitch |
 | Long title | Moves on by a letter every 200 ms while the flyout is open, “***” before it starts again |
 
-What differs in the letters of the corelane skin: 7×7 in lines of 13 or 5×5 in lines of 10, as chosen in the menu, and capitals only. A window that would be higher than the screen with the larger ones takes the small ones. They also write wrapped notices and the list. Under many cores, the numbers take the small figures, and then the narrower classic ones. Dashed lines behind the bars mark 50% and 100%, one pixel high, where a bar of that load ends.
+What differs in the letters of the corelane skin: 7×7 in lines of 13 or 5×5 in lines of 10, as chosen in the menu, and capitals only. A window that would be higher than the screen with the larger ones takes the small ones. They also write wrapped notices. Under many cores, the numbers take the small figures, and then the narrower classic ones. Dashed lines behind the bars mark 50% and 100%, one pixel high, where a bar of that load ends.
 
 A flat key does not sink, so the sign on one held down stays level with the others. The sign of the program is in front of the name. Both stand in the middle together, level with the pin and the cross.
 
@@ -40,17 +40,17 @@ Align GetProcessTimes game G and app X with upper/lower busy totals A/B. Widen b
 
 “Move Render to freq cores” or “Keep Hades on V-Cache cores” reapplies unambiguous managed targets via SetProcessDefaultCpuSets after identity and rule checks. Verify readback and resample. Demo simulates success.
 
-Keep latest resolved alert per bank through exit. GetLocalTime HH:mm and “Hades on freq cores” or “{Render|Other work} on V-Cache cores” distinguish past from live “Now”. Repair takes priority. Otherwise expanding clears detached dashes and shows floored minima alongside live cores. “At least N% of its CPU time ran on freq cores.” uses (G−A)/G. “{source} used at least N% of busy time on V-Cache cores.” uses (X−B)/A for proven Render, otherwise (A−G)/A.
+Nothing is kept of an alert that is over: there is nothing left to do about it. The window ALERT is there only for one that corelane can repair, because a window that says “No alerts” all day helps nobody. It says “Hades on freq cores”, “{Render} on V-Cache cores” where its time there is proven (X>B), and otherwise “{Render} may use V-Cache cores”. Other live alerts, “{Other work} on V-Cache cores” and “Freq cores parked”, are the orange bars and the tooltip.
 
 The usage is the program’s time over the time of the threads its default CPU Sets and its hard affinity allow, all if there are neither. Where the two have none in common, the affinity counts, as in Windows. Windows counts no time per program and thread; that would take a trace of every context switch, which costs too much beside a game. So no thread gets a number of its own.
 
 The program in front stands in while no main program runs. It is the owner of the foreground window, or of the uppermost window that is neither topmost, a tool window nor cloaked, because the click on the icon has put the taskbar in front. The desktop, taskbar and start menu leave the last one. Processes with the same image count together. One look a second, only while the map is open: a list of ids, and each new process is asked once what it is.
 
-The verdict is not on the map, where it helped nobody: KEPT and the reasons for none are in the tooltip, alerts in ALERTS. Only “Not held to its cores” is shown, because something can be done about it.
+The verdict is not on the map, where it helped nobody: KEPT, the reasons for none and alerts are in the tooltip. Only “Not held to its cores” is shown, because something can be done about it.
 
-Tray states supply “No main program”, “Paused”, “Stopped” with reason. “Paused” keeps the bars and the history, without game, share, marks or verdict: nothing is placed, so nothing is judged. The icon keeps its pause pillars. Single group gets “All cores”.
+Tray states supply “No main program”, “Paused”, “Stopped” with reason. “Paused” keeps the bars, without game, share, marks or verdict: nothing is placed, so nothing is judged. The icon keeps its pause pillars. Single group gets “All cores”.
 
-Keys do only what the menu does in the same state: ▶ Resume or Start, ⏸ Pause or Resume, ⏏ Edit. Reload is only in the menu and on a hotkey: it is needed after an edit alone, and beside moving bars it looks as if it refreshed them. CORES and ALERTS hide windows until the tray ends. The pin beside the cross is always on top, which Winamp has as the A beside its clock. It hides nothing and starts nothing, so it is with the cross, which is about the window too. It has the colour of a lit lamp while pinned. No seek bar, volume, stop, previous or next: they would do nothing.
+Keys do only what the menu does in the same state: ▶ Resume or Start, ⏸ Pause or Resume, ⏏ Edit. Reload is only in the menu and on a hotkey: it is needed after an edit alone, and beside moving bars it looks as if it refreshed them. CORES hides the banks until the tray ends. The pin beside the cross is always on top, which Winamp has as the A beside its clock. It hides nothing and starts nothing, so it is with the cross, which is about the window too. It has the colour of a lit lamp while pinned. No seek bar, volume, stop, previous or next: they would do nothing.
 
 Pinned: stays on deactivation, kept in place until the tray ends, pulled by anything that is no key, drawn to screen and work-area edges within 10 px, clamped to the monitor, growing away from the nearer edge. Never takes the keyboard. While a process of a running game is in front it is raised four times a second, lets clicks through (WS_EX_TRANSPARENT) and leaves the icon at one change a second. Nothing is injected into the game or read from it.
 

@@ -222,8 +222,7 @@ impl Shared {
 
     /// Changes the status and tells the window, without waiting for it.
     fn set(&self, status: Status) {
-        let now = meter::clock();
-        self.bench().enter(&status, now);
+        self.bench().enter(&status);
         self.board().set(status);
         self.poke();
         self.wake();
@@ -474,12 +473,11 @@ fn serve(config: Config, topology: &Topology, inbox: &Inbox, shared: &Shared) ->
                 shared.wake();
             }
             run::Report::Reasserted(results) => {
-                let now = meter::clock();
                 let failure = {
                     let mut bench = shared.bench();
                     // Discard any sample taken before this readback.
                     bench.overtake();
-                    bench.view.answer(&results, now)
+                    bench.view.answer(&results)
                 };
                 shared.bench_wake.notify_one();
                 shared.wake();

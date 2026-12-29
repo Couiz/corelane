@@ -1,5 +1,5 @@
 //! The panel in the manner of a classic player: a main window, one more for
-//! each bank of cores and a list of alerts, stacked and drawn from scratch.
+//! each bank of cores and one for trouble, stacked and drawn from scratch.
 
 use super::pixel::{self, Face, Letter, Set};
 use super::{Action, Display, Pattern, Rect, Shape, Sign, Style, Target, Text};
@@ -13,7 +13,7 @@ use corelane_core::meter::{Finding, Load, Why};
 #[cfg(test)]
 pub(super) const TITLES: [&str; 7] = [
     NAME,
-    ALERTS,
+    ALERT,
     CACHE_CORES,
     FREQ_CORES,
     P_CORES,
@@ -21,7 +21,7 @@ pub(super) const TITLES: [&str; 7] = [
     ALL_CORES,
 ];
 const NAME: &str = "CORELANE";
-const ALERTS: &str = "ALERTS";
+const ALERT: &str = "ALERT";
 const CACHE_CORES: &str = "V-CACHE CORES";
 const FREQ_CORES: &str = "FREQ CORES";
 const P_CORES: &str = "P CORES";
@@ -36,10 +36,11 @@ const LOAD: &str = "LOAD";
 const HOURS: &str = "H";
 const CORE: &str = "CORE";
 const CORES: &str = "CORES";
-const NO_ALERTS: &str = "No alerts";
 const PERCENT: &str = "%";
-const OF_THREADS: &str = "% of threads";
-const OF: &str = "% of";
+/// The longest share there is.
+const FULL: &str = "100%";
+const OF_THREADS: &str = "of threads";
+const OF: &str = "of";
 const THREADS: &str = "threads";
 
 /// The measures of the panel that go with the size of its letters. What is
@@ -71,8 +72,8 @@ struct Room {
     clock: i32,
     /// Height of what is above the keys.
     main: i32,
-    /// Where the share is, how wide and how high.
-    share: (i32, i32, i32),
+    /// Where the share is and how high.
+    share: (i32, i32),
     /// From the share to the edge of its display.
     share_end: i32,
     /// From there to what it is the share of.
@@ -103,9 +104,6 @@ struct Room {
     /// Height of the key of a repair, and where on it the lamp and the word
     /// start, and what is free after it.
     button: (i32, i32, i32, i32),
-    /// Height of an entry of a list, of the line under it, and what is free
-    /// after the text there.
-    entry: (i32, i32, i32),
 }
 
 /// For letters five or six pixels high.
@@ -123,7 +121,7 @@ const SMALL: Room = Room {
     song_from: 5,
     clock: 4,
     main: 43,
-    share: (18, 31, 10),
+    share: (18, 10),
     share_end: 3,
     share_after: 4,
     lamps: 38,
@@ -138,7 +136,6 @@ const SMALL: Room = Room {
     lines: (2, 3),
     apart: 5,
     button: (17, 8, 17, 8),
-    entry: (16, 14, 4),
 };
 
 /// For letters seven pixels high.
@@ -156,7 +153,7 @@ const LARGE: Room = Room {
     song_from: 7,
     clock: 6,
     main: 51,
-    share: (23, 38, 13),
+    share: (23, 13),
     share_end: 5,
     share_after: 6,
     lamps: 45,
@@ -171,7 +168,6 @@ const LARGE: Room = Room {
     lines: (4, 7),
     apart: 6,
     button: (19, 9, 20, 10),
-    entry: (20, 17, 5),
 };
 
 /// Width, height and pitch of the digits of the clock.
@@ -193,8 +189,6 @@ pub struct Interaction {
     pub hover: Option<Action>,
     /// What has a visible focus ring.
     pub focus: Option<Action>,
-    /// Whether to include the proof.
-    pub expanded: bool,
     /// How many letters a long title has moved on.
     pub scroll: usize,
     /// Whether the window stays when something else is clicked.
@@ -203,8 +197,6 @@ pub struct Interaction {
     pub hide_cores: bool,
     /// Whether the screen has no room for them.
     pub cramped: bool,
-    /// Whether the alerts are hidden.
-    pub hide_alerts: bool,
 }
 
 impl Interaction {
@@ -215,7 +207,6 @@ impl Interaction {
         Self {
             pinned: self.pinned,
             hide_cores: self.hide_cores,
-            hide_alerts: self.hide_alerts,
             ..Self::default()
         }
     }
@@ -251,8 +242,8 @@ struct Builder<'a> {
 
 /// Lays out the panel as [`layout`] does, but with the smaller letters if it
 /// would be higher than `most` with the larger ones: its end would be off the
-/// screen. Where even that is too high, as with a long history on a small
-/// screen, the windows of the cores give way to what is written.
+/// screen. Where even that is too high, as with an alert on a small screen,
+/// the windows of the cores give way to what is written.
 pub fn layout_within(
     scene: &Scene,
     dpi: u32,
@@ -308,8 +299,8 @@ pub fn layout(scene: &Scene, dpi: u32, input: Interaction, measure: &dyn Measure
             b.bank(bank);
         }
     }
-    if !scene.banks.is_empty() && !input.hide_alerts {
-        b.alerts(scene);
+    if scene.repair.is_some() || scene.failure.is_some() {
+        b.alert(scene);
     }
     b.out.height = b.y;
     // Last in tab order: what the panel offers comes first.
@@ -833,28 +824,6 @@ impl Builder<'_> {
         }
     }
 
-    /// Width of a text that is written in the lettering where the classic
-    /// skin has a font of Windows, if it is.
-    fn lettered(&self, text: &str) -> Option<i32> {
-        self.letters_width(text)
-            .filter(|_| self.set != Set::Classic)
-    }
-
-    /// Width of an entry of a list.
-    fn entry_width(&self, text: &str) -> i32 {
-        self.lettered(text)
-            .unwrap_or_else(|| self.width(text, Style::Body))
-    }
-
-    /// An entry of a list, cut off by Windows if it is too long.
-    fn entry(&mut self, text: &str, rect: Rect, colour: Colour) {
-        if self.lettered(text).is_some_and(|width| width <= rect.w) {
-            self.letters(text, rect.x, rect.y + rect.h / 2, colour);
-        } else {
-            self.text(text, rect, Style::Body, colour);
-        }
-    }
-
     /// Words on a display of their own: in the lettering of the skin if they
     /// fit on a line, else wrapped.
     fn notice(&mut self, text: &str, colour: Colour, most: i32) {
@@ -1122,40 +1091,23 @@ impl Builder<'_> {
             self.sign(sign, left, self.y + height / 2 + push, ink);
             x += width;
         }
+        // What can be hidden.
         let shown = !scene.banks.is_empty();
-        let waiting = scene.repair.is_some() || scene.note.is_some() || scene.failure.is_some();
-        let lamp = |hidden: bool, waits: bool| match (shown, hidden, waits) {
-            (true, true, true) => self.theme.colours.alert,
-            _ => self.led_ink(shown && !hidden),
-        };
         let cramped = self.input.cramped;
-        let cores = lamp(self.input.hide_cores || cramped, false);
-        let alerts = lamp(self.input.hide_alerts, waiting);
-        let mut right = self.right();
-        let first = self.keys.len();
-        for (name, action, lamp, works) in [
-            (ALERTS, Action::Alerts, alerts, shown),
-            (CORES, Action::Cores, cores, shown && !cramped),
-        ] {
-            let (lit, before, after) = self.room.switch_in;
-            let before = self.px(before);
-            let width = before + self.caption_width(name) + self.px(after);
-            let rect = Rect::new(
-                right - width,
-                self.y + self.px(2),
-                width,
-                self.px(self.room.switch),
-            );
-            let ink = self.press(rect, action, false, works);
-            let center = rect.y + rect.h / 2;
-            self.led(rect.x + self.px(lit), center, lamp);
-            self.caption(name, rect.x + before, center, ink);
-            right = rect.x - self.px(1);
-        }
-        // From left to right for the keyboard.
-        if let Some(switches) = self.keys.get_mut(first..) {
-            switches.reverse();
-        }
+        let lamp = self.led_ink(shown && !self.input.hide_cores && !cramped);
+        let (lit, before, after) = self.room.switch_in;
+        let before = self.px(before);
+        let width = before + self.caption_width(CORES) + self.px(after);
+        let rect = Rect::new(
+            self.right() - width,
+            self.y + self.px(2),
+            width,
+            self.px(self.room.switch),
+        );
+        let ink = self.press(rect, Action::Cores, false, shown && !cramped);
+        let center = rect.y + rect.h / 2;
+        self.led(rect.x + self.px(lit), center, lamp);
+        self.caption(CORES, rect.x + before, center, ink);
         self.y += height;
     }
 
@@ -1177,18 +1129,19 @@ impl Builder<'_> {
     /// Which threads the program of the title runs on, and how much of them
     /// it takes. Both are on displays, with plain words around them.
     fn usage(&mut self, scene: &Scene, left: i32, right: i32) {
-        let (top, width, height) = self.room.share;
+        let (top, height) = self.room.share;
         let (end, after) = (self.px(self.room.share_end), self.px(self.room.share_after));
-        let field = Rect::new(left, self.y + self.px(top), self.px(width), self.px(height));
+        let width = self.caption_width(FULL) + 2 * end;
+        let field = Rect::new(left, self.y + self.px(top), width, self.px(height));
         self.screen(field, false);
         let center = field.y + field.h / 2;
         let load = scene.usage.and_then(|usage| usage.load);
-        let part = load.map_or_else(String::new, |load| load.percent().to_string());
+        let part = load.map_or_else(String::new, |load| format!("{}%", load.percent()));
         let bright = self.theme.colours.text;
         let x = field.right() - end - self.caption_width(&part);
         self.caption(&part, x, center, bright);
         // As many letters as the longest one has.
-        for _ in part.chars().count()..3 {
+        for _ in part.chars().count()..FULL.len() {
             self.nothing();
         }
         let x = field.right() + after;
@@ -1535,26 +1488,20 @@ impl Builder<'_> {
         self.y += self.px(self.room.row.0);
     }
 
-    /// The live alert, the earlier ones and the repair, if there are any.
-    fn alerts(&mut self, scene: &Scene) {
-        let past = scene.history.iter().any(|p| Some(p.bank) == scene.latest);
-        self.open(ALERTS, self.theme.colours.title, (6, 5));
+    /// What is wrong and the key that puts it right, or why that failed.
+    fn alert(&mut self, scene: &Scene) {
+        self.open(ALERT, self.theme.colours.alert, (6, 5));
         let first = self.y;
-        if let Some(repair) = &scene.repair {
-            self.button(repair);
-        } else if let Some(note) = &scene.note {
+        if let Some(note) = &scene.note {
             self.notice(note, self.theme.colours.alert, 2);
+        }
+        if let Some(repair) = &scene.repair {
+            self.y += self.px(if self.y > first { self.room.apart } else { 0 });
+            self.button(repair);
         }
         if let Some(failure) = &scene.failure {
             self.y += self.px(if self.y > first { self.room.apart } else { 0 });
             self.notice(failure, self.theme.colours.alert, 2);
-        }
-        if past {
-            self.y += self.px(if self.y > first { self.room.apart } else { 0 });
-            self.review(scene);
-        }
-        if self.y == first {
-            self.notice(NO_ALERTS, self.theme.colours.text, 1);
         }
         self.shut();
     }
@@ -1613,77 +1560,6 @@ impl Builder<'_> {
             self.out.targets.push(Target { rect, action });
         }
         self.y += rect.h;
-    }
-
-    /// Earlier alerts, set out like the songs of a list, the last one first.
-    fn review(&mut self, scene: &Scene) {
-        let action = Action::Review;
-        let available = scene.repair.is_none();
-        let open = available && self.input.expanded;
-        let (left, right) = (self.px(self.room.left), self.right());
-        let (row, line, after) = self.room.entry;
-        let (row, line) = (self.px(row), self.px(line));
-        let inner = self.px(self.room.inner);
-        let width = right - self.px(self.room.end) - inner;
-        let mut list: Vec<_> = scene.history.iter().collect();
-        list.sort_by_key(|past| Some(past.bank) != scene.latest);
-        // Under the game it was: what the counters showed.
-        let list: Vec<_> = list
-            .into_iter()
-            .map(|past| (past, open.then(|| self.wrap(&past.proof, width, 8))))
-            .collect();
-        let more = line + self.px(after);
-        let height = list
-            .iter()
-            .map(|(_, proof)| row + proof.as_ref().map_or(0, |(_, height)| height + more))
-            .sum();
-        self.screen(Rect::new(left, self.y, right - left, height), false);
-        for (number, (past, proof)) in (1..).zip(list) {
-            let entry = Rect::new(left, self.y, right - left, row);
-            // The first one opens and folds them all.
-            let first = available && number == 1;
-            let hover = first && self.input.hover == Some(action);
-            if hover {
-                self.fill(entry, self.theme.colours.hover);
-            }
-            let ink = if hover || open {
-                self.theme.colours.selected
-            } else {
-                self.theme.colours.text
-            };
-            let mut end = right - self.px(self.room.end);
-            if available {
-                let sign = if open { Sign::Up } else { Sign::Down };
-                end -= sign.size().0 * self.px(1);
-                if first {
-                    self.sign(sign, end, entry.y + row / 2, ink);
-                }
-                end -= self.px(7);
-            }
-            // The time stands where a list has the length of the song.
-            let time = self.entry_width(&past.time).min(self.px(80));
-            let at = Rect::new(end - time, entry.y, time, row);
-            self.entry(&past.time, at, ink);
-            let at = Rect::new(inner, entry.y, end - time - self.px(8) - inner, row);
-            self.entry(&format!("{number}. {}", past.issue), at, ink);
-            self.y += row;
-            if first {
-                self.focus(entry, action, 1, self.theme.colours.selected);
-                self.out.targets.push(Target {
-                    rect: entry,
-                    action,
-                });
-            }
-            if let Some((lines, height)) = proof {
-                // The row above has the time already.
-                let game = past.heading.split_once(" · ").map_or("", |(_, game)| game);
-                let ink = self.theme.colours.text;
-                self.entry(game, Rect::new(inner, self.y, width, line), ink);
-                let at = Rect::new(inner, self.y + line, width, height);
-                self.paragraph(&past.proof, lines, at, ink);
-                self.y += height + more;
-            }
-        }
     }
 }
 
@@ -1778,9 +1654,9 @@ pub(super) mod tests {
     fn heights_and_dpi_follow_the_contents() {
         let scene = frame(reading());
         let normal = panel(&scene);
-        assert_eq!((normal.width, normal.height), (312, 346));
+        assert_eq!((normal.width, normal.height), (312, 302));
         let double = layout(&scene, 192, Interaction::default(), &Fixed(192));
-        assert_eq!((double.width, double.height), (624, 692));
+        assert_eq!((double.width, double.height), (624, 604));
         for (a, b) in normal.texts.iter().zip(&double.texts) {
             assert_eq!(a.value, b.value);
             assert_eq!(b.rect.h, 2 * a.rect.h);
@@ -1790,12 +1666,12 @@ pub(super) mod tests {
         }
         let mut r = reading();
         r.game = None;
-        assert_eq!(panel(&frame(r.clone())).height, 346);
+        assert_eq!(panel(&frame(r.clone())).height, 302);
         r.split = None;
-        assert_eq!(panel(&frame(r)).height, 244);
+        assert_eq!(panel(&frame(r)).height, 200);
         let mut r = reading();
         r.split = None;
-        assert_eq!(panel(&frame(r)).height, 244);
+        assert_eq!(panel(&frame(r)).height, 200);
         let (play, pause, open) = (Action::Play, Action::Pause, Action::Open);
         let (pin, close) = (Action::Pin, Action::Close);
         for (status, height, wanted) in [
@@ -1820,7 +1696,7 @@ pub(super) mod tests {
         let mut bench = BenchView::default();
         take(&mut bench, reading());
         let paused = panel(&scene::compose(&Status::Paused, &bench, Instant::now()));
-        assert_eq!(paused.height, 346);
+        assert_eq!(paused.height, 302);
         assert_eq!(loads(&paused), loads(&normal));
         assert!(paused.targets.iter().any(|t| t.action == Action::Cores));
     }
@@ -1923,7 +1799,7 @@ pub(super) mod tests {
                 .concat()
                 .repeat(2)
         );
-        assert_eq!(live.height, 362);
+        assert_eq!(live.height, 318);
         assert_eq!(
             live.shapes
                 .iter()
@@ -1938,30 +1814,12 @@ pub(super) mod tests {
                 .count(),
             8
         );
+        // Nothing to press, so nothing is said either.
         assert_eq!(live.tab(None, false), Some(Action::Pause));
-        take(&mut bench, reading());
-        let scene = scene::compose(&Status::Running, &bench, Instant::now());
-        let closed = panel(&scene);
-        assert_eq!(closed.tab(None, false), Some(Action::Review));
-        assert_eq!(closed.tab(Some(Action::Review), true), Some(Action::Close));
-        for target in &closed.targets {
+        for target in &live.targets {
             let r = target.rect;
-            assert_eq!(
-                closed.hit(r.x + r.w / 2, r.y + r.h / 2),
-                Some(target.action)
-            );
+            assert_eq!(live.hit(r.x + r.w / 2, r.y + r.h / 2), Some(target.action));
         }
-        let open = layout(
-            &scene,
-            96,
-            Interaction {
-                expanded: true,
-                ..Default::default()
-            },
-            &Fixed(96),
-        );
-        assert!(open.height > closed.height);
-        assert!(open.texts.iter().any(|t| t.value.contains("25%")));
     }
 
     #[test]
@@ -1987,7 +1845,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn repair_precedes_review_and_waiting_is_inert() {
+    fn repair_comes_first_and_waiting_is_inert() {
         use crate::scene::{Fix, tests::contention};
         let mut bench = BenchView::default();
         take(&mut bench, contention(0));
@@ -1997,13 +1855,7 @@ pub(super) mod tests {
         let ready = show(&bench);
         assert_eq!(ready.tab(None, false), Some(Action::Fix));
         assert!(written(&ready).iter().any(|line| line.starts_with("MOVE ")));
-        assert!(ready.texts.iter().any(|t| t.value == "08:05"));
-        assert!(
-            !ready
-                .shapes
-                .iter()
-                .any(|s| s.pattern == Pattern::Pixels(Sign::Down.rows()))
-        );
+        assert!(says(&ready, "Render may use V-Cache cores"));
         bench.fix = Fix::Asked {
             since: Instant::now(),
         };
@@ -2029,59 +1881,50 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn keys_hide_windows_and_say_what_waits() {
+    fn a_key_hides_the_cores_and_trouble_has_a_window_of_its_own() {
         use crate::scene::tests::contention;
         let mut bench = BenchView::default();
         take(&mut bench, reading());
         let scene = scene::compose(&Status::Running, &bench, Instant::now());
-        let show = |scene: &Scene, hide_cores, hide_alerts| {
+        let show = |scene: &Scene, hide_cores| {
             let input = Interaction {
                 hide_cores,
-                hide_alerts,
-                expanded: true,
                 ..Interaction::default()
             };
             assert_eq!(input.fresh().hide_cores, hide_cores);
-            assert_eq!(input.fresh().hide_alerts, hide_alerts);
-            assert!(!input.fresh().expanded);
             layout(scene, 96, input, &Fixed(96))
         };
         let lamps = |display: &Display, ink| {
             let lamp = |s: &&Shape| s.colour == ink && (s.rect.w, s.rect.h) == (4, 3);
             display.shapes.iter().filter(lamp).count()
         };
-        let theme = theme();
-        let [on, _] = theme.colours.lamp;
-        let all = show(&scene, false, false);
+        let [on, _] = theme().colours.lamp;
+        let all = show(&scene, false);
         assert_eq!(all, panel(&scene));
-        assert_eq!((all.height, lamps(&all, on)), (346, 2));
-        assert!(says(&all, NO_ALERTS));
-        let few = show(&scene, true, false);
-        assert_eq!((few.height, lamps(&few, on)), (142, 1));
-        assert_eq!(loads(&few), []);
-        let least = show(&scene, true, true);
+        assert_eq!((all.height, lamps(&all, on)), (302, 1));
+        let least = show(&scene, true);
         assert_eq!((least.height, lamps(&least, on)), (98, 0));
+        assert_eq!(loads(&least), []);
         // The keys stay, in the order they are seen, and the corner is last.
         let actions: Vec<_> = least.targets.iter().map(|t| t.action).collect();
-        let (cores, alerts) = (Action::Cores, Action::Alerts);
         let wanted = [
             Action::Pause,
             Action::Open,
-            cores,
-            alerts,
+            Action::Cores,
             Action::Pin,
             Action::Close,
         ];
         assert_eq!(actions, wanted);
-        // A hidden list still says that something waits in it.
-        for _ in 0..3 {
-            take(&mut bench, contention(1));
-        }
+        // What can be put right shows with the cores hidden too.
+        take(&mut bench, contention(1));
         let scene = scene::compose(&Status::Running, &bench, Instant::now());
-        let hidden = show(&scene, true, true);
-        assert_eq!(lamps(&hidden, theme.colours.alert), 1);
-        assert!(!hidden.targets.iter().any(|t| t.action == Action::Fix));
-        assert_eq!(lamps(&show(&scene, true, false), theme.colours.alert), 0);
+        let trouble = show(&scene, true);
+        assert!(trouble.height > least.height);
+        assert!(says(&trouble, "Render may use V-Cache cores"));
+        assert_eq!(trouble.tab(None, false), Some(Action::Fix));
+        take(&mut bench, reading());
+        let scene = scene::compose(&Status::Running, &bench, Instant::now());
+        assert_eq!(show(&scene, true), least);
     }
 
     #[test]
@@ -2122,38 +1965,6 @@ pub(super) mod tests {
             assert_eq!(lamp.colour, on);
             assert_eq!(lamp.rect.within(key), lamp.rect);
         }
-    }
-
-    #[test]
-    fn two_alerts_are_a_list_with_the_last_one_first() {
-        use crate::scene::tests::contention;
-        let mut bench = BenchView::default();
-        let mut spill = reading();
-        let game = spill.game.as_mut().unwrap();
-        (game.a.min, game.a.max) = (75, 75);
-        (game.b.min, game.b.max) = (25, 25);
-        for trouble in [contention(1), spill] {
-            take(&mut bench, trouble);
-            take(&mut bench, reading());
-        }
-        let scene = scene::compose(&Status::Running, &bench, Instant::now());
-        let list = |display: &Display| {
-            let numbered = |t: &&Text| t.value.starts_with(|c: char| c.is_ascii_digit());
-            let texts = display.texts.iter().filter(numbered);
-            texts
-                .map(|t| t.value.clone())
-                .filter(|t| t.contains(". "))
-                .collect::<Vec<_>>()
-        };
-        let found = list(&panel(&scene));
-        assert_eq!(scene.history.len(), 2, "{:?}", scene.history);
-        let newest = scene
-            .history
-            .iter()
-            .find(|p| Some(p.bank) == scene.latest)
-            .unwrap();
-        assert_eq!(found.len(), 2);
-        assert_eq!(found.first(), Some(&format!("1. {}", newest.issue)));
     }
 
     #[test]
@@ -2245,14 +2056,13 @@ pub(super) mod tests {
             HOURS,
             CORE,
             CORES,
-            ALERTS,
+            ALERT,
             PERCENT,
             OF_THREADS,
             OF,
             THREADS,
             "0123456789,-",
             AGAIN,
-            NO_ALERTS,
         ] {
             for set in [Set::Classic, Set::Visitor, Set::Large] {
                 assert!(pixel::width(text, (set, true)).is_some(), "{text}");
@@ -2618,7 +2428,7 @@ pub(super) mod tests {
                 [96, 120, 144, 168, 192, 288]
                     .into_iter()
                     .flat_map(move |dpi| {
-                        [Action::Cores, Action::Alerts, Action::Pause, Action::Open]
+                        [Action::Cores, Action::Pause, Action::Open]
                             .map(|action| (large, dpi, action))
                     })
             }) {
@@ -2747,7 +2557,8 @@ pub(super) mod tests {
                 assert_eq!(pixels, crate::flyout::paint(&new));
             }
             // Text that Windows wrote would be painted over.
-            let written = show(3599, 74, Some(Action::Review), false);
+            scene.title = "Ведьмак".into();
+            let written = super::layout(&scene, dpi, Interaction::default(), &Fixed(dpi));
             assert_eq!(written.damage(&new), None);
         }
     }
@@ -2906,7 +2717,7 @@ mod unchanged {
         let game = astray.game.as_mut().unwrap();
         game.a = Bounds { min: 75, max: 75 };
         game.b = Bounds { min: 25, max: 25 };
-        out.push(("astray", of(astray.clone()), still));
+        out.push(("astray", of(astray), still));
         let mut other = reading();
         let game = other.game.as_mut().unwrap();
         (game.home, game.aside) = (Home::Lower, Home::Upper);
@@ -2920,23 +2731,12 @@ mod unchanged {
         game.usage.as_mut().unwrap().cores = Some(Cores::of([0].into_iter().chain(8..16)));
         out.push(("held to some cores", of(other), still));
         let mut bench = BenchView::default();
-        for r in [contention(1), reading(), astray, reading()] {
-            take(&mut bench, r);
-        }
-        let scene = show(&Status::Running, &bench);
-        out.push(("earlier alerts", scene.clone(), still));
-        let input = Interaction {
-            expanded: true,
-            hover: Some(Action::Review),
-            ..still
-        };
-        out.push(("their proof", scene, input));
         take(&mut bench, contention(1));
-        bench.fix = Fix::Failed("nothing to change".into());
         out.push(("repair", show(&Status::Running, &bench), still));
+        bench.fix = Fix::Failed("nothing to change".into());
+        out.push(("failed repair", show(&Status::Running, &bench), still));
         let input = Interaction {
             hide_cores: true,
-            hide_alerts: true,
             ..still
         };
         out.push(("hidden", show(&Status::Running, &bench), input));

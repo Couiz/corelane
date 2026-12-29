@@ -66,8 +66,6 @@ pub struct Colours {
     pub text: Colour,
     /// Chosen words on it.
     pub selected: Colour,
-    /// The row under the pointer.
-    pub hover: Colour,
     /// Marks of the main program.
     pub main: Colour,
     /// Marks of managed apps.
@@ -250,7 +248,6 @@ impl Look {
             ("title", c.title, "window", middle, 4.5),
             ("muted", c.muted, "window", edge, 2.),
             ("text", c.text, "screen", c.screen, 4.5),
-            ("selected", c.selected, "hover", c.hover, 4.5),
             ("selected", c.selected, "screen", c.screen, 4.5),
             ("main", c.main, "screen", c.screen, 4.5),
             ("apps", c.apps, "screen", c.screen, 4.5),
@@ -323,7 +320,7 @@ mod tests {
 
     #[test]
     fn what_is_hard_to_read_is_named() {
-        let text = "[colors]\nselected = \"#0d1117\"\nhover = \"#fff\"";
+        let text = "[colors]\nselected = \"#0d1117\"";
         let found = Look::parse(text).unwrap().hard_to_read();
         assert!(
             found

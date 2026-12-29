@@ -145,7 +145,6 @@ fn colours(table: &mut Table<'_, '_, '_>, c: &mut Colours) {
     table.colour("screen", &mut c.screen);
     table.colour("text", &mut c.text);
     table.colour("selected", &mut c.selected);
-    table.colour("hover", &mut c.hover);
     table.colour("main", &mut c.main);
     table.colour("apps", &mut c.apps);
     table.colour("alert", &mut c.alert);

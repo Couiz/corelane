@@ -7,17 +7,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use corelane_core::engine::Roster;
-use corelane_core::meter::{
-    Clock, CoreMap, CpuTimes, Load, Reading, Sampler, Tick, processor_times,
-};
+use corelane_core::meter::{CoreMap, CpuTimes, Load, Reading, Sampler, Tick, processor_times};
 use corelane_core::process::System;
 use corelane_core::topology;
-use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::Graphics::Gdi::{
     COLOR_HIGHLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor, SYS_COLOR_INDEX,
 };
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
 use windows_sys::core::w;
@@ -78,16 +74,6 @@ impl Appearance {
     }
 }
 
-pub(super) fn clock() -> Clock {
-    let mut time = SYSTEMTIME::default();
-    // SAFETY: the output is valid for a write.
-    unsafe { GetLocalTime(&raw mut time) };
-    Clock {
-        hour: u8::try_from(time.wHour).unwrap_or_default(),
-        minute: u8::try_from(time.wMinute).unwrap_or_default(),
-    }
-}
-
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     #[default]
@@ -133,7 +119,7 @@ impl Bench {
     /// Follows a new status. Going into a pause and out of it keeps the
     /// cores on the map. Any other status that is not running starts the
     /// meter over.
-    pub(super) fn enter(&mut self, status: &Status, now: Clock) {
+    pub(super) fn enter(&mut self, status: &Status) {
         if self.mode != Mode::Stop {
             self.mode = match status {
                 Status::Running => Mode::Running,
@@ -143,10 +129,10 @@ impl Bench {
         }
         match status {
             Status::Running => {}
-            Status::Paused => self.view.pause(now),
+            Status::Paused => self.view.pause(),
             Status::Starting | Status::Stopped(_) => {
                 self.reset = true;
-                self.view.rest(now);
+                self.view.rest();
             }
         }
         if *status != Status::Paused
@@ -198,11 +184,11 @@ impl Bench {
     /// disagreed or have only just started, leaves the last reading, which
     /// is shown until it is too old. A failed one takes it away. Returns
     /// whether there is something to draw.
-    fn settle(&mut self, found: Result<Option<Reading>, ()>, now: Clock) -> bool {
+    fn settle(&mut self, found: Result<Option<Reading>, ()>) -> bool {
         let had = self.view.reading.is_some();
         match found {
             Ok(Some(reading)) => {
-                self.view.monitor.take(&reading, now);
+                self.view.monitor.take(&reading);
                 self.view.reading = Some(reading);
             }
             Ok(None) => {}
@@ -384,14 +370,13 @@ fn run(shared: &Shared) {
                 None
             }
         };
-        let now = clock();
         let finished = Instant::now();
         let mut bench = shared.bench();
         let mut changed = bench.view.appearance != appearance;
         bench.view.appearance = appearance;
         let failure = bench.view.expire(finished);
         if bench.keeps(mode) {
-            changed |= bench.settle(found, now);
+            changed |= bench.settle(found);
             // How much it uses takes a second look, which need not wait.
             let first = front.as_ref().is_some_and(|(_, first)| *first);
             bench.poke |= first;
@@ -453,17 +438,16 @@ mod tests {
     #[test]
     fn a_pass_without_a_result_leaves_the_cores_on_the_map() {
         let mut bench = Bench::default();
-        let now = Clock { hour: 8, minute: 5 };
-        assert!(!bench.settle(Ok(None), now));
+        assert!(!bench.settle(Ok(None)));
         let reading = crate::scene::tests::reading();
         let taken = reading.taken;
-        assert!(bench.settle(Ok(Some(reading)), now));
+        assert!(bench.settle(Ok(Some(reading))));
         // Drawn again all the same: it may have become too old.
-        assert!(bench.settle(Ok(None), now));
+        assert!(bench.settle(Ok(None)));
         assert_eq!(bench.view.reading.as_ref().map(|r| r.taken), Some(taken));
-        assert!(bench.settle(Err(()), now));
+        assert!(bench.settle(Err(())));
         assert!(bench.view.reading.is_none());
-        assert!(!bench.settle(Err(()), now));
+        assert!(!bench.settle(Err(())));
     }
 
     #[test]
@@ -488,7 +472,6 @@ mod tests {
     fn a_pause_keeps_the_cores_and_the_games_but_a_stop_does_not() {
         use corelane_core::engine::Member;
         use corelane_core::process::ProcessKey;
-        let now = Clock { hour: 8, minute: 5 };
         let game = Roster {
             games: vec![Member {
                 process: ProcessKey { pid: 4, created: 2 },
@@ -500,28 +483,28 @@ mod tests {
             ..Roster::default()
         };
         let mut bench = Bench::default();
-        bench.enter(&Status::Running, now);
+        bench.enter(&Status::Running);
         bench.enrol(game.clone());
-        assert!(bench.settle(Ok(Some(crate::scene::tests::reading())), now));
-        bench.enter(&Status::Paused, now);
+        assert!(bench.settle(Ok(Some(crate::scene::tests::reading()))));
+        bench.enter(&Status::Paused);
         assert!(bench.mode == Mode::Paused && !bench.reset);
         assert!(bench.view.reading.is_some());
         // The sample being taken still has the game in it.
         assert!(!bench.keeps(Mode::Running));
         // Gone on so soon that the engine has no new roster to tell.
-        bench.enter(&Status::Running, now);
+        bench.enter(&Status::Running);
         assert_eq!(bench.roster, game);
-        bench.enter(&Status::Paused, now);
+        bench.enter(&Status::Paused);
         bench.enrol(Roster::default());
         assert_eq!(bench.roster, game);
-        bench.enter(&Status::Running, now);
+        bench.enter(&Status::Running);
         assert_eq!(bench.roster, Roster::default());
         assert!(bench.view.reading.is_some() && !bench.reset);
-        bench.enter(&Status::Stopped("why".into()), now);
+        bench.enter(&Status::Stopped("why".into()));
         assert!(bench.mode == Mode::Idle && bench.reset);
         assert!(bench.view.reading.is_none());
         bench.mode = Mode::Stop;
-        bench.enter(&Status::Paused, now);
+        bench.enter(&Status::Paused);
         assert!(bench.mode == Mode::Stop);
     }
 
@@ -559,9 +542,7 @@ mod tests {
     }
 
     #[test]
-    fn the_taskbar_theme_and_local_time_can_be_read() {
+    fn the_taskbar_theme_can_be_read() {
         let _ = Appearance::probe();
-        let time = clock();
-        assert!(time.hour < 24 && time.minute < 60);
     }
 }

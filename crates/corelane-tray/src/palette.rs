@@ -121,7 +121,6 @@ impl Contrast {
                 dots: None,
                 text,
                 selected: text,
-                hover: canvas,
                 main: text,
                 apps: text,
                 alert: text,
@@ -244,7 +243,6 @@ mod tests {
                     assert!(ratio(ink, glow) >= 4.5, "{ink:06x} {}", ratio(ink, glow));
                 }
             }
-            assert!(ratio(panel.colours.selected, panel.colours.hover) >= 7.);
             let ([face, over], ink) = (panel.colours.key, panel.colours.key_text);
             assert!(ratio(ink, face) >= 7. && ratio(ink, over) >= 7.);
             for row in panel

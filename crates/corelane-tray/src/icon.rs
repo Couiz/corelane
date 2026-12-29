@@ -60,8 +60,6 @@ pub struct Row {
     pub cores: Vec<Level>,
     /// Break the baseline.
     pub alert: bool,
-    /// Leave room for detached dashes.
-    pub past: bool,
 }
 
 /// Evidence for the game stripe.
@@ -83,7 +81,6 @@ pub fn picture(scene: &crate::scene::Scene) -> Picture {
     let row = |b: &crate::scene::Bank| Row {
         cores: b.levels.clone(),
         alert: b.alert,
-        past: b.past,
     };
     let rows = match scene.banks.as_slice() {
         // The core map still shows the cores. The icon has room for one
@@ -229,29 +226,16 @@ impl Raster<'_> {
         let width = side.checked_div(count).unwrap_or_default();
         let start = (side - count * width) / 2;
         let alert = !single && row.alert;
-        let past = !single && row.past;
-        let reserve = if past { 3 * unit } else { 0 };
-        let room = height - reserve;
-        // Bars grow up on both banks, as they do in the core map. What is
-        // reserved lies at the outer edge of the icon.
-        let (floor, edge) = if lower {
-            (side - reserve, side - 2 * unit)
-        } else {
-            (height, 0)
-        };
+        // Bars grow up on both banks, as they do in the core map.
+        let floor = if lower { side } else { height };
         let y = |up: u32| floor - 1 - up;
         // The pixel that shows a row of the display, counted from one.
-        let pixel = |row: u8| (u32::from(row) * room).div_ceil(ROWS.into());
+        let pixel = |row: u8| (u32::from(row) * height).div_ceil(ROWS.into());
         for (index, level) in (0..count).zip(bins) {
             let left = start + index * width;
             let bar = pixel(level.bar).max(unit);
             for x in left..left + width {
                 let on = ((x - start) / dash).is_multiple_of(2);
-                if past && on {
-                    for down in 0..2 * unit {
-                        self.dot(x, edge + down, self.ink.alert);
-                    }
-                }
                 if alert && on {
                     for up in 0..unit {
                         self.dot(x, y(up), self.ink.alert);
@@ -263,7 +247,7 @@ impl Raster<'_> {
                 }
                 for up in if alert { unit } else { 0 }..bar {
                     // Never the colour of a row the core map leaves dark.
-                    let middle = ((2 * up + 1) * u32::from(ROWS) / (2 * room))
+                    let middle = ((2 * up + 1) * u32::from(ROWS) / (2 * height))
                         .min(u32::from(level.bar).saturating_sub(1));
                     let colour = match self.ink.load.get(middle as usize) {
                         Some(row) if !alert => *row,
@@ -554,7 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn bar_heights_and_detached_and_live_dashes() {
+    fn bar_heights_and_live_dashes() {
         for (s, u, d) in [(16, 1, 2), (20, 1, 2), (24, 1, 3), (32, 2, 4)] {
             for bar in [1, 8, 15] {
                 let r = row(8, bar);
@@ -577,7 +561,6 @@ mod tests {
                 assert_eq!(count, high(h) as usize);
             }
             let r = Row {
-                past: true,
                 alert: true,
                 ..row(8, 15)
             };
@@ -588,12 +571,8 @@ mod tests {
                 let on = ((x - start) / d) % 2 == 0;
                 // The gap to the next bar, which only dashes cross.
                 let gap = (x - start) % (s / 8) == s / 8 - 1;
-                // Upper bank, then the lower one with its floor raised.
-                for (edge, apart, floor) in
-                    [(0, 2 * u, h - 1), (s - 1, s - 1 - 2 * u, s - 1 - 3 * u)]
-                {
-                    assert_eq!(lit(&p, s, x, edge), on);
-                    assert!(!lit(&p, s, x, apart));
+                // Upper bank, then the lower one.
+                for floor in [h - 1, s - 1] {
                     assert_eq!(lit(&p, s, x, floor), on);
                     assert_eq!(lit(&p, s, x, floor - u), !gap);
                 }

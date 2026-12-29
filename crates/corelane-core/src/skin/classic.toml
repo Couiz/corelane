@@ -17,10 +17,9 @@ close = ["#b49e61", "#343318"]
 # A display, and the dots on it.
 screen = "#000000"
 dots = "#181829"
-# Words and digits on a display, chosen words, and the row under the pointer.
+# Words and digits on a display, and signs under the pointer.
 text = "#00e200"
 selected = "#ffffff"
-hover = "#0000c6"
 # Marks of the main program and of managed apps, alerts, and the stop sign.
 main = "#00e200"
 apps = "#5c8fff"
