@@ -18,7 +18,7 @@ The parts of Classic. The corelane skin has the same measures, without what its 
 | Window | Dark edge, light inside it, and a line engraved around the contents 5 px in. Metal is lit from the middle both ways, with a 4×4 ordered grain |
 | Title bar | Smooth capitals 6 high with 1.85 stems, stripes 7 high with dark edges and rounded ends, a processor of 9×9 in the corner as the sign of the program, dull gold cross on a dark plate |
 | Lettering | 4×6 with single strokes, capitals only on displays and keys, small letters on the metal. Text with other letters, wrapped notices and the list use Arial 11 |
-| Clock | Digits 9×13, one-pixel strokes, 12 apart, no unlit segments, “H” for the colon from an hour on |
+| Clock | Digits 9×13, one-pixel strokes, 12 apart, no unlit segments, from an hour on a small “H” for the colon, level with the bottom of the digits |
 | Small bars | Three pixels and a gap, 16 rows of one, a bar's room between banks, narrower for more than 17 cores |
 | Keys | 23×18 with outlined signs, switches 14 high with a lamp. Held down: darker, sunk, sign one pixel lower. Grey lettering when they do nothing |
 | Core numbers | Physical cores from 0 over the whole processor, because a bar is a core and not a thread. Assigned ones glow (a box in contrast themes). Blocks where they do not fit |

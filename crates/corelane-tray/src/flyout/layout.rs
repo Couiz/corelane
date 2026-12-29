@@ -915,7 +915,9 @@ impl Builder<'_> {
             // In the middle between the digits on its left and right.
             let from = screen.x + self.px(36) + self.px(pitch) + self.px(width);
             let free = screen.x + self.px(66) - from - self.width_in(set, HOURS);
-            let at = (from + (free + 1) / 2, center);
+            // On the line the digits stand on, as units do.
+            let low = top + self.px(height) - pixel::HEIGHT * self.px(1) / 2;
+            let at = (from + (free + 1) / 2, low);
             self.write(HOURS, (set, true), at, lit);
             // The colon has two dots.
             self.nothing();
@@ -2402,10 +2404,13 @@ pub(super) mod tests {
             let digits = (shown.shapes.iter())
                 .filter(|s| s.pattern == Pattern::Solid && s.colour == shown_ink(&shown, hours))
                 .filter(|s| s.rect.w > 0 && s.rect.y < hours.bottom() && s.rect.right() < clock.w);
+            let mut end = 0;
             for digit in digits {
+                end = end.max(digit.rect.bottom());
                 let free = digit.rect.right() < hours.x || digit.rect.x > hours.right();
                 assert!(free, "at {dpi}: {:?} {hours:?}", digit.rect);
             }
+            assert_eq!(hours.bottom(), end, "at {dpi}");
             assert_eq!(show(3599).shapes.len(), shown.shapes.len());
         }
     }
