@@ -70,6 +70,15 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<S
     }
 }
 
+/// Says why a skin cannot have this name.
+fn misnamed(name: &str) -> String {
+    format!(
+        "a skin cannot be called \"{name}\": its name is that of a file, has at most \
+         {MAX_NAME_CHARS} characters, and is not one of a skin that comes with corelane nor one \
+         that Windows keeps for itself, such as NUL"
+    )
+}
+
 /// Makes a skin in the folder and returns its file.
 pub(crate) fn create(
     folder: &Path,
@@ -83,11 +92,7 @@ pub(crate) fn create(
     let name = match name {
         Some(name) if files::is_name(&name) => name,
         Some(name) => {
-            return Err(format!(
-                "a skin cannot be called \"{name}\": its name is that of a file, has at most \
-                 {MAX_NAME_CHARS} characters, and is not one of a skin that comes with corelane \
-                 nor one that Windows keeps for itself, such as NUL"
-            ));
+            return Err(misnamed(&name));
         }
         None => files::free_name(folder),
     };
@@ -117,9 +122,13 @@ pub(crate) struct Checked {
 pub(crate) fn check(folder: &Path, skin: Option<OsString>) -> Result<Checked, String> {
     let mut checked = Checked::default();
     let Some(skin) = skin else {
-        let names = files::list(folder)
-            .map_err(|error| format!("cannot list {}: {error}", folder.display()))?;
-        if names.is_empty() {
+        let failed = |error| format!("cannot list {}: {error}", folder.display());
+        let names = files::list(folder).map_err(failed)?;
+        for file in files::misnamed(folder).map_err(failed)? {
+            let name = files::stem(&file).unwrap_or(&file);
+            let _ = writeln!(checked.bad, "{file} is not in the menu: {}", misnamed(name));
+        }
+        if names.is_empty() && checked.bad.is_empty() {
             checked.good = format!("There are no skins in {}\n", folder.display());
         }
         for name in names {
@@ -283,6 +292,13 @@ mod tests {
             all.bad
                 .starts_with("wrong, line 2: there is no `txt` in [colors]")
         );
+
+        // Nor is one that the menu passes over.
+        let file = folder.path().join("classic.toml");
+        fs::write(&file, "").unwrap();
+        let bad = check(folder.path(), None).unwrap().bad;
+        assert!(bad.starts_with("classic.toml is not in the menu: a skin cannot be called"));
+        fs::remove_file(file).unwrap();
 
         // However many there are, none is passed over.
         for i in 0..60 {

@@ -241,7 +241,7 @@ impl Look {
         let c = &self.colours;
         let [edge, middle] = c.window;
         let [face, over] = c.key;
-        let [_, plate] = c.close;
+        let [cross, plate] = c.close;
         let [lowest, ..] = self.bars.rows;
         let mut found = Vec::new();
         for (name, ink, under, on, least) in [
@@ -249,6 +249,7 @@ impl Look {
             ("title", c.title, "window", middle, 4.5),
             ("muted", c.muted, "window", edge, 2.),
             ("text", c.text, "screen", c.screen, 4.5),
+            ("close", cross, "its plate", plate, 3.),
             ("selected", c.selected, "close", plate, 3.),
             ("main", c.main, "screen", c.screen, 4.5),
             ("apps", c.apps, "screen", c.screen, 4.5),
@@ -261,8 +262,10 @@ impl Look {
         ] {
             let ratio = contrast(ink, on);
             if ratio < least {
+                // Rounded down: it is less than what is good.
+                let ratio = (ratio * 100.).floor() / 100.;
                 found.push(format!(
-                    "{name} on {under} is hard to read: the contrast is {ratio:.1}, and {least} \
+                    "{name} on {under} is hard to read: the contrast is {ratio:.2}, and {least} \
                      or more is good"
                 ));
             }
@@ -328,6 +331,10 @@ mod tests {
                 .iter()
                 .any(|f| f.starts_with("selected on close is hard"))
         );
+        let text = "[colors]\nclose = [\"#151b23\", \"#151b23\"]";
+        let found = Look::parse(text).unwrap().hard_to_read();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].starts_with("close on its plate is hard to read: the contrast is 1.00"));
         let text = "[colors]\nscreen = \"#ffffff\"\ntext = \"#eeeeee\"";
         let found = Look::parse(text).unwrap().hard_to_read();
         assert!(

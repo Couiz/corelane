@@ -50,6 +50,10 @@ use crate::scene::{Repair, Scene};
 use crate::wide::wide;
 
 const WM_MOUSELEAVE: u32 = 0x02a3;
+/// Set in what comes with a mouse message while the left button is down.
+const MK_LBUTTON: WPARAM = 1;
+/// Set in what comes with a key that was down already.
+const HELD: LPARAM = 1 << 30;
 /// The timer of the moving bars.
 const MOTION: usize = 1;
 /// It comes round twice a frame, in milliseconds. Windows is not exact
@@ -57,8 +61,8 @@ const MOTION: usize = 1;
 const MOTION_EVERY: u32 = 16;
 /// How long a long title stays before it moves on by a letter.
 const SCROLL_EVERY: Duration = Duration::from_millis(200);
-/// How often a pinned core map looks which window is in front.
-const WATCH_EVERY: Duration = Duration::from_millis(250);
+/// How often a pinned core map is put above the game in front.
+const RAISE_EVERY: Duration = Duration::from_millis(250);
 /// How near an edge of the screen has to be to pull the window to it.
 const REACH: i32 = 10;
 
@@ -430,6 +434,22 @@ struct Frame {
     repair: Option<Repair>,
 }
 
+/// A key that was pressed and not let go yet. Only that very key does
+/// something then: the map may have changed under the pointer.
+#[derive(Clone, Debug, PartialEq)]
+struct Pressed {
+    action: Action,
+    /// What it would have put right.
+    repair: Option<Repair>,
+}
+
+impl Pressed {
+    fn on(action: Action, repair: Option<&Repair>) -> Self {
+        let repair = repair.filter(|_| action == Action::Fix).cloned();
+        Self { action, repair }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Flyout {
     window: Cell<HWND>,
@@ -441,8 +461,10 @@ pub(super) struct Flyout {
     spot: Cell<Option<Rect>>,
     /// From the corner of the window to the pointer that pulls it.
     grip: Cell<Option<(i32, i32)>>,
-    /// When a pinned window last looked which window is in front.
-    watched: Cell<Option<Instant>>,
+    /// When a pinned window was last put above a game.
+    raised: Cell<Option<Instant>>,
+    /// What the mouse button was pressed on.
+    pressed: RefCell<Option<Pressed>>,
     /// Whether a game is in front, and gets the clicks.
     over_game: Cell<bool>,
     frame: RefCell<Option<Rc<Frame>>>,
@@ -512,6 +534,10 @@ impl Flyout {
         }
         let buffer = Rc::new(Buffer::new(&display, &fonts)?);
         let bounds = self.bounds(anchor, work, &display, dpi);
+        // A pinned map leaves the keyboard where it is, unless it was opened
+        // with it.
+        let quiet = self.pinned() && !keyboard;
+        let show = SWP_SHOWWINDOW | if quiet { SWP_NOACTIVATE } else { 0 };
         self.present(
             Frame {
                 display,
@@ -524,14 +550,16 @@ impl Flyout {
                 summary: scene.summary(),
                 repair: scene.repair.clone(),
             },
-            true,
+            Some(show),
         )?;
         // SAFETY: the popup is this thread's own, and no function is passed.
         unsafe { SetTimer(hwnd, MOTION, MOTION_EVERY, None) };
-        // SAFETY: the popup belongs to this thread and takes the keyboard.
-        unsafe { SetForegroundWindow(hwnd) };
-        // SAFETY: the window is still owned by this thread.
-        unsafe { SetFocus(hwnd) };
+        if !quiet {
+            // SAFETY: the popup belongs to this thread and takes the keyboard.
+            unsafe { SetForegroundWindow(hwnd) };
+            // SAFETY: the window is still owned by this thread.
+            unsafe { SetFocus(hwnd) };
+        }
         Some(())
     }
 
@@ -583,7 +611,7 @@ impl Flyout {
                 summary: scene.summary(),
                 repair: scene.repair.clone(),
             },
-            false,
+            None,
         )
     }
 
@@ -639,7 +667,7 @@ impl Flyout {
         held
     }
 
-    fn present(&self, frame: Frame, opening: bool) -> Option<()> {
+    fn present(&self, frame: Frame, opening: Option<u32>) -> Option<()> {
         let hwnd = self.window.get();
         let previous = self.current();
         let bounds = frame.bounds.get();
@@ -657,12 +685,8 @@ impl Flyout {
             // SAFETY: the terminated window title outlives the call.
             unsafe { SetWindowTextW(hwnd, text.as_ptr()) };
         }
-        if moved || opening {
-            let flags = if opening {
-                SWP_SHOWWINDOW
-            } else {
-                SWP_NOACTIVATE | SWP_NOZORDER
-            };
+        if moved || opening.is_some() {
+            let flags = opening.unwrap_or(SWP_NOACTIVATE | SWP_NOZORDER);
             // SAFETY: position and size are values. There are no pointers.
             let ok = unsafe {
                 SetWindowPos(
@@ -727,7 +751,7 @@ impl Flyout {
                 summary,
                 repair: scene.repair.clone(),
             },
-            false,
+            None,
         );
     }
 
@@ -759,8 +783,9 @@ impl Flyout {
         if self.frame.take().is_some() {
             self.input.set(self.input.get().fresh());
             self.release();
+            self.pressed.replace(None);
             self.let_through(false);
-            self.watched.set(None);
+            self.raised.set(None);
             if !self.pinned() {
                 self.spot.set(None);
             }
@@ -914,22 +939,26 @@ impl App {
     }
 
     /// Keeps a pinned map above a game, out of the way of its clicks.
-    fn watch_front(&self) {
+    /// Returns whether it is.
+    fn watch_front(&self) -> bool {
         let popup = &self.flyout;
-        let recent = |at: Instant| at.elapsed() < WATCH_EVERY;
-        if !popup.pinned() || popup.watched.get().is_some_and(recent) {
-            return;
+        if !popup.pinned() {
+            return false;
         }
-        popup.watched.set(Some(Instant::now()));
         let game = self.game_in_front();
+        let came = game && !popup.is_over_game();
         popup.let_through(game);
-        if game {
+        let recent = |at: Instant| at.elapsed() < RAISE_EVERY;
+        if came || game && !popup.raised.get().is_some_and(recent) {
+            popup.raised.set(Some(Instant::now()));
             popup.release();
+            popup.pressed.replace(None);
             popup.hover(self, None);
             // A game can be topmost itself, and then covers this window
             // when it comes to the front or changes the screen.
             popup.raise();
         }
+        game
     }
 
     fn pin(&self, frame: &Frame) {
@@ -1057,11 +1086,29 @@ impl App {
                     self.hide_map(false);
                 }
             }
+            // One press does one thing, however long the key is held.
+            WM_KEYDOWN
+                if lparam & HELD != 0
+                    && [VK_RETURN, VK_SPACE].map(usize::from).contains(&wparam) => {}
             WM_KEYDOWN if self.map_key(u16::try_from(wparam).ok()?, &frame.display) => {}
-            WM_LBUTTONDOWN if hit().is_none() => popup.grab(&frame),
+            // The game came to the front since the last look, and the click
+            // was meant for it.
+            WM_LBUTTONDOWN if self.watch_front() => {}
+            WM_LBUTTONDOWN => {
+                let on = hit().map(|action| Pressed::on(action, frame.repair.as_ref()));
+                if on.is_none() {
+                    popup.grab(&frame);
+                }
+                popup.pressed.replace(on);
+            }
             WM_CAPTURECHANGED => popup.grip.set(None),
             WM_MOUSEMOVE if popup.grip.get().is_some() => {
-                popup.pull(&frame, popup.grip.get()?);
+                // Let go where a window in the background does not hear it.
+                if wparam & MK_LBUTTON == 0 {
+                    popup.release();
+                } else {
+                    popup.pull(&frame, popup.grip.get()?);
+                }
             }
             WM_MOUSEMOVE => {
                 let mut track = TRACKMOUSEEVENT {
@@ -1074,9 +1121,18 @@ impl App {
                 unsafe { TrackMouseEvent(&raw mut track) };
                 popup.hover(self, hit());
             }
-            WM_MOUSELEAVE => popup.hover(self, None),
+            WM_MOUSELEAVE => {
+                popup.pressed.replace(None);
+                popup.hover(self, None);
+            }
             WM_LBUTTONUP if popup.release() => {}
-            WM_LBUTTONUP => self.activate(hit()),
+            WM_LBUTTONUP => {
+                let pressed = popup.pressed.take();
+                let on = hit().map(|action| Pressed::on(action, frame.repair.as_ref()));
+                if on.is_some() && on == pressed {
+                    self.activate(hit());
+                }
+            }
             WM_SETCURSOR => {
                 let mut point = cursor()?;
                 // SAFETY: the point is writable and belongs to this screen.
@@ -1163,6 +1219,25 @@ mod tests {
             }
             assert!(ink > 0);
         }
+    }
+
+    #[test]
+    fn a_click_is_on_the_key_that_was_pressed_or_on_none() {
+        let repair = |name: &str| Repair {
+            owner: crate::scene::Owner::Apps,
+            cores: "freq cores",
+            name: name.into(),
+            offenders: vec![],
+            enabled: true,
+        };
+        let (render, encode) = (repair("Render"), repair("Encode"));
+        let on = |action, repair| Pressed::on(action, Some(repair));
+        assert_eq!(on(Action::Fix, &render), on(Action::Fix, &render));
+        // Another program has the wrong cores by now.
+        assert_ne!(on(Action::Fix, &render), on(Action::Fix, &encode));
+        // Which is nothing to the other keys.
+        assert_eq!(on(Action::Pin, &render), on(Action::Pin, &encode));
+        assert_ne!(on(Action::Pause, &render), on(Action::Open, &render));
     }
 
     #[test]

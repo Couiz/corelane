@@ -160,7 +160,10 @@ impl BenchView {
             };
             Fix::Failed { name, whys }
         } else {
-            self.monitor.fixed();
+            self.monitor.repaired(match what.owner {
+                Owner::Apps => Alert::Contention,
+                Owner::Game => Alert::Spill,
+            });
             Fix::Idle
         };
         first
@@ -431,6 +434,12 @@ fn marks(
             mark(Owner::Apps, true, extra.clone());
         }
     }
+    // Beside a main program on parts of both banks, they have the rest of
+    // both.
+    if !aside && let Some(apart) = game.and_then(|game| game.apart) {
+        let cells = cores.iter().map(|core| apart.has(core.number)).collect();
+        mark(Owner::Apps, false, cells);
+    }
     if let Some(extra) = astray {
         mark(Owner::Game, true, extra);
     }
@@ -668,6 +677,7 @@ pub(crate) mod tests {
                 b: Bounds { min: 5, max: 5 },
                 game_sets: known.clone(),
                 app_sets: known,
+                apart: None,
             }),
         }
     }
@@ -1075,6 +1085,15 @@ pub(crate) mod tests {
                 vec![(Owner::Game, only(1)), (Owner::Apps, vec![true; 8])],
             ]
         );
+        // The rest has what it leaves on its own bank as well.
+        let mut r = reading();
+        let game = r.game.as_mut().unwrap();
+        game.home = Home::Both;
+        game.usage.as_mut().unwrap().cores = Some(Cores::of(1..15));
+        game.apart = Some(Cores::of([0, 15]));
+        let banks = frame(r).banks;
+        assert_eq!(of(&banks[0])[1], (Owner::Apps, only(0)));
+        assert_eq!(of(&banks[1]).len(), 2);
         // What counts is where it may run, not what its rule asks for: a hard
         // affinity may leave less, or even the other bank.
         let marked = |cores| {

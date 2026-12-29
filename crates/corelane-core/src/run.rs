@@ -933,6 +933,9 @@ fn pump<P: Processes>(
                 }
                 go_over(engine, surroundings, report)?;
                 look_at = Instant::now() + pace.look_again;
+                // Told in any case, so that whoever kept the games of before
+                // the pause knows who is there now.
+                publication = Publication::new();
                 continue;
             }
             Ok(Input::Reassert(keys)) => {

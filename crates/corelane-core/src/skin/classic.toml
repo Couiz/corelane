@@ -40,7 +40,7 @@ key-text = "#2f374d"
 lamp = ["#00d600", "#184a18"]
 
 [bars]
-# From the bottom. One to sixteen colours, spread over the sixteen rows.
+# From the bottom. One to sixteen colours, spread over a bar at full load.
 colors = [
   "#188408", "#299400", "#319c08", "#39b510",
   "#32be10", "#29ce10", "#94de21", "#bdde29",

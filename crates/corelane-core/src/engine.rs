@@ -1553,7 +1553,9 @@ impl<P: Processes> Engine<P> {
                         // and was not, all the better. What it refused in
                         // between is another matter by now.
                         self.stuck.remove(&(*process, property));
-                        asked.value = Some(value.clone());
+                        if asked.value.as_ref() != Some(value) {
+                            asked.value = Some(value.clone());
+                        }
                         asked.refused = false;
                     }
                     // It is to have something else, and is asked once it is

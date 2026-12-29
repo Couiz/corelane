@@ -110,6 +110,10 @@ const RETRY_EVERY: u32 = 2000;
 const MOVE: usize = 2;
 /// How long that timer waits, in milliseconds.
 const MOVE_AFTER: u32 = 100;
+/// How long it waits while the icon is covered, in milliseconds. That is
+/// longer than samples are apart, which bring it up to date as well: this is
+/// for when there are none.
+const COVERED_AFTER: u32 = 6_000;
 /// How far apart, at least, the times are at which the news that a taskbar
 /// was made has the icon put in place again at once. Any program can send
 /// that news, and each time costs several exchanges with the taskbar.
@@ -829,8 +833,10 @@ impl App {
         // thing there is to say.
         if shown.as_ref().is_some_and(|s| s.status == scene.status) {
             // Nobody sees the icon behind a game that fills the screen. It is
-            // brought up to date by the first sample after that.
+            // brought up to date after that.
             if self.icon_is_covered() {
+                // SAFETY: the call takes no pointers.
+                unsafe { SetTimer(self.window, MOVE, COVERED_AFTER, None) };
                 return None;
             }
             let mut moves = self.moves.get();
@@ -1613,7 +1619,7 @@ pub fn run() -> ExitCode {
         // to what it points to mutably.
         let app = unsafe { &*app };
         app.show();
-        app.skins.read_again(&app.shared);
+        app.skins.read_first(&app.shared);
         app.send(Errand::Start);
     }
 

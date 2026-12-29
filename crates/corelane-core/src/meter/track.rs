@@ -5,18 +5,23 @@ use crate::process::Image;
 /// what the ones before said.
 const SILENT: u8 = 10;
 
-/// Something that has to be the same three times in a row to be believed.
+/// Something that has to be the same three times in a row to be believed,
+/// and is not believed any more after three times something else.
 #[derive(Clone, Copy, Debug, Default)]
 struct Settled<T> {
     shown: T,
     next: T,
+    /// How often in a row it was `next`.
     count: u8,
+    /// How often in a row it was not what is shown.
+    others: u8,
 }
 
-impl<T: Copy + PartialEq> Settled<T> {
+impl<T: Copy + Default + PartialEq> Settled<T> {
     fn take(&mut self, new: T) {
         if new == self.shown {
             self.count = 0;
+            self.others = 0;
             return;
         }
         if new != self.next {
@@ -24,9 +29,15 @@ impl<T: Copy + PartialEq> Settled<T> {
         }
         self.next = new;
         self.count += 1;
+        self.others += 1;
         if self.count == 3 {
             self.shown = new;
             self.count = 0;
+            self.others = 0;
+        } else if self.others == 3 {
+            // They do not agree on anything else either.
+            self.shown = T::default();
+            self.others = 0;
         }
     }
 }
@@ -96,7 +107,18 @@ impl Monitor {
         }
     }
 
-    /// A verified fix or game exit ends the live alert at once.
+    /// A verified fix ends the alert it was for at once, and nothing that was
+    /// found beside it.
+    pub fn repaired(&mut self, alert: Alert) {
+        let alert = Finding::Alert(alert);
+        if self.placement.shown == alert {
+            self.placement = Settled::default();
+        } else if self.placement.next == alert {
+            self.placement.count = 0;
+        }
+    }
+
+    /// Forgets everything: what was found holds no more.
     pub fn fixed(&mut self) {
         self.parked = Settled::default();
         self.placement = Settled::default();
@@ -211,6 +233,58 @@ mod tests {
             assert_ne!(m.shown(), Finding::None);
             m.take(&interval(80, 40, None));
         }
+        assert_eq!(m.shown(), Finding::None);
+    }
+
+    #[test]
+    fn what_three_samples_contradict_is_not_said_any_more() {
+        let good = interval(100, 0, Some(100));
+        let spill = interval(80, 30, Some(100));
+        let busy = interval(100, 30, Some(100));
+        for settled in [&good, &spill] {
+            let mut m = Monitor::default();
+            three(&mut m, settled);
+            let shown = m.shown();
+            assert_ne!(shown, Finding::None);
+            let other = if shown == Finding::Kept {
+                &spill
+            } else {
+                &good
+            };
+            m.take(&busy);
+            m.take(other);
+            assert_eq!(m.shown(), shown);
+            m.take(&busy);
+            assert_eq!(m.shown(), Finding::None);
+        }
+    }
+
+    #[test]
+    fn cores_that_park_now_and_then_do_not_keep_what_is_over() {
+        use super::super::{CoreReading, Load};
+        let mut m = Monitor::default();
+        three(&mut m, &interval(80, 40, Some(100)));
+        assert_eq!(m.shown(), Finding::Alert(Alert::Spill));
+        let busy = interval(150, 5, Some(100));
+        let mut parked = busy.clone();
+        parked.lower = vec![CoreReading {
+            number: 8,
+            load: Load::default(),
+            parked: true,
+        }];
+        for reading in [&busy, &busy, &parked, &busy] {
+            m.take(reading);
+        }
+        assert_eq!(m.shown(), Finding::None);
+    }
+
+    #[test]
+    fn a_fix_ends_its_own_alert_only() {
+        let mut m = Monitor::default();
+        three(&mut m, &interval(80, 40, Some(100)));
+        m.repaired(Alert::Contention);
+        assert_eq!(m.shown(), Finding::Alert(Alert::Spill));
+        m.repaired(Alert::Spill);
         assert_eq!(m.shown(), Finding::None);
     }
 

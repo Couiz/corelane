@@ -41,6 +41,9 @@ const LISTING: Duration = Duration::from_millis(200);
 /// How often the file of the skin in use is looked at while the core map is
 /// open.
 const WATCH_EVERY: Duration = Duration::from_secs(1);
+/// How long to wait before each further try to read the skin to start with,
+/// in seconds.
+const TRIES: [u64; 5] = [2, 5, 15, 30, 60];
 /// How long a file that changed is left alone, for the editor to finish.
 const SETTLE: Duration = Duration::from_millis(100);
 /// Most threads that may be away for skins. One is the rule. More means that
@@ -98,11 +101,18 @@ struct Reader {
 impl Reader {
     /// Reads a skin, which may take its time. Returns which reading it was.
     fn read(&self, name: &str) -> (u64, Result<Look, Vec<String>>) {
-        // Counted before the file is opened, so that whatever was found by
-        // a later reading is not older than what this one finds.
-        let at = self.begun.fetch_add(1, Ordering::Relaxed) + 1;
-        let folder = (self.folder)().map_err(|why| vec![why]);
-        (at, folder.and_then(|folder| files::read(&folder, name)))
+        let at = self.begin();
+        (at, parsed(name, self.text(name)))
+    }
+
+    /// Counts a reading. This comes before the file is opened, so that
+    /// whatever was found by a later one is not older than what this finds.
+    fn begin(&self) -> u64 {
+        self.begun.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn text(&self, name: &str) -> Result<String, String> {
+        files::read_text(&(self.folder)()?, name)
     }
 
     /// Leaves what was found for the window's thread.
@@ -280,6 +290,23 @@ impl Skins {
         })
     }
 
+    /// Reads the skin to start with, if it is one of the person's own. At
+    /// sign-in the folder may not be there yet, so this tries again for a
+    /// while, and only tells of the first time that did not work.
+    pub(super) fn read_first(&self, shared: &Arc<Shared>) {
+        let Some(name) = self.own() else {
+            return;
+        };
+        let (reader, shared) = (self.reader.clone(), Arc::clone(shared));
+        self.send(move || {
+            let tries = TRIES.map(Duration::from_secs);
+            first(&reader, &name, &tries, |found| {
+                reader.leave(&name, found, Why::Again);
+                shared.wake();
+            });
+        });
+    }
+
     /// Reads the skin in use again, if it is one of the person's own.
     /// Returns whether that could be done.
     pub(super) fn read_again(&self, shared: &Arc<Shared>) -> bool {
@@ -324,7 +351,17 @@ impl Skins {
 
     /// All skins there are to choose from, in the order of the menu.
     pub(super) fn all(&self) -> Vec<Choice> {
-        let late = self.listing.take().or_else(|| {
+        // One that is back by now shows what was there when the menu was opened
+        // the last time. That is no more than something to fall back on.
+        let late = self.listing.take().filter(|listing| {
+            let found = listing.try_recv();
+            let waiting = matches!(found, Err(TryRecvError::Empty));
+            if let Ok(names) = found {
+                *self.names.borrow_mut() = names;
+            }
+            waiting
+        });
+        let late = late.or_else(|| {
             let folder = Arc::clone(&self.reader.folder);
             let (found, listing) = channel();
             let sent = self.send(move || {
@@ -425,6 +462,36 @@ fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
     Some((about.modified().ok()?, about.len()))
 }
 
+/// The look a text stands for, or what is wrong with it or kept it from being
+/// read.
+fn parsed(name: &str, text: Result<String, String>) -> Result<Look, Vec<String>> {
+    files::parse(name, &text.map_err(|why| vec![why])?)
+}
+
+/// Reads a skin until that works, with these times in between. Tells what
+/// came of it the first time, and when it worked.
+fn first(
+    reader: &Reader,
+    name: &str,
+    tries: &[Duration],
+    mut tell: impl FnMut((u64, Result<Look, Vec<String>>)),
+) {
+    let mut found = reader.read(name);
+    let worked = found.1.is_ok();
+    tell(found);
+    if worked {
+        return;
+    }
+    for wait in tries {
+        thread::sleep(*wait);
+        found = reader.read(name);
+        if found.1.is_ok() {
+            tell(found);
+            return;
+        }
+    }
+}
+
 /// Reads a skin now and whenever its file has changed, until whoever wants to
 /// know is gone.
 fn changes(
@@ -434,7 +501,7 @@ fn changes(
     mut tell: impl FnMut((u64, Result<Look, Vec<String>>)),
 ) {
     let waits = |time| gone.recv_timeout(time) == Err(RecvTimeoutError::Timeout);
-    let mut last: Option<(Option<_>, Result<Look, Vec<String>>)> = None;
+    let mut last = None;
     loop {
         // Looked at before the file is read: if it changes in between, that
         // is found the next time.
@@ -444,18 +511,24 @@ fn changes(
         if gone.try_recv() == Err(TryRecvError::Disconnected) {
             return;
         }
-        let changed = last.as_ref().is_none_or(|(then, _)| *then != now);
-        // What went wrong may have passed without a trace on the file: an
-        // editor had it to itself for a moment, or a server was away.
-        if changed || last.as_ref().is_some_and(|(_, look)| look.is_err()) {
+        let changed = last
+            .as_ref()
+            .is_none_or(|(then, _, _): &(_, bool, _)| *then != now);
+        // What kept it from being read may have passed without a trace on the
+        // file: an editor had it to itself for a moment, or a server was away.
+        // What is wrong in the text stays until the file changes.
+        if changed || last.as_ref().is_some_and(|(_, was_read, _)| !was_read) {
             if changed && last.is_some() && !waits(SETTLE) {
                 return;
             }
-            let (at, look) = reader.read(name);
-            if changed || last.is_none_or(|(_, before)| before != look) {
+            let at = reader.begin();
+            let text = reader.text(name);
+            let was_read = text.is_ok();
+            let look = parsed(name, text);
+            if changed || last.is_none_or(|(.., before)| before != look) {
                 tell((at, look.clone()));
             }
-            last = Some((now, look));
+            last = Some((now, was_read, look));
         }
         if !waits(WATCH_EVERY) {
             return;
@@ -499,6 +572,11 @@ fn ask(command: &str, arguments: &[&str], what: &str) -> Result<(), String> {
 /// not for the window's thread.
 pub(super) fn make(from: &str) -> (Option<String>, Result<(), String>) {
     let made = folder().and_then(|folder| {
+        // What is wrong with the one to copy is said here, where it is known.
+        if let Some(from) = Choice::from_id(from) {
+            files::copy_of(&folder, &from)
+                .map_err(|why| format!("A new skin could not be made from this one:\n\n{why}"))?;
+        }
         let name = files::free_name(&folder);
         ask(
             "new",
@@ -681,6 +759,35 @@ mod tests {
         // The one in use has its place there, whatever was listed.
         skins.put_on(own("Coal"), BuiltIn::Corelane.look());
         assert_eq!(skins.all()[2..], [own("Coal"), own("Ember")]);
+        // A list that came late is from before, and there is a new one.
+        let (late, listing) = channel();
+        late.send(vec!["Moss".into()]).unwrap();
+        skins.listing.replace(Some(listing));
+        assert_eq!(skins.all()[2..], [own("Coal"), own("Ember")]);
+    }
+
+    #[test]
+    fn the_skin_to_start_with_is_tried_again_until_it_is_there() {
+        let folder = TempDir::new("skin-first");
+        let reader = kept(&folder).reader;
+        let mut told = Vec::new();
+        let tries = [Duration::ZERO; 3];
+        first(&reader, "Ember", &tries, |(at, look)| {
+            told.push((at, look.is_ok()));
+            put(&folder, "Ember", "");
+        });
+        assert_eq!(told, [(1, false), (2, true)]);
+        told.clear();
+        first(&reader, "Ember", &tries, |(at, look)| {
+            told.push((at, look.is_ok()));
+        });
+        assert_eq!(told, [(3, true)]);
+        // One that stays away is told of once.
+        told.clear();
+        first(&reader, "Moss", &tries, |(at, look)| {
+            told.push((at, look.is_ok()));
+        });
+        assert_eq!(told, [(4, false)]);
     }
 
     #[test]

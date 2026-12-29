@@ -75,7 +75,7 @@ A second colour that you leave out is worked out from the first.
 
 | Key | Value | Meaning |
 | --- | ----- | ------- |
-| `colors` | 1 to 16 colours | The bars from the bottom to the top. A bar has 16 rows, and fewer colours are blended over them. |
+| `colors` | 1 to 16 colours | The bars from the bottom to the top. Fewer than 16 are blended from the lowest row to that of a core at full load, which is the 15th. A 16th belongs to the row above, which only a cap gets to. |
 | `cap` | A colour or `"none"` | What a falling bar leaves behind for a moment. |
 | `rows` | `"solid"` or `"split"` | Whether there is a gap between the rows. |
 | `lines` | A colour or `"none"` | The dashed lines behind the bars at 50% and 100%. |

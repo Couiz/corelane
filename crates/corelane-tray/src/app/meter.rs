@@ -1,6 +1,7 @@
 //! One thread reads the counters. It never keeps a process handle or
 //! holds the lock while it talks to Windows.
 
+use std::collections::BTreeMap;
 use std::ptr::null_mut;
 use std::sync::{Arc, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -8,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use corelane_core::engine::Roster;
 use corelane_core::meter::{CoreMap, CpuTimes, Load, Reading, Sampler, Tick, processor_times};
-use corelane_core::process::System;
+use corelane_core::process::{ProcessError, ProcessKey, System};
 use corelane_core::topology;
 use windows_sys::Win32::Graphics::Gdi::{
     COLOR_HIGHLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor, SYS_COLOR_INDEX,
@@ -112,6 +113,8 @@ pub(super) struct Bench {
     pub(super) poke: bool,
     /// The sample being taken is from before something it has to show.
     pub(super) stale: bool,
+    /// There was a pause since the last sample was begun.
+    lapsed: bool,
     /// Whether to look at the cores between two samples.
     pub(super) bars: Bars,
     /// The core map was opened, and nobody has looked for the program in
@@ -132,8 +135,16 @@ impl Bench {
             };
         }
         match status {
-            Status::Running => {}
-            Status::Paused => self.view.pause(),
+            // The games of before the pause are kept until the engine has
+            // looked who is there: a pinned map must not take their clicks
+            // meanwhile. The empty roster of the pause is no news.
+            Status::Running => self.held = None,
+            Status::Paused => {
+                self.view.pause();
+                // Also if it is over before the sample is.
+                self.stale = true;
+                self.lapsed = true;
+            }
             Status::Starting | Status::Stopped(_) => {
                 self.reset = true;
                 self.view.rest();
@@ -167,9 +178,21 @@ impl Bench {
     pub(super) fn enrol(&mut self, roster: Roster) {
         if self.mode == Mode::Paused {
             self.held = Some(roster);
-        } else {
-            self.roster = roster;
+            return;
         }
+        // What was found about a program that belongs elsewhere now does not
+        // hold, and a repair would not do what its key says.
+        let members = |roster: &Roster| {
+            let all = roster.games.iter().chain(&roster.apps);
+            all.map(|m| (m.process, m.target.clone())).collect()
+        };
+        let old: BTreeMap<_, _> = members(&self.roster);
+        let new: BTreeMap<_, _> = members(&roster);
+        let moved = |(process, target)| new.get(process).is_some_and(|now| now != target);
+        if old.iter().any(moved) {
+            self.view.monitor.fixed();
+        }
+        self.roster = roster;
     }
 
     /// Starts a pass with what is known now. Returns whether it was asked
@@ -177,6 +200,25 @@ impl Bench {
     fn begin(&mut self) -> bool {
         self.stale = false;
         std::mem::take(&mut self.poke)
+    }
+
+    /// Has the sampler begin anew if there is another engine, or if there was
+    /// a pause since the last sample.
+    fn prepare(&mut self, map: &mut Option<CoreMap>, sampler: &mut Option<Sampler>) {
+        if std::mem::take(&mut self.reset) {
+            map.clone_from(&self.map);
+            *sampler = map.clone().map(Sampler::new);
+        }
+        if std::mem::take(&mut self.lapsed) {
+            sampler.iter_mut().for_each(Sampler::lapse);
+        }
+    }
+
+    /// The games of before a pause, while there is one: nobody tells when
+    /// one of them ends.
+    fn kept(&self) -> Vec<ProcessKey> {
+        let games = self.roster.games.iter().map(|game| game.process);
+        games.filter(|_| self.mode == Mode::Paused).collect()
     }
 
     /// Has the sample being taken thrown away and another taken soon.
@@ -308,6 +350,14 @@ impl Glance {
     }
 }
 
+/// Whether a process is still there. One that will not say is.
+fn is_there(process: ProcessKey) -> bool {
+    match System.key(process.pid) {
+        Ok(now) => now == process,
+        Err(error) => error != ProcessError::Gone,
+    }
+}
+
 fn measure(sampler: &mut Sampler, roster: &Roster, poke: bool) -> Result<Option<Reading>, String> {
     let keys = sampler.requests(roster, poke);
     let before = processor_times().map_err(|e| e.to_string())?;
@@ -345,11 +395,9 @@ fn run(shared: &Shared) {
             continue;
         }
         let poke = bench.begin();
-        if std::mem::take(&mut bench.reset) {
-            map.clone_from(&bench.map);
-            sampler = map.clone().map(Sampler::new);
-        }
+        bench.prepare(&mut map, &mut sampler);
         let mode = bench.mode;
+        let mut gone = bench.kept();
         let open = bench.bars == Bars::Moving;
         if std::mem::take(&mut bench.unseen) {
             watch.rest();
@@ -361,6 +409,7 @@ fn run(shared: &Shared) {
         };
         drop(bench);
         last = Some(Instant::now());
+        gone.retain(|process| !is_there(*process));
         let appearance = Appearance::probe();
         let found = match (&mut sampler, mode.measures()) {
             (Some(s), true) => match measure(s, &roster, poke) {
@@ -397,6 +446,7 @@ fn run(shared: &Shared) {
         let mut changed = bench.view.appearance != appearance;
         bench.view.appearance = appearance;
         let failure = bench.view.expire(finished);
+        bench.roster.games.retain(|m| !gone.contains(&m.process));
         if bench.keeps(mode) {
             changed |= bench.settle(found);
             // How much it uses takes a second look, which need not wait.
@@ -535,7 +585,10 @@ mod tests {
         bench.enter(&Status::Paused);
         bench.enrol(Roster::default());
         assert_eq!(bench.roster, game);
+        // It is still there until the engine has looked.
         bench.enter(&Status::Running);
+        assert_eq!(bench.roster, game);
+        bench.enrol(Roster::default());
         assert_eq!(bench.roster, Roster::default());
         assert!(bench.view.reading.is_some() && !bench.reset);
         bench.enter(&Status::Stopped("why".into()));
@@ -544,6 +597,59 @@ mod tests {
         bench.mode = Mode::Stop;
         bench.enter(&Status::Paused);
         assert!(bench.mode == Mode::Stop);
+    }
+
+    #[test]
+    fn a_program_that_belongs_elsewhere_now_is_judged_anew() {
+        use corelane_core::engine::Member;
+        use corelane_core::process::CpuSetIds;
+        let app = |target: u32| Roster {
+            apps: vec![Member {
+                process: ProcessKey { pid: 8, created: 2 },
+                image: None,
+                sequence: None,
+                root: None,
+                target: Some(CpuSetIds::new([target])),
+            }],
+            ..Roster::default()
+        };
+        let mut bench = Bench {
+            mode: Mode::Running,
+            ..Bench::default()
+        };
+        bench.enrol(app(1));
+        for _ in 0..3 {
+            bench.settle(Ok(Some(crate::scene::tests::reading())));
+        }
+        let found = bench.view.monitor.shown();
+        assert_ne!(found, corelane_core::meter::Finding::None);
+        bench.enrol(app(1));
+        assert_eq!(bench.view.monitor.shown(), found);
+        bench.enrol(app(2));
+        let found = bench.view.monitor.shown();
+        assert_eq!(found, corelane_core::meter::Finding::None);
+    }
+
+    #[test]
+    fn a_pause_that_is_over_soon_leaves_its_mark_on_the_samples() {
+        let mut bench = Bench::default();
+        bench.enter(&Status::Running);
+        bench.begin();
+        assert!(bench.keeps(Mode::Running));
+        bench.enter(&Status::Paused);
+        bench.enter(&Status::Running);
+        assert!(!bench.keeps(Mode::Running));
+        bench.begin();
+        assert!(bench.lapsed);
+        bench.prepare(&mut None, &mut None);
+        assert!(!bench.lapsed && bench.keeps(Mode::Running));
+    }
+
+    #[test]
+    fn a_process_that_ended_is_not_there_whoever_has_its_id() {
+        let own = System.key(std::process::id()).unwrap();
+        assert!(is_there(own));
+        assert!(!is_there(ProcessKey { created: 1, ..own }));
     }
 
     #[test]

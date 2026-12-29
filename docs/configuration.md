@@ -247,8 +247,8 @@ cores = ["free", "24-31"]
 
 Everything else moves only when a main program starts or exits and the free
 cores change with it. `corelane validate` shows where it goes beside each main
-program and beside all of them at once, and says so if that is fewer than four
-cores.
+program, and beside all of them at once if that is another place than beside
+any one of them. It says so if that is fewer than four cores.
 
 ### What it never moves
 

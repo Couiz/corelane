@@ -903,7 +903,8 @@ impl Builder<'_> {
             return;
         };
         // Minutes and seconds, and from an hour on hours and minutes.
-        let seconds = played.as_secs();
+        // It stops at the last time it has room for.
+        let seconds = played.as_secs().min(99 * 3600 + 59 * 60);
         let long = seconds >= 3600;
         let pairs = if long {
             [seconds / 3600, seconds / 60 % 60]
@@ -2236,6 +2237,8 @@ pub(super) mod tests {
         // Segments of 0, 1, 5 and 1 and a colon, then of 0, 1, 0 and 2.
         assert_eq!(show(111), (6 + 2 + 5 + 2 + 2, false));
         assert_eq!(show(3600 + 120), (6 + 2 + 6 + 5, true));
+        let most = show(99 * 3600 + 59 * 60);
+        assert_eq!(show(100 * 3600), most);
     }
 
     /// The pixels of what is written in letters.

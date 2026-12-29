@@ -165,6 +165,7 @@ pub(super) fn interval(a: u64, b: u64, g: Option<u64>) -> Reading {
                 offenders: vec![],
             },
             app_sets: Assignment::Absent,
+            apart: None,
         }),
     }
 }

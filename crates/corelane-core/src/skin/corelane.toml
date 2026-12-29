@@ -40,7 +40,7 @@ key-text = "#f0f6fc"
 lamp = ["#35c6e6", "#656c76"]
 
 [bars]
-# From the bottom. One to sixteen colours, spread over the sixteen rows.
+# From the bottom. One to sixteen colours, spread over a bar at full load.
 colors = ["#0f7f9c", "#62d9f2"]
 # What a falling bar leaves behind for a moment, or "none".
 cap = "#f0f6fc"
