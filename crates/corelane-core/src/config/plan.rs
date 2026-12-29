@@ -92,7 +92,7 @@ impl Config {
                 }
             }
             together = Some(Placement::beside(cores, topology, &all))
-                .filter(|all| beside.iter().all(|(_, one)| one != all));
+                .filter(|all| !beside.is_empty() && beside.iter().all(|(_, one)| one != all));
         }
         Plan {
             rules,

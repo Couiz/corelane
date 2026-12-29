@@ -1556,6 +1556,9 @@ impl<P: Processes> Engine<P> {
                         asked.value = Some(value.clone());
                         asked.refused = false;
                     }
+                    // It is to have something else, and is asked once it is
+                    // listed again. Until then it keeps what it has.
+                    (Some(_), Some(_)) if tracked.unaccounted => {}
                     // Nothing asks for what the journal holds, or what is
                     // asked for is another value, which the process was
                     // asked to take and did not.

@@ -96,7 +96,9 @@ pub struct GameReading {
     /// Where the managed apps are: across from the games or, if those have no
     /// bank of their own, where they were moved to.
     pub aside: Home,
-    /// Name of the oldest game.
+    /// The program of the oldest game.
+    pub root: Option<Image>,
+    /// Its name.
     pub name: String,
     /// Other distinct games.
     pub more: usize,
@@ -164,7 +166,7 @@ fn name(image: Option<&Image>) -> String {
     }
 }
 
-fn games(members: &[Member]) -> Option<(String, usize, u64)> {
+fn games(members: &[Member]) -> Option<(Option<&Image>, usize, u64)> {
     let oldest = members
         .iter()
         .min_by_key(|m| (m.sequence.unwrap_or(u64::MAX), m.process.created))?;
@@ -175,7 +177,7 @@ fn games(members: &[Member]) -> Option<(String, usize, u64)> {
         }
     }
     Some((
-        name(oldest.root.as_ref()),
+        oldest.root.as_ref(),
         roots.len().saturating_sub(1),
         oldest.process.created,
     ))
@@ -342,11 +344,15 @@ impl Sampler {
         let CoreMap::Two { upper, lower, .. } = &self.map else {
             return None;
         };
-        let mut targets = roster.apps.iter().filter_map(|m| m.target.as_ref());
+        let on = |bank: &Bank| {
+            let targets = roster.apps.iter().filter_map(|m| m.target.as_ref());
+            targets.filter(|target| bank.touches(target)).count()
+        };
         let below = match home {
             Home::Upper => true,
             Home::Lower => false,
-            Home::Both => targets.any(|target| lower.touches(target)),
+            // Where most of them are: some may have rules of their own.
+            Home::Both => on(lower) >= on(upper),
         };
         Some(if below {
             (upper, lower)
@@ -513,7 +519,7 @@ fn games_in_interval(
     a: Bounds,
     b: Bounds,
 ) -> Option<GameReading> {
-    let (name, more, since) = games(&tick.roster.games)?;
+    let (root, more, since) = games(&tick.roster.games)?;
     // Time from before the games were moved to another bank says nothing
     // about the one they are on now.
     let g = if previous.games == current.games && previous.home == current.home {
@@ -526,7 +532,8 @@ fn games_in_interval(
         home: Home::default(),
         shared: false,
         aside: Home::Lower,
-        name,
+        root: root.cloned(),
+        name: name(root),
         more,
         since,
         g,
@@ -878,11 +885,14 @@ mod tests {
         first.root = Some(Image::Path(r"Games\first.EXE".into()));
         let mut second = member(11, true);
         second.root = Some(Image::Name("helper.exe".into()));
+        let (first_root, second_root) = (first.root.clone(), second.root.clone());
+        assert_eq!(name(first_root.as_ref()), "first");
+        assert_eq!(name(second_root.as_ref()), "helper.exe");
         let mut group = vec![second.clone(), first.clone(), first];
-        assert_eq!(games(&group), Some(("first".to_owned(), 1, 10)));
+        assert_eq!(games(&group), Some((first_root.as_ref(), 1, 10)));
         second.sequence = Some(1);
         group.push(second);
-        assert_eq!(games(&group), Some(("helper.exe".to_owned(), 1, 11)));
+        assert_eq!(games(&group), Some((second_root.as_ref(), 1, 11)));
         let long = name(Some(&Image::Path("é".repeat(41).into())));
         assert_eq!(long.chars().count(), 40);
         assert!(long.ends_with('…'));

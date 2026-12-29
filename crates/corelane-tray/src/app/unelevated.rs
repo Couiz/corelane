@@ -61,6 +61,13 @@ pub(crate) enum OpenError {
     },
 }
 
+impl OpenError {
+    /// Whether a program was started and did not end in time.
+    pub(crate) fn is_late(&self) -> bool {
+        matches!(self, Self::Os { code, .. } if *code == WAIT_TIMEOUT)
+    }
+}
+
 impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

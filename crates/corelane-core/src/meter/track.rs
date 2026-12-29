@@ -1,4 +1,5 @@
 use super::{Alert, Finding, Home, Reading, Split, judge};
+use crate::process::Image;
 
 /// Local time at the end of an alert.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -34,7 +35,7 @@ pub struct Monitor {
     reviewed: bool,
     split: Option<Split>,
     home: Home,
-    program: String,
+    program: Option<Image>,
 }
 
 impl Finding {
@@ -73,12 +74,12 @@ impl Monitor {
             self.fixed(now);
             return;
         };
-        if game.home != self.home || game.name != self.program {
+        if game.home != self.home || game.root != self.program {
             // Another program, or one that belongs elsewhere now: what was
             // found before says nothing about it.
             self.fixed(now);
             self.home = game.home;
-            self.program.clone_from(&game.name);
+            self.program.clone_from(&game.root);
         }
         let next = judge(reading);
         if game.g.is_none() && !matches!(next, Finding::Alert(Alert::Parked { .. })) {
@@ -266,7 +267,8 @@ mod tests {
         let mut m = Monitor::default();
         let spill = |name: &str, percent: u64, g| {
             let mut r = interval(100 - percent, 100, g);
-            r.game.as_mut().unwrap().name = name.into();
+            // Two programs may well have the same name.
+            r.game.as_mut().unwrap().root = Some(Image::Path(format!(r"C:\{name}\a.exe").into()));
             r
         };
         three(&mut m, &spill("Editor", 50, Some(100)));
@@ -277,7 +279,7 @@ mod tests {
         assert_eq!(m.shown(), &Finding::Alert(Alert::Spill { percent: 50 }));
         m.take(&spill("Second", 50, None), NOW);
         assert_eq!(m.shown(), &Finding::None);
-        assert!(m.past(1).unwrap().game.starts_with("Editor"));
+        assert_eq!(m.past(1).unwrap().game, "game +1");
         // Nor do its samples count for the next.
         m.take(&spill("Editor", 50, Some(100)), NOW);
         m.take(&spill("Editor", 50, Some(100)), NOW);

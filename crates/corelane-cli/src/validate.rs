@@ -281,6 +281,11 @@ cores = ['free:no-core0', '28-31']
         let last = "28-31 CPUs 28-31 (cores 14-15) while all of these are running; \
                     few cores for so many programs: 2";
         assert!(words(&report).last().unwrap().ends_with(last), "{report}");
+        let alone = report_on(
+            "[background]\nwhen = 'always'\ncores = 'free'",
+            RYZEN_9950X3D,
+        );
+        assert_eq!(alone.matches("everything else").count(), 1, "{alone}");
         let always = config.replace("[background]", "[background]\nwhen = 'always'");
         let report = report_on(&always, RYZEN_9950X3D);
         assert!(

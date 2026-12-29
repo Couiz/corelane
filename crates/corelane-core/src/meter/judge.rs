@@ -176,6 +176,7 @@ pub(super) fn interval(a: u64, b: u64, g: Option<u64>) -> Reading {
             home: Home::Upper,
             shared: false,
             aside: Home::Lower,
+            root: None,
             name: "game".into(),
             more: 0,
             since: 0,

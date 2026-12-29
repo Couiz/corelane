@@ -4158,9 +4158,11 @@ fn a_program_missing_while_the_rest_moves_is_moved_when_it_is_back() {
     machine.fake.refusing.borrow_mut().insert(100);
     engine.sync(vec![game.clone()]).unwrap();
     let cut = program(300, "cut.exe");
-    run(&machine, &mut engine, cut.clone());
     machine.fake.closed.borrow_mut().clear();
     machine.fake.refusing.borrow_mut().clear();
+    run(&machine, &mut engine, cut.clone());
+    // It is not let onto every core in between.
+    assert_eq!(machine.cores(100), sets("freq"));
 
     engine.sync(vec![browser, game, cut]).unwrap();
     assert_eq!(machine.cores(100), sets("24-31"));

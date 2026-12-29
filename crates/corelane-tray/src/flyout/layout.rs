@@ -212,6 +212,8 @@ pub struct Interaction {
     pub pinned: bool,
     /// Whether the banks are hidden.
     pub hide_cores: bool,
+    /// Whether the screen has no room for them.
+    pub cramped: bool,
     /// Whether the alerts are hidden.
     pub hide_alerts: bool,
 }
@@ -279,7 +281,7 @@ pub fn layout_within(
         let mut scene = scene.clone();
         scene.large = false;
         let input = Interaction {
-            hide_cores: true,
+            cramped: true,
             ..input
         };
         shown = layout(&scene, dpi, input, measure);
@@ -312,7 +314,7 @@ pub fn layout(scene: &Scene, dpi: u32, input: Interaction, measure: &dyn Measure
         start: (0, 0),
     };
     b.main(scene);
-    if !input.hide_cores {
+    if !input.hide_cores && !input.cramped {
         for bank in &scene.banks {
             b.bank(bank);
         }
@@ -1109,14 +1111,15 @@ impl Builder<'_> {
             (true, true, true) => self.theme.colours.alert,
             _ => self.led_ink(shown && !hidden),
         };
-        let cores = lamp(self.input.hide_cores, false);
+        let cramped = self.input.cramped;
+        let cores = lamp(self.input.hide_cores || cramped, false);
         let pin = self.led_ink(self.input.pinned);
         let alerts = lamp(self.input.hide_alerts, waiting);
         let mut right = self.right();
         let first = self.keys.len();
         for (name, action, lamp, works) in [
             (ALERTS, Action::Alerts, alerts, shown),
-            (CORES, Action::Cores, cores, shown),
+            (CORES, Action::Cores, cores, shown && !cramped),
             (PIN, Action::Pin, pin, true),
         ] {
             let (lit, before, after) = self.room.switch_in;
@@ -2528,6 +2531,9 @@ pub(super) mod tests {
         // Then the cores give way, and there is nothing smaller than that.
         let least = show(&scene, small.height - 1);
         assert!(least.height < small.height);
+        // The key for them would do nothing that shows.
+        let has = |d: &Display| d.targets.iter().any(|t| t.action == Action::Cores);
+        assert!(has(&small) && !has(&least));
         assert_eq!(show(&scene, 1), least);
     }
 

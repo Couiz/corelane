@@ -658,6 +658,7 @@ pub(crate) mod tests {
                 home: Home::Upper,
                 shared: false,
                 aside: Home::Lower,
+                root: None,
                 name: "Game".into(),
                 more: 0,
                 since: 0,
