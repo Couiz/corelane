@@ -11,7 +11,7 @@ To change the skin, right-click the icon and choose one under **Skin**.
 ## Make your own
 
 1. Choose the skin you want to start from, then **Skin**, **New skin**. This makes a copy, puts it on and opens it in your editor. A copy of corelane or Classic has every setting explained.
-2. Left-click the icon and press **PIN**, so that the core map stays open while you edit.
+2. Left-click the icon and press the pin beside the cross, so that the core map stays open while you edit.
 3. Change a colour and save. The map shows it within a second. If something is wrong, the map says what and in which line, and keeps the last look that was fine.
 
 The name of the file is the name of the skin. Rename the file to rename the skin, then choose it again.
@@ -56,7 +56,7 @@ A colour is written as on the web: `"#ffb066"`, or `"#fb6"` for short.
 | `edge` | 1 or 2 | The edge of a window. Two are its side in the light and its side in the shade. |
 | `title`, `muted` | 1 | Words on a window, and words that are switched off. |
 | `stripes` | 1 to 5 | The stripes of a title bar, from the top. |
-| `close` | 1 or 2 | The cross that closes the map, and the plate under it. |
+| `close` | 1 or 2 | The cross that closes the map and the pin beside it, and the plates under them. While the map is pinned, the pin has the colour of a lit `lamp`. |
 | `screen` | 1 | The displays. |
 | `dots` | 1 or `"none"` | The dots on a display. |
 | `text`, `selected`, `hover` | 1 | Words and digits on a display, chosen words, and the row under the pointer. |

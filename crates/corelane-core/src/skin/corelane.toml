@@ -11,7 +11,7 @@ title = "#f0f6fc"
 muted = "#656c76"
 # The stripes of a title bar, from the top.
 stripes = "#3d444d"
-# The cross that closes the map, and the plate under it.
+# The cross that closes the map and the pin beside it, and the plates under them.
 close = "#9198a1"
 
 # A display, and the dots on it, or "none".

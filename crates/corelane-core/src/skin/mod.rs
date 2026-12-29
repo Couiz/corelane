@@ -56,7 +56,7 @@ pub struct Colours {
     pub muted: Colour,
     /// The stripes of a title bar, from the top.
     pub stripes: [Colour; 5],
-    /// The cross that closes the map, and the plate under it.
+    /// The cross that closes the map and the pin beside it, and the plates under them.
     pub close: [Colour; 2],
     /// A display.
     pub screen: Colour,

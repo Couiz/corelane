@@ -36,7 +36,6 @@ const APPS: &str = "apps";
 const LOAD: &str = "LOAD";
 const HOURS: &str = "H";
 const CORE: &str = "CORE";
-const PIN: &str = "PIN";
 const CORES: &str = "CORES";
 const NO_ALERTS: &str = "No alerts";
 const PERCENT: &str = "%";
@@ -317,6 +316,7 @@ pub fn layout(scene: &Scene, dpi: u32, input: Interaction, measure: &dyn Measure
     // Last in tab order: what the panel offers comes first.
     let keys = std::mem::take(&mut b.keys);
     b.out.targets.extend(keys);
+    b.pin();
     b.close();
     b.out
 }
@@ -532,10 +532,12 @@ impl Builder<'_> {
         let width = name.chars().map(step).sum::<i32>();
         let start = (self.out.width - width) / 2;
         let gap = self.px(5);
-        for (from, to) in [
-            (self.px(ends.0), start - gap),
-            (start + width + gap, self.px(self.room.width - ends.1)),
-        ] {
+        let end = if self.y == 0 {
+            self.corner(1).x - gap
+        } else {
+            self.px(self.room.width - ends.1)
+        };
+        for (from, to) in [(self.px(ends.0), start - gap), (start + width + gap, end)] {
             // Stripes with dark edges and rounded ends.
             let long = (to - from).max(0);
             let [_, edge] = self.theme.colours.edge;
@@ -631,27 +633,50 @@ impl Builder<'_> {
         self.px(self.room.title) + self.px(1) / 2
     }
 
-    /// A cross on a plate, as far from the edge as the stripes, or level with
-    /// a plain title.
-    fn close(&mut self) {
-        let action = Action::Close;
+    /// The plate of a sign in the corner, counted from the edge: as far from
+    /// it as the stripes, or level with a plain title.
+    fn corner(&self, place: i32) -> Rect {
         let size = 9 * self.px(1);
         let top = if self.theme.style.stripes {
             self.px(4) - self.px(1)
         } else {
             self.level() - size / 2
         };
-        let plate = Rect::new(self.out.width - self.px(5) - size, top, size, size);
+        // What can be clicked is larger, and does not overlap.
+        let step = size + 2 * self.px(2);
+        let x = self.out.width - self.px(5) - size - place * step;
+        Rect::new(x, top, size, size)
+    }
+
+    /// A sign in the corner that can be clicked, and may be lit.
+    fn choice(&mut self, plate: Rect, action: Action, lit: bool, pattern: Pattern) {
         let [still, under] = self.theme.colours.close;
-        let ink = match self.input.hover {
-            Some(Action::Close) => self.theme.colours.selected,
-            _ => still,
+        let (ink, under) = if lit && self.plain() {
+            // A contrast theme has no colour for a lamp.
+            (under, still)
+        } else if lit {
+            // Also under the pointer, which is there when it is clicked.
+            (self.led_ink(true), under)
+        } else if self.input.hover == Some(action) {
+            (self.theme.colours.selected, under)
+        } else {
+            (still, under)
         };
         self.fill(plate, under);
-        self.shape(plate, ink, Pattern::Cross);
+        self.shape(plate, ink, pattern);
         let rect = inset(plate, -self.px(2));
         self.focus(rect, action, 0, self.theme.colours.selected);
         self.out.targets.push(Target { rect, action });
+    }
+
+    fn close(&mut self) {
+        self.choice(self.corner(0), Action::Close, false, Pattern::Cross);
+    }
+
+    /// Lit while the map is pinned.
+    fn pin(&mut self) {
+        let pattern = Pattern::Pixels(Sign::Pin.rows());
+        self.choice(self.corner(1), Action::Pin, self.input.pinned, pattern);
     }
 
     /// A dotted ring around what the keyboard would choose, this far inside.
@@ -1106,14 +1131,12 @@ impl Builder<'_> {
         };
         let cramped = self.input.cramped;
         let cores = lamp(self.input.hide_cores || cramped, false);
-        let pin = self.led_ink(self.input.pinned);
         let alerts = lamp(self.input.hide_alerts, waiting);
         let mut right = self.right();
         let first = self.keys.len();
         for (name, action, lamp, works) in [
             (ALERTS, Action::Alerts, alerts, shown),
             (CORES, Action::Cores, cores, shown && !cramped),
-            (PIN, Action::Pin, pin, true),
         ] {
             let (lit, before, after) = self.room.switch_in;
             let before = self.px(before);
@@ -1162,9 +1185,9 @@ impl Builder<'_> {
         let center = field.y + field.h / 2;
         let load = scene.usage.and_then(|usage| usage.load);
         let part = load.map_or_else(String::new, |load| load.percent().to_string());
-        let lit = self.theme.colours.text;
+        let bright = self.theme.colours.text;
         let x = field.right() - end - self.caption_width(&part);
-        self.caption(&part, x, center, lit);
+        self.caption(&part, x, center, bright);
         // As many letters as the longest one has.
         for _ in part.chars().count()..3 {
             self.nothing();
@@ -1194,7 +1217,7 @@ impl Builder<'_> {
         let x = x + self.caption_width(before) + after;
         let field = Rect::new(x, field.y, wide, field.h);
         self.screen(field, false);
-        self.caption(&shown, field.x + end, center, lit);
+        self.caption(&shown, field.x + end, center, bright);
         self.caption(behind, field.right() + after, center, ink);
     }
 
@@ -2047,16 +2070,15 @@ pub(super) mod tests {
         assert_eq!(loads(&few), []);
         let least = show(&scene, true, true);
         assert_eq!((least.height, lamps(&least, on)), (98, 0));
-        // The keys stay, in the order they are seen, and the cross is last.
+        // The keys stay, in the order they are seen, and the corner is last.
         let actions: Vec<_> = least.targets.iter().map(|t| t.action).collect();
         let (cores, alerts) = (Action::Cores, Action::Alerts);
-        let pin = Action::Pin;
         let wanted = [
             Action::Pause,
             Action::Open,
-            pin,
             cores,
             alerts,
+            Action::Pin,
             Action::Close,
         ];
         assert_eq!(actions, wanted);
@@ -2072,7 +2094,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_pin_has_a_lamp_and_works_whatever_the_state() {
+    fn the_pin_is_lit_and_works_whatever_the_state() {
         let scenes = [
             frame(reading()),
             scene::compose(
@@ -2085,6 +2107,7 @@ pub(super) mod tests {
             let show = |pinned| {
                 let input = Interaction {
                     pinned,
+                    hover: Some(Action::Pin),
                     ..Interaction::default()
                 };
                 assert_eq!(input.fresh().pinned, pinned);
@@ -2100,7 +2123,7 @@ pub(super) mod tests {
                 .zip(&loose.shapes)
                 .filter(|(a, b)| a != b)
                 .collect();
-            // Only the lamp on the key.
+            // Only the sign.
             let [(lamp, _)] = changed.as_slice() else {
                 panic!("{changed:?}");
             };
@@ -2231,7 +2254,6 @@ pub(super) mod tests {
             LOAD,
             HOURS,
             CORE,
-            PIN,
             CORES,
             ALERTS,
             PERCENT,
@@ -2324,11 +2346,13 @@ pub(super) mod tests {
             let (go, rest) = (sign(Sign::Go), sign(Sign::Rest));
             assert_eq!((go.y, go.h), (rest.y, rest.h), "at {dpi}");
             // The processor and the name are in the middle, level with each
-            // other and with the cross.
+            // other and with the pin and the cross.
             let chip = sign(Sign::Chip);
             let cross = |s: &&Shape| s.pattern == Pattern::Cross;
             let cross = shown.shapes.iter().find(cross).unwrap().rect;
             assert_eq!((chip.y, chip.h), (cross.y, cross.h), "at {dpi}");
+            let pin = sign(Sign::Pin);
+            assert_eq!((pin.y, pin.h), (cross.y, cross.h), "at {dpi}");
             let set = if dpi == 144 { Set::Visitor } else { Set::Large };
             let rows = pixel::letter((set, false), 'C').unwrap().rows;
             let letter = |s: &&Shape| s.pattern == Pattern::Pixels(rows);
@@ -2336,7 +2360,7 @@ pub(super) mod tests {
             assert_eq!(chip.y - first.y, first.bottom() - chip.bottom());
             assert_eq!(first.x, chip.right() + scale(5, dpi));
             let last = (shown.shapes.iter())
-                .filter(|s| s.rect.y == first.y && s.rect.right() < cross.x)
+                .filter(|s| s.rect.y == first.y && s.rect.right() < pin.x)
                 .map(|s| s.rect.right())
                 .max()
                 .unwrap();
@@ -2600,14 +2624,8 @@ pub(super) mod tests {
                 [96, 120, 144, 168, 192, 288]
                     .into_iter()
                     .flat_map(move |dpi| {
-                        [
-                            Action::Pin,
-                            Action::Cores,
-                            Action::Alerts,
-                            Action::Pause,
-                            Action::Open,
-                        ]
-                        .map(|action| (large, dpi, action))
+                        [Action::Cores, Action::Alerts, Action::Pause, Action::Open]
+                            .map(|action| (large, dpi, action))
                     })
             }) {
                 scene.large = large;
@@ -2661,6 +2679,32 @@ pub(super) mod tests {
             let shown = super::layout(&scene, 96, input, &Fixed(96));
             let cross = (shown.shapes.iter()).find(|s| s.pattern == Pattern::Cross);
             assert_eq!(cross.unwrap().colour, 0xff_ff_ff);
+        }
+    }
+
+    #[test]
+    fn the_pin_tells_its_state_in_a_contrast_theme() {
+        let mut scene = look(BuiltIn::Corelane, &frame(reading()));
+        scene.appearance.contrast = Some(Contrast {
+            canvas: 0x10_10_10,
+            text: 0xff_ff_ff,
+            highlight: 0x20_c0_ff,
+        });
+        for hover in [None, Some(Action::Pin)] {
+            let [loose, pinned] = [false, true].map(|pinned| {
+                let input = Interaction {
+                    hover,
+                    pinned,
+                    ..Interaction::default()
+                };
+                let shown = super::layout(&scene, 96, input, &Fixed(96));
+                let sign = Pattern::Pixels(Sign::Pin.rows());
+                let at = shown.shapes.iter().position(|s| s.pattern == sign);
+                let at = at.unwrap();
+                [shown.shapes[at - 1].colour, shown.shapes[at].colour]
+            });
+            assert_eq!(loose, [0x10_10_10, 0xff_ff_ff]);
+            assert_eq!(pinned, [0xff_ff_ff, 0x10_10_10]);
         }
     }
 

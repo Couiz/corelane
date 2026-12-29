@@ -28,7 +28,7 @@ The parts of Classic. The corelane skin has the same measures, without what its 
 
 What differs in the letters of the corelane skin: 7×7 in lines of 13 or 5×5 in lines of 10, as chosen in the menu, and capitals only. A window that would be higher than the screen with the larger ones takes the small ones. They also write wrapped notices and the list. Under many cores, the numbers take the small figures, and then the narrower classic ones. Dashed lines behind the bars mark 50% and 100%, one pixel high, where a bar of that load ends.
 
-A flat key does not sink, so the sign on one held down stays level with the others. The sign of the program is in front of the name. Both stand in the middle together, level with the cross.
+A flat key does not sink, so the sign on one held down stays level with the others. The sign of the program is in front of the name. Both stand in the middle together, level with the pin and the cross.
 
 Match the tray: the same bars at the same moment ([motion](icon.md#tray)), on the display of the skin, 48 px high in rows of 3. “V-Cache cores” above “Freq cores” (“P cores”/“E cores” on hybrids): the names of the groups in the configuration, because the processor makes them and not what runs there. Every text on the map uses the same names. GetSystemCpuSetInformation maps siblings. Bars show “Total load”, exact mean sibling busy fraction from NtQuerySystemInformation(SystemProcessorPerformanceInformation) deltas: 100 ms while the flyout is open, falling as [the icon specification](icon.md#tray) says. Verdicts always use one-second deltas. Pause marks replace idle bars where every sibling reports Parked. “Freq cores parked” explains the lower alert.
 
@@ -50,7 +50,7 @@ The verdict is not on the map, where it helped nobody: KEPT and the reasons for 
 
 Tray states supply “No main program”, “Paused”, “Stopped” with reason. “Paused” keeps the bars and the history, without game, share, marks or verdict: nothing is placed, so nothing is judged. The icon keeps its pause pillars. Single group gets “All cores”.
 
-Keys do only what the menu does in the same state: ▶ Resume or Start, ⏸ Pause or Resume, ⏏ Edit. Reload is only in the menu and on a hotkey: it is needed after an edit alone, and beside moving bars it looks as if it refreshed them. CORES and ALERTS hide windows until the tray ends. PIN is always on top, which Winamp has as the A beside its clock. No seek bar, volume, stop, previous or next: they would do nothing.
+Keys do only what the menu does in the same state: ▶ Resume or Start, ⏸ Pause or Resume, ⏏ Edit. Reload is only in the menu and on a hotkey: it is needed after an edit alone, and beside moving bars it looks as if it refreshed them. CORES and ALERTS hide windows until the tray ends. The pin beside the cross is always on top, which Winamp has as the A beside its clock. It hides nothing and starts nothing, so it is with the cross, which is about the window too. It has the colour of a lit lamp while pinned. No seek bar, volume, stop, previous or next: they would do nothing.
 
 Pinned: stays on deactivation, kept in place until the tray ends, pulled by anything that is no key, drawn to screen and work-area edges within 10 px, clamped to the monitor, growing away from the nearer edge. Never takes the keyboard. While a process of a running game is in front it is raised four times a second, lets clicks through (WS_EX_TRANSPARENT) and leaves the icon at one change a second. Nothing is injected into the game or read from it.
 

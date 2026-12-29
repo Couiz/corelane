@@ -123,8 +123,8 @@ The keys do the same as the menu of the icon:
 | ▶ | Resumes after a pause, or starts again after corelane stopped. It is held down while corelane is running. |
 | ⏸ | Pauses: every program gets back the cores it had before corelane changed them. It is held down during a pause, and then resumes. |
 | ⏏ | Opens the configuration in an editor. After saving, choose **Reload configuration** from the [menu](#the-menu). |
-| **PIN** | [Keeps the map on the screen](#keep-the-core-map-on-the-screen), or lets it close again. The lamp is lit while it is pinned. |
 | **CORES**, **ALERTS** | Show and hide those windows, until corelane is started again. The lamp is lit while a window shows, and orange when an alert waits in a hidden list. |
+| The pin beside the cross | [Keeps the map on the screen](#keep-the-core-map-on-the-screen), or lets it close again. It is lit while the map is pinned. |
 
 The bars show total load in physical core order, the way Winamp's spectrum analyser showed music: with a cap that hangs in the air for a moment after a bar drops. While the map is open, its bars move about 30 times a second and those of the icon at most ten times. While it is closed, or pinned over a game, the icon changes once a second. Behind a game that fills the main screen it changes only when corelane pauses, goes on or stops, because nobody sees it. During a pause only the map has bars. During a live alert, the bars of that row turn orange, or dark brown in the icon on a light taskbar. A pause mark means every logical processor on that core is parked. **Assigned** shows where Windows allows programs to run by default: the numbers of those cores are lit, in one colour for the main program and its children and in another for managed apps. Where there are too many cores for numbers, they are blocks. The stripes of **Extra apps** and **Extra main** show unexpected defaults on the other bank. Both marks show permission, never execution. Cores that managed apps may share with the main program, as `free` allows beside `cores = "2-15"`, are not marked for them.
 
@@ -134,7 +134,7 @@ Open a timed alert to see the evidence and clear its detached dashes. The most r
 
 ### Keep the core map on the screen
 
-The core map closes when you click something else. Press **PIN** and it stays, above all other windows and above a game. Pull it by any part without a key to where you want it. It goes to an edge of the screen that is near. The icon and the cross still hide it, and it comes back pinned in the same place until corelane is started again. Turn **CORES** and **ALERTS** off to keep only the small window at the top.
+The core map closes when you click something else. Press the pin beside the cross and it stays, above all other windows and above a game. Pull it by any part without a key to where you want it. It goes to an edge of the screen that is near. The icon and the cross still hide it, and it comes back pinned in the same place until corelane is started again. Turn **CORES** and **ALERTS** off to keep only the small window at the top.
 
 While a game with a `main = true` rule is in front, clicks go through the map to the game, so press its keys before you play or after you switch away. A game in exclusive full-screen mode draws over every other window. If the map is not there, choose borderless or windowed mode in the game.
 

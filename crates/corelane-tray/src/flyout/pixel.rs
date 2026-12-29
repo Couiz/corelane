@@ -221,6 +221,8 @@ pub enum Sign {
     Down,
     /// Unfolded.
     Up,
+    /// Keeps the map on the screen.
+    Pin,
     /// On the key that goes on.
     Go,
     /// On the key that pauses.
@@ -242,6 +244,9 @@ impl Sign {
             Self::Parked => "##.## ##.## ##.## ##.## ##.## ##.## ##.##",
             Self::Stop => "######## ######## ######## ######## ######## ######## ######## ########",
             Self::Down => "#.....# .#...#. ..#.#.. ...#...",
+            Self::Pin => {
+                ".....##.. .....###. ....##### .##.####. ..#####.. ...###... ..#.##... .#...#... #........"
+            }
             Self::Go => {
                 "#........ ###...... #.###.... #...###.. #.....### #...###.. #.###.... ###...... #........"
             }
@@ -409,6 +414,7 @@ mod tests {
             Sign::Stop,
             Sign::Down,
             Sign::Up,
+            Sign::Pin,
             Sign::Go,
             Sign::Rest,
             Sign::Eject,
