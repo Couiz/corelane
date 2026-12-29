@@ -39,12 +39,12 @@ Both are files of this same format, compiled into the program. So the format is 
 
 | | `corelane` (default) | `classic` |
 |---|---|---|
-| Look | Flat slate windows, thin lines, bars in the cyan of the corelane logo with split rows, white caps | The player of today, unchanged |
+| Look | Flat slate windows, thin lines, bars in the cyan of the corelane logo with split rows, white caps | The player of today |
 | Style | `flat`, `plain`, no glow, no dots, `split` | `raised`, `stripes`, glow, dots, `solid` |
 | Letters | Visitor TT2 BRK, 5×5 pixels | The letters of today, mostly 4×6 pixels |
 | Measure for changes | Legible, quiet, the cheapest to draw | The 2.91 base skin only, as [`flyout.md`](flyout.md) says |
 
-One thing in Classic is not as it was: in a contrast theme of Windows the cross that closes the map no longer vanishes under the pointer.
+Three things in Classic are not as they were. The sign of the program is a processor, as in the corelane skin. The cores are counted from 0. And in a contrast theme of Windows the cross that closes the map no longer vanishes under the pointer.
 
 The menu calls the second one "Classic", and the documentation says that it is in the manner of Winamp. The name Winamp belongs to someone else.
 

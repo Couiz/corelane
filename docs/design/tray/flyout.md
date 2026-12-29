@@ -16,7 +16,7 @@ The parts of Classic. The corelane skin has the same measures, without what its 
 | Part | Measure in pixels of the skin |
 |---|---|
 | Window | Dark edge, light inside it, and a line engraved around the contents 5 px in. Metal is lit from the middle both ways, with a 4×4 ordered grain |
-| Title bar | Smooth capitals 6 high with 1.85 stems, stripes 7 high with dark edges and rounded ends, thin load sign, dull gold cross on a dark plate |
+| Title bar | Smooth capitals 6 high with 1.85 stems, stripes 7 high with dark edges and rounded ends, a processor of 9×9 in the corner as the sign of the program, dull gold cross on a dark plate |
 | Lettering | 4×6 with single strokes, capitals only on displays and keys, small letters on the metal. Text with other letters, wrapped notices and the list use Arial 11 |
 | Clock | Digits 9×13, one-pixel strokes, 12 apart, no unlit segments, “H” for the colon from an hour on |
 | Small bars | Three pixels and a gap, 16 rows of one, a bar's room between banks, narrower for more than 17 cores |
@@ -28,7 +28,7 @@ The parts of Classic. The corelane skin has the same measures, without what its 
 
 What differs in the letters of the corelane skin: 5×5, capitals only, in lines of 10. They also write wrapped notices and the list. Two of its figures are 11 wide, so the narrower classic ones take over under many cores. Dashed lines behind the bars mark 50% and 100%, one pixel high, where a bar of that load ends. RELOAD would run into ⏏ at 150%, so it is a ↻ key beside it.
 
-A flat key does not sink, so the sign on one held down stays level with the others. The sign of the program beside a plain title is a processor, 9×9, in front of the name. Both stand in the middle together, level with the cross. Between stripes it is still the thin load sign.
+A flat key does not sink, so the sign on one held down stays level with the others. The sign of the program is in front of the name. Both stand in the middle together, level with the cross.
 
 Match the tray: the same bars at the same moment ([motion](icon.md#tray)), on the display of the skin, 48 px high in rows of 3. “Game cores” above “Other cores” (“P cores”/“E cores” on hybrids). GetSystemCpuSetInformation maps siblings. Bars show “Total load”, exact mean sibling busy fraction from NtQuerySystemInformation(SystemProcessorPerformanceInformation) deltas: 100 ms while the flyout is open, falling as [the icon specification](icon.md#tray) says. Verdicts always use one-second deltas. Pause marks replace idle bars where every sibling reports Parked. “Other cores parked” explains the lower alert.
 

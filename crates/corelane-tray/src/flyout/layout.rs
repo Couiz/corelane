@@ -492,7 +492,7 @@ impl Builder<'_> {
         if self.theme.style.stripes {
             let [gold, ..] = self.theme.colours.stripes;
             let center = self.px(4) + 7 * self.px(1) / 2;
-            self.sign(Sign::Mark, self.px(6), center, gold);
+            self.sign(Sign::Chip, self.px(6), center, gold);
         }
         self.clock(scene);
         let left = self.px(112);
@@ -2094,9 +2094,6 @@ pub(super) mod tests {
                 .unwrap();
             assert!((chip.x - (shown.width - last)).abs() <= 1, "at {dpi}");
         }
-        let shown = panel(&frame(reading()));
-        let chip = Pattern::Pixels(Sign::Chip.rows());
-        assert!(!shown.shapes.iter().any(|s| s.pattern == chip));
     }
 
     #[test]

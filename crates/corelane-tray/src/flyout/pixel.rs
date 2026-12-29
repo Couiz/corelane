@@ -173,9 +173,7 @@ pub(super) fn lit(rows: Rows, x: i32, y: i32) -> bool {
 /// Small pictures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sign {
-    /// The mark of the program between stripes: a load that comes and goes.
-    Mark,
-    /// The mark of the program beside a plain title: a processor.
+    /// The mark of the program: a processor.
     Chip,
     /// The game runs.
     Play,
@@ -202,7 +200,6 @@ pub enum Sign {
 impl Sign {
     pub(super) fn rows(self) -> Rows {
         match self {
-            Self::Mark => "..###.... ..#.#.... ..#.#.... ###.#.### ....#.#.. ....#.#.. ....###..",
             Self::Chip => {
                 "..#.#.#.. .#######. ##.....## .#.###.#. ##.###.## .#.###.#. ##.....## .#######. ..#.#.#.."
             }
@@ -373,7 +370,6 @@ mod tests {
     #[test]
     fn signs_are_rectangles() {
         for sign in [
-            Sign::Mark,
             Sign::Chip,
             Sign::Play,
             Sign::Pause,
