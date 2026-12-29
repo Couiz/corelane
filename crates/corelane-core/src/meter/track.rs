@@ -34,6 +34,7 @@ pub struct Monitor {
     reviewed: bool,
     split: Option<Split>,
     home: Home,
+    program: String,
 }
 
 impl Finding {
@@ -72,11 +73,12 @@ impl Monitor {
             self.fixed(now);
             return;
         };
-        if game.home != self.home {
-            // Another program, which belongs elsewhere: what was found
-            // about the one before says nothing about it.
+        if game.home != self.home || game.name != self.program {
+            // Another program, or one that belongs elsewhere now: what was
+            // found before says nothing about it.
             self.fixed(now);
             self.home = game.home;
+            self.program.clone_from(&game.name);
         }
         let next = judge(reading);
         if game.g.is_none() && !matches!(next, Finding::Alert(Alert::Parked { .. })) {
@@ -257,6 +259,32 @@ mod tests {
         assert_eq!(m.shown(), &Finding::None);
         assert_eq!(m.past(0).unwrap().home, Home::Lower);
         assert_eq!(m.latest(), Some(0));
+    }
+
+    #[test]
+    fn what_was_found_about_one_program_is_not_said_of_the_next() {
+        let mut m = Monitor::default();
+        let spill = |name: &str, percent: u64, g| {
+            let mut r = interval(100 - percent, 100, g);
+            r.game.as_mut().unwrap().name = name.into();
+            r
+        };
+        three(&mut m, &spill("Editor", 50, Some(100)));
+        // Another one started beside it. It is still about the first.
+        let mut both = spill("Editor", 50, Some(100));
+        both.game.as_mut().unwrap().more = 1;
+        m.take(&both, NOW);
+        assert_eq!(m.shown(), &Finding::Alert(Alert::Spill { percent: 50 }));
+        m.take(&spill("Second", 50, None), NOW);
+        assert_eq!(m.shown(), &Finding::None);
+        assert!(m.past(1).unwrap().game.starts_with("Editor"));
+        // Nor do its samples count for the next.
+        m.take(&spill("Editor", 50, Some(100)), NOW);
+        m.take(&spill("Editor", 50, Some(100)), NOW);
+        m.take(&spill("Second", 10, Some(100)), NOW);
+        assert_eq!(m.shown(), &Finding::None);
+        three(&mut m, &spill("Second", 10, Some(100)));
+        assert_eq!(m.shown(), &Finding::Alert(Alert::Spill { percent: 10 }));
     }
 
     #[test]

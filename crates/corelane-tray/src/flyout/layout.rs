@@ -2801,10 +2801,11 @@ mod unchanged {
         game.b = Bounds { min: 25, max: 25 };
         out.push(("astray", of(astray.clone()), still));
         let mut other = reading();
-        other.game.as_mut().unwrap().home = Home::Lower;
+        let game = other.game.as_mut().unwrap();
+        (game.home, game.aside) = (Home::Lower, Home::Upper);
         out.push(("on the lower cores", of(other.clone()), still));
         let game = other.game.as_mut().unwrap();
-        game.home = Home::Both;
+        (game.home, game.aside) = (Home::Both, Home::Lower);
         game.game_sets = Assignment::Absent;
         out.push(("on every core", of(other), still));
         let mut bench = BenchView::default();

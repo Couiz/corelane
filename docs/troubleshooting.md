@@ -76,7 +76,7 @@ For example “Hades II on freq cores”. At least 10% of its CPU time ran outsi
 
 ### The core map says that something is on the main program's cores
 
-For example “Render on V-Cache cores” during a game. Other work accounts for at least 20% of busy time on the main program's group. This can happen even next to a light game. A program is named only when its CPU time could not have fit on the other bank. Check its rule and any **Extra** marks. “Other work” means the counters could not identify a managed program.
+For example “Render on V-Cache cores” during a game. Other work accounts for at least 20% of busy time on the main program's group. This can happen even next to a light game. A program is named only when its CPU time could not have fit on the other bank. Check its rule and any **Extra** marks. “Other work” means the counters could not identify a managed program. There is no such message while the configuration itself has other programs on that group, unless one that may use none of it is proven to.
 
 ### The core map says “Not held to its cores”
 

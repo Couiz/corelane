@@ -388,7 +388,7 @@ fn review(bank: usize, past: &Past, unread: bool, split: Option<Split>) -> Revie
 
 fn marks(game: &GameReading, bank: usize, finding: &Finding) -> Vec<Mark> {
     let mut marks = Vec::new();
-    let home = bank == game.home.bank().unwrap_or_default();
+    let home = Some(bank) != game.aside.bank();
     let (own, other, owner, visitor) = if home {
         (&game.game_sets, &game.app_sets, Owner::Game, Owner::Apps)
     } else {
@@ -657,6 +657,7 @@ pub(crate) mod tests {
             game: Some(GameReading {
                 home: Home::Upper,
                 shared: false,
+                aside: Home::Lower,
                 name: "Game".into(),
                 more: 0,
                 since: 0,
@@ -995,6 +996,7 @@ pub(crate) mod tests {
     fn on_lower(mut r: Reading) -> Reading {
         let game = r.game.as_mut().unwrap();
         game.home = Home::Lower;
+        game.aside = Home::Upper;
         game.name = "Editor".into();
         r
     }
@@ -1047,7 +1049,7 @@ pub(crate) mod tests {
         game.b = Bounds::default();
         // Parked cores are none of its trouble either.
         r.lower.first_mut().unwrap().parked = true;
-        let scene = frame(r);
+        let scene = frame(r.clone());
         assert_eq!(scene.summary(), "Game · Uses both groups of cores");
         assert_eq!(scene.finding, Finding::None);
         assert_eq!(scene.share, Some(Share { on: 100, of: 400 }));
@@ -1056,6 +1058,9 @@ pub(crate) mod tests {
         // What was moved out of its way is still shown.
         let marks: Vec<_> = scene.banks.iter().map(|b| b.marks.len()).collect();
         assert_eq!(marks, [0, 1]);
+        r.game.as_mut().unwrap().aside = Home::Upper;
+        let marks: Vec<_> = frame(r).banks.iter().map(|b| b.marks.len()).collect();
+        assert_eq!(marks, [1, 0]);
     }
 
     pub(crate) fn contention(count: u32) -> Reading {
