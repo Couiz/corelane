@@ -1,7 +1,7 @@
 # Configuration
 
 One [TOML](https://toml.io) file says which programs run on which cores. It
-names cores by role instead of by number, so the same file works on a
+can name cores by role instead of by number, so the same file works on a
 different processor and can be shared.
 
 `corelane init` creates yours, `corelane validate`
@@ -33,7 +33,7 @@ to bottom, and the first one that matches a program decides where it runs.
 | ---------- | ----- | ------- |
 | `name`     | text  | The file name of the executable, such as `"game.exe"`, or the name of a [program that has none](#programs-without-an-executable-file). |
 | `path`     | text  | The full path of the executable, such as `"**/steamapps/common/**"`. |
-| `cores`    | text or a list of text | The [core group](#cores) to run on. Required. |
+| `cores`    | text or a list of text | The [core group](#cores) or [CPU numbers](#cpu-numbers) to run on. Required. |
 | `game`     | `true` or `false` | Whether the program is a game. Default `false`. |
 | `priority` | `"below-normal"`, `"normal"` or `"above-normal"` | The priority class to give the program. Left alone unless set. |
 
@@ -310,6 +310,30 @@ Append :no-core0 to a group to leave out the first core,
 for example cache:no-core0 is 2-15.
 ```
 
+### CPU numbers
+
+In place of a group you can name the CPUs themselves:
+
+```toml
+cores = "2-15"         # these fourteen
+cores = "0-7,16-23"    # two ranges
+cores = "4"            # a single one
+```
+
+They need the quotation marks, also in a list, and `:no-smt` and `:no-core0`
+can follow them.
+
+- The numbers are those of logical processors, as in Task Manager and in what
+  `corelane topology` shows. **The [core map](commands.md#the-icon-and-its-menu)
+  counts cores instead**, and most cores have two logical processors: `"2-15"`
+  is its cores 1 to 7. `corelane validate` shows both.
+- If the processor does not have every one of these CPUs, the entry does not
+  exist there, like a group it does not have.
+- They are not for a processor with more than one processor group, which has
+  more than 64 CPUs.
+- The same numbers mean other cores on another processor. For a file you
+  share, name a group.
+
 ### Groups a processor does not have
 
 A group only exists where it means something: `cache` and `freq` need cores
@@ -373,12 +397,12 @@ examples/corelane.toml is valid: 4 rules and a background rule.
 
 On AMD Ryzen 9 9950X3D 16-Core Processor:
 
-  line  program                 cores           runs on     notes
-  12    game.exe                cache           CPUs 0-15   game
-  20    **/steamapps/common/**  cache:no-core0  CPUs 2-15   game
-  26    encoder.exe             freq            CPUs 16-31  priority below-normal
-  33    voicechat.exe           all             CPUs 0-31
-  38    everything else         freq            CPUs 16-31  while a game is running
+  line  program                 cores           runs on                  notes
+  12    game.exe                cache           CPUs 0-15 (cores 0-7)    game
+  20    **/steamapps/common/**  cache:no-core0  CPUs 2-15 (cores 1-7)    game
+  26    encoder.exe             freq            CPUs 16-31 (cores 8-15)  priority below-normal
+  33    voicechat.exe           all             CPUs 0-31 (cores 0-15)
+  38    everything else         freq            CPUs 16-31 (cores 8-15)  while a game is running
 ```
 
 Problems are listed with their position, together rather than one per run (a
@@ -387,7 +411,7 @@ rest):
 
 ```console
 > corelane validate broken.toml
-broken.toml: line 3, column 9: unknown core group 'vcache' (expected all, cache, freq, ccdN, p-cores or e-cores)
+broken.toml: line 3, column 9: unknown core group 'vcache' (expected all, cache, freq, ccdN, p-cores, e-cores or CPU numbers such as 0-15)
 broken.toml: line 4, column 12: 'priority' cannot be 'high'; expected below-normal, normal or above-normal
 2 problems found; nothing in this file would be applied
 ```

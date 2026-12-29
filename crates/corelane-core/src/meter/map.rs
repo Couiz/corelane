@@ -24,17 +24,10 @@ pub struct Bank {
 impl Bank {
     fn of(topology: &Topology, group: Group) -> Option<Self> {
         let selection = topology.resolve(group.into()).ok()?;
-        // By their first logical processors, in the order of Windows. What
-        // Windows calls a core does not have to follow that, and leaves out
-        // every other number where a core has two.
-        let mut numbers = BTreeMap::new();
-        for p in topology.processors() {
-            let next = u8::try_from(numbers.len()).ok()?;
-            numbers.entry((p.group, p.core)).or_insert(next);
-        }
+        let numbers = topology.core_numbers();
         let mut cores = BTreeMap::new();
         for p in selection.processors() {
-            let number = *numbers.get(&(p.group, p.core))?;
+            let number = u8::try_from(*numbers.get(&(p.group, p.core))?).ok()?;
             let core = cores.entry(number).or_insert_with(Core::default);
             core.number = number;
             core.processors.push(p.index);

@@ -4,6 +4,7 @@
 //! lines a person reads, on a console or in a log, with processors written
 //! by the numbers Task Manager shows.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -11,7 +12,7 @@ use crate::apply::{Applied, ApplyError, Release, Released};
 use crate::config::{ConfigError, ConfigErrorKind, ReadError};
 use crate::engine::{Notice, Source};
 use crate::process::{Image, ProcessError, ProcessKey, Property, Value};
-use crate::topology::{LogicalProcessor, Topology};
+use crate::topology::{LogicalProcessor, Topology, ranges};
 
 /// Writes processor numbers compactly, for example `0-3,8,10`.
 ///
@@ -50,6 +51,23 @@ pub fn cpu_list(processors: &[&LogicalProcessor], multi_group: bool) -> String {
         rest = &rest[run..];
     }
     out
+}
+
+/// The physical cores that processors belong to, by the numbers the core map
+/// shows, for example `1-7`. There is none to tell where every core has a
+/// single logical processor, since the numbers are the same then, nor with
+/// more than one processor group, where there is no core map.
+#[must_use]
+pub fn core_list(processors: &[&LogicalProcessor], topology: &Topology) -> Option<String> {
+    if topology.is_multi_group() || topology.core_count() == topology.processors().len() {
+        return None;
+    }
+    let numbers = topology.core_numbers();
+    let cores: BTreeSet<usize> = processors
+        .iter()
+        .filter_map(|p| numbers.get(&(p.group, p.core)).copied())
+        .collect();
+    Some(ranges(cores))
 }
 
 /// What is shown in place of a character that is not to be shown.
@@ -396,7 +414,7 @@ fn total(errors: &[ConfigError]) -> usize {
 mod tests {
     use crate::config::Config;
     use crate::process::PriorityClass;
-    use crate::topology::testing::CAPTURED_RYZEN_9950X3D;
+    use crate::topology::testing::{self, CAPTURED_RYZEN_9950X3D};
 
     use super::*;
 
@@ -1023,6 +1041,20 @@ mod tests {
             ),
             "game.exe (1234): priority above-normal, with a change to priority normal begun"
         );
+    }
+
+    #[test]
+    fn cores_are_listed_as_the_map_counts_them() {
+        let list = |topology: &Topology, group: &str| {
+            let selection = topology.resolve(group.parse().unwrap()).unwrap();
+            core_list(selection.processors(), topology)
+        };
+        let x3d = testing::ryzen_9950x3d();
+        assert_eq!(list(&x3d, "2-15").as_deref(), Some("1-7"));
+        assert_eq!(list(&x3d, "freq").as_deref(), Some("8-15"));
+        // Half a core counts.
+        assert_eq!(list(&x3d, "0,3,8-9").as_deref(), Some("0-1,4"));
+        assert_eq!(list(&testing::two_groups(), "all"), None);
     }
 
     #[test]

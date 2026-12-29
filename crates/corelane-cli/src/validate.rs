@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use corelane_core::config::{Config, Placement, Priority, When};
-use corelane_core::text::cpu_list;
+use corelane_core::text::{core_list, cpu_list};
 use corelane_core::topology::Topology;
 
 use crate::topology::table;
@@ -35,7 +35,6 @@ pub(crate) fn report(name: &str, config: &Config, topology: Result<&Topology, &s
     };
     let _ = write!(out, "\nOn {processor}:\n\n");
     let plan = config.resolve(topology);
-    let multi_group = topology.is_multi_group();
     let mut rows = vec![["line", "program", "cores", "runs on", "notes"].map(str::to_owned)];
     for (rule, placement) in config.rules().iter().zip(&plan.rules) {
         let mut notes = Vec::new();
@@ -50,7 +49,7 @@ pub(crate) fn report(name: &str, config: &Config, topology: Result<&Topology, &s
             rule.matcher.as_str(),
             placement,
             notes,
-            multi_group,
+            topology,
         ));
     }
     if let (Some(background), Some(placement)) = (config.background(), &plan.background) {
@@ -63,7 +62,7 @@ pub(crate) fn report(name: &str, config: &Config, topology: Result<&Topology, &s
             "everything else",
             placement,
             vec![when.to_owned()],
-            multi_group,
+            topology,
         ));
     }
     table(&mut out, &rows);
@@ -110,13 +109,19 @@ fn row(
     program: &str,
     placement: &Placement<'_>,
     mut notes: Vec<String>,
-    multi_group: bool,
+    topology: &Topology,
 ) -> [String; 5] {
     let (cores, runs_on) = match placement {
-        Placement::Cores { group, selection } => (
-            group.to_string(),
-            format!("CPUs {}", cpu_list(selection.processors(), multi_group)),
-        ),
+        Placement::Cores { group, selection } => {
+            let processors = selection.processors();
+            let mut runs_on = format!("CPUs {}", cpu_list(processors, topology.is_multi_group()));
+            // The core map counts cores. Whoever names CPUs by number is
+            // not to take the one for the other.
+            if let Some(cores) = core_list(processors, topology) {
+                let _ = write!(runs_on, " (cores {cores})");
+            }
+            (group.to_string(), runs_on)
+        }
         Placement::Inactive { reasons } => {
             let mut groups = Vec::new();
             for (group, reason) in reasons {
@@ -185,11 +190,11 @@ corelane.toml is valid: 3 rules and a background rule.
 
 On AMD Ryzen 9 9950X3D 16-Core Processor:
 
-  line  program                 cores           runs on     notes
-  2     game.exe                cache:no-core0  CPUs 2-15   game
-  7     **/steamapps/common/**  cache           CPUs 0-15   game; priority above-normal
-  13    browser.exe             all             CPUs 0-31
-  17    everything else         freq            CPUs 16-31  while a game is running
+  line  program                 cores           runs on                  notes
+  2     game.exe                cache:no-core0  CPUs 2-15 (cores 1-7)    game
+  7     **/steamapps/common/**  cache           CPUs 0-15 (cores 0-7)    game; priority above-normal
+  13    browser.exe             all             CPUs 0-31 (cores 0-15)
+  17    everything else         freq            CPUs 16-31 (cores 8-15)  while a game is running
 ";
         assert_eq!(report_on(CONFIG, RYZEN_9950X3D), expected);
     }
@@ -201,11 +206,11 @@ corelane.toml is valid: 3 rules and a background rule.
 
 On Model: four identical cores:
 
-  line  program                 cores                    runs on   notes
-  2     game.exe                cache:no-core0, p-cores  nowhere   game; cache:no-core0: every core has the same amount of L3 cache; p-cores: every core has the same efficiency class
-  7     **/steamapps/common/**  cache                    nowhere   game; priority above-normal; cache: every core has the same amount of L3 cache
-  13    browser.exe             all                      CPUs 0-3
-  17    everything else         freq                     nowhere   while a game is running; freq: every core has the same amount of L3 cache
+  line  program                 cores                    runs on               notes
+  2     game.exe                cache:no-core0, p-cores  nowhere               game; cache:no-core0: every core has the same amount of L3 cache; p-cores: every core has the same efficiency class
+  7     **/steamapps/common/**  cache                    nowhere               game; priority above-normal; cache: every core has the same amount of L3 cache
+  13    browser.exe             all                      CPUs 0-3 (cores 0-1)
+  17    everything else         freq                     nowhere               while a game is running; freq: every core has the same amount of L3 cache
 ";
         assert_eq!(report_on(CONFIG, UNIFORM), expected);
     }
@@ -249,8 +254,8 @@ While corelane is in the notification area:
 
 On Model: four identical cores:
 
-  line  program  cores  runs on   notes
-  5     a.exe    all    CPUs 0-3
+  line  program  cores  runs on               notes
+  5     a.exe    all    CPUs 0-3 (cores 0-1)
 ";
         assert_eq!(report("corelane.toml", &config, Ok(&topology)), expected);
 

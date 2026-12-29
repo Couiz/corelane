@@ -55,6 +55,16 @@ impl fmt::Display for Section {
     }
 }
 
+/// What somebody meant who wrote something that is not TOML.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntaxHint {
+    /// A Windows path in double quotes. TOML reads a backslash there as the
+    /// start of an escape.
+    Path,
+    /// CPU numbers without quotes, which TOML takes for a number or a date.
+    Numbers,
+}
+
 /// What is wrong with a configuration file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigErrorKind {
@@ -64,10 +74,8 @@ pub enum ConfigErrorKind {
     Syntax {
         /// The parser's explanation.
         message: String,
-        /// Whether the problem comes after a backslash inside double
-        /// quotes. TOML reads a backslash there as the start of an escape,
-        /// which is what a Windows path written that way runs into.
-        after_backslash: bool,
+        /// What to write instead, where that can be told.
+        hint: Option<SyntaxHint>,
     },
     /// `schema` names a version this build does not read.
     UnsupportedSchema(String),
@@ -159,18 +167,18 @@ impl fmt::Display for ConfigErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TooLarge => write!(f, "the file is larger than {} KiB", MAX_CONFIG_BYTES / 1024),
-            Self::Syntax {
-                message,
-                after_backslash,
-            } => {
+            Self::Syntax { message, hint } => {
                 f.write_str(message)?;
-                if *after_backslash {
-                    f.write_str(
+                f.write_str(match hint {
+                    Some(SyntaxHint::Path) => {
                         "; write Windows paths in single quotes, like 'C:\\Games\\**', \
-                         or with forward slashes",
-                    )?;
-                }
-                Ok(())
+                         or with forward slashes"
+                    }
+                    Some(SyntaxHint::Numbers) => {
+                        "; write CPU numbers in quotes, like cores = \"0-15\""
+                    }
+                    None => "",
+                })
             }
             Self::UnsupportedSchema(found) => write!(
                 f,

@@ -10,6 +10,9 @@
 
 schema = 1
 
+# "cores" names a group of cores, such as "cache", or CPUs by their numbers,
+# such as "0-15" or "0-7,16-23".
+
 # Rules are tried from top to bottom. The first one that matches a program
 # decides where it runs.
 

@@ -9,7 +9,7 @@
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
-use super::error::{ConfigError, ConfigErrorKind as Kind, Section};
+use super::error::{ConfigError, ConfigErrorKind as Kind, Section, SyntaxHint};
 use super::hotkey::{Hotkey, Hotkeys};
 use super::pattern::{Matcher, PatternError};
 use super::{
@@ -37,7 +37,7 @@ impl Word for When {
 }
 
 const TEXT: &str = "text in quotes";
-const CORES: &str = "a core group in quotes, or a list of them";
+const CORES: &str = "a core group or CPU numbers in quotes, or a list of them";
 
 pub(super) fn parse(text: &str) -> Result<Config, Vec<ConfigError>> {
     // The limit is on the file as it is stored, byte order mark included.
@@ -60,9 +60,14 @@ pub(super) fn parse(text: &str) -> Result<Config, Vec<ConfigError>> {
             }
             Err(error) => {
                 let at = error.span().map_or(0, |span| span.start);
+                let hint = if follows_backslash_in_quotes(text, at) {
+                    Some(SyntaxHint::Path)
+                } else {
+                    follows_bare_numbers(text, at).then_some(SyntaxHint::Numbers)
+                };
                 let kind = Kind::Syntax {
                     message: error.message().to_owned(),
-                    after_backslash: follows_backslash_in_quotes(text, at),
+                    hint,
                 };
                 walker.error(at, kind);
             }
@@ -137,6 +142,28 @@ impl<'t> Locator<'t> {
         self.offset = offset;
         (self.line, self.column)
     }
+}
+
+/// Whether the text breaks off in the value of `cores`, at or after a number
+/// that is not in quotes.
+fn follows_bare_numbers(text: &str, offset: usize) -> bool {
+    let start = text
+        .get(..offset)
+        .map_or(0, |before| before.rfind('\n').map_or(0, |end| end + 1));
+    let line = text.get(start..).and_then(|rest| rest.lines().next());
+    let Some((key, value)) = line.and_then(|line| line.split_once('=')) else {
+        return false;
+    };
+    key.trim() == "cores"
+        && value
+            .split('#')
+            .next()
+            .unwrap_or_default()
+            // Every other piece is outside of quotes.
+            .split(['"', '\''])
+            .step_by(2)
+            .flat_map(|piece| piece.split(['[', ',']))
+            .any(|item| item.trim_start().starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// Whether `offset` lies in a double-quoted string of a TOML text, after a
@@ -764,7 +791,7 @@ when = "always"
             kind,
             Kind::Syntax {
                 message: "duplicate key".to_owned(),
-                after_backslash: false
+                hint: None
             }
         );
 
@@ -773,6 +800,33 @@ when = "always"
         let (line, _, kind) = problem("schema = 2\n[[rule]]\nname = game.exe\ncores = 'nope'\n");
         assert_eq!(line, 3);
         assert!(matches!(kind, Kind::Syntax { .. }), "{kind:?}");
+    }
+
+    #[test]
+    fn cpu_numbers_without_quotes_get_a_hint() {
+        for line in [
+            "cores = 0-15",
+            "cores = 2-15",
+            "cores=2-15,20",
+            "  cores = [0-7, 16-23]",
+            "cores = [\"cache\", 0-15]",
+        ] {
+            let message = syntax_message(line);
+            assert!(
+                message.ends_with("; write CPU numbers in quotes, like cores = \"0-15\""),
+                "{line}: {message}"
+            );
+        }
+        for line in [
+            "cores = \"0-7, 16-23\"",
+            "name = 7zip.exe",
+            "cores = cache",
+            "cores = 'all'",
+            "a = 0-15",
+        ] {
+            let message = syntax_message(&format!("{line} x"));
+            assert!(!message.contains("CPU numbers"), "{line}: {message}");
+        }
     }
 
     /// The message for the only problem of a rule whose second line is
@@ -1662,7 +1716,7 @@ when = "always"
         assert_eq!(
             text("[[rule]]\nname = 'a.exe'\ncores = 7\n"),
             [
-                "line 3, column 9: 'cores' must be a core group in quotes, or a list of them, \
+                "line 3, column 9: 'cores' must be a core group or CPU numbers in quotes, or a list of them, \
               not a whole number"
             ]
         );

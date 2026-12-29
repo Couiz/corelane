@@ -1,6 +1,6 @@
 # Main programs: corelane for more than games
 
-Plan. Nothing here is built yet.
+Plan. Step 1 is built, the rest is not.
 
 corelane keeps other programs out of the way of a game. The same helps
 somebody who renders in Blender, cuts video or makes music. The engine hardly
@@ -28,9 +28,9 @@ cores = "all"
 main = true
 priority = "below-normal"
 
-# Everything else goes where no main program is, or else on the last 4 cores.
+# Everything else goes where no main program is, or else on the last CPUs.
 [background]
-cores = ["free", "last-4"]
+cores = ["free", "24-31"]
 ```
 
 ### `main`
@@ -60,8 +60,6 @@ goes on working too.
   recommending groups for files that are shared.
 - Only for processors with one processor group, which is up to 64 CPUs.
 
-Inside: `Group::Cpus(u64)`, one bit for each CPU, so `GroupExpr` stays `Copy`.
-
 ### `free`
 
 The cores that no running main program has. Only in `[background]`.
@@ -76,25 +74,19 @@ The cores that no running main program has. Only in `[background]`.
   as well, and the rest may use it next to the game's cache. Whoever does not
   want that writes `"freq"`.
 
-### `last-N`
-
-The last `N` physical cores of the processor, with their siblings. It does not
-exist where the processor has no more than `N`. On hybrid processors these are
-E cores as a rule, on a 9950X3D cores 12 to 15.
-
 ## Two main programs at once
 
 No main program decides about the others. Each says where it runs itself, and
 there is one place for the rest, so there is nothing to win or lose.
 
-| Running | Main programs | The rest, with `["free", "last-4"]` |
+| Running | Main programs | The rest, with `["free", "24-31"]` |
 |---|---|---|
 | Game on `cache` | V-Cache | freq |
 | Resolve on `freq` | freq | V-Cache |
-| Blender on `all` | everywhere | last 4 |
+| Blender on `all` | everywhere | CPUs 24-31 |
 | Two games | both on V-Cache | freq |
-| Game and Resolve | V-Cache and freq | last 4 |
-| Game and Blender | V-Cache and everywhere | last 4 |
+| Game and Resolve | V-Cache and freq | CPUs 24-31 |
+| Game and Blender | V-Cache and everywhere | CPUs 24-31 |
 | None | – | where it was |
 
 The rest moves only when the set of taken cores changes: when a main program
@@ -106,7 +98,7 @@ the first change, so however often the rest moves, it gets that back.
 
 Each is a pull request of its own, tested and useful by itself.
 
-1. **Numbers and `last-N`.** `topology/group.rs`, the messages, `validate`,
+1. **CPU numbers.** `topology/group.rs`, the messages, `validate`,
    documentation. Nothing changes for files without them.
 2. **`main` and `free`.** `config/parse.rs`, `engine.rs`. The place of the
    rest is worked out from the main programs that run, no longer once when the
@@ -122,15 +114,7 @@ Each is a pull request of its own, tested and useful by itself.
      The map shows the share of busy time, as with a single group.
    - The words lose the game: the lamp **game** becomes **main**, and alerts
      name the program.
-4. **Add program** in the menu of the icon: a list of running programs with a
-   window, then where to run it (V-Cache, freq or all cores).
-   - The tray runs with administrator rights and does not write the
-     configuration. It starts `corelane add` without them, as for a new skin.
-   - The new rule goes above the others, because the first match decides.
-     Comments and everything else in the file stay as they are. The result is
-     checked before it replaces the file.
-   - Then the tray reads the configuration again by itself.
-5. **README and examples** for rendering, video and music next to games. Only
+4. **README and examples** for rendering, video and music next to games. Only
    what was measured is claimed.
 
 ## To find out
@@ -143,6 +127,13 @@ Each is a pull request of its own, tested and useful by itself.
   on four busy cores. Their names have to be looked up, not guessed.
 
 ## Later
+
+- **A window to set it all up.** It lists the running processes. There one
+  ticks the CPUs of a program, puts it into a group or marks it as a main
+  program, without editing the file. The tray runs with administrator rights
+  and does not write the configuration, so a program without them has to, as
+  for a new skin. Comments and everything else in the file stay as they are,
+  and the result is checked before it replaces the file.
 
 - **Only while it works.** Blender may be open all day. The rest would make
   room only while the program keeps the processor busy.

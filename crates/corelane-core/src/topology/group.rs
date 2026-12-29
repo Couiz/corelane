@@ -3,7 +3,8 @@
 //! A configuration names cores by role (`cache`, `p-cores`, ...) instead of
 //! by number. The same configuration then picks the matching cores on any
 //! processor, and reports that a group is unavailable on a processor that has
-//! no such cores rather than guessing.
+//! no such cores rather than guessing. Who wants exactly these processors
+//! and no others can name them by their numbers as well.
 //!
 //! Groups are defined by how a processor is built (cache sizes, efficiency
 //! classes, the order Windows lists processors in), not by how fast its
@@ -41,6 +42,72 @@ pub enum Group {
     /// `e-cores`: every processor that is not in `p-cores`. Available exactly
     /// when `p-cores` is.
     ECores,
+    /// `2-15`, `0-7,16-23`: the logical processors with these numbers, which
+    /// are the ones Task Manager shows. Available where the processor has
+    /// all of them.
+    Cpus(Cpus),
+}
+
+/// Numbers of logical processors, of which there is at least one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cpus(u64);
+
+impl Cpus {
+    /// Reads numbers and ranges of them, separated by commas. Spaces around
+    /// them do not matter, nor does their order.
+    fn parse(text: &str) -> Option<Self> {
+        let number = |text: &str| {
+            let digits = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+            text.parse::<u32>()
+                .ok()
+                .filter(|n| digits && *n < u64::BITS)
+        };
+        let mut mask = 0_u64;
+        for part in text.split(',') {
+            let (first, last) = match part.split_once('-') {
+                Some((first, last)) => (number(first.trim())?, number(last.trim())?),
+                None => (number(part.trim())?, number(part.trim())?),
+            };
+            if first > last {
+                return None;
+            }
+            mask |= (first..=last).fold(0, |mask, n| mask | 1_u64 << n);
+        }
+        Some(Self(mask))
+    }
+
+    fn numbers(self) -> impl Iterator<Item = usize> {
+        (0..64).filter(move |n| self.0 >> n & 1 == 1)
+    }
+
+    fn has(self, index: u8) -> bool {
+        self.0.checked_shr(index.into()).unwrap_or(0) & 1 == 1
+    }
+}
+
+impl fmt::Display for Cpus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&ranges(self.numbers()))
+    }
+}
+
+/// Writes ascending numbers compactly, for example `0-3,8,10`.
+pub(crate) fn ranges(numbers: impl IntoIterator<Item = usize>) -> String {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for n in numbers {
+        match runs.last_mut() {
+            Some((_, last)) if *last + 1 == n => *last = n,
+            _ => runs.push((n, n)),
+        }
+    }
+    let run = |(first, last): (usize, usize)| {
+        if first == last {
+            first.to_string()
+        } else {
+            format!("{first}-{last}")
+        }
+    };
+    runs.into_iter().map(run).collect::<Vec<_>>().join(",")
 }
 
 /// A core group with optional modifiers, as written in a configuration.
@@ -80,6 +147,7 @@ impl fmt::Display for GroupExpr {
             Group::Ccd(n) => write!(f, "ccd{n}")?,
             Group::PCores => f.write_str("p-cores")?,
             Group::ECores => f.write_str("e-cores")?,
+            Group::Cpus(cpus) => write!(f, "{cpus}")?,
         }
         if self.no_smt {
             write!(f, ":{NO_SMT}")?;
@@ -96,6 +164,8 @@ impl fmt::Display for GroupExpr {
 pub enum ParseGroupError {
     /// The group name is not one corelane knows.
     UnknownGroup(String),
+    /// It begins like the numbers of processors, but is not.
+    BadNumbers(String),
     /// The modifier after a `:` is not one corelane knows.
     UnknownModifier(String),
     /// The same modifier appears twice.
@@ -108,7 +178,12 @@ impl fmt::Display for ParseGroupError {
             Self::UnknownGroup(name) => write!(
                 f,
                 "unknown core group '{name}' (expected all, cache, freq, ccdN, \
-                 p-cores or e-cores)"
+                 p-cores, e-cores or CPU numbers such as 0-15)"
+            ),
+            Self::BadNumbers(text) => write!(
+                f,
+                "'{text}' are no CPU numbers (expected numbers from 0 to 63 and ranges, \
+                 such as 2-15 or 0-7,16-23)"
             ),
             Self::UnknownModifier(name) => {
                 write!(
@@ -135,6 +210,9 @@ impl FromStr for GroupExpr {
             "freq" => Group::Freq,
             "p-cores" => Group::PCores,
             "e-cores" => Group::ECores,
+            _ if name.trim_start().starts_with(|c: char| c.is_ascii_digit()) => Cpus::parse(name)
+                .map(Group::Cpus)
+                .ok_or_else(|| ParseGroupError::BadNumbers(name.to_owned()))?,
             _ => parse_ccd(name).ok_or_else(|| ParseGroupError::UnknownGroup(name.to_owned()))?,
         };
 
@@ -179,6 +257,11 @@ pub enum Unavailable {
         /// How many L3 domains the processor has.
         available: u16,
     },
+    /// The processor does not have all of the CPUs that were named.
+    NoSuchCpus(Cpus),
+    /// CPUs were named by number on a machine with several processor
+    /// groups, where each group counts its own from 0.
+    SeveralGroups,
     /// `:no-core0` removed every processor the group had.
     OnlyFirstCore,
 }
@@ -195,6 +278,10 @@ impl fmt::Display for Unavailable {
                 f,
                 "there is no L3 domain {requested}; this processor has {available}"
             ),
+            Self::NoSuchCpus(missing) => write!(f, "this processor has no CPU {missing}"),
+            Self::SeveralGroups => {
+                f.write_str("CPU numbers have no single meaning with several processor groups")
+            }
             Self::OnlyFirstCore => f.write_str("the group holds nothing but the first core"),
         }
     }
@@ -269,6 +356,18 @@ impl Topology {
                     .filter(|p| (p.efficiency_class == top_class) == want_top)
                     .collect()
             }
+            Group::Cpus(cpus) => {
+                if self.is_multi_group() {
+                    return Err(Unavailable::SeveralGroups);
+                }
+                let here = all.iter().filter(|p| p.index < 64);
+                let here = here.fold(0, |mask, p| mask | 1_u64 << p.index);
+                // Never a part of them: that is not what was asked for.
+                if cpus.0 & !here != 0 {
+                    return Err(Unavailable::NoSuchCpus(Cpus(cpus.0 & !here)));
+                }
+                all.iter().filter(|p| cpus.has(p.index)).collect()
+            }
         };
 
         if expr.no_core0 {
@@ -322,6 +421,69 @@ mod tests {
         assert_eq!(parse("e-cores"), Ok(Group::ECores.into()));
         assert_eq!(parse("ccd0"), Ok(Group::Ccd(0).into()));
         assert_eq!(parse("ccd12"), Ok(Group::Ccd(12).into()));
+    }
+
+    #[test]
+    fn parses_cpu_numbers() {
+        for (text, shown) in [
+            ("0-15", "0-15"),
+            ("2-15", "2-15"),
+            ("4", "4"),
+            ("63", "63"),
+            ("0-63", "0-63"),
+            ("0-7,16-23", "0-7,16-23"),
+            ("16-23, 0-7", "0-7,16-23"),
+            (" 0 - 3 ,4", "0-4"),
+            ("3,1,3", "1,3"),
+            ("0-15:no-smt", "0-15:no-smt"),
+        ] {
+            assert_eq!(parse(text).unwrap().to_string(), shown);
+            assert_eq!(parse(shown), parse(text));
+        }
+        for text in [
+            "64",
+            "0-64",
+            "15-2",
+            "1-",
+            "1,,2",
+            "1,",
+            "1--2",
+            "1-2-3",
+            "1.5",
+            "2x",
+            "0x10",
+            "1 2",
+            "1-cache",
+            "99999999999",
+        ] {
+            let bad = ParseGroupError::BadNumbers(text.to_owned());
+            assert_eq!(parse(text), Err(bad), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn cpu_numbers_are_those_of_task_manager() {
+        let topology = testing::ryzen_9950x3d();
+        assert_eq!(indices(&topology, "2-15"), Ok(range(2..16)));
+        assert_eq!(
+            indices(&topology, "2-15"),
+            indices(&topology, "cache:no-core0")
+        );
+        assert_eq!(indices(&topology, "0-15:no-smt"), Ok(evens(0..16)));
+        assert_eq!(indices(&topology, "31,3"), Ok(vec![3, 31]));
+        // All of them or none.
+        let missing = |text: &str| {
+            let Err(Unavailable::NoSuchCpus(cpus)) = indices(&topology, text) else {
+                panic!("{text}");
+            };
+            cpus.to_string()
+        };
+        assert_eq!(missing("16-40"), "32-40");
+        assert_eq!(missing("0,63"), "63");
+        assert_eq!(
+            indices(&testing::two_groups(), "0-3"),
+            Err(Unavailable::SeveralGroups)
+        );
     }
 
     #[test]
@@ -576,7 +738,7 @@ mod tests {
     #[test]
     fn every_resolved_selection_is_non_empty() {
         let groups = [
-            "all", "cache", "freq", "ccd0", "ccd1", "ccd2", "p-cores", "e-cores",
+            "all", "cache", "freq", "ccd0", "ccd1", "ccd2", "p-cores", "e-cores", "0", "0-3",
         ];
         for topology in testing::all() {
             for group in groups {

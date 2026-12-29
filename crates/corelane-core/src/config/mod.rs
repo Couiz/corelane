@@ -15,9 +15,10 @@
 //! Rules are tried from top to bottom and the first one that matches a
 //! program decides where it runs. `[background]` is for every program that
 //! no rule matched. `[hotkeys]` names key combinations that pause corelane
-//! or have the file read again. Cores are named by role rather than by number (see
-//! [`GroupExpr`]), so one file works on different processors; a rule whose
-//! groups do not exist on a processor does nothing there.
+//! or have the file read again. Cores are named by role (see
+//! [`GroupExpr`]), so that one file works on different processors, or by
+//! number; a rule whose groups do not exist on a processor does nothing
+//! there.
 //!
 //! The file is untrusted input: it may have been downloaded, and the process
 //! reading it may be elevated. Its size is capped, a key that is not
@@ -32,7 +33,7 @@ mod parse;
 mod pattern;
 mod plan;
 
-pub use error::{ConfigError, ConfigErrorKind, Section};
+pub use error::{ConfigError, ConfigErrorKind, Section, SyntaxHint};
 #[cfg(windows)]
 pub use file::elevated_from_limited;
 pub use file::{ReadError, read, read_own, read_own_up_to, read_up_to};
