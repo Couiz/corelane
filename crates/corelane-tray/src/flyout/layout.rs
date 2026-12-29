@@ -337,9 +337,12 @@ impl Builder<'_> {
         if self.theme.style.stripes {
             self.stripes(name, ink, ends);
         } else {
-            // Beside the sign of the program in the first window.
-            let left = if self.y == 0 { ends.0 + 7 } else { LEFT };
-            self.letters(name, self.px(left), self.y + self.px(8), ink);
+            let mut left = self.px(LEFT);
+            if self.y == 0 {
+                // Beside the sign of the program.
+                left += Sign::Chip.size().0 * self.px(1) + self.px(5);
+            }
+            self.letters(name, left, self.y + self.px(8), ink);
         }
         self.y = self.head(self.y) + after;
     }
@@ -471,15 +474,17 @@ impl Builder<'_> {
 
     fn main(&mut self, scene: &Scene) {
         self.open(NAME, self.theme.colours.title, (19, 293));
-        let one = self.px(1);
-        let [gold, ..] = self.theme.colours.stripes;
-        let ink = if self.theme.style.stripes {
-            gold
+        if self.theme.style.stripes {
+            let [gold, ..] = self.theme.colours.stripes;
+            let center = self.px(4) + 7 * self.px(1) / 2;
+            self.sign(Sign::Mark, self.px(6), center, gold);
         } else {
-            self.theme.colours.text
-        };
-        let center = self.px(4) + 7 * one / 2;
-        self.sign(Sign::Mark, self.px(6), center, ink);
+            // In line with the screens below, and with the name, whose
+            // letters are centred half a pixel of the skin lower.
+            let ink = self.theme.colours.text;
+            let center = self.px(8) + self.px(1) / 2;
+            self.sign(Sign::Chip, self.px(LEFT), center, ink);
+        }
         self.clock(scene);
         let left = self.px(112);
         let right = self.px(RIGHT);
@@ -866,7 +871,9 @@ impl Builder<'_> {
             }
             let rect = Rect::new(x, self.y, width, height);
             let ink = self.press(rect, action, down, works);
-            let push = if down { self.px(1) } else { 0 };
+            // A flat key does not sink, so its sign stays where it is.
+            let sunk = down && self.theme.style.raised;
+            let push = if sunk { self.px(1) } else { 0 };
             let left = x + (width - sign.size().0 * self.px(1)) / 2 + push;
             self.sign(sign, left, self.y + height / 2 + push, ink);
             x += width;
@@ -2043,6 +2050,32 @@ pub(super) mod tests {
         }
         let classic = panel(&frame(reading()));
         assert!(!classic.shapes.iter().any(|s| s.pattern == Pattern::Dashes));
+    }
+
+    #[test]
+    fn signs_are_in_line_in_the_flat_skin() {
+        let scene = look(BuiltIn::Corelane, &frame(reading()));
+        for dpi in [96, 120, 144, 192] {
+            let shown = super::layout(&scene, dpi, Interaction::default(), &Fixed(dpi));
+            let sign = |sign: Sign| {
+                let same = |s: &&Shape| s.pattern == Pattern::Pixels(sign.rows());
+                shown.shapes.iter().find(same).unwrap().rect
+            };
+            // The key that is held down is flat, so its sign does not sink.
+            let (go, rest) = (sign(Sign::Go), sign(Sign::Rest));
+            assert_eq!((go.y, go.h), (rest.y, rest.h), "at {dpi}");
+            // The processor stands over the screens, level with the name.
+            let chip = sign(Sign::Chip);
+            assert_eq!(chip.x, scale(LEFT, dpi));
+            let name = pixel::letter((Letters::Visitor, false), 'C').unwrap();
+            let first = |s: &&Shape| s.pattern == Pattern::Pixels(name.rows);
+            let name = shown.shapes.iter().find(first).unwrap().rect;
+            assert_eq!(chip.y - name.y, name.bottom() - chip.bottom());
+            assert_eq!(name.x, chip.right() + scale(5, dpi));
+        }
+        let shown = panel(&frame(reading()));
+        let chip = Pattern::Pixels(Sign::Chip.rows());
+        assert!(!shown.shapes.iter().any(|s| s.pattern == chip));
     }
 
     #[test]

@@ -173,8 +173,10 @@ pub(super) fn lit(rows: Rows, x: i32, y: i32) -> bool {
 /// Small pictures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sign {
-    /// The mark of the program: a load that comes and goes.
+    /// The mark of the program between stripes: a load that comes and goes.
     Mark,
+    /// The mark of the program beside a plain title: a processor.
+    Chip,
     /// The game runs.
     Play,
     /// Paused.
@@ -201,6 +203,9 @@ impl Sign {
     pub(super) fn rows(self) -> Rows {
         match self {
             Self::Mark => "..###.... ..#.#.... ..#.#.... ###.#.### ....#.#.. ....#.#.. ....###..",
+            Self::Chip => {
+                "..#.#.#.. .#######. ##.....## .#.###.#. ##.###.## .#.###.#. ##.....## .#######. ..#.#.#.."
+            }
             Self::Play => "#.... ##... ###.. ####. ##### ####. ###.. ##... #....",
             Self::Pause => {
                 "###..### ###..### ###..### ###..### ###..### ###..### ###..### ###..###"
@@ -369,6 +374,7 @@ mod tests {
     fn signs_are_rectangles() {
         for sign in [
             Sign::Mark,
+            Sign::Chip,
             Sign::Play,
             Sign::Pause,
             Sign::Parked,
@@ -378,6 +384,7 @@ mod tests {
             Sign::Go,
             Sign::Rest,
             Sign::Eject,
+            Sign::Again,
         ] {
             let wide = usize::try_from(sign.size().0).unwrap();
             assert!(sign.rows().split(' ').all(|row| row.len() == wide));
