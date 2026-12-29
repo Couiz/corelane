@@ -439,14 +439,21 @@ struct Frame {
 #[derive(Clone, Debug, PartialEq)]
 struct Pressed {
     action: Action,
-    /// What it would have put right.
+    /// What that means now: the key that pauses also goes on again.
+    wanted: Option<model::Action>,
+    /// What it would put right.
     repair: Option<Repair>,
 }
 
 impl Pressed {
-    fn on(action: Action, repair: Option<&Repair>) -> Self {
+    fn on(action: Action, status: &Status, repair: Option<&Repair>) -> Self {
+        let wanted = wanted(action, status);
         let repair = repair.filter(|_| action == Action::Fix).cloned();
-        Self { action, repair }
+        Self {
+            action,
+            wanted,
+            repair,
+        }
     }
 }
 
@@ -1064,6 +1071,11 @@ impl App {
                 i16::from_le_bytes([c, d]).into(),
             )
         };
+        let pressed = || {
+            let action = hit()?;
+            let status = self.shared.status();
+            Some(Pressed::on(action, &status, frame.repair.as_ref()))
+        };
         match message {
             WM_PAINT => popup.paint(),
             WM_TIMER if wparam == MOTION => {
@@ -1095,7 +1107,7 @@ impl App {
             // was meant for it.
             WM_LBUTTONDOWN if self.watch_front() => {}
             WM_LBUTTONDOWN => {
-                let on = hit().map(|action| Pressed::on(action, frame.repair.as_ref()));
+                let on = pressed();
                 if on.is_none() {
                     popup.grab(&frame);
                 }
@@ -1127,9 +1139,8 @@ impl App {
             }
             WM_LBUTTONUP if popup.release() => {}
             WM_LBUTTONUP => {
-                let pressed = popup.pressed.take();
-                let on = hit().map(|action| Pressed::on(action, frame.repair.as_ref()));
-                if on.is_some() && on == pressed {
+                let before = popup.pressed.take();
+                if before.is_some() && before == pressed() {
                     self.activate(hit());
                 }
             }
@@ -1231,13 +1242,16 @@ mod tests {
             enabled: true,
         };
         let (render, encode) = (repair("Render"), repair("Encode"));
-        let on = |action, repair| Pressed::on(action, Some(repair));
+        let on = |action, repair| Pressed::on(action, &Status::Running, Some(repair));
         assert_eq!(on(Action::Fix, &render), on(Action::Fix, &render));
         // Another program has the wrong cores by now.
         assert_ne!(on(Action::Fix, &render), on(Action::Fix, &encode));
         // Which is nothing to the other keys.
         assert_eq!(on(Action::Pin, &render), on(Action::Pin, &encode));
         assert_ne!(on(Action::Pause, &render), on(Action::Open, &render));
+        // Paused by the hotkey meanwhile: now it would go on again.
+        let paused = Pressed::on(Action::Pause, &Status::Paused, None);
+        assert_ne!(on(Action::Pause, &render), paused);
     }
 
     #[test]

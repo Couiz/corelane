@@ -160,10 +160,16 @@ impl BenchView {
             };
             Fix::Failed { name, whys }
         } else {
-            self.monitor.repaired(match what.owner {
-                Owner::Apps => Alert::Contention,
-                Owner::Game => Alert::Spill,
-            });
+            let game = self.reading.as_ref().and_then(|r| r.game.as_ref());
+            let (alert, sets) = match what.owner {
+                Owner::Apps => (Alert::Contention, game.map(|game| &game.app_sets)),
+                Owner::Game => (Alert::Spill, game.map(|game| &game.game_sets)),
+            };
+            // By now it may be about another program, which this did not move.
+            let mut now = sets.into_iter().flat_map(Assignment::offenders);
+            if now.all(|one| what.offenders.contains(&one.process)) {
+                self.monitor.repaired(alert);
+            }
             Fix::Idle
         };
         first
@@ -424,11 +430,12 @@ fn marks(
             .collect();
         mark(Owner::Game, false, cells);
     }
+    let apart = game.and_then(|game| game.apart);
     if let Some(Assignment::Known {
         assigned, extra, ..
     }) = game.map(|game| &game.app_sets)
     {
-        if aside {
+        if aside && apart.is_none() {
             mark(Owner::Apps, false, assigned.clone());
         } else if finding == Finding::Alert(Alert::Contention) {
             mark(Owner::Apps, true, extra.clone());
@@ -436,7 +443,7 @@ fn marks(
     }
     // Beside a main program on parts of both banks, they have the rest of
     // both.
-    if !aside && let Some(apart) = game.and_then(|game| game.apart) {
+    if let Some(apart) = apart {
         let cells = cores.iter().map(|core| apart.has(core.number)).collect();
         mark(Owner::Apps, false, cells);
     }
@@ -1093,7 +1100,8 @@ pub(crate) mod tests {
         game.apart = Some(Cores::of([0, 15]));
         let banks = frame(r).banks;
         assert_eq!(of(&banks[0])[1], (Owner::Apps, only(0)));
-        assert_eq!(of(&banks[1]).len(), 2);
+        // Not what both may use.
+        assert_eq!(of(&banks[1])[1], (Owner::Apps, only(7)));
         // What counts is where it may run, not what its rule asks for: a hard
         // affinity may leave less, or even the other bank.
         let marked = |cores| {
@@ -1375,6 +1383,15 @@ pub(crate) mod tests {
         assert_eq!(failure(1, 1), same);
         assert_eq!(failure(2, 1), same);
         assert_eq!(failure(1, 7), None);
+        // A repair that worked does not hide that others are astray by now.
+        let mut bench = BenchView::default();
+        take(&mut bench, contention(1));
+        let now = Instant::now();
+        let button = compose(&Status::Running, &bench, now).repair.unwrap();
+        assert!(bench.begin(&button, now));
+        bench.reading = Some(contention(2));
+        assert_eq!(bench.answer(&[result(Reassertion::Verified)]), None);
+        assert_ne!(bench.monitor.shown(), Finding::None);
         // Each process has a reason of its own.
         let mut bench = BenchView::default();
         take(&mut bench, contention(2));

@@ -7,7 +7,7 @@ use std::sync::{Arc, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use corelane_core::engine::Roster;
+use corelane_core::engine::{Member, Roster};
 use corelane_core::meter::{CoreMap, CpuTimes, Load, Reading, Sampler, Tick, processor_times};
 use corelane_core::process::{ProcessError, ProcessKey, System};
 use corelane_core::topology;
@@ -115,6 +115,8 @@ pub(super) struct Bench {
     pub(super) stale: bool,
     /// There was a pause since the last sample was begun.
     lapsed: bool,
+    /// There was a pause, and the engine has not placed every program again.
+    resuming: bool,
     /// Whether to look at the cores between two samples.
     pub(super) bars: Bars,
     /// The core map was opened, and nobody has looked for the program in
@@ -144,9 +146,11 @@ impl Bench {
                 // Also if it is over before the sample is.
                 self.stale = true;
                 self.lapsed = true;
+                self.resuming = true;
             }
             Status::Starting | Status::Stopped(_) => {
                 self.reset = true;
+                self.resuming = false;
                 self.view.rest();
             }
         }
@@ -182,15 +186,13 @@ impl Bench {
         }
         // What was found about a program that belongs elsewhere now does not
         // hold, and a repair would not do what its key says.
-        let members = |roster: &Roster| {
-            let all = roster.games.iter().chain(&roster.apps);
-            all.map(|m| (m.process, m.target.clone())).collect()
-        };
-        let old: BTreeMap<_, _> = members(&self.roster);
-        let new: BTreeMap<_, _> = members(&roster);
-        let moved = |(process, target)| new.get(process).is_some_and(|now| now != target);
-        if old.iter().any(moved) {
+        if moved(&self.roster, &roster) {
             self.view.monitor.fixed();
+        }
+        // The samples since the pause ended are from before that.
+        if std::mem::take(&mut self.resuming) {
+            self.stale = true;
+            self.lapsed = true;
         }
         self.roster = roster;
     }
@@ -350,16 +352,30 @@ impl Glance {
     }
 }
 
+/// Whether a process that is in both belongs on other cores now.
+fn moved(old: &Roster, new: &Roster) -> bool {
+    fn all(roster: &Roster) -> impl Iterator<Item = &Member> {
+        roster.games.iter().chain(&roster.apps)
+    }
+    let targets: BTreeMap<_, _> = all(new).map(|m| (m.process, &m.target)).collect();
+    all(old).any(|m| targets.get(&m.process).is_some_and(|now| **now != m.target))
+}
+
 /// Whether a process is still there. One that will not say is.
 fn is_there(process: ProcessKey) -> bool {
-    match System.key(process.pid) {
-        Ok(now) => now == process,
+    // Not just its key, which one that ended has while somebody holds on to it.
+    match System.details(process.pid) {
+        Ok(now) => now.process == process,
         Err(error) => error != ProcessError::Gone,
     }
 }
 
-fn measure(sampler: &mut Sampler, roster: &Roster, poke: bool) -> Result<Option<Reading>, String> {
-    let keys = sampler.requests(roster, poke);
+fn measure(
+    sampler: &mut Sampler,
+    roster: &Roster,
+    (poke, open): (bool, bool),
+) -> Result<Option<Reading>, String> {
+    let keys = sampler.requests(roster, poke, open);
     let before = processor_times().map_err(|e| e.to_string())?;
     let measured = keys.into_iter().map(|k| (k, System.measure(k))).collect();
     let after = processor_times().map_err(|e| e.to_string())?;
@@ -412,7 +428,7 @@ fn run(shared: &Shared) {
         gone.retain(|process| !is_there(*process));
         let appearance = Appearance::probe();
         let found = match (&mut sampler, mode.measures()) {
-            (Some(s), true) => match measure(s, &roster, poke) {
+            (Some(s), true) => match measure(s, &roster, (poke, open)) {
                 Ok(reading) => {
                     problem = None;
                     Ok(reading)
@@ -558,7 +574,6 @@ mod tests {
 
     #[test]
     fn a_pause_keeps_the_cores_and_the_games_but_a_stop_does_not() {
-        use corelane_core::engine::Member;
         use corelane_core::process::ProcessKey;
         let game = Roster {
             games: vec![Member {
@@ -601,7 +616,6 @@ mod tests {
 
     #[test]
     fn a_program_that_belongs_elsewhere_now_is_judged_anew() {
-        use corelane_core::engine::Member;
         use corelane_core::process::CpuSetIds;
         let app = |target: u32| Roster {
             apps: vec![Member {
@@ -642,6 +656,13 @@ mod tests {
         bench.begin();
         assert!(bench.lapsed);
         bench.prepare(&mut None, &mut None);
+        assert!(!bench.lapsed && bench.keeps(Mode::Running));
+        // Only now is every program where it belongs again.
+        bench.enrol(Roster::default());
+        assert!(bench.lapsed && !bench.keeps(Mode::Running));
+        bench.begin();
+        bench.prepare(&mut None, &mut None);
+        bench.enrol(Roster::default());
         assert!(!bench.lapsed && bench.keeps(Mode::Running));
     }
 

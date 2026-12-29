@@ -493,8 +493,10 @@ impl Sampler {
         })
     }
 
-    /// Which keys to open this pass. A poke forces fresh app defaults.
-    pub fn requests(&self, roster: &Roster, poke: bool) -> Vec<ProcessKey> {
+    /// Which keys to open this pass. A poke forces fresh app defaults. On a
+    /// single bank those are for the marks of the core map and nothing else,
+    /// so they are only asked for while it is open.
+    pub fn requests(&self, roster: &Roster, poke: bool, open: bool) -> Vec<ProcessKey> {
         if roster.games.is_empty() {
             return Vec::new();
         }
@@ -503,7 +505,7 @@ impl Sampler {
         let sides = self.sides(home, roster);
         let apps = Self::managed(roster, sides.filter(|_| home != Home::Both)).filter(|m| {
             if all {
-                return true;
+                return open || sides.is_some();
             }
             let (Some(Sides { own, .. }), Some(target), Some(Ok(read))) =
                 (sides, &m.target, self.latest.get(&m.process))
@@ -677,7 +679,7 @@ mod tests {
             ])
         };
         assert!(tick(&mut s, 0, &r, &measures(0)).is_none());
-        assert_eq!(s.requests(&r, false), [key(1), key(2)]);
+        assert_eq!(s.requests(&r, false, true), [key(1), key(2)]);
         let reading = tick(&mut s, 10, &r, &measures(10)).unwrap();
         assert!(!reading.upper.first().unwrap().parked);
         assert!(reading.lower.first().unwrap().parked);
@@ -799,7 +801,16 @@ mod tests {
         };
         for map in [two, CoreMap::One(one)] {
             let mut s = Sampler::new(map);
-            assert_eq!(s.requests(&r, false), [key(1), key(2)]);
+            assert_eq!(s.requests(&r, false, true), [key(1), key(2)]);
+            let closed = s.requests(&r, false, false);
+            assert_eq!(
+                closed.len(),
+                if s.sides(Home::Both, &r).is_some() {
+                    2
+                } else {
+                    1
+                }
+            );
             let mut look = |t: u64, m: &Measurements| {
                 let times = |user| {
                     [CpuTimes {
@@ -835,10 +846,10 @@ mod tests {
         let m = |t| BTreeMap::from([(key(1), Ok(read(t, &[0]))), (key(2), Ok(read(t, &[2])))]);
         tick(&mut s, 0, &r, &m(0));
         tick(&mut s, 10, &r, &m(10));
-        assert_eq!(s.requests(&r, false), [key(1)]);
+        assert_eq!(s.requests(&r, false, true), [key(1)]);
         s.lapse();
         // The apps are asked again too.
-        assert_eq!(s.requests(&r, false), [key(1), key(2), key(3)]);
+        assert_eq!(s.requests(&r, false, true), [key(1), key(2), key(3)]);
         let reading = tick(&mut s, 20, &r, &m(20)).unwrap();
         assert_eq!(reading.upper.first().unwrap().load.busy, 20);
         let game = reading.game.unwrap();
@@ -951,7 +962,7 @@ mod tests {
             ])
         };
         assert!(tick(&mut s, 0, &r, &measures(0)).is_none());
-        assert_eq!(s.requests(&r, false), [key(10), key(2)]);
+        assert_eq!(s.requests(&r, false, true), [key(10), key(2)]);
         let game = tick(&mut s, 10, &r, &measures(10)).unwrap().game.unwrap();
         // One app may use this bank, by a rule of its own.
         assert_eq!((game.home, game.shared), (Home::Lower, true));
@@ -977,7 +988,7 @@ mod tests {
         let m = BTreeMap::from([(key(10), Ok(read(1, &[]))), (key(3), Ok(read(1, &[0, 2])))]);
         tick(&mut s, 40, &r, &m);
         s.cycle = 0;
-        assert_eq!(s.requests(&r, false), [key(10)]);
+        assert_eq!(s.requests(&r, false, true), [key(10)]);
 
         // Or the upper ones, if it was moved there.
         let mut r = r;
@@ -1033,18 +1044,18 @@ mod tests {
             (key(2), Ok(read(1, &[2]))),
             (key(3), Err(ProcessError::Denied)),
         ]);
-        assert_eq!(s.requests(&r, false), [key(1), key(2), key(3)]);
+        assert_eq!(s.requests(&r, false, true), [key(1), key(2), key(3)]);
         tick(&mut s, 0, &r, &m);
-        assert_eq!(s.requests(&r, true), [key(1), key(2)]);
+        assert_eq!(s.requests(&r, true, true), [key(1), key(2)]);
         for t in [10, 20, 30] {
-            assert_eq!(s.requests(&r, false), [key(1)]);
+            assert_eq!(s.requests(&r, false, true), [key(1)]);
             let game = tick(&mut s, t, &r, &BTreeMap::new()).unwrap().game.unwrap();
             assert_eq!(game.app_sets, Assignment::Unknown);
         }
-        assert_eq!(s.requests(&r, false), [key(1), key(2)]);
+        assert_eq!(s.requests(&r, false, true), [key(1), key(2)]);
         tick(&mut s, 40, &Roster::default(), &BTreeMap::new());
-        assert_eq!(s.requests(&r, false), [key(1), key(2), key(3)]);
-        assert_eq!(s.requests(&Roster::default(), false), []);
+        assert_eq!(s.requests(&r, false, true), [key(1), key(2), key(3)]);
+        assert_eq!(s.requests(&Roster::default(), false, true), []);
     }
 
     #[test]

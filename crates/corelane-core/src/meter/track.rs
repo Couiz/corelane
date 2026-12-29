@@ -1,8 +1,8 @@
 use super::{Alert, Finding, Home, Reading, judge};
 use crate::process::Image;
 
-/// After how many samples without the time of the program nothing is left of
-/// what the ones before said.
+/// After how many samples that say nothing about where the program ran nothing
+/// is left of what the ones before said.
 const SILENT: u8 = 10;
 
 /// Something that has to be the same three times in a row to be believed,
@@ -50,7 +50,8 @@ pub struct Monitor {
     parked: Settled<bool>,
     /// Everything else, which is not.
     placement: Settled<Finding>,
-    /// Samples in a row without that time.
+    /// Samples in a row that say nothing about the placement: without that
+    /// time, or with parked cores.
     silent: u8,
     home: Home,
     program: Option<Image>,
@@ -85,11 +86,9 @@ impl Monitor {
             // park now and then do not hold up the end of an alert, though.
             self.placement.count = 0;
         }
-        if game.g.is_some() {
+        if game.g.is_some() && !parked {
             self.silent = 0;
-            if !parked {
-                self.placement.take(next);
-            }
+            self.placement.take(next);
         } else {
             self.silent = self.silent.saturating_add(1);
             if self.silent >= SILENT {
@@ -274,6 +273,26 @@ mod tests {
         }];
         for reading in [&busy, &busy, &parked, &busy] {
             m.take(reading);
+        }
+        assert_eq!(m.shown(), Finding::None);
+    }
+
+    #[test]
+    fn samples_that_say_nothing_in_turns_do_not_keep_an_alert() {
+        use super::super::{CoreReading, Load};
+        let mut m = Monitor::default();
+        three(&mut m, &interval(80, 40, Some(100)));
+        let mut parked = interval(80, 40, Some(100));
+        parked.lower = vec![CoreReading {
+            number: 8,
+            load: Load::default(),
+            parked: true,
+        }];
+        let silent = interval(80, 40, None);
+        for _ in 0..SILENT / 2 {
+            assert_eq!(m.shown(), Finding::Alert(Alert::Spill));
+            m.take(&parked);
+            m.take(&silent);
         }
         assert_eq!(m.shown(), Finding::None);
     }
