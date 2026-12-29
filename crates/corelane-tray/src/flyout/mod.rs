@@ -6,6 +6,7 @@ mod layout;
 mod pixel;
 mod place;
 mod visitor;
+mod visitor_large;
 
 pub use draw::{Pattern, Shape, paint, repaint};
 pub use layout::{Interaction, Measure, layout, scale};

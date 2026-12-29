@@ -92,6 +92,12 @@ A second colour that you leave out is worked out from the first.
 
 The icon has darker colours on a light taskbar. They are worked out from the others. To choose them yourself, set `bars` (1 to 16 colours), `cap`, `alert` or `stopped` here.
 
+## Size of the letters
+
+Right-click the icon and choose **Skin**, **Large letters** to change between the larger and the smaller letters. The larger ones are what you get at first. The choice is yours and not that of a skin: it stays when you change skins, and holds for every skin with `letters = "visitor"`. The classic letters have one size.
+
+At some scales of the screen, such as 150%, the letters are as large as there is room for either way. Numbers of cores are smaller where many cores are in one row.
+
 ## Check a skin
 
 ```powershell

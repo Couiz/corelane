@@ -25,4 +25,6 @@ fonts-aenigma: https://sources.debian.org/src/fonts-aenigma/
 What was changed for corelane in 2026: the outlines were turned into rows of
 pixels in the source file crates/corelane-tray/src/flyout/visitor.rs, small
 letters were left out, and the sign for "at least" and the letters A, C, E,
-L, N, O, S and Z with the marks of the Polish alphabet were drawn anew.
+L, N, O, S and Z with the marks of the Polish alphabet were drawn anew. In
+crates/corelane-tray/src/flyout/visitor_large.rs the letters are seven pixels
+high instead of five: strokes were made longer, and slanted ones drawn anew.

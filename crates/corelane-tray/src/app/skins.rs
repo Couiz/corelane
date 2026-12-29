@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use corelane_core::paths;
 use corelane_core::skin::files::{self, Choice};
-use corelane_core::skin::{BuiltIn, Look, MAX_PROBLEMS};
+use corelane_core::skin::{BuiltIn, Letters, Look, MAX_PROBLEMS};
 use corelane_core::text;
 
 use super::{App, By, Kind, MOST_LINES, Shared, open, unelevated};
@@ -33,6 +33,8 @@ use crate::model;
 
 /// Name of the file in the data directory.
 const CHOICE: &str = "skin";
+/// Name of the file that is there while the smaller letters are wanted.
+const SMALL: &str = "small-letters";
 /// How long the menu waits for the folder to be listed. After that it shows
 /// what was there the last time.
 const LISTING: Duration = Duration::from_millis(200);
@@ -121,6 +123,8 @@ pub(super) struct Skins {
     found: Receiver<Read>,
     choice: RefCell<Choice>,
     look: Cell<Look>,
+    /// Whether the larger letters are wanted, where a skin has two sizes.
+    large: Cell<bool>,
     /// How many times a skin was chosen. What was chosen before the last
     /// time may still be on its way, and comes too late.
     chosen: Cell<u64>,
@@ -170,6 +174,7 @@ impl Skins {
             found,
             choice: RefCell::new(choice),
             look: Cell::new(*look.look()),
+            large: Cell::new(!data.join(SMALL).exists()),
             chosen: Cell::new(0),
             taken: Cell::new(0),
             flaw: RefCell::default(),
@@ -188,6 +193,30 @@ impl Skins {
     /// What the icon and the core map look like.
     pub(super) fn look(&self) -> Look {
         self.look.get()
+    }
+
+    /// Whether the larger letters are wanted.
+    pub(super) fn large(&self) -> bool {
+        self.large.get()
+    }
+
+    /// The same, or nothing if the letters of the skin have only one size.
+    pub(super) fn size(&self) -> Option<bool> {
+        (self.look.get().style.letters == Letters::Visitor).then(|| self.large())
+    }
+
+    /// Changes to the other size, and remembers it.
+    fn resize(&self, data: &Path) -> io::Result<()> {
+        let large = !self.large.get();
+        self.large.set(large);
+        let file = data.join(SMALL);
+        if !large {
+            return fs::write(file, "");
+        }
+        match fs::remove_file(file) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
     }
 
     /// What is wrong with the skin in use, for the core map.
@@ -480,6 +509,16 @@ impl App {
         }
     }
 
+    /// Changes between the larger and the smaller letters.
+    pub(super) fn resize_letters(&self) {
+        if let Err(error) = self.skins.resize(self.shared.data.path()) {
+            self.shared.say(&format!(
+                "the size of the letters could not be kept: {error}"
+            ));
+        }
+        self.show();
+    }
+
     /// Reads the skin in use again, or says that it could not be done.
     pub(super) fn reload_skin(&self, by: By) {
         if !self.skins.read_again(&self.shared) {
@@ -577,6 +616,21 @@ mod tests {
         for other in ["", "..\\other", "a/b", &"x".repeat(1000)] {
             fs::write(folder.path().join(CHOICE), other).unwrap();
             assert_eq!(kept(&folder).choice().id(), "corelane");
+        }
+    }
+
+    #[test]
+    fn the_size_of_the_letters_is_kept_for_every_skin_that_has_two() {
+        let folder = TempDir::new("skin-letters");
+        let skins = kept(&folder);
+        for large in [true, false, true] {
+            assert_eq!(skins.size(), Some(large));
+            assert_eq!(kept(&folder).size(), Some(large));
+            let classic = Choice::BuiltIn(BuiltIn::Classic);
+            skins.put_on(classic, BuiltIn::Classic.look());
+            assert_eq!((skins.size(), skins.large()), (None, large));
+            skins.put_on(Choice::default(), BuiltIn::Corelane.look());
+            skins.resize(folder.path()).unwrap();
         }
     }
 

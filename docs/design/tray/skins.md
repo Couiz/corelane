@@ -41,7 +41,7 @@ Both are files of this same format, compiled into the program. So the format is 
 |---|---|---|
 | Look | Flat slate windows, thin lines, bars in the cyan of the corelane logo with split rows, white caps | The player of today |
 | Style | `flat`, `plain`, no glow, no dots, `split` | `raised`, `stripes`, glow, dots, `solid` |
-| Letters | Visitor TT2 BRK, 5×5 pixels | The letters of today, mostly 4×6 pixels |
+| Letters | Visitor TT2 BRK, 7×7 or 5×5 pixels | The letters of today, mostly 4×6 pixels |
 | Measure for changes | Legible, quiet, the cheapest to draw | The 2.91 base skin only, as [`flyout.md`](flyout.md) says |
 
 Four things in Classic are not as they were. The sign of the program is a processor, as in the corelane skin. The cores are counted from 0. RELOAD is gone from the keys, in both skins. And in a contrast theme of Windows the cross that closes the map no longer vanishes under the pointer.
@@ -54,7 +54,8 @@ Visitor TT2 BRK by Brian Kent (Ænigma Fonts). Its letters lie on a grid of 5×5
 
 - **Licence.** The readme allows any use, and asks for permission before a font is altered or sold. In the [copyright file of Debian's `fonts-aenigma`](https://sources.debian.org/src/fonts-aenigma/), the author agreed in 2008 that anyone may distribute his fonts, change them and base new ones on them, if changes are noted and he is credited. The letters go into a file of their own with his name, the source, the terms and a list of what was changed. The notice also comes with every release.
 - **Added by us.** `≥`, which the font lacks, and the Polish letters Ą Ć Ę Ł Ń Ś Ź Ż. Ó and `™` are redrawn. The font has capitals only. A title in any other script is still written in Arial.
-- **Many cores in one bank.** Two figures are 11 pixels wide and do not fit under 16 bars. There the numbers use the narrower classic figures, or they would turn into blocks.
+- **Two sizes.** 7×7 is what people get, and 5×5 is what the font has. The larger letters are those of the font with longer strokes, still one pixel thick, and with slanted strokes drawn anew: Windows makes them uneven or blurred at any size between 13 and 26 pixels. The size is chosen in the menu, for all skins, because it depends on eyes and screen and not on a skin. The file `small-letters` in the data directory is there while the small ones are wanted. Where a pixel of the skin is rounded up, as at 150%, only the small ones have room, and are used.
+- **Many cores in one bank.** Two small figures are 11 pixels wide and do not fit under 16 bars. There the numbers use the narrower classic figures, or they would turn into blocks.
 - **At 150%.** A pixel of a letter becomes two, while the window grows by half, so words take more of the room there. All scales are tested for overlap.
 
 ## How a person uses it
@@ -63,6 +64,7 @@ Right-click the icon, **Skin**:
 
 - **corelane**, **Classic** and every file in the skins folder, with a mark at the one in use. Choosing one changes the icon and an open map at once.
 - **New skin** makes a copy of the skin in use and opens it in the editor. A copy of a built-in skin explains every setting.
+- **Large letters** changes the size of the letters. It is grey in a skin whose letters have one size.
 - **Open skins folder**.
 
 While the map is open, saving the file shows the change within a second. A mistake keeps the last good look and says on the map which line is wrong.

@@ -1233,7 +1233,7 @@ mod tests {
     fn keys_ask_only_for_what_the_menu_offers() {
         let stopped = Status::Stopped("why".into());
         for status in [Status::Starting, Status::Running, Status::Paused, stopped] {
-            let offered = model::menu(&status, &[], &Choice::default());
+            let offered = model::menu(&status, &[], &Choice::default(), None);
             for key in [Action::Play, Action::Pause, Action::Open] {
                 if let Some(action) = wanted(key, &status) {
                     assert!(

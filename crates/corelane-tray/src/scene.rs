@@ -257,6 +257,8 @@ pub struct Scene {
     pub appearance: Appearance,
     /// The skin of both surfaces.
     pub look: Look,
+    /// Whether to use the larger letters, if the skin has two sizes.
+    pub large: bool,
     /// What is wrong with the file of the skin.
     pub flaw: Option<String>,
     /// First line.
@@ -457,6 +459,7 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
         status: status.clone(),
         appearance: bench.appearance,
         look: *BuiltIn::default().look(),
+        large: true,
         flaw: None,
         title: title.into(),
         subtitle: match status {

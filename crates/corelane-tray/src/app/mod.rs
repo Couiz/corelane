@@ -624,6 +624,19 @@ fn popup(entries: &[Entry], keys: &Hotkeys) -> Option<HMENU> {
                 let mark = if *worn { MF_CHECKED } else { 0 };
                 (MF_STRING | mark, number(Chosen::Skin(*at)), name.clone())
             }
+            Entry::LargeLetters(large) => {
+                let mark = match large {
+                    None => MF_GRAYED,
+                    Some(true) => MF_CHECKED,
+                    Some(false) => 0,
+                };
+                let action = Action::LargeLetters;
+                (
+                    MF_STRING | mark,
+                    number(Chosen::Action(action)),
+                    action.label().to_owned(),
+                )
+            }
             Entry::More(label, entries) => {
                 inner = popup(entries, keys);
                 let Some(inner) = inner else {
@@ -775,6 +788,7 @@ impl App {
         let now = Instant::now();
         let mut scene = scene::compose(&status, &view, now);
         scene.look = self.skins.look();
+        scene.large = self.skins.large();
         scene.flaw = self.skins.flaw();
         self.watch_skin();
         scene.time(SystemTime::now());
@@ -971,7 +985,7 @@ impl App {
         }
         let status = self.shared.status();
         let skins = self.skins.all();
-        let entries = model::menu(&status, &skins, &self.skins.choice());
+        let entries = model::menu(&status, &skins, &self.skins.choice(), self.skins.size());
         let chosen = choose(self.window, &entries, &self.bound.get(), x, y);
         self.busy.set(false);
         match chosen {
@@ -1018,6 +1032,7 @@ impl App {
                 }
             }
             Action::Edit => self.send(Errand::Edit),
+            Action::LargeLetters => self.resize_letters(),
             Action::NewSkin => self.send(Errand::NewSkin {
                 from: self.skins.choice().id().to_owned(),
                 chosen: self.skins.chosen(),

@@ -354,6 +354,8 @@ pub enum Action {
     Why,
     /// Open the configuration in an editor.
     Edit,
+    /// Change between the larger and the smaller letters.
+    LargeLetters,
     /// Make a skin and open it in an editor.
     NewSkin,
     /// Open the folder of the skins.
@@ -366,7 +368,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order of their numbers.
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Pause,
         Self::Resume,
         Self::Start,
@@ -377,6 +379,7 @@ impl Action {
         Self::Exit,
         Self::NewSkin,
         Self::SkinsFolder,
+        Self::LargeLetters,
     ];
 
     /// The number a menu item of this action has. Never zero, which is
@@ -394,6 +397,7 @@ impl Action {
             Self::Exit => 8,
             Self::NewSkin => 9,
             Self::SkinsFolder => 10,
+            Self::LargeLetters => 11,
         }
     }
 
@@ -414,6 +418,7 @@ impl Action {
             Self::Reload => "Re&load configuration",
             Self::Why => "&Why is it not running?",
             Self::Edit => "&Edit configuration",
+            Self::LargeLetters => "&Large letters",
             Self::NewSkin => "&New skin",
             Self::SkinsFolder => "&Open skins folder",
             Self::Activity => "Show recent &activity",
@@ -544,6 +549,9 @@ pub enum Entry {
         /// Whether it is the one in use.
         worn: bool,
     },
+    /// Whether the letters are the larger ones, or nothing if the skin in use
+    /// has letters of one size only.
+    LargeLetters(Option<bool>),
     /// More of the menu behind one item, with what that says.
     More(&'static str, Vec<Self>),
 }
@@ -564,10 +572,11 @@ fn word(status: &Status) -> &'static str {
     }
 }
 
-/// The menu for a status, top to bottom, with these skins to choose from and
-/// the one in use.
+/// The menu for a status, top to bottom, with these skins to choose from,
+/// the one in use, and whether its letters are the larger ones, if they come
+/// in two sizes.
 #[must_use]
-pub fn menu(status: &Status, skins: &[Choice], worn: &Choice) -> Vec<Entry> {
+pub fn menu(status: &Status, skins: &[Choice], worn: &Choice, large: Option<bool>) -> Vec<Entry> {
     let mut wardrobe: Vec<_> = (0..)
         .zip(skins)
         .map(|(at, skin)| Entry::Skin {
@@ -577,6 +586,8 @@ pub fn menu(status: &Status, skins: &[Choice], worn: &Choice) -> Vec<Entry> {
         })
         .collect();
     wardrobe.extend([
+        Entry::Separator,
+        Entry::LargeLetters(large),
         Entry::Separator,
         Entry::Item(Action::NewSkin),
         Entry::Item(Action::SkinsFolder),
@@ -704,7 +715,7 @@ mod tests {
     }
 
     fn plain_menu(status: &Status) -> Vec<Entry> {
-        menu(status, &[], &Choice::default())
+        menu(status, &[], &Choice::default(), Some(true))
     }
 
     fn items(status: &Status) -> Vec<Action> {
@@ -1341,7 +1352,7 @@ mod tests {
         }
         assert_eq!(Chosen::from_id(0), None);
         assert_eq!(Action::from_id(0), None);
-        assert_eq!(Action::from_id(11), None);
+        assert_eq!(Action::from_id(12), None);
     }
 
     #[test]
@@ -1388,6 +1399,7 @@ mod tests {
             for entry in menu {
                 let label = match entry {
                     Entry::Item(action) => action.label(),
+                    Entry::LargeLetters(_) => Action::LargeLetters.label(),
                     Entry::More(label, inner) => {
                         check(inner);
                         label
@@ -1411,7 +1423,7 @@ mod tests {
     fn the_skins_are_behind_one_item_with_a_mark_at_the_one_in_use() {
         let skins = ["classic", "Salt & Pepper"].map(|id| Choice::from_id(id).unwrap());
         for (worn, marks) in [(&skins[1], [false, true]), (&Choice::default(), [false; 2])] {
-            let menu = menu(&Status::Running, &skins, worn);
+            let menu = menu(&Status::Running, &skins, worn, Some(true));
             let more = menu.iter().find_map(|entry| match entry {
                 Entry::More(_, inner) => Some(inner),
                 _ => None,
@@ -1422,11 +1434,12 @@ mod tests {
                 worn,
             };
             assert_eq!(
-                more.unwrap()[..3],
+                more.unwrap()[..4],
                 [
                     skin(0, "Classic", marks[0]),
                     skin(1, "Salt && Pepper", marks[1]),
-                    Entry::Separator
+                    Entry::Separator,
+                    Entry::LargeLetters(Some(true)),
                 ]
             );
         }

@@ -1,14 +1,13 @@
 //! The panel in the manner of a classic player: a main window, one more for
 //! each bank of cores and a list of alerts, stacked and drawn from scratch.
 
-use super::pixel::{self, Face, Letter};
+use super::pixel::{self, Face, Letter, Set};
 use super::{Action, Display, Pattern, Rect, Shape, Sign, Style, Target, Text};
 use crate::model::Status;
 use crate::palette::{Colour, Palette};
 use crate::scene::{Bank, Mark, Owner, Repair, Scene};
 use crate::spectrum::{Level, ROWS};
 use corelane_core::meter::{Finding, Load};
-use corelane_core::skin::Letters;
 
 /// Every title bar, for the test that looks for missing letters.
 #[cfg(test)]
@@ -54,6 +53,8 @@ const LEFT: i32 = 12;
 const RIGHT: i32 = WIDTH - LEFT;
 /// Height of a line where the lettering has several.
 const LINE: i32 = 10;
+/// The same in the larger letters.
+const LARGE_LINE: i32 = 12;
 /// Where the text on a display starts.
 const INNER: i32 = LEFT + 6;
 /// Where the first bar starts, and where the last one may end.
@@ -109,10 +110,18 @@ pub fn scale(dip: i32, dpi: u32) -> i32 {
     dip.saturating_mul(factor).saturating_add(48) / 96
 }
 
+/// Whether the larger letters have room. A pixel of the skin is a whole
+/// number of pixels. Where that is rounded up, letters grow more than the
+/// window does, and the small ones are as large as there is room for.
+fn large_fits(dpi: u32) -> bool {
+    scale(1, dpi) * 96 <= scale(96, dpi)
+}
+
 struct Builder<'a> {
     out: Display,
     dpi: u32,
     theme: Palette,
+    set: Set,
     input: Interaction,
     measure: &'a dyn Measure,
     y: i32,
@@ -131,6 +140,7 @@ pub fn layout(scene: &Scene, dpi: u32, input: Interaction, measure: &dyn Measure
             panel: theme.colours.screen,
             ..Display::default()
         },
+        set: Set::of(theme.style.letters, scene.large && large_fits(dpi)),
         theme,
         dpi,
         input,
@@ -228,14 +238,22 @@ impl Builder<'_> {
         self.shape(rect, colour, Pattern::Pixels(sign.rows()));
     }
 
+    /// From one line of lettering to the next.
+    fn line(&self) -> i32 {
+        self.px(match self.set {
+            Set::Large => LARGE_LINE,
+            _ => LINE,
+        })
+    }
+
     /// Width of lettering, or none if a letter is missing.
     fn letters_width(&self, text: &str) -> Option<i32> {
-        Some(pixel::width(text, (self.theme.style.letters, false))? * self.px(1))
+        Some(pixel::width(text, (self.set, false))? * self.px(1))
     }
 
     /// Lettering of the skin, centred on a line. Returns where it ends.
     fn letters(&mut self, text: &str, x: i32, center: i32, colour: Colour) -> i32 {
-        let face = (self.theme.style.letters, false);
+        let face = (self.set, false);
         self.write(text, face, (x, center), colour)
     }
 
@@ -258,16 +276,16 @@ impl Builder<'_> {
     }
 
     fn caption_width(&self, text: &str) -> i32 {
-        self.width_in(self.theme.style.letters, text)
+        self.width_in(self.set, text)
     }
 
-    fn width_in(&self, set: Letters, text: &str) -> i32 {
+    fn width_in(&self, set: Set, text: &str) -> i32 {
         pixel::width(text, (set, true)).unwrap_or_default() * self.px(1)
     }
 
     /// A caption, in which small letters are small. Returns where it ends.
     fn caption(&mut self, text: &str, x: i32, center: i32, colour: Colour) -> i32 {
-        let face = (self.theme.style.letters, true);
+        let face = (self.set, true);
         self.write(text, face, (x, center), colour)
     }
 
@@ -534,7 +552,7 @@ impl Builder<'_> {
         if width > room {
             let round = title.chars().count() + AGAIN.chars().count();
             let from = self.input.scroll % round;
-            let (one, face) = (self.px(1), (self.theme.style.letters, false));
+            let (one, face) = (self.px(1), (self.set, false));
             let mut end = 0;
             // Only whole letters, so nothing has to be cut off.
             let fits = |c: &char| {
@@ -562,7 +580,7 @@ impl Builder<'_> {
     /// missing or a word is too long, which is then left to Windows, and in
     /// the classic letters, where only single lines are written with them.
     fn flow(&self, text: &str, width: i32) -> Option<Vec<String>> {
-        if self.theme.style.letters == Letters::Classic {
+        if self.set == Set::Classic {
             return None;
         }
         let between = self.letters_width(" ")? + 2 * self.px(1);
@@ -593,7 +611,7 @@ impl Builder<'_> {
         let count = |lines: &Vec<String>| i32::try_from(lines.len()).unwrap_or(i32::MAX);
         let lines = self.flow(text, width).filter(|l| count(l) <= most);
         let height = match &lines {
-            Some(lines) => count(lines) * self.px(LINE),
+            Some(lines) => count(lines) * self.line(),
             None => self.lines(text, width, most) * self.px(14),
         };
         (lines, height)
@@ -605,10 +623,10 @@ impl Builder<'_> {
             self.wrapped(text, rect, colour);
             return;
         };
-        let mut center = rect.y + self.px(LINE) / 2;
+        let mut center = rect.y + self.line() / 2;
         for line in lines {
             self.letters(&line, rect.x, center, colour);
-            center += self.px(LINE);
+            center += self.line();
         }
     }
 
@@ -616,7 +634,7 @@ impl Builder<'_> {
     /// skin has a font of Windows, if it is.
     fn lettered(&self, text: &str) -> Option<i32> {
         self.letters_width(text)
-            .filter(|_| self.theme.style.letters != Letters::Classic)
+            .filter(|_| self.set != Set::Classic)
     }
 
     /// Width of an entry of a list.
@@ -1208,11 +1226,11 @@ impl Builder<'_> {
             _ => self.px(24),
         };
         // Narrower figures where those of the skin do not fit.
-        let fits = |set: &Letters| {
+        let fits = |set: &Set| {
             let widest = texts.iter().map(|t| self.width_in(*set, t)).max();
             widest.is_some_and(|w| w + self.px(2) <= pitch)
         };
-        let sets = [self.theme.style.letters, Letters::Classic];
+        let sets = [self.set, self.set.smaller(), Set::Classic];
         let Some(set) = sets.into_iter().find(fits) else {
             return false;
         };
@@ -1975,7 +1993,7 @@ pub(super) mod tests {
             ASSIGNED, EXTRA_APPS, EXTRA_GAME, GAME, APPS, KEPT, ALERT, UNCLEAR, LOAD, HOURS, CORE,
             PIN, CORES, ALERTS, PERCENT, AT_LEAST, ON_GAME, ON_P, OF_BUSY, AGAIN, NO_ALERTS,
         ] {
-            for set in [Letters::Classic, Letters::Visitor] {
+            for set in [Set::Classic, Set::Visitor, Set::Large] {
                 assert!(pixel::width(text, (set, true)).is_some(), "{text}");
             }
         }
@@ -2062,7 +2080,8 @@ pub(super) mod tests {
             let cross = |s: &&Shape| s.pattern == Pattern::Cross;
             let cross = shown.shapes.iter().find(cross).unwrap().rect;
             assert_eq!((chip.y, chip.h), (cross.y, cross.h), "at {dpi}");
-            let rows = pixel::letter((Letters::Visitor, false), 'C').unwrap().rows;
+            let set = if dpi == 144 { Set::Visitor } else { Set::Large };
+            let rows = pixel::letter((set, false), 'C').unwrap().rows;
             let letter = |s: &&Shape| s.pattern == Pattern::Pixels(rows);
             let first = shown.shapes.iter().find(letter).unwrap().rect;
             assert_eq!(chip.y - first.y, first.bottom() - chip.bottom());
@@ -2074,6 +2093,41 @@ pub(super) mod tests {
                 .unwrap();
             assert!((chip.x - (shown.width - last)).abs() <= 1, "at {dpi}");
         }
+    }
+
+    #[test]
+    fn larger_letters_are_used_where_they_have_room() {
+        let mut scene = look(BuiltIn::Corelane, &frame(reading()));
+        let mut width = |large, dpi| {
+            scene.large = large;
+            let shown = super::layout(&scene, dpi, Interaction::default(), &Fixed(dpi));
+            let last = shown.song.last().unwrap().rect.right();
+            last - shown.song.first().unwrap().rect.x
+        };
+        // The game is called Game.
+        for (dpi, small, large) in [
+            (96, 23, 31),
+            (120, 23, 31),
+            (144, 46, 46),
+            (168, 46, 46),
+            (192, 46, 62),
+        ] {
+            let found = (width(false, dpi), width(true, dpi));
+            assert_eq!(found, (small, large), "at {dpi}");
+        }
+        // Lines of them are further apart.
+        let mut lines = |large| {
+            scene.large = large;
+            scene.flaw = Some("word ".repeat(20));
+            super::layout(&scene, 96, Interaction::default(), &Fixed(96)).height
+        };
+        // Two lines of small ones, three of large ones.
+        assert_eq!(lines(true) - lines(false), 3 * LARGE_LINE - 2 * LINE);
+        // The other skin has letters of one size.
+        let mut scene = frame(reading());
+        let as_it_is = panel(&scene);
+        scene.large = !scene.large;
+        assert_eq!(panel(&scene), as_it_is);
     }
 
     #[test]
@@ -2178,9 +2232,22 @@ pub(super) mod tests {
         let mut scene = scene::compose(&Status::Running, &bench, Instant::now());
         scene.played = Some(std::time::Duration::from_secs(5999));
         let scales = [96, 120, 144, 168, 192, 240, 288];
-        let all = BuiltIn::ALL.map(|skin| scales.map(|dpi| (skin, dpi)));
-        for (skin, dpi) in all.into_iter().flatten() {
+        let contrast = Contrast {
+            canvas: 0x10_10_10,
+            text: 0xff_ff_ff,
+            highlight: 0x20_c0_ff,
+        };
+        let kinds = [
+            (BuiltIn::Classic, true, None),
+            (BuiltIn::Corelane, false, None),
+            (BuiltIn::Corelane, true, None),
+            (BuiltIn::Corelane, true, Some(contrast)),
+        ];
+        let all = kinds.map(|kind| scales.map(|dpi| (kind, dpi)));
+        for ((skin, large, contrast), dpi) in all.into_iter().flatten() {
             let mut scene = look(skin, &scene);
+            scene.large = large;
+            scene.appearance.contrast = contrast;
             let show =
                 |scene: &Scene| super::layout(scene, dpi, Interaction::default(), &Fixed(dpi));
             let without = show(&scene).height;
@@ -2217,6 +2284,10 @@ pub(super) mod tests {
                 for b in captions.iter().skip(i + 1) {
                     assert!(!a.rect.meets(b.rect), "{a:?} {b:?}");
                 }
+                // Nor into the bars or the marks under them.
+                let other = |s: &&Shape| matches!(s.pattern, Pattern::Bar { .. } | Pattern::Extra);
+                let mut others = shown.shapes.iter().filter(other);
+                assert!(!others.any(|b| a.rect.meets(b.rect)), "{a:?} at {dpi}");
             }
         }
     }

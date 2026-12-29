@@ -159,6 +159,7 @@ Right-click the icon and choose one under **Skin**. The icon and an open core ma
 - **corelane** is flat and quiet, and takes the least work to draw.
 - **Classic** has the metal, the silver keys and the green and red bars of the music players of the late nineties, in the manner of Winamp.
 - Those of your own follow, by the names of their files.
+- **Large letters** changes between [two sizes](skins.md#size-of-the-letters) of the letters. It is grey in a skin whose letters have only one.
 - **New skin** makes one that looks like the skin in use, puts it on and opens it in your editor.
 - **Open skins folder** opens `%APPDATA%\corelane\skins`, where they are.
 

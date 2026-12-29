@@ -11,7 +11,7 @@
 
 /// How many rows of a letter are above a capital, which has five, and all
 /// its rows.
-type Drawn = (i32, &'static str);
+pub(super) type Drawn = (i32, &'static str);
 
 /// The letter, or the capital of a small letter.
 pub(super) fn letter(c: char) -> Option<Drawn> {
