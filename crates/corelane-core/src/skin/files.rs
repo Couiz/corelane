@@ -80,28 +80,8 @@ pub fn is_name(name: &str) -> bool {
         && !name.ends_with('.')
         && name.trim() == name
         && text::plain(name) == name
-        && !is_device(name)
+        && !text::is_device(name)
         && BuiltIn::from_id(name).is_none()
-}
-
-/// Whether Windows has a device of this name, and so no file, whatever
-/// ending it is given.
-fn is_device(name: &str) -> bool {
-    let first = name.split('.').next().unwrap_or_default();
-    let first = first.trim_end().to_ascii_uppercase();
-    if let Some(port) = first
-        .strip_prefix("COM")
-        .or_else(|| first.strip_prefix("LPT"))
-    {
-        let mut number = port.chars();
-        // Windows takes the raised figures for figures.
-        let is_number = |c: char| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³');
-        return number.next().is_some_and(is_number) && number.next().is_none();
-    }
-    matches!(
-        &*first,
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    )
 }
 
 /// The file of a skin, whose name [`is_name`] has agreed to.

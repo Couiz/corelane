@@ -21,36 +21,19 @@ use crate::topology::{LogicalProcessor, Topology, ranges};
 /// `g0:0-63 g1:0-15`.
 #[must_use]
 pub fn cpu_list(processors: &[&LogicalProcessor], multi_group: bool) -> String {
-    let mut out = String::new();
-    let mut previous_group = None;
-    let mut rest = processors;
-    while let Some(first) = rest.first() {
-        // Longest run of consecutive processors in the same group. It
-        // includes `first` itself, so it is never empty.
-        let run = rest
-            .iter()
-            .zip(first.index..=u8::MAX)
-            .take_while(|(p, index)| p.group == first.group && p.index == *index)
-            .count();
-        let last = rest[run - 1];
-
-        if multi_group && previous_group != Some(first.group) {
-            if previous_group.is_some() {
-                out.push(' ');
-            }
-            let _ = write!(out, "g{}:", first.group);
-        } else if previous_group.is_some() {
-            out.push(',');
-        }
-        previous_group = Some(first.group);
-
-        let _ = match run {
-            1 => write!(out, "{}", first.index),
-            _ => write!(out, "{}-{}", first.index, last.index),
-        };
-        rest = &rest[run..];
-    }
-    out
+    let groups = processors.chunk_by(|a, b| a.group == b.group);
+    let lists = groups.filter_map(|run| {
+        let list = ranges(run.iter().map(|p| usize::from(p.index)));
+        let group = run.first()?.group;
+        Some(if multi_group {
+            format!("g{group}:{list}")
+        } else {
+            list
+        })
+    });
+    lists
+        .collect::<Vec<_>>()
+        .join(if multi_group { " " } else { "," })
 }
 
 /// The physical cores that processors belong to, by the numbers the core map
@@ -68,6 +51,26 @@ pub fn core_list(processors: &[&LogicalProcessor], topology: &Topology) -> Optio
         .filter_map(|p| numbers.get(&(p.group, p.core)).copied())
         .collect();
     Some(ranges(cores))
+}
+
+/// Whether Windows has a device of this name, and so no file, whatever
+/// ending it is given.
+pub(crate) fn is_device(name: &str) -> bool {
+    let first = name.split('.').next().unwrap_or_default();
+    let first = first.trim_end().to_ascii_uppercase();
+    if let Some(port) = first
+        .strip_prefix("COM")
+        .or_else(|| first.strip_prefix("LPT"))
+    {
+        let mut number = port.chars();
+        // Windows takes the raised figures for figures.
+        let is_number = |c: char| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³');
+        return number.next().is_some_and(is_number) && number.next().is_none();
+    }
+    matches!(
+        &*first,
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    )
 }
 
 /// What is shown in place of a character that is not to be shown.
@@ -1074,5 +1077,10 @@ cpu 7 0 63 63 0 - -
         assert_eq!(cpu_list(&all, false), "0-2,5,7-8,63");
         assert_eq!(cpu_list(&all, true), "g0:0-2,5,7-8,63");
         assert_eq!(cpu_list(&[], false), "");
+        // A run ends with its group.
+        let more = "cpu 8 1 0 0 0 - -\ncpu 9 1 1 1 0 - -\n";
+        let topology = Topology::from_dump(&format!("{dump}{more}")).unwrap();
+        let all: Vec<_> = topology.processors().iter().collect();
+        assert_eq!(cpu_list(&all, true), "g0:0-2,5,7-8,63 g1:0-1");
     }
 }

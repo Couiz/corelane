@@ -837,6 +837,10 @@ impl App {
             let due = moves.admit(Instant::now());
             self.moves.set(moves);
             if !due {
+                // The next frame that is due draws it, if there are frames.
+                if self.flyout.is_open() && !self.flyout.is_over_game() {
+                    return None;
+                }
                 // SAFETY: the call takes no pointers.
                 unsafe { SetTimer(self.window, MOVE, MOVE_AFTER, None) };
                 return None;

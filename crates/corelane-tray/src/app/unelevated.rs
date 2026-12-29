@@ -35,7 +35,7 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
     WaitForSingleObject,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+use windows_sys::Win32::UI::WindowsAndMessaging::GetShellWindow;
 
 use crate::wide::command_line;
 
@@ -154,16 +154,7 @@ fn exit_code(process: &OwnedHandle, patience: u32) -> Result<u32, OpenError> {
 fn shell_id() -> Result<u32, OpenError> {
     // SAFETY: the call takes no arguments.
     let window = unsafe { GetShellWindow() };
-    if window.is_null() {
-        return Err(OpenError::NoShell);
-    }
-    let mut pid = 0;
-    // SAFETY: `pid` is valid for a write.
-    let thread = unsafe { GetWindowThreadProcessId(window, &raw mut pid) };
-    if thread == 0 || pid == 0 {
-        return Err(OpenError::NoShell);
-    }
-    Ok(pid)
+    super::front::owner(window).ok_or(OpenError::NoShell)
 }
 
 /// The process of the desktop shell, with the right to start processes

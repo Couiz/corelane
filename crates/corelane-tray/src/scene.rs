@@ -178,8 +178,6 @@ impl BenchView {
 pub struct Repair {
     /// Whose defaults are wrong.
     pub owner: Owner,
-    /// Button text.
-    pub label: String,
     /// The cores it says they belong on.
     pub cores: &'static str,
     /// The program named in the text, which gives way first when the text
@@ -192,6 +190,11 @@ pub struct Repair {
 }
 
 impl Repair {
+    /// The button text with the whole name.
+    pub fn label(&self) -> String {
+        self.text(&self.name)
+    }
+
     /// The button text for a program name, whole or shortened.
     pub fn text(&self, name: &str) -> String {
         match self.owner {
@@ -246,27 +249,24 @@ impl Names {
 }
 
 fn repair(scene: &Scene, game: &GameReading, fix: &Fix, names: Names) -> Option<Repair> {
-    let (owner, cores, name, sets) = match &scene.finding {
-        Finding::Alert(Alert::Contention { .. }) => {
+    let (owner, cores, name, sets) = match scene.finding {
+        Finding::Alert(Alert::Contention) => {
             let name = game.app_sets.source()?;
             (Owner::Apps, names.other, name, &game.app_sets)
         }
-        Finding::Alert(Alert::Spill { .. }) if !game.game_sets.offenders().is_empty() => {
+        Finding::Alert(Alert::Spill) if !game.game_sets.offenders().is_empty() => {
             let name = scene.title.clone();
             (Owner::Game, names.home, name, &game.game_sets)
         }
         _ => return None,
     };
-    let mut repair = Repair {
+    Some(Repair {
         owner,
-        label: String::new(),
         cores,
         name,
         offenders: sets.offenders().iter().map(|o| o.process).collect(),
         enabled: !matches!(fix, Fix::Asked { .. }),
-    };
-    repair.label = repair.text(&repair.name);
-    Some(repair)
+    })
 }
 
 impl BenchView {
@@ -342,9 +342,7 @@ pub struct Scene {
     pub verdict: Option<String>,
     /// Which badge to show.
     pub finding: Finding,
-    /// What is wrong, if corelane can put it right.
-    pub note: Option<String>,
-    /// The button that does.
+    /// The button that puts right what the verdict says, if corelane can.
     pub repair: Option<Repair>,
     /// An unsuccessful request, even if its process exited.
     pub failure: Option<String>,
@@ -354,8 +352,6 @@ pub struct Scene {
     pub front: bool,
     /// Where the program of the title runs, and how much of that it takes.
     pub usage: Option<Usage>,
-    /// Where the main programs belong.
-    pub home: Home,
     /// When the program of the title was started, as [`GameReading::since`] counts.
     pub since: u64,
     /// How long it has been running, once [`Scene::time`] was told.
@@ -369,13 +365,16 @@ pub struct Scene {
 /// What there is to say while no main program runs.
 const NO_MAIN: &str = "No main program";
 
-/// What an alert says of a main program. Who else is on its cores is not
-/// known: a button names those that could be.
-fn issue(alert: &Alert, names: Names, program: &str) -> String {
+/// What an alert says of the main programs. Who else is on their cores is not
+/// known. The ones that could be are named, and a button is about them.
+fn issue(alert: Alert, names: Names, game: &GameReading) -> String {
     match alert {
-        Alert::Parked { .. } => format!("{} parked", names.first),
-        Alert::Spill { .. } => format!("{program} on {}", names.other),
-        Alert::Contention { .. } => format!("Other work on {}", names.home),
+        Alert::Parked => format!("{} parked", names.first),
+        Alert::Spill => format!("{} on {}", game.title(), names.other),
+        Alert::Contention => match game.app_sets.source() {
+            Some(name) => format!("{name} may use {}", names.home),
+            None => format!("Other work on {}", names.home),
+        },
     }
 }
 
@@ -384,7 +383,7 @@ fn marks(
     game: Option<&GameReading>,
     usage: Option<Usage>,
     (bank, cores): (usize, &[CoreReading]),
-    finding: &Finding,
+    finding: Finding,
 ) -> Vec<Mark> {
     let mut marks = Vec::new();
     let mut mark = |owner, extra: bool, cells: Vec<bool>| {
@@ -399,7 +398,7 @@ fn marks(
     let aside = game.is_some_and(|game| Some(bank) == game.aside.bank());
     // What the main program has on the wrong bank, while that is a problem.
     let astray = game.and_then(|game| match (&game.game_sets, finding) {
-        (Assignment::Known { extra, .. }, Finding::Alert(Alert::Spill { .. })) if aside => {
+        (Assignment::Known { extra, .. }, Finding::Alert(Alert::Spill)) if aside => {
             Some(extra.clone())
         }
         _ => None,
@@ -421,7 +420,7 @@ fn marks(
     {
         if aside {
             mark(Owner::Apps, false, assigned.clone());
-        } else if matches!(finding, Finding::Alert(Alert::Contention { .. })) {
+        } else if finding == Finding::Alert(Alert::Contention) {
             mark(Owner::Apps, true, extra.clone());
         }
     }
@@ -429,6 +428,13 @@ fn marks(
         mark(Owner::Game, true, extra);
     }
     marks
+}
+
+/// The time since 1601, from where Windows counts.
+pub(crate) fn since_1601(now: SystemTime) -> Option<Duration> {
+    const TO_1970: Duration = Duration::from_hours(134_774 * 24);
+    let since = now.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    Some(since + TO_1970)
 }
 
 impl Scene {
@@ -445,16 +451,9 @@ impl Scene {
 
     /// Works out how long the game has been running.
     pub fn time(&mut self, now: SystemTime) {
-        // From 1601, where Windows starts to count, to 1970.
-        const EPOCH: Duration = Duration::from_hours(134_774 * 24);
-        self.played = now
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .ok()
+        self.played = since_1601(now)
             .filter(|_| self.playing || self.front)
-            .and_then(|now| {
-                let seconds = self.since / 10_000_000;
-                (now + EPOCH).checked_sub(Duration::from_secs(seconds))
-            });
+            .and_then(|now| now.checked_sub(Duration::from_secs(self.since / 10_000_000)));
     }
 
     /// Puts the bars in motion, for the icon and the core map alike. Loads
@@ -480,15 +479,11 @@ impl Scene {
         }
     }
 
-    fn game(&mut self, game: &GameReading, monitor: &Monitor, names: Names, split: bool) {
+    fn game(&mut self, game: &GameReading, monitor: &Monitor, names: Names) {
         self.playing = true;
         self.since = game.since;
-        self.home = game.home;
         self.usage = game.usage;
         self.title = game.title();
-        if !split {
-            return;
-        }
         if game.home == Home::Both {
             return;
         }
@@ -501,11 +496,11 @@ impl Scene {
             {
                 Finding::Unclear(Why::Inconclusive)
             }
-            other => other.clone(),
+            other => other,
         };
-        self.verdict = Some(match &self.finding {
+        self.verdict = Some(match self.finding {
             Finding::Kept => format!("At least 90% of its CPU time on {}", names.home),
-            Finding::Alert(alert) => issue(alert, names, &self.title),
+            Finding::Alert(alert) => issue(alert, names, game),
             Finding::Unclear(Why::GameUnrestricted) => "Not held to its cores".into(),
             Finding::Unclear(Why::AppsUnknown) => "App assignments unknown".into(),
             Finding::Unclear(Why::OthersBusy) => format!("{} too busy to tell", names.first),
@@ -535,13 +530,11 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
         },
         verdict: None,
         finding: Finding::None,
-        note: None,
         repair: None,
         failure: None,
         playing: false,
         front: false,
         usage: None,
-        home: Home::default(),
         since: 0,
         played: None,
         share: None,
@@ -569,15 +562,8 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
     if let Some(game) = game {
         scene.share = reading.share();
         let names = Names::of(reading.split, game.home);
-        scene.game(game, monitor, names, reading.split.is_some());
+        scene.game(game, monitor, names);
         scene.repair = repair(&scene, game, &bench.fix, names);
-        if let Some(repair) = &scene.repair {
-            // What the button is about, from the same reading.
-            if repair.owner == Owner::Apps {
-                scene.verdict = Some(format!("{} may use {}", repair.name, names.home));
-            }
-            scene.note.clone_from(&scene.verdict);
-        }
     } else if running {
         NO_MAIN.clone_into(&mut scene.title);
         if let Some(front) = &bench.front {
@@ -590,7 +576,6 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
     if running {
         scene.failure = bench.failure(scene.repair.as_ref());
     }
-    let apart = game.filter(|_| reading.split.is_some());
     for (i, (name, cores)) in [(upper, &reading.upper), (lower, &reading.lower)]
         .into_iter()
         .enumerate()
@@ -602,8 +587,11 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
             name,
             cores: cores.clone(),
             levels: cores.iter().map(|c| Level::of(c.load)).collect(),
-            alert: matches!(&scene.finding,Finding::Alert(a) if a.bank(scene.home)==i),
-            marks: marks(apart, scene.usage, (i, cores), &scene.finding),
+            alert: matches!(
+                (scene.finding, game),
+                (Finding::Alert(alert), Some(game)) if alert.bank(game.home) == i
+            ),
+            marks: marks(game, scene.usage, (i, cores), scene.finding),
         });
     }
     scene
@@ -643,7 +631,6 @@ pub(crate) mod tests {
             (0..8).map(move |i| CoreReading {
                 number: first + i,
                 load: Load { busy: 1, total: 2 },
-                siblings: 2,
                 parked: false,
             })
         };
@@ -672,7 +659,6 @@ pub(crate) mod tests {
                 x: None,
                 a: Bounds { min: 100, max: 100 },
                 b: Bounds { min: 5, max: 5 },
-                inconsistent: false,
                 game_sets: known.clone(),
                 app_sets: known,
             }),
@@ -747,7 +733,7 @@ pub(crate) mod tests {
         let mut bench = BenchView::default();
         take(&mut bench, hybrid);
         let show = |b: &BenchView| compose(&Status::Running, b, Instant::now());
-        let label = show(&bench).repair.unwrap().label;
+        let label = show(&bench).repair.unwrap().label();
         assert_eq!(label, "Move Render to E cores");
         assert_eq!(
             tooltip(&scene),
@@ -800,7 +786,9 @@ pub(crate) mod tests {
     fn an_alert_is_gone_when_it_is_over() {
         let mut bench = BenchView::default();
         let mut r = reading();
-        r.game.as_mut().unwrap().a = Bounds { min: 80, max: 80 };
+        let game = r.game.as_mut().unwrap();
+        game.a = Bounds { min: 80, max: 80 };
+        game.b = Bounds { min: 20, max: 20 };
         take(&mut bench, r);
         let show = |b: &BenchView| compose(&Status::Running, b, Instant::now());
         let mut scene = show(&bench);
@@ -886,14 +874,16 @@ pub(crate) mod tests {
     fn a_pause_shows_the_cores_and_nothing_about_the_game() {
         let mut bench = BenchView::default();
         let mut r = reading();
-        r.game.as_mut().unwrap().a = Bounds { min: 80, max: 80 };
+        let game = r.game.as_mut().unwrap();
+        game.a = Bounds { min: 80, max: 80 };
+        game.b = Bounds { min: 20, max: 20 };
         take(&mut bench, r);
         bench.pause();
         let mut scene = compose(&Status::Paused, &bench, Instant::now());
         assert_eq!(scene.summary(), "Paused");
         assert!(!scene.playing && scene.share.is_none());
         assert_eq!(scene.finding, Finding::None);
-        assert!(scene.repair.is_none() && scene.note.is_none());
+        assert!(scene.repair.is_none() && scene.verdict.is_none());
         assert_eq!(scene.banks.len(), 2);
         assert!(scene.banks.iter().all(|b| b.marks.is_empty() && !b.alert));
         // The bars go on moving, and the icon still says that it is paused.
@@ -967,7 +957,9 @@ pub(crate) mod tests {
     fn a_stop_ends_the_live_alert() {
         let mut bench = BenchView::default();
         let mut r = reading();
-        r.game.as_mut().unwrap().a = Bounds { min: 80, max: 80 };
+        let game = r.game.as_mut().unwrap();
+        game.a = Bounds { min: 80, max: 80 };
+        game.b = Bounds { min: 20, max: 20 };
         take(&mut bench, r);
         bench.rest();
         let healthy = reading();
@@ -1007,7 +999,9 @@ pub(crate) mod tests {
         assert_eq!(owners(&scene), [vec![apps], vec![game]]);
 
         let mut astray = on_lower(reading());
-        astray.game.as_mut().unwrap().a = Bounds { min: 80, max: 80 };
+        let editor = astray.game.as_mut().unwrap();
+        editor.a = Bounds { min: 80, max: 80 };
+        editor.b = Bounds { min: 20, max: 20 };
         let scene = frame(astray);
         assert_eq!(scene.verdict.as_deref(), Some("Editor on V-Cache cores"));
         assert_eq!(
@@ -1017,7 +1011,7 @@ pub(crate) mod tests {
 
         let scene = frame(on_lower(contention(1)));
         assert_eq!(
-            scene.repair.as_ref().unwrap().label,
+            scene.repair.as_ref().unwrap().label(),
             "Move Render to V-Cache cores"
         );
         assert_eq!(
@@ -1029,7 +1023,7 @@ pub(crate) mod tests {
         parked.upper.first_mut().unwrap().parked = true;
         let scene = frame(parked);
         assert_eq!(scene.verdict.as_deref(), Some("V-Cache cores parked"));
-        assert_eq!((&scene.repair, &scene.note), (&None, &None));
+        assert_eq!(scene.repair, None);
     }
 
     #[test]
@@ -1124,7 +1118,7 @@ pub(crate) mod tests {
             game.usage.as_mut().unwrap().cores = Some(Cores::of([0, 8]));
             let own = |r: &Reading| -> Vec<_> {
                 let scene = frame(r.clone());
-                assert_eq!(scene.repair.unwrap().label, "Keep Game on V-Cache cores");
+                assert_eq!(scene.repair.unwrap().label(), "Keep Game on V-Cache cores");
                 let marks = &scene.banks.last().unwrap().marks;
                 let own = marks.iter().filter(|m| m.owner == Owner::Game);
                 own.map(|m| (m.extra, m.cells.clone())).collect()
@@ -1185,13 +1179,18 @@ pub(crate) mod tests {
     #[test]
     fn only_a_matching_live_alert_can_offer_a_repair() {
         let scene = frame(contention(1));
-        assert_eq!(scene.note.as_deref(), Some("Render may use V-Cache cores"));
+        assert_eq!(
+            scene.verdict.as_deref(),
+            Some("Render may use V-Cache cores")
+        );
         let one = scene.repair.unwrap();
         let mut proven = contention(1);
         proven.game.as_mut().unwrap().x = Some(50);
         let scene = frame(proven);
-        assert_eq!(scene.note.as_deref(), Some("Render may use V-Cache cores"));
-        assert_eq!(scene.note, scene.verdict);
+        assert_eq!(
+            scene.verdict.as_deref(),
+            Some("Render may use V-Cache cores")
+        );
         // Another one has the wrong cores now. The text and the button are
         // about the same program, whatever the alert was raised for, and also
         // while it is not sure that it is over.
@@ -1207,19 +1206,22 @@ pub(crate) mod tests {
             bench.monitor.take(&r);
             bench.reading = Some(r);
             let scene = compose(&Status::Running, &bench, Instant::now());
-            assert_eq!(scene.repair.unwrap().label, "Move Encode to freq cores");
-            assert_eq!(scene.note.as_deref(), Some("Encode may use V-Cache cores"));
+            assert_eq!(scene.repair.unwrap().label(), "Move Encode to freq cores");
+            assert_eq!(
+                scene.verdict.as_deref(),
+                Some("Encode may use V-Cache cores")
+            );
         }
-        assert_eq!(one.label, "Move Render to freq cores");
+        assert_eq!(one.label(), "Move Render to freq cores");
         assert_eq!(one.owner, Owner::Apps);
         assert_eq!(one.offenders, [ProcessKey { pid: 1, created: 1 }]);
         assert_eq!(
-            frame(contention(2)).repair.unwrap().label,
+            frame(contention(2)).repair.unwrap().label(),
             "Move 2 apps to freq cores"
         );
         // Nothing to press, so the map says nothing. The tip does.
         let scene = frame(contention(0));
-        assert_eq!((&scene.repair, &scene.note), (&None, &None));
+        assert_eq!(scene.repair, None);
         assert_eq!(
             tooltip(&scene),
             "corelane: Game · Other work on V-Cache cores"
@@ -1234,8 +1236,8 @@ pub(crate) mod tests {
         let game = r.game.as_mut().unwrap();
         std::mem::swap(&mut game.app_sets, &mut game.game_sets);
         let scene = frame(r.clone());
-        assert_eq!(scene.note.as_deref(), Some("Game on freq cores"));
-        assert_eq!(scene.repair.unwrap().label, "Keep Game on V-Cache cores");
+        assert_eq!(scene.verdict.as_deref(), Some("Game on freq cores"));
+        assert_eq!(scene.repair.unwrap().label(), "Keep Game on V-Cache cores");
         r.lower.first_mut().unwrap().parked = true;
         assert_eq!(frame(r).repair, None);
     }
@@ -1280,13 +1282,13 @@ pub(crate) mod tests {
             assert_eq!(bench.answer(&answers), Some(why.clone()));
             let failure = compose(&Status::Running, &bench, now).failure;
             assert_eq!(failure, Some(format!("Not confirmed: {why}")));
-            assert_ne!(bench.monitor.shown(), &Finding::None);
+            assert_ne!(bench.monitor.shown(), Finding::None);
         }
         assert!(bench.begin(&button, now));
         bench.dismiss();
         assert_eq!(bench.answer(&[verified]), None);
         assert_eq!(bench.fix, Fix::Idle);
-        assert_eq!(bench.monitor.shown(), &Finding::None);
+        assert_eq!(bench.monitor.shown(), Finding::None);
         let scene = compose(&Status::Running, &bench, now);
         assert_eq!(scene.repair, None);
         assert_ne!(scene.finding, Finding::Kept);

@@ -29,31 +29,22 @@ impl Reading {
 }
 
 /// Evidence of a placement problem.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Alert {
     /// The other bank has parked cores.
-    Parked {
-        /// Number of parked physical cores.
-        cores: usize,
-    },
+    Parked,
     /// Game time that could not have fit on its own bank.
-    Spill {
-        /// Minimum percent of game time on the other bank.
-        percent: u8,
-    },
+    Spill,
     /// Work other than the game on the game's bank.
-    Contention {
-        /// Minimum percent of busy time attributable to that work.
-        percent: u8,
-    },
+    Contention,
 }
 
 impl Alert {
     /// The bank it is about, for games that belong on `home`: upper bank
     /// zero, lower bank one.
-    pub fn bank(&self, home: Home) -> usize {
+    pub fn bank(self, home: Home) -> usize {
         let own = home.bank().unwrap_or_default();
-        if matches!(self, Self::Contention { .. }) {
+        if self == Self::Contention {
             own
         } else {
             1 - own.min(1)
@@ -76,7 +67,7 @@ pub enum Why {
 }
 
 /// What one interval proves.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Finding {
     /// No game, no split, or no bank the game belongs on.
     #[default]
@@ -89,13 +80,6 @@ pub enum Finding {
     Unclear(Why),
 }
 
-fn percent(part: u64, total: u64) -> u8 {
-    let n = (100 * u128::from(part.min(total)))
-        .checked_div(u128::from(total))
-        .unwrap_or_default();
-    u8::try_from(n).unwrap_or_default()
-}
-
 fn matches_bank(sets: &Assignment) -> bool {
     matches!(sets,Assignment::Known{extra,..} if !extra.contains(&true))
 }
@@ -103,7 +87,7 @@ fn matches_bank(sets: &Assignment) -> bool {
 /// Uses the outer bounds for time subtracted from a process and the inner
 /// bounds for time a process is subtracted from. Neither can overstate proof.
 pub fn judge(reading: &Reading) -> Finding {
-    let (Some(_), Some(game)) = (reading.split, &reading.game) else {
+    let Some(game) = &reading.game else {
         return Finding::None;
     };
     let others = match game.home {
@@ -114,21 +98,20 @@ pub fn judge(reading: &Reading) -> Finding {
     if game.game_sets == Assignment::Unrestricted {
         return Finding::Unclear(Why::GameUnrestricted);
     }
-    let cores = others.iter().filter(|c| c.parked).count();
-    if cores > 0 {
-        return Finding::Alert(Alert::Parked { cores });
+    if others.iter().any(|core| core.parked) {
+        return Finding::Alert(Alert::Parked);
     }
     let Some(g) = game.g.filter(|g| *g > 0) else {
         return Finding::Unclear(Why::Inconclusive);
     };
-    if game.inconsistent || !matches!(game.game_sets, Assignment::Known { .. }) {
+    // More than the machine did.
+    let impossible = g > game.a.max.saturating_add(game.b.max);
+    if impossible || !matches!(game.game_sets, Assignment::Known { .. }) {
         return Finding::Unclear(Why::Inconclusive);
     }
     let spilled = g.saturating_sub(game.a.max);
     if 10 * u128::from(spilled) >= u128::from(g) {
-        return Finding::Alert(Alert::Spill {
-            percent: percent(spilled, g),
-        });
+        return Finding::Alert(Alert::Spill);
     }
     let crowd = game.a.min.saturating_sub(g);
     let proven = game.x.unwrap_or_default().saturating_sub(game.b.max);
@@ -137,12 +120,7 @@ pub fn judge(reading: &Reading) -> Finding {
     // from a program that is not.
     let wrong = !game.shared || astray;
     if wrong && game.a.min > 0 && 5 * u128::from(crowd) >= u128::from(game.a.min) {
-        let percent = if astray {
-            percent(proven, game.a.max)
-        } else {
-            percent(crowd, game.a.min)
-        };
-        return Finding::Alert(Alert::Contention { percent });
+        return Finding::Alert(Alert::Contention);
     }
     if game.app_sets == Assignment::Unknown {
         return Finding::Unclear(Why::AppsUnknown);
@@ -181,7 +159,6 @@ pub(super) fn interval(a: u64, b: u64, g: Option<u64>) -> Reading {
             g,
             usage: None,
             x: None,
-            inconsistent: false,
             game_sets: Assignment::Known {
                 assigned: vec![true],
                 extra: vec![false],
@@ -225,22 +202,19 @@ mod tests {
             };
             4
         ];
-        assert_eq!(judge(&good), Finding::Alert(Alert::Parked { cores: 4 }));
+        assert_eq!(judge(&good), Finding::Alert(Alert::Parked));
         let spill = sample(
             &[103, 66, 121, 84, 92, 114, 78, 102],
             &[48, 75, 84, 63, 45, 65, 56, 44],
             1000,
         );
-        assert_eq!(judge(&spill), Finding::Alert(Alert::Spill { percent: 24 }));
+        assert_eq!(judge(&spill), Finding::Alert(Alert::Spill));
         let mut shared = sample(
             &[161, 113, 179, 128, 171, 122, 147, 99],
             &[13, 35, 18, 9, 25, 11, 30, 19],
             760,
         );
-        assert_eq!(
-            judge(&shared),
-            Finding::Alert(Alert::Contention { percent: 32 })
-        );
+        assert_eq!(judge(&shared), Finding::Alert(Alert::Contention));
         let game = shared.game.as_mut().unwrap();
         game.x = Some(40_000_000);
         game.app_sets = Assignment::Known {
@@ -251,10 +225,7 @@ mod tests {
                 name: "Render".into(),
             }],
         };
-        assert_eq!(
-            judge(&shared),
-            Finding::Alert(Alert::Contention { percent: 21 })
-        );
+        assert_eq!(judge(&shared), Finding::Alert(Alert::Contention));
         let uncertain = sample(
             &[96, 127, 110, 93, 76, 88, 102, 108],
             &[80, 45, 49, 99, 44, 47, 63, 53],
@@ -267,23 +238,14 @@ mod tests {
     fn thresholds_include_equality_and_use_the_conservative_end() {
         let unclear = Finding::Unclear(Why::OthersBusy);
         let check = |a, b, g| judge(&interval(a, b, Some(g)));
-        assert_eq!(
-            check(90, 20, 100),
-            Finding::Alert(Alert::Spill { percent: 10 })
-        );
+        assert_eq!(check(90, 20, 100), Finding::Alert(Alert::Spill));
         assert_eq!(check(91, 20, 100), unclear);
-        assert_eq!(
-            check(100, 20, 80),
-            Finding::Alert(Alert::Contention { percent: 20 })
-        );
+        assert_eq!(check(100, 20, 80), Finding::Alert(Alert::Contention));
         assert_eq!(check(100, 20, 81), unclear);
         assert_eq!(check(100, 10, 100), Finding::Kept);
         assert_eq!(check(100, 11, 100), unclear);
         assert_eq!(check(u64::MAX, 0, u64::MAX), Finding::Kept);
-        assert_eq!(
-            check(0, 100, 100),
-            Finding::Alert(Alert::Spill { percent: 100 })
-        );
+        assert_eq!(check(0, 100, 100), Finding::Alert(Alert::Spill));
         let mut skew = interval(100, 9, Some(100));
         skew.game.as_mut().unwrap().b.max = 11;
         assert_eq!(judge(&skew), unclear);
@@ -300,7 +262,7 @@ mod tests {
         });
         assert_eq!(judge(&r), Finding::Kept);
         r.game.as_mut().unwrap().home = Home::Lower;
-        assert_eq!(judge(&r), Finding::Alert(Alert::Parked { cores: 1 }));
+        assert_eq!(judge(&r), Finding::Alert(Alert::Parked));
         r.lower.append(&mut r.upper);
         assert_eq!(judge(&r), Finding::Kept);
         // Without a bank of its own nothing can be out of place.
@@ -308,12 +270,12 @@ mod tests {
         r.game.as_mut().unwrap().g = Some(10);
         assert_eq!(judge(&r), Finding::None);
         assert_eq!(r.share(), Some(Share { on: 10, of: 100 }));
-        let contention = Alert::Contention { percent: 20 };
-        let spill = Alert::Spill { percent: 20 };
+        let contention = Alert::Contention;
+        let spill = Alert::Spill;
         for (home, own, other) in [(Home::Upper, 0, 1), (Home::Lower, 1, 0)] {
             assert_eq!(contention.bank(home), own);
             assert_eq!(spill.bank(home), other);
-            assert_eq!(Alert::Parked { cores: 1 }.bank(home), other);
+            assert_eq!(Alert::Parked.bank(home), other);
         }
     }
 
@@ -333,7 +295,7 @@ mod tests {
                 name: "Render".into(),
             }],
         };
-        assert_eq!(judge(&r), Finding::Alert(Alert::Contention { percent: 20 }));
+        assert_eq!(judge(&r), Finding::Alert(Alert::Contention));
     }
 
     #[test]
@@ -347,7 +309,7 @@ mod tests {
             parked: true,
             ..Default::default()
         });
-        assert_eq!(judge(&r), Finding::Alert(Alert::Parked { cores: 1 }));
+        assert_eq!(judge(&r), Finding::Alert(Alert::Parked));
         r.game.as_mut().unwrap().game_sets = Assignment::Unrestricted;
         assert_eq!(judge(&r), Finding::Unclear(Why::GameUnrestricted));
         r.split = None;
@@ -358,7 +320,7 @@ mod tests {
         let mut r = interval(100, 1, Some(100));
         r.game.as_mut().unwrap().app_sets = Assignment::Unknown;
         assert_eq!(judge(&r), Finding::Unclear(Why::AppsUnknown));
-        r.game.as_mut().unwrap().inconsistent = true;
+        r.game.as_mut().unwrap().g = Some(102);
         assert_eq!(judge(&r), Finding::Unclear(Why::Inconclusive));
     }
 }

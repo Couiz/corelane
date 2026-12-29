@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ptr::null_mut;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use corelane_core::meter::{CoreMap, CpuTimes, Front, processor_times, program_name};
 use corelane_core::process::{Details, Image, ProcessError, ProcessKey, System};
@@ -16,6 +16,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows_sys::core::w;
+
+use crate::scene::since_1601;
 
 /// Windows of the desktop itself: the background, the taskbar, the start
 /// menu and the list of open windows.
@@ -47,7 +49,8 @@ fn class(window: HWND) -> String {
     String::from_utf16_lossy(name.get(..length).unwrap_or_default())
 }
 
-fn owner(window: HWND) -> Option<u32> {
+/// The process of a window, if there is one.
+pub(super) fn owner(window: HWND) -> Option<u32> {
     let mut process = 0;
     // SAFETY: a window that is gone is refused, and the id is writable.
     unsafe { GetWindowThreadProcessId(window, &raw mut process) };
@@ -178,9 +181,7 @@ impl Before {
 
 /// Now, in the 100-nanosecond ticks since 1601 in which Windows counts.
 fn ticks() -> u64 {
-    const EPOCH: Duration = Duration::from_hours(134_774 * 24);
-    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-    let now = now.unwrap_or_default() + EPOCH;
+    let now = since_1601(SystemTime::now()).unwrap_or_default();
     u64::try_from(now.as_nanos() / 100).unwrap_or_default()
 }
 
@@ -237,6 +238,9 @@ impl Watch {
     }
 
     fn read(&mut self, map: &CoreMap, process: u32) -> Option<(Front, bool)> {
+        // Before the list: what starts after that is not on it, and new next
+        // time.
+        let taken = ticks();
         let listed: BTreeSet<_> = System.list().ok()?.into_iter().collect();
         self.known.retain(|id, _| listed.contains(id));
         self.round = (self.round + 1) % ROUNDS;
@@ -253,8 +257,6 @@ impl Watch {
             }
         }
         let (key, image) = self.known.get(&process)?.clone()?;
-        // Before anything is read: what starts in between is new next time.
-        let taken = ticks();
         let processors = processor_times().ok()?;
         let mut times = BTreeMap::new();
         let mut limits = Vec::new();
@@ -283,16 +285,15 @@ impl Watch {
         let before = self.before.take().filter(|before| before.image == image);
         let first = before.is_none();
         let limits = limits.iter().map(|(sets, affinity)| (sets, *affinity));
-        let mut usage = map.usage(limits).filter(|_| whole);
+        let usage = map.usage(limits).filter(|_| whole);
         let cpus = usage.map(|usage| usage.cpus);
-        if let (Some(usage), Some(before)) = (&mut usage, &before)
-            // Time spent elsewhere says nothing about where it is now.
-            && before.cpus == cpus
-        {
-            let spent = before.spent(&times);
-            usage.load =
-                spent.and_then(|time| usage.cpus.load(time, &before.processors, &processors));
-        }
+        let usage = usage.map(|usage| match &before {
+            Some(before) => {
+                let spent = before.spent(&times);
+                usage.measured(before.cpus, spent, &before.processors, &processors)
+            }
+            None => usage,
+        });
         let front = Front {
             name: program_name(Some(&image)),
             since: key.created,
@@ -335,14 +336,19 @@ mod tests {
         assert!(first);
         assert!(front.name.starts_with("corelane"), "{}", front.name);
         assert_eq!(front.usage.unwrap().load, None);
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(200) {
-            std::hint::spin_loop();
-        }
-        let (again, first) = watch.read(&map, own).unwrap();
-        assert!(!first);
-        assert_eq!(again.since, front.since);
-        let load = again.usage.unwrap().load.unwrap();
+        // A corelane on this PC may move the test to other cores meanwhile,
+        // and there is no load for the look after that.
+        let load = (0..5).find_map(|_| {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(200) {
+                std::hint::spin_loop();
+            }
+            let (again, first) = watch.read(&map, own).unwrap();
+            assert!(!first);
+            assert_eq!(again.since, front.since);
+            again.usage.unwrap().load
+        });
+        let load = load.unwrap();
         assert!(load.busy > 0 && load.busy <= load.total, "{load:?}");
         assert!(watch.read(&map, u32::MAX).is_none());
         watch.rest();

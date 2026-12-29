@@ -103,6 +103,11 @@ impl Cpus {
         for number in numbers {
             mask |= 1_u64.checked_shl(number.into())?;
         }
+        Self::from_bits(mask)
+    }
+
+    /// The numbers of the bits that are set, unless there are none.
+    pub(crate) fn from_bits(mask: u64) -> Option<Self> {
         (mask != 0).then_some(Self(mask))
     }
 
@@ -116,7 +121,8 @@ impl Cpus {
         (0..64).filter(move |n| self.0 >> n & 1 == 1)
     }
 
-    fn has(self, index: u8) -> bool {
+    /// Whether this number is among them.
+    pub(crate) fn has(self, index: u8) -> bool {
         self.0.checked_shr(index.into()).unwrap_or(0) & 1 == 1
     }
 }

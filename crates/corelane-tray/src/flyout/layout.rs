@@ -14,19 +14,14 @@ use corelane_core::meter::{Finding, Load, Why};
 pub(super) const TITLES: [&str; 7] = [
     NAME,
     ALERT,
-    CACHE_CORES,
-    FREQ_CORES,
-    P_CORES,
-    E_CORES,
-    ALL_CORES,
+    "V-CACHE CORES",
+    "FREQ CORES",
+    "P CORES",
+    "E CORES",
+    "ALL CORES",
 ];
 const NAME: &str = "CORELANE";
 const ALERT: &str = "ALERT";
-const CACHE_CORES: &str = "V-CACHE CORES";
-const FREQ_CORES: &str = "FREQ CORES";
-const P_CORES: &str = "P CORES";
-const E_CORES: &str = "E CORES";
-const ALL_CORES: &str = "ALL CORES";
 /// Whose cores the numbers of a row are, in the words of the configuration
 /// and of the lamps.
 const ON_MAIN: &str = "MAIN";
@@ -187,7 +182,6 @@ pub trait Measure {
 
 /// Local state of the open window.
 #[derive(Clone, Copy, Debug, Default)]
-#[allow(clippy::struct_excessive_bools)] // Each is a switch of its own.
 pub struct Interaction {
     /// What is under the pointer.
     pub hover: Option<Action>,
@@ -244,6 +238,10 @@ struct Builder<'a> {
     start: (usize, i32),
 }
 
+/// More than the height of the panel with the smaller letters, whatever is on
+/// it. A screen with that much room is not asked about in every frame.
+const HIGHEST: i32 = 700;
+
 /// Lays out the panel as [`layout`] does, but with the smaller letters if it
 /// would be higher than `most` with the larger ones: its end would be off the
 /// screen. Where even that is too high, as with an alert on a small screen,
@@ -255,32 +253,34 @@ pub fn layout_within(
     measure: &dyn Measure,
     most: i32,
 ) -> Display {
+    let draw = |large, input| {
+        let mut scene = scene.clone();
+        scene.large = large;
+        layout(&scene, dpi, input, measure)
+    };
+    let mut large = scene.large;
     let mut shown = layout(scene, dpi, input, measure);
     if shown.height > most && shown.width != scale(SMALL.width, dpi) {
-        let mut scene = scene.clone();
-        scene.large = false;
-        shown = layout(&scene, dpi, input, measure);
+        large = false;
+        shown = draw(large, input);
     }
     // Also while they are hidden: the key could not show them.
-    let high = if input.hide_cores {
-        let mut scene = scene.clone();
-        scene.large = false;
-        let input = Interaction {
-            hide_cores: false,
-            ..input
-        };
-        layout(&scene, dpi, input, measure).height
+    let high = if input.hide_cores && most < scale(HIGHEST, dpi) {
+        let hide_cores = false;
+        draw(
+            false,
+            Interaction {
+                hide_cores,
+                ..input
+            },
+        )
+        .height
     } else {
         shown.height
     };
     if high > most {
-        let mut scene = scene.clone();
-        scene.large &= shown.width != scale(SMALL.width, dpi);
-        let input = Interaction {
-            cramped: true,
-            ..input
-        };
-        shown = layout(&scene, dpi, input, measure);
+        let cramped = true;
+        shown = draw(large, Interaction { cramped, ..input });
     }
     shown
 }
@@ -570,20 +570,14 @@ impl Builder<'_> {
 
     /// Where the line under a title bar is.
     fn head(&self, top: i32) -> i32 {
-        let more = if self.theme.style.stripes {
-            0
-        } else {
-            self.room.head
-        };
-        let line = self.px(4) + 7 * self.px(1) + self.px(2) + self.px(more);
+        let line = self.px(4) + 7 * self.px(1) + self.px(2);
+        if self.theme.style.stripes {
+            return top + line;
+        }
         // Under the cross and the sign too, which some scales round down less.
         let size = 9 * self.px(1);
-        let signs = if self.theme.style.stripes {
-            0
-        } else {
-            self.level() - size / 2 + size
-        };
-        top + line.max(signs)
+        let signs = self.level() - size / 2 + size;
+        top + signs.max(line + self.px(self.room.head))
     }
 
     /// Ends the window under what was drawn last, and puts metal behind it.
@@ -1220,42 +1214,24 @@ impl Builder<'_> {
 
     /// Where a player says mono and stereo: what the title is.
     fn kind(&mut self, scene: &Scene, left: i32) {
-        let center = self.y + self.px(self.room.lamps);
-        let lit = (scene.playing || scene.front).then_some(self.theme.colours.text);
-        let name = if scene.front { FRONT } else { MAIN };
-        self.lamp(name, left + self.px(2), center, lit);
-    }
-
-    /// Room for the box that stands for light in a contrast theme.
-    fn lamp_room(&self) -> i32 {
-        if self.plain() {
-            self.px(5) + 3 * self.px(1)
-        } else {
-            0
-        }
-    }
-
-    /// A word that glows while it is true.
-    fn lamp(&mut self, text: &str, x: i32, center: i32, ink: Option<Colour>) {
         let one = self.px(1);
-        let word = x + self.lamp_room();
+        let center = self.y + self.px(self.room.lamps);
+        let name = if scene.front { FRONT } else { MAIN };
+        let lit = (scene.playing || scene.front).then_some(self.theme.colours.text);
+        let mut x = left + self.px(2);
         if self.plain() {
+            // A box stands for light in a contrast theme.
             let size = self.px(5);
             let lamp = Rect::new(x, center - size / 2, size, size);
-            self.fill(lamp, ink.unwrap_or(self.theme.colours.screen));
+            self.fill(lamp, lit.unwrap_or(self.theme.colours.screen));
             self.bevel(lamp, self.theme.colours.title, self.theme.colours.title);
-        } else if let Some(ink) = ink.filter(|_| self.theme.style.glow) {
+            x += size + 3 * one;
+        } else if let Some(ink) = lit.filter(|_| self.theme.style.glow) {
             let height = pixel::HEIGHT * one;
-            let around = Rect::new(word, center - height / 2, self.caption_width(text), height);
-            // Orange on orange is harder to read than green on green.
-            let most = if ink == self.theme.colours.alert {
-                1
-            } else {
-                3
-            };
-            self.shape(inset(around, -self.px(4)), ink, Pattern::Glow(most));
+            let around = Rect::new(x, center - height / 2, self.caption_width(name), height);
+            self.shape(inset(around, -self.px(4)), ink, Pattern::Glow(3));
         }
-        self.caption(text, word, center, ink.unwrap_or(self.theme.colours.muted));
+        self.caption(name, x, center, lit.unwrap_or(self.theme.colours.muted));
     }
 
     /// Columns of the same width, whole pixels apart. A quarter is the gap.
@@ -1270,19 +1246,12 @@ impl Builder<'_> {
     }
 
     fn bank(&mut self, bank: &Bank, front: bool) {
-        let name = match bank.name {
-            "V-Cache cores" => CACHE_CORES,
-            "Freq cores" => FREQ_CORES,
-            "P cores" => P_CORES,
-            "E cores" => E_CORES,
-            _ => ALL_CORES,
-        };
         let ink = if bank.alert {
             self.theme.colours.alert
         } else {
             self.theme.colours.title
         };
-        self.open(name, ink, (6, 5));
+        self.open(&bank.name.to_uppercase(), ink, (6, 5));
         // Every row of the display is as high as the next.
         let height = self.px(3) * i32::from(ROWS);
         let marks = i32::try_from(bank.marks.len().max(1)).unwrap_or_default();
@@ -1499,10 +1468,14 @@ impl Builder<'_> {
         };
         let center = self.y + self.px(self.room.row.1);
         self.caption(name, self.px(self.room.inner), center, colour);
-        if !mark.extra && self.numbers(bank, Some(mark), colour) {
-            self.y += self.px(self.room.row.0);
-            return;
+        if mark.extra || !self.numbers(bank, Some(mark), colour) {
+            self.blocks(mark, center, colour);
         }
+        self.y += self.px(self.room.row.0);
+    }
+
+    /// The cores of a mark without their numbers.
+    fn blocks(&mut self, mark: &Mark, center: i32, colour: Colour) {
         let pattern = if mark.extra {
             Pattern::Extra
         } else if self.plain() && mark.owner == Owner::Apps {
@@ -1521,18 +1494,17 @@ impl Builder<'_> {
                 self.shape(cell, colour, pattern);
             }
         }
-        self.y += self.px(self.room.row.0);
     }
 
     /// What is wrong and the key that puts it right, or why that failed.
     fn alert(&mut self, scene: &Scene) {
         self.open(ALERT, self.theme.colours.alert, (6, 5));
         let first = self.y;
-        if let Some(note) = &scene.note {
-            self.notice(note, self.theme.colours.alert, 2);
-        }
         if let Some(repair) = &scene.repair {
-            self.y += self.px(if self.y > first { self.room.apart } else { 0 });
+            if let Some(verdict) = &scene.verdict {
+                self.notice(verdict, self.theme.colours.alert, 2);
+                self.y += self.px(self.room.apart);
+            }
             self.button(repair);
         }
         if let Some(failure) = &scene.failure {
@@ -1550,7 +1522,7 @@ impl Builder<'_> {
         let (before, after) = (self.px(before), self.px(after));
         // Shorten the name, not the end, so the button still says what it
         // does and where to.
-        let mut label = repair.label.clone();
+        let mut label = repair.label();
         let mut name = repair.name.clone();
         let skin = self.letters_width(&label).is_some();
         let wide = |b: &Self, label: &str| {
@@ -1707,6 +1679,8 @@ pub(super) mod tests {
         assert_eq!(panel(&frame(r)).height, 200);
         let mut r = reading();
         r.split = None;
+        let game = r.game.as_mut().unwrap();
+        game.home = corelane_core::meter::Home::Both;
         assert_eq!(panel(&frame(r)).height, 200);
         let (play, pause, open) = (Action::Play, Action::Pause, Action::Open);
         let (pin, close) = (Action::Pin, Action::Close);
@@ -2016,7 +1990,6 @@ pub(super) mod tests {
         let mut scene = scene::compose(&Status::Running, &bench, Instant::now());
         let repair = scene.repair.as_mut().unwrap();
         repair.name = "a-very-long-name-of-a-background-program".into();
-        repair.label = repair.text(&repair.name);
         let shown = panel(&scene);
         let lines = written(&shown);
         let label = lines.iter().find(|l| l.starts_with("MOVE ")).unwrap();
@@ -2027,7 +2000,6 @@ pub(super) mod tests {
         // Letters the panel does not have are left to Windows.
         let repair = scene.repair.as_mut().unwrap();
         repair.name = "Żółw".into();
-        repair.label = repair.text(&repair.name);
         let shown = panel(&scene);
         assert!(
             shown
@@ -2341,7 +2313,7 @@ pub(super) mod tests {
         use crate::scene::tests::contention;
         let mut scene = look(BuiltIn::Corelane, &frame(contention(1)));
         let repair = scene.repair.as_mut().unwrap();
-        repair.label = repair.text("Światło");
+        repair.name = "Światło".into();
         let input = Interaction {
             focus: Some(Action::Fix),
             ..Interaction::default()
@@ -2471,6 +2443,39 @@ pub(super) mod tests {
         assert!(!has(&stuck));
         assert_eq!((stuck.width, stuck.height), (closed.width, closed.height));
         assert_eq!(show(&scene, 1), least);
+    }
+
+    #[test]
+    fn nothing_makes_the_panel_higher_than_is_reckoned_with() {
+        use crate::scene::tests::contention;
+        let words = "Word ".repeat(80);
+        let mut scene = frame(contention(1));
+        scene.subtitle = Some(words.clone());
+        scene.finding = Finding::Unclear(Why::GameUnrestricted);
+        scene.verdict = Some(words.clone());
+        scene.flaw = Some(words.clone());
+        scene.failure = Some(words);
+        for bank in &mut scene.banks {
+            bank.alert = true;
+            bank.marks = vec![bank.marks[0].clone(); 3];
+        }
+        for skin in [BuiltIn::Corelane, BuiltIn::Classic] {
+            let mut scene = look(skin, &scene);
+            scene.large = false;
+            // Also in letters that are left to Windows.
+            for other in [false, true] {
+                if other {
+                    for text in [&mut scene.subtitle, &mut scene.flaw, &mut scene.failure] {
+                        *text = Some("Żółw ".repeat(80));
+                    }
+                }
+                for dpi in (96..=288).step_by(12) {
+                    let shown = super::layout(&scene, dpi, Interaction::default(), &Fixed(dpi));
+                    let most = scale(HIGHEST, dpi);
+                    assert!(shown.height < most, "{skin:?} at {dpi}: {}", shown.height);
+                }
+            }
+        }
     }
 
     #[test]

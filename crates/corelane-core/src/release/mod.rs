@@ -416,19 +416,11 @@ fn entry(line: &str) -> Option<Entry> {
 fn is_name(name: &str) -> bool {
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-');
     let bytes = name.as_bytes();
-    // Taken apart as bytes: the name need not be the letters it must be.
-    let stem = bytes.split(|byte| *byte == b'.').next().unwrap_or(bytes);
-    let device = [&b"con"[..], b"prn", b"aux", b"nul"]
-        .iter()
-        .any(|device| stem.eq_ignore_ascii_case(device))
-        || matches!(stem, [port @ .., digit]
-            if digit.is_ascii_digit()
-                && (port.eq_ignore_ascii_case(b"com") || port.eq_ignore_ascii_case(b"lpt")));
     bytes.len() <= MAX_NAME_CHARS
         && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
         && bytes.last().is_some_and(|last| *last != b'.')
         && bytes.iter().copied().all(plain)
-        && !device
+        && !crate::text::is_device(name)
 }
 
 /// The signatures a file of signatures holds: one to a line, at least one

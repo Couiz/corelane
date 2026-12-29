@@ -2,6 +2,7 @@
 
 use super::{CoreMap, CpuTimes, Load};
 use crate::process::{CpuSetIds, Image};
+use crate::text;
 use crate::topology::Cpus;
 
 /// Physical cores by their numbers.
@@ -56,14 +57,29 @@ pub struct Front {
 
 /// What a program is called: its file without the folder and `.exe`.
 pub fn program_name(image: Option<&Image>) -> String {
-    super::sample::name(image)
+    let raw = match image {
+        Some(Image::Name(name)) => name.as_ref(),
+        Some(Image::Path(path)) => {
+            let file = path.rsplit(['\\', '/']).next().unwrap_or_default();
+            file.rsplit_once('.')
+                .filter(|(_, ext)| ext.eq_ignore_ascii_case("exe"))
+                .map_or(file, |(base, _)| base)
+        }
+        None => "Unknown",
+    };
+    let plain = text::plain(raw);
+    if plain.chars().count() > 40 {
+        plain.chars().take(39).chain(['…']).collect()
+    } else {
+        plain
+    }
 }
 
 impl CoreMap {
     /// Where processes with these CPU Sets and hard affinities may run.
     /// Nothing if there are no processes, or if the affinity of one is not
-    /// known: it may be held to less than it seems. How much they take is not known
-    /// yet: see [`Cpus::load`].
+    /// known: it may be held to less than it seems. How much they take is not
+    /// known yet: see [`Usage::measured`].
     pub fn usage<'a>(
         &self,
         limits: impl IntoIterator<Item = (&'a CpuSetIds, Option<u64>)>,
@@ -85,10 +101,8 @@ impl CoreMap {
             // affinity.
             allowed |= if hard & soft == 0 { hard } else { hard & soft };
         }
-        let within = |index: &u8| bit(*index).is_some_and(|bit| allowed & bit != 0);
-        let processors = cores().flat_map(|core| &core.processors);
-        let cpus = Cpus::of(processors.copied().filter(within))?;
-        let on = cores().filter(|core| core.processors.iter().any(within));
+        let cpus = Cpus::from_bits(allowed)?;
+        let on = cores().filter(|core| core.processors.iter().any(|index| cpus.has(*index)));
         let on = (allowed != all).then(|| Cores::of(on.map(|core| core.number)));
         Some(Usage {
             cpus,
@@ -98,10 +112,28 @@ impl CoreMap {
     }
 }
 
+impl Usage {
+    /// The same with its load: what it took between two snapshots, if that
+    /// is known and it could run on the same processors `then`, at the first.
+    /// Time spent elsewhere says nothing about where it is now.
+    #[must_use]
+    pub fn measured(
+        mut self,
+        then: Option<Cpus>,
+        time: Option<u64>,
+        before: &[CpuTimes],
+        after: &[CpuTimes],
+    ) -> Self {
+        let time = time.filter(|_| then == Some(self.cpus));
+        self.load = time.and_then(|time| self.cpus.load(time, before, after));
+        self
+    }
+}
+
 impl Cpus {
     /// How much of these processors a program took that ran for this long
     /// between two snapshots.
-    pub fn load(self, time: u64, before: &[CpuTimes], after: &[CpuTimes]) -> Option<Load> {
+    fn load(self, time: u64, before: &[CpuTimes], after: &[CpuTimes]) -> Option<Load> {
         // Windows now and then takes some time back from a counter. About
         // as much went by on that processor as on the others.
         let mut spans = self.numbers().filter_map(|at| {

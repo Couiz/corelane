@@ -32,15 +32,14 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA,
-    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
-    RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW,
+    IDC_HAND, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_HIDE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_sys::core::w;
 
@@ -401,17 +400,6 @@ fn create() -> Option<HWND> {
     // SAFETY: the window was just created, and only values are passed.
     unsafe { SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) };
     Some(hwnd)
-}
-
-/// The process of the window in front.
-fn in_front() -> u32 {
-    // SAFETY: no arguments.
-    let window = unsafe { GetForegroundWindow() };
-    let mut process = 0;
-    // SAFETY: null, when no window is in front, is refused by the call.
-    // The process id is writable.
-    unsafe { GetWindowThreadProcessId(window, &raw mut process) };
-    process
 }
 
 /// Whether the window in front fills the screen that has the notification
@@ -906,20 +894,18 @@ impl App {
             self.flyout.toggle.set(toggle);
         }
         self.flyout.clear();
-        {
-            let mut bench = self.shared.bench();
-            bench.follow(super::meter::Bars::Still);
-            bench.view.dismiss();
-        }
+        self.shared.bench().view.dismiss();
         if !self.over.get() {
             self.show();
         }
     }
 
     fn game_in_front(&self) -> bool {
-        let front = in_front();
+        // SAFETY: no arguments.
+        let front = super::front::owner(unsafe { GetForegroundWindow() });
         let bench = self.shared.bench();
-        bench.roster.games.iter().any(|g| g.process.pid == front)
+        let mut games = bench.roster.games.iter();
+        games.any(|game| Some(game.process.pid) == front)
     }
 
     /// Whether a game covers the notification area, and with it the icon.
