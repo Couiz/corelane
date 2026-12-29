@@ -19,6 +19,6 @@ pub use map::{Bank, Core, CoreMap, Home, Split};
 pub use sample::{Assignment, CoreReading, GameReading, Offender, Reading, Sampler, Tick};
 pub use times::{Bounds, CpuTimes, Load};
 pub use track::{Clock, Monitor, Past};
-pub use usage::{Front, Usage, program_name};
+pub use usage::{Cores, Front, Usage, program_name};
 #[cfg(windows)]
 pub use windows::{MeterError, processor_times};

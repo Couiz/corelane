@@ -396,7 +396,19 @@ fn review(bank: usize, past: &Past, unread: bool, split: Option<Split>) -> Revie
     }
 }
 
-fn marks(game: &GameReading, bank: usize, finding: &Finding) -> Vec<Mark> {
+/// The cores the program of the title is held to, if there are any in this
+/// bank.
+fn held(usage: Option<Usage>, cores: &[CoreReading]) -> Option<Mark> {
+    let to = usage?.cores?;
+    let cells: Vec<_> = cores.iter().map(|core| to.has(core.number)).collect();
+    cells.contains(&true).then_some(Mark {
+        owner: Owner::Game,
+        extra: false,
+        cells,
+    })
+}
+
+fn placed(game: &GameReading, bank: usize, finding: &Finding) -> Vec<Mark> {
     let mut marks = Vec::new();
     let home = Some(bank) != game.aside.bank();
     let (own, other, owner, visitor) = if home {
@@ -423,6 +435,29 @@ fn marks(game: &GameReading, bank: usize, finding: &Finding) -> Vec<Mark> {
             extra: true,
             cells: extra.clone(),
         });
+    }
+    marks
+}
+
+/// The marks of a bank: its number and its cores.
+fn marks(
+    game: Option<&GameReading>,
+    usage: Option<Usage>,
+    (bank, cores): (usize, &[CoreReading]),
+    finding: &Finding,
+) -> Vec<Mark> {
+    let mut marks = game.map_or_else(Vec::new, |game| placed(game, bank, finding));
+    let Some(mark) = held(usage, cores) else {
+        return marks;
+    };
+    if game.is_none_or(|g| g.game_sets == Assignment::Absent) {
+        // The program in front, or a main one without a bank of its own.
+        marks.insert(0, mark);
+    } else if let Some(own) = marks.first_mut().filter(|m| m.owner == Owner::Game) {
+        // A hard affinity may leave less than the CPU Sets do.
+        for (lit, held) in own.cells.iter_mut().zip(&mark.cells) {
+            *lit &= held;
+        }
     }
     marks
 }
@@ -603,6 +638,7 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
     {
         scene.failure = Some(format!("Not confirmed: {why}"));
     }
+    let apart = game.filter(|_| reading.split.is_some());
     for (i, (name, cores)) in [(upper, &reading.upper), (lower, &reading.lower)]
         .into_iter()
         .enumerate()
@@ -616,10 +652,7 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
             levels: cores.iter().map(|c| Level::of(c.load)).collect(),
             alert: matches!(&scene.finding,Finding::Alert(a) if a.bank(scene.home)==i),
             past: monitor.unreviewed(i),
-            marks: game
-                .filter(|_| reading.split.is_some())
-                .map(|g| marks(g, i, &scene.finding))
-                .unwrap_or_default(),
+            marks: marks(apart, scene.usage, (i, cores), &scene.finding),
         });
     }
     scene
@@ -652,7 +685,7 @@ pub(crate) mod tests {
     use crate::flyout::{self, Interaction, Measure, Pattern, Style};
     use crate::icon::{self, Bars, Picture, Rows, Stripe};
     use crate::wide::field;
-    use corelane_core::meter::{Bounds, Load};
+    use corelane_core::meter::{Bounds, Cores, Load};
     use corelane_core::topology::Cpus;
 
     pub(crate) fn reading() -> Reading {
@@ -685,6 +718,7 @@ pub(crate) mod tests {
                 g: Some(100),
                 usage: Some(Usage {
                     cpus: Cpus::of(0..16).unwrap(),
+                    cores: Some(Cores::of(0..8)),
                     load: Some(Load {
                         busy: 46,
                         total: 200,
@@ -896,6 +930,7 @@ pub(crate) mod tests {
             since: 11_644_473_600 * 10_000_000,
             usage: Some(Usage {
                 cpus: Cpus::of(0..32).unwrap(),
+                cores: None,
                 load: Some(Load { busy: 1, total: 20 }),
             }),
         }
@@ -1118,6 +1153,7 @@ pub(crate) mod tests {
         let game = r.game.as_mut().unwrap();
         game.home = Home::Both;
         game.game_sets = Assignment::Absent;
+        game.usage.as_mut().unwrap().cores = None;
         game.a = Bounds { min: 400, max: 400 };
         game.b = Bounds::default();
         // Parked cores are none of its trouble either.
@@ -1132,8 +1168,60 @@ pub(crate) mod tests {
         let marks: Vec<_> = scene.banks.iter().map(|b| b.marks.len()).collect();
         assert_eq!(marks, [0, 1]);
         r.game.as_mut().unwrap().aside = Home::Upper;
-        let marks: Vec<_> = frame(r).banks.iter().map(|b| b.marks.len()).collect();
+        let marks: Vec<_> = frame(r.clone())
+            .banks
+            .iter()
+            .map(|b| b.marks.len())
+            .collect();
         assert_eq!(marks, [1, 0]);
+        // One that somebody else holds to some cores has those marked, beside
+        // what was moved out of its way.
+        let game = r.game.as_mut().unwrap();
+        game.aside = Home::Lower;
+        game.usage.as_mut().unwrap().cores = Some(Cores::of([0, 9]));
+        let only = |lit: usize| (0..8).map(|i| i == lit).collect::<Vec<_>>();
+        let banks = frame(r).banks;
+        let of =
+            |b: &Bank| -> Vec<_> { b.marks.iter().map(|m| (m.owner, m.cells.clone())).collect() };
+        assert_eq!(
+            banks.iter().map(of).collect::<Vec<_>>(),
+            [
+                vec![(Owner::Game, only(0))],
+                vec![(Owner::Game, only(1)), (Owner::Apps, vec![true; 8])],
+            ]
+        );
+        // Less than its CPU Sets allow.
+        let mut r = reading();
+        let usage = r.game.as_mut().unwrap().usage.as_mut().unwrap();
+        usage.cores = Some(Cores::of([3]));
+        assert_eq!(
+            of(frame(r).banks.first().unwrap()),
+            [(Owner::Game, only(3))]
+        );
+    }
+
+    #[test]
+    fn the_cores_of_the_program_in_front_are_marked_if_it_is_held_to_some() {
+        let mut r = reading();
+        r.game = None;
+        for split in [Some(Split::Cache), None] {
+            r.split = split;
+            let mut bench = BenchView::default();
+            take(&mut bench, r.clone());
+            let mut marks = |cores| {
+                let mut front = front();
+                front.usage.as_mut().unwrap().cores = cores;
+                bench.front = Some(front);
+                let scene = compose(&Status::Running, &bench, Instant::now());
+                let lit = |m: &Mark| m.cells.iter().filter(|lit| **lit).count();
+                let of = |b: &Bank| b.marks.iter().map(lit).collect::<Vec<_>>();
+                scene.banks.iter().map(of).collect::<Vec<_>>()
+            };
+            let banks = if split.is_some() { 2 } else { 1 };
+            let held = Some(Cores::of([0].into_iter().chain(8..16)));
+            assert_eq!(marks(held), [vec![1], vec![8]].get(..banks).unwrap());
+            assert_eq!(marks(None), vec![Vec::<usize>::new(); banks]);
+        }
     }
 
     pub(crate) fn contention(count: u32) -> Reading {

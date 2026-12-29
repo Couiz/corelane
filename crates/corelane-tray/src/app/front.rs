@@ -178,7 +178,7 @@ impl Watch {
         let (key, image) = self.known.get(&process)?.clone()?;
         let processors = processor_times().ok()?;
         let mut times = BTreeMap::new();
-        let mut sets = Vec::new();
+        let mut limits = Vec::new();
         let mut gone = Vec::new();
         for (key, other) in self.known.values().flatten() {
             if *other != image {
@@ -187,7 +187,7 @@ impl Watch {
             match System.measure(*key) {
                 Ok(read) => {
                     times.insert(*key, read.cpu_time);
-                    sets.push(read.cpu_sets);
+                    limits.push((read.cpu_sets, read.affinity));
                 }
                 Err(ProcessError::Gone) => gone.push(key.pid),
                 Err(_) => {}
@@ -204,7 +204,12 @@ impl Watch {
             times.iter().filter_map(spent).reduce(u64::saturating_add)
         });
         let start = before.map_or_else(Vec::new, |before| before.processors);
-        let usage = map.usage(&sets, time, &start, &processors);
+        let usage = map.usage(
+            limits.iter().map(|(sets, affinity)| (sets, *affinity)),
+            time,
+            &start,
+            &processors,
+        );
         let front = Front {
             name: program_name(Some(&image)),
             since: key.created,

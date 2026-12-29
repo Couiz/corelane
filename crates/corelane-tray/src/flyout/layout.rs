@@ -2558,7 +2558,11 @@ pub(super) mod tests {
                     .screen;
                 let mut show = |cpus: Option<&[u8]>| {
                     let cpus = cpus.map(|cpus| Cpus::of(cpus.iter().copied()).unwrap());
-                    scene.usage = cpus.map(|cpus| Usage { cpus, load: None });
+                    scene.usage = cpus.map(|cpus| Usage {
+                        cpus,
+                        cores: None,
+                        load: None,
+                    });
                     super::layout(&scene, dpi, Interaction::default(), &Fixed(dpi))
                 };
                 // The display beside that of the share, and what is on it.
@@ -2840,7 +2844,7 @@ mod unchanged {
         self, BenchView, Fix,
         tests::{contention, front, reading, take},
     };
-    use corelane_core::meter::{Assignment, Bounds, Home, Reading};
+    use corelane_core::meter::{Assignment, Bounds, Cores, Home, Reading};
     use corelane_core::skin::BuiltIn;
     use std::time::{Duration, Instant};
 
@@ -2920,7 +2924,11 @@ mod unchanged {
         let game = other.game.as_mut().unwrap();
         (game.home, game.aside) = (Home::Both, Home::Lower);
         game.game_sets = Assignment::Absent;
-        out.push(("on every core", of(other), still));
+        game.usage.as_mut().unwrap().cores = None;
+        out.push(("on every core", of(other.clone()), still));
+        let game = other.game.as_mut().unwrap();
+        game.usage.as_mut().unwrap().cores = Some(Cores::of([0].into_iter().chain(8..16)));
+        out.push(("held to some cores", of(other), still));
         let mut bench = BenchView::default();
         for r in [contention(1), reading(), astray, reading()] {
             take(&mut bench, r);

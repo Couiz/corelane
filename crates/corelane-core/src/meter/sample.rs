@@ -373,16 +373,23 @@ impl Sampler {
         after: &[CpuTimes],
     ) -> Option<Usage> {
         let anywhere = CpuSetIds::default();
-        let sets =
-            roster
-                .games
-                .iter()
-                .filter_map(|member| match self.latest.get(&member.process) {
-                    Some(Ok(read)) => Some(&read.cpu_sets),
-                    Some(Err(ProcessError::Gone)) => None,
-                    _ => Some(member.target.as_ref().unwrap_or(&anywhere)),
-                });
-        self.map.usage(sets, time, before, after)
+        let mut guessed = false;
+        let mut limits = Vec::new();
+        for member in &roster.games {
+            limits.push(match self.latest.get(&member.process) {
+                Some(Ok(read)) => (&read.cpu_sets, read.affinity),
+                Some(Err(ProcessError::Gone)) => continue,
+                _ => {
+                    guessed = true;
+                    (member.target.as_ref().unwrap_or(&anywhere), None)
+                }
+            });
+        }
+        let mut usage = self.map.usage(limits, time, before, after)?;
+        if guessed {
+            usage.cores = None;
+        }
+        Some(usage)
     }
 
     fn home(&self, roster: &Roster) -> Home {
@@ -624,6 +631,7 @@ mod tests {
         Measured {
             cpu_time: time,
             cpu_sets: CpuSetIds::new(ids.iter().copied()),
+            affinity: None,
         }
     }
 

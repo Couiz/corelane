@@ -58,11 +58,11 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentThread, GetExitCodeProcess,
-    GetPriorityClass, GetProcessDefaultCpuSets, GetProcessTimes, HIGH_PRIORITY_CLASS,
-    IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess, OpenThreadToken, PROCESS_NAME_FORMAT,
-    PROCESS_NAME_NATIVE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SET_INFORMATION, PROCESS_SET_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    QueryFullProcessImageNameW, REALTIME_PRIORITY_CLASS, SetPriorityClass,
+    GetPriorityClass, GetProcessAffinityMask, GetProcessDefaultCpuSets, GetProcessTimes,
+    HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess, OpenThreadToken,
+    PROCESS_NAME_FORMAT, PROCESS_NAME_NATIVE, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, REALTIME_PRIORITY_CLASS, SetPriorityClass,
     SetProcessDefaultCpuSets, WaitForSingleObject,
 };
 
@@ -121,6 +121,7 @@ impl System {
         Ok(Measured {
             cpu_time,
             cpu_sets: CpuSetIds::new(handle.cpu_sets()?),
+            affinity: handle.affinity(),
         })
     }
 
@@ -734,6 +735,16 @@ impl Handle {
         }
     }
 
+    /// The hard affinity mask. Nothing if Windows will not say, or if the
+    /// process has threads in several processor groups.
+    fn affinity(&self) -> Option<u64> {
+        let (mut mask, mut system) = (0_usize, 0_usize);
+        // SAFETY: the handle is open with the limited right to query, and
+        // both pointers are valid for writes for the duration of the call.
+        let ok = unsafe { GetProcessAffinityMask(self.0, &raw mut mask, &raw mut system) };
+        (ok != 0 && mask != 0).then(|| u64::try_from(mask).ok())?
+    }
+
     fn set_cpu_sets(&self, ids: &[u32]) -> Result<(), ProcessError> {
         let count = u32::try_from(ids.len()).map_err(|_| ProcessError::Unsupported)?;
         // An empty list is passed as a null pointer, which clears the sets.
@@ -770,7 +781,9 @@ mod tests {
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use windows_sys::Win32::Security::SecurityIdentification;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcessToken, SetProcessAffinityMask,
+    };
 
     use super::*;
     use crate::testing::{CHILD, Target, another_priority, some_cpu_sets};
@@ -817,6 +830,14 @@ mod tests {
         let next = System.measure(target.key).unwrap();
         assert_eq!(Value::CpuSets(next.cpu_sets), some);
         assert!(next.cpu_time >= first.cpu_time);
+        // Somebody else holds it to one of its processors.
+        let all = next.affinity.unwrap();
+        let one = all.isolate_lowest_one();
+        let handle = Handle::open(target.key.pid, PROCESS_SET_INFORMATION).unwrap();
+        // SAFETY: the handle is open with the right to set information.
+        let ok = unsafe { SetProcessAffinityMask(handle.0, usize::try_from(one).unwrap()) };
+        assert_ne!(ok, 0);
+        assert_eq!(System.measure(target.key).unwrap().affinity, Some(one));
         target.finish();
         assert_eq!(System.measure(target.key), Err(ProcessError::Gone));
     }

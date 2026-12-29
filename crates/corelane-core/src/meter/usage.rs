@@ -4,6 +4,27 @@ use super::{CoreMap, CpuTimes, Load};
 use crate::process::{CpuSetIds, Image};
 use crate::topology::Cpus;
 
+/// Physical cores by their numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cores(u64);
+
+impl Cores {
+    /// These numbers. One above 63 is left out.
+    pub fn of(numbers: impl IntoIterator<Item = u8>) -> Self {
+        let bits = numbers.into_iter().filter_map(bit);
+        Self(bits.fold(0, |mask, bit| mask | bit))
+    }
+
+    /// Whether the core with this number is among them.
+    pub fn has(self, number: u8) -> bool {
+        bit(number).is_some_and(|bit| self.0 & bit != 0)
+    }
+}
+
+fn bit(number: u8) -> Option<u64> {
+    1_u64.checked_shl(number.into())
+}
+
 /// A program on the logical processors Windows runs it on by default.
 ///
 /// Windows counts the time of a program and the time of a processor, but not
@@ -11,8 +32,12 @@ use crate::topology::Cpus;
 /// of all of them together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Usage {
-    /// The processors its CPU Sets allow, or all if it has none.
+    /// The processors its CPU Sets and its hard affinity allow, or all if
+    /// it has neither.
     pub cpus: Cpus,
+    /// The cores those are on, if the program is held to a part of the
+    /// processors and Windows said so.
+    pub cores: Option<Cores>,
     /// Its time out of the time of those processors, if both are known.
     pub load: Option<Load>,
 }
@@ -35,30 +60,38 @@ pub fn program_name(image: Option<&Image>) -> String {
 }
 
 impl CoreMap {
-    /// What processes with these CPU Sets use, which took this much time
-    /// between two snapshots. Nothing if there are no processes.
+    /// What processes with these CPU Sets and hard affinities use, which took
+    /// this much time between two snapshots. Nothing if there are no
+    /// processes.
     pub fn usage<'a>(
         &self,
-        sets: impl IntoIterator<Item = &'a CpuSetIds>,
+        limits: impl IntoIterator<Item = (&'a CpuSetIds, Option<u64>)>,
         time: Option<u64>,
         before: &[CpuTimes],
         after: &[CpuTimes],
     ) -> Option<Usage> {
-        let mut free = false;
-        let mut ids = Vec::new();
-        let mut any = false;
-        for sets in sets {
-            any = true;
-            free |= sets.ids().is_empty();
-            ids.extend_from_slice(sets.ids());
+        let cores = || self.banks().flat_map(|bank| &bank.cores);
+        let mask = |sets: Option<&CpuSetIds>| {
+            let processors = cores().flat_map(|core| core.processors.iter().zip(&core.ids));
+            processors
+                .filter(|(_, id)| sets.is_none_or(|sets| sets.ids().contains(&id.0)))
+                .filter_map(|(index, _)| bit(*index))
+                .fold(0, |mask, bit| mask | bit)
+        };
+        let all = mask(None);
+        let mut allowed = 0;
+        for (sets, affinity) in limits {
+            let hard = all & affinity.unwrap_or(all);
+            let soft = mask(Some(sets).filter(|sets| !sets.ids().is_empty()));
+            // Windows does not mind CPU Sets that leave nothing of the
+            // affinity.
+            allowed |= if hard & soft == 0 { hard } else { hard & soft };
         }
-        if !any {
-            return None;
-        }
-        let cores = self.banks().flat_map(|bank| &bank.cores);
-        let processors = cores.flat_map(|core| core.processors.iter().zip(&core.ids));
-        let allowed = processors.filter(|(_, id)| free || ids.contains(&id.0));
-        let cpus = Cpus::of(allowed.map(|(index, _)| *index))?;
+        let within = |index: &u8| bit(*index).is_some_and(|bit| allowed & bit != 0);
+        let processors = cores().flat_map(|core| &core.processors);
+        let cpus = Cpus::of(processors.copied().filter(within))?;
+        let on = cores().filter(|core| core.processors.iter().any(within));
+        let on = (allowed != all).then(|| Cores::of(on.map(|core| core.number)));
         // The same time went by on each of them. A counter that went back
         // does not say how much.
         let mut spans = before.iter().zip(after);
@@ -70,7 +103,11 @@ impl CoreMap {
                 total,
             })
         });
-        Some(Usage { cpus, load })
+        Some(Usage {
+            cpus,
+            cores: on,
+            load,
+        })
     }
 }
 
@@ -94,7 +131,7 @@ mod tests {
             user: 30,
         }; 32];
         let of = |sets: &[CpuSetIds], time| {
-            let usage = map.usage(sets, time, &before, &after)?;
+            let usage = map.usage(sets.iter().map(|s| (s, None)), time, &before, &after)?;
             let load = usage.load.map(|load| (load.busy, load.total));
             Some((usage.cpus.to_string(), load))
         };
@@ -112,7 +149,39 @@ mod tests {
         assert_eq!(of(&[ids("4")], Some(900)), shown("4", Some((100, 100))));
         assert_eq!(of(&[ids("4")], None), shown("4", None));
         assert_eq!(of(&[], Some(1)), None);
-        let usage = map.usage([&ids("4")], Some(1), &after, &before);
+        let usage = map.usage([(&ids("4"), None)], Some(1), &after, &before);
         assert_eq!(usage.unwrap().load, None);
+    }
+
+    #[test]
+    fn a_hard_affinity_counts_as_well() {
+        let topology = ryzen_9950x3d();
+        let map = CoreMap::of(&topology).unwrap();
+        let ids = |cpus: &str| {
+            let found = topology.resolve(cpus.parse().unwrap()).unwrap().ids();
+            CpuSetIds::new(found.into_iter().map(|id| id.0))
+        };
+        let free = CpuSetIds::default();
+        let of = |limits: &[(&CpuSetIds, Option<u64>)]| {
+            let usage = map.usage(limits.iter().copied(), None, &[], &[]).unwrap();
+            let on = |cores: Cores| (0..16).filter(|n| cores.has(*n)).collect::<Vec<u8>>();
+            (usage.cpus.to_string(), usage.cores.map(on))
+        };
+        let shown = |cpus: &str, cores: Option<Vec<u8>>| (cpus.to_owned(), cores);
+        let half = Some(0xffff);
+        assert_eq!(of(&[(&free, None)]), shown("0-31", None));
+        assert_eq!(of(&[(&free, Some(u64::MAX))]), shown("0-31", None));
+        assert_eq!(of(&[(&free, half)]), shown("0-15", Some((0..8).collect())));
+        // Both at once: what is in both, or else the affinity.
+        let some = ids("2-19");
+        assert_eq!(of(&[(&some, half)]), shown("2-15", Some((1..8).collect())));
+        let other = ids("16-31");
+        assert_eq!(of(&[(&other, half)]), shown("0-15", Some((0..8).collect())));
+        // One of several processes may be anywhere.
+        assert_eq!(of(&[(&free, half), (&free, None)]), shown("0-31", None));
+        // A core with one of its two threads counts.
+        let apart = ids("0-1,17");
+        assert_eq!(of(&[(&apart, None)]), shown("0-1,17", Some(vec![0, 8])));
+        assert!(!Cores::of([1, 200]).has(200));
     }
 }

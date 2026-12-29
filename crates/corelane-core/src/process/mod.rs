@@ -8,7 +8,8 @@
 //! The hard affinity mask is deliberately not among them. Setting it on a
 //! process also resets the affinity of every thread in it, and a program
 //! that had pinned its own threads cannot be given that back: there is no
-//! way to undo the change, and undoing is what this crate promises.
+//! way to undo the change, and undoing is what this crate promises. It is
+//! read along with the rest of a [`Measured`], and only to be shown.
 
 use std::fmt;
 use std::sync::Arc;
@@ -219,13 +220,16 @@ impl From<Priority> for PriorityClass {
     }
 }
 
-/// A process's CPU time and default CPU Sets from the same handle.
+/// A process's CPU time and what it may run on, from the same handle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Measured {
     /// Kernel and user time together, in 100 ns units.
     pub cpu_time: u64,
     /// Default CPU Sets at readback.
     pub cpu_sets: CpuSetIds,
+    /// Its hard affinity mask, which corelane never sets, with a bit for
+    /// each logical processor. Nothing where Windows has no single one.
+    pub affinity: Option<u64>,
 }
 
 /// Why a process could not be read or changed.
