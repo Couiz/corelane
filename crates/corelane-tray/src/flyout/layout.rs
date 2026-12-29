@@ -38,7 +38,7 @@ const ALERT: &str = "alert";
 const UNCLEAR: &str = "unclear";
 const LOAD: &str = "LOAD";
 const HOURS: &str = "H";
-const CPU: &str = "CPU";
+const CORE: &str = "CORE";
 const RELOAD: &str = "RELOAD";
 const PIN: &str = "PIN";
 const CORES: &str = "CORES";
@@ -1097,7 +1097,7 @@ impl Builder<'_> {
         if bank.marks.is_empty() {
             let theme = self.theme;
             self.caption(
-                CPU,
+                CORE,
                 self.px(INNER),
                 self.y + self.px(6),
                 theme.colours.number,
@@ -1982,7 +1982,7 @@ pub(super) mod tests {
     #[test]
     fn the_lettering_has_every_caption() {
         for text in [
-            ASSIGNED, EXTRA_APPS, EXTRA_GAME, GAME, APPS, KEPT, ALERT, UNCLEAR, LOAD, HOURS, CPU,
+            ASSIGNED, EXTRA_APPS, EXTRA_GAME, GAME, APPS, KEPT, ALERT, UNCLEAR, LOAD, HOURS, CORE,
             RELOAD, PIN, CORES, ALERTS, PERCENT, AT_LEAST, ON_GAME, ON_P, OF_BUSY, AGAIN,
             NO_ALERTS,
         ] {
