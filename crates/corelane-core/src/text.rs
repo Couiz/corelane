@@ -4,6 +4,7 @@
 //! lines a person reads, on a console or in a log, with processors written
 //! by the numbers Task Manager shows.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -11,7 +12,7 @@ use crate::apply::{Applied, ApplyError, Release, Released};
 use crate::config::{ConfigError, ConfigErrorKind, ReadError};
 use crate::engine::{Notice, Source};
 use crate::process::{Image, ProcessError, ProcessKey, Property, Value};
-use crate::topology::{LogicalProcessor, Topology};
+use crate::topology::{LogicalProcessor, Topology, ranges};
 
 /// Writes processor numbers compactly, for example `0-3,8,10`.
 ///
@@ -20,36 +21,56 @@ use crate::topology::{LogicalProcessor, Topology};
 /// `g0:0-63 g1:0-15`.
 #[must_use]
 pub fn cpu_list(processors: &[&LogicalProcessor], multi_group: bool) -> String {
-    let mut out = String::new();
-    let mut previous_group = None;
-    let mut rest = processors;
-    while let Some(first) = rest.first() {
-        // Longest run of consecutive processors in the same group. It
-        // includes `first` itself, so it is never empty.
-        let run = rest
-            .iter()
-            .zip(first.index..=u8::MAX)
-            .take_while(|(p, index)| p.group == first.group && p.index == *index)
-            .count();
-        let last = rest[run - 1];
+    let groups = processors.chunk_by(|a, b| a.group == b.group);
+    let lists = groups.filter_map(|run| {
+        let list = ranges(run.iter().map(|p| usize::from(p.index)));
+        let group = run.first()?.group;
+        Some(if multi_group {
+            format!("g{group}:{list}")
+        } else {
+            list
+        })
+    });
+    lists
+        .collect::<Vec<_>>()
+        .join(if multi_group { " " } else { "," })
+}
 
-        if multi_group && previous_group != Some(first.group) {
-            if previous_group.is_some() {
-                out.push(' ');
-            }
-            let _ = write!(out, "g{}:", first.group);
-        } else if previous_group.is_some() {
-            out.push(',');
-        }
-        previous_group = Some(first.group);
-
-        let _ = match run {
-            1 => write!(out, "{}", first.index),
-            _ => write!(out, "{}-{}", first.index, last.index),
-        };
-        rest = &rest[run..];
+/// The physical cores that processors belong to, by the numbers the core map
+/// shows, for example `1-7`. There is none to tell where every core has a
+/// single logical processor, since the numbers are the same then, nor with
+/// more than one processor group, where there is no core map.
+#[must_use]
+pub fn core_list(processors: &[&LogicalProcessor], topology: &Topology) -> Option<String> {
+    if topology.is_multi_group() || topology.core_count() == topology.processors().len() {
+        return None;
     }
-    out
+    let numbers = topology.core_numbers();
+    let cores: BTreeSet<usize> = processors
+        .iter()
+        .filter_map(|p| numbers.get(&(p.group, p.core)).copied())
+        .collect();
+    Some(ranges(cores))
+}
+
+/// Whether Windows has a device of this name, and so no file, whatever
+/// ending it is given.
+pub(crate) fn is_device(name: &str) -> bool {
+    let first = name.split('.').next().unwrap_or_default();
+    let first = first.trim_end().to_ascii_uppercase();
+    if let Some(port) = first
+        .strip_prefix("COM")
+        .or_else(|| first.strip_prefix("LPT"))
+    {
+        let mut number = port.chars();
+        // Windows takes the raised figures for figures.
+        let is_number = |c: char| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³');
+        return number.next().is_some_and(is_number) && number.next().is_none();
+    }
+    matches!(
+        &*first,
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    )
 }
 
 /// What is shown in place of a character that is not to be shown.
@@ -236,7 +257,7 @@ pub fn on_record(
 fn source(source: Source) -> String {
     match source {
         Source::Rule { line } => format!("rule on line {line}"),
-        Source::Game { line } => format!("started by a game, rule on line {line}"),
+        Source::Game { line } => format!("started by a main program, rule on line {line}"),
         Source::Background => "background".to_owned(),
     }
 }
@@ -396,7 +417,7 @@ fn total(errors: &[ConfigError]) -> usize {
 mod tests {
     use crate::config::Config;
     use crate::process::PriorityClass;
-    use crate::topology::testing::CAPTURED_RYZEN_9950X3D;
+    use crate::topology::testing::{self, CAPTURED_RYZEN_9950X3D};
 
     use super::*;
 
@@ -473,7 +494,7 @@ mod tests {
                 Ok(Applied::Changed)
             )
             .unwrap(),
-            "helper.exe (1234): priority above-normal (started by a game, rule on line 12)"
+            "helper.exe (1234): priority above-normal (started by a main program, rule on line 12)"
         );
         assert_eq!(
             placed(
@@ -1026,6 +1047,20 @@ mod tests {
     }
 
     #[test]
+    fn cores_are_listed_as_the_map_counts_them() {
+        let list = |topology: &Topology, group: &str| {
+            let selection = topology.resolve(group.parse().unwrap()).unwrap();
+            core_list(selection.processors(), topology)
+        };
+        let x3d = testing::ryzen_9950x3d();
+        assert_eq!(list(&x3d, "2-15").as_deref(), Some("1-7"));
+        assert_eq!(list(&x3d, "freq").as_deref(), Some("8-15"));
+        // Half a core counts.
+        assert_eq!(list(&x3d, "0,3,8-9").as_deref(), Some("0-1,4"));
+        assert_eq!(list(&testing::two_groups(), "all"), None);
+    }
+
+    #[test]
     fn cpu_lists_collapse_runs() {
         let dump = "\
 corelane-topology 1
@@ -1042,5 +1077,10 @@ cpu 7 0 63 63 0 - -
         assert_eq!(cpu_list(&all, false), "0-2,5,7-8,63");
         assert_eq!(cpu_list(&all, true), "g0:0-2,5,7-8,63");
         assert_eq!(cpu_list(&[], false), "");
+        // A run ends with its group.
+        let more = "cpu 8 1 0 0 0 - -\ncpu 9 1 1 1 0 - -\n";
+        let topology = Topology::from_dump(&format!("{dump}{more}")).unwrap();
+        let all: Vec<_> = topology.processors().iter().collect();
+        assert_eq!(cpu_list(&all, true), "g0:0-2,5,7-8,63 g1:0-1");
     }
 }

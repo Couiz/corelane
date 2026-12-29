@@ -38,31 +38,29 @@
 //! as any program started that way does.)
 
 use std::ffi::c_void;
-use std::mem::{size_of, zeroed};
+use std::mem::size_of;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
-    ERROR_NO_MORE_FILES, ERROR_NO_TOKEN, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, LUID, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_NO_TOKEN, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, LUID, STILL_ACTIVE,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, ImpersonateSelf, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
     RevertToSelf, SE_DEBUG_NAME, SE_PRIVILEGE_ENABLED, SecurityImpersonation,
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-};
+use windows_sys::Win32::System::ProcessStatus::K32EnumProcesses;
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentThread, GetExitCodeProcess,
-    GetPriorityClass, GetProcessDefaultCpuSets, GetProcessTimes, HIGH_PRIORITY_CLASS,
-    IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess, OpenThreadToken, PROCESS_NAME_FORMAT,
-    PROCESS_NAME_NATIVE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SET_INFORMATION, PROCESS_SET_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    QueryFullProcessImageNameW, REALTIME_PRIORITY_CLASS, SetPriorityClass,
+    GetPriorityClass, GetProcessAffinityMask, GetProcessDefaultCpuSets, GetProcessTimes,
+    HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess, OpenThreadToken,
+    PROCESS_NAME_FORMAT, PROCESS_NAME_NATIVE, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, REALTIME_PRIORITY_CLASS, SetPriorityClass,
     SetProcessDefaultCpuSets, WaitForSingleObject,
 };
 
@@ -121,6 +119,7 @@ impl System {
         Ok(Measured {
             cpu_time,
             cpu_sets: CpuSetIds::new(handle.cpu_sets()?),
+            affinity: handle.affinity(),
         })
     }
 
@@ -171,39 +170,33 @@ impl System {
     ///
     /// Returns a [`ProcessError`] when Windows will not list its processes.
     pub fn list(self) -> Result<Vec<u32>, ProcessError> {
-        // SAFETY: the call takes no pointers; a failure is handled.
-        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-        if snapshot == INVALID_HANDLE_VALUE {
-            return Err(last_error());
-        }
-        // Closed like any other handle when this goes out of scope.
-        let snapshot = Handle(snapshot);
-        // SAFETY: all zeroes is a valid value of this plain structure.
-        let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
-        entry.dwSize = ENTRY_BYTES;
-        let mut listed = Vec::new();
-        // SAFETY: the snapshot is open, and `entry` is valid for a write and
-        // says how large it is.
-        let mut more = unsafe { Process32FirstW(snapshot.0, &raw mut entry) };
-        while more != 0 {
-            listed.push(entry.th32ProcessID);
-            // SAFETY: as above.
-            more = unsafe { Process32NextW(snapshot.0, &raw mut entry) };
-        }
-        // SAFETY: the function has no preconditions.
-        match unsafe { GetLastError() } {
-            ERROR_NO_MORE_FILES => Ok(listed),
-            ERROR_ACCESS_DENIED => Err(ProcessError::Denied),
-            code => Err(ProcessError::Os(code)),
-        }
+        // Many times what a desktop runs, and only a few pages.
+        list_from(4096)
     }
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the structure is a few hundred bytes"
-)]
-const ENTRY_BYTES: u32 = size_of::<PROCESSENTRY32W>() as u32;
+/// The id of every process, asked for with room for `room` of them at
+/// first, which has to be more than none.
+fn list_from(room: usize) -> Result<Vec<u32>, ProcessError> {
+    let mut ids = vec![0_u32; room];
+    loop {
+        let bytes =
+            u32::try_from(size_of_val(ids.as_slice())).map_err(|_| ProcessError::Unsupported)?;
+        let mut written = 0;
+        // SAFETY: `ids` is valid for writes of the bytes it is said to
+        // have, and `written` for a write.
+        if unsafe { K32EnumProcesses(ids.as_mut_ptr(), bytes, &raw mut written) } == 0 {
+            return Err(last_error());
+        }
+        // Windows does not say when there was no room for all of them. A
+        // list with room to spare is whole.
+        if written < bytes {
+            ids.truncate(written as usize / size_of::<u32>());
+            return Ok(ids);
+        }
+        ids.resize(ids.len().saturating_mul(2), 0);
+    }
+}
 
 impl Processes for System {
     fn read(&self, process: ProcessKey, property: Property) -> Result<Value, ProcessError> {
@@ -734,6 +727,16 @@ impl Handle {
         }
     }
 
+    /// The hard affinity mask. Nothing if Windows will not say, or if the
+    /// process has threads in several processor groups.
+    fn affinity(&self) -> Option<u64> {
+        let (mut mask, mut system) = (0_usize, 0_usize);
+        // SAFETY: the handle is open with the limited right to query, and
+        // both pointers are valid for writes for the duration of the call.
+        let ok = unsafe { GetProcessAffinityMask(self.0, &raw mut mask, &raw mut system) };
+        (ok != 0 && mask != 0).then(|| u64::try_from(mask).ok())?
+    }
+
     fn set_cpu_sets(&self, ids: &[u32]) -> Result<(), ProcessError> {
         let count = u32::try_from(ids.len()).map_err(|_| ProcessError::Unsupported)?;
         // An empty list is passed as a null pointer, which clears the sets.
@@ -766,11 +769,18 @@ impl Handle {
 #[cfg(test)]
 mod tests {
     use std::io::Read as _;
-
+    use std::mem::zeroed;
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Security::SecurityIdentification;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcessToken, SetProcessAffinityMask,
+    };
 
     use super::*;
     use crate::testing::{CHILD, Target, another_priority, some_cpu_sets};
@@ -817,6 +827,14 @@ mod tests {
         let next = System.measure(target.key).unwrap();
         assert_eq!(Value::CpuSets(next.cpu_sets), some);
         assert!(next.cpu_time >= first.cpu_time);
+        // Somebody else holds it to one of its processors.
+        let all = next.affinity.unwrap();
+        let one = all.isolate_lowest_one();
+        let handle = Handle::open(target.key.pid, PROCESS_SET_INFORMATION).unwrap();
+        // SAFETY: the handle is open with the right to set information.
+        let ok = unsafe { SetProcessAffinityMask(handle.0, usize::try_from(one).unwrap()) };
+        assert_ne!(ok, 0);
+        assert_eq!(System.measure(target.key).unwrap().affinity, Some(one));
         target.finish();
         assert_eq!(System.measure(target.key), Err(ProcessError::Gone));
     }
@@ -1327,7 +1345,7 @@ mod tests {
         let snapshot = Handle(snapshot);
         // SAFETY: all zeroes is a valid value of this plain structure.
         let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
-        entry.dwSize = ENTRY_BYTES;
+        entry.dwSize = u32::try_from(size_of::<PROCESSENTRY32W>()).unwrap();
         let mut found = Vec::new();
         // SAFETY: the snapshot is open, and `entry` is valid for a write and
         // says how large it is.
@@ -1457,6 +1475,8 @@ mod tests {
 
         assert!(listed.contains(&std::process::id()));
         assert!(listed.contains(&target.key.pid), "{listed:?}");
+        // Also when there was too little room for it at first.
+        assert!(list_from(1).unwrap().contains(&target.key.pid));
     }
 
     #[test]

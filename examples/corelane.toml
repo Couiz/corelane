@@ -8,11 +8,12 @@ schema = 1
 # Rules are tried from top to bottom. The first one that matches a program
 # decides where it runs.
 
-# A game, by the name of its executable.
+# A game, by the name of its executable. `main = true` marks a program that
+# the others make room for. It does not have to be a game.
 [[rule]]
 name = "game.exe"
 cores = "cache"
-game = true
+main = true
 
 # Every game in a Steam library, on any drive. Core groups are tried in
 # order: the cache cores without the first core on a processor that has
@@ -20,7 +21,7 @@ game = true
 [[rule]]
 path = "**/steamapps/common/**"
 cores = ["cache:no-core0", "p-cores"]
-game = true
+main = true
 
 # A program that stays off the game's cores even when no game is running.
 [[rule]]
@@ -34,6 +35,6 @@ priority = "below-normal"
 name = "voicechat.exe"
 cores = "all"
 
-# Every other program moves aside while a game is running.
+# Every other program moves aside while a main program is running.
 [background]
 cores = ["freq", "e-cores"]

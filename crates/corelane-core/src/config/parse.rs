@@ -9,14 +9,14 @@
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
-use super::error::{ConfigError, ConfigErrorKind as Kind, Section};
+use super::error::{ConfigError, ConfigErrorKind as Kind, Section, SyntaxHint};
 use super::hotkey::{Hotkey, Hotkeys};
 use super::pattern::{Matcher, PatternError};
 use super::{
     Background, Config, MAX_CONFIG_BYTES, MAX_FALLBACKS, MAX_PROBLEMS, MAX_RULES, Priority, Rule,
     SCHEMA, When,
 };
-use crate::topology::GroupExpr;
+use crate::topology::{Group, GroupExpr};
 
 type Value<'i> = Spanned<DeValue<'i>>;
 
@@ -24,6 +24,8 @@ type Value<'i> = Spanned<DeValue<'i>>;
 trait Word: Copy + 'static {
     const ALL: &'static [Self];
     const WORDS: &'static [&'static str];
+    /// Words from earlier versions, which go on meaning the same.
+    const EARLIER: &'static [(&'static str, Self)] = &[];
 }
 
 impl Word for Priority {
@@ -32,12 +34,13 @@ impl Word for Priority {
 }
 
 impl Word for When {
-    const ALL: &'static [Self] = &[Self::GameRunning, Self::Always];
+    const ALL: &'static [Self] = &[Self::MainRunning, Self::Always];
     const WORDS: &'static [&'static str] = Self::WORDS;
+    const EARLIER: &'static [(&'static str, Self)] = &[("game-running", Self::MainRunning)];
 }
 
 const TEXT: &str = "text in quotes";
-const CORES: &str = "a core group in quotes, or a list of them";
+const CORES: &str = "a core group or CPU numbers in quotes, or a list of them";
 
 pub(super) fn parse(text: &str) -> Result<Config, Vec<ConfigError>> {
     // The limit is on the file as it is stored, byte order mark included.
@@ -60,9 +63,14 @@ pub(super) fn parse(text: &str) -> Result<Config, Vec<ConfigError>> {
             }
             Err(error) => {
                 let at = error.span().map_or(0, |span| span.start);
+                let hint = if follows_backslash_in_quotes(text, at) {
+                    Some(SyntaxHint::Path)
+                } else {
+                    follows_bare_numbers(text, at).then_some(SyntaxHint::Numbers)
+                };
                 let kind = Kind::Syntax {
                     message: error.message().to_owned(),
-                    after_backslash: follows_backslash_in_quotes(text, at),
+                    hint,
                 };
                 walker.error(at, kind);
             }
@@ -137,6 +145,33 @@ impl<'t> Locator<'t> {
         self.offset = offset;
         (self.line, self.column)
     }
+}
+
+/// Whether the text breaks off in the value of `cores`, at or after a number
+/// that is not in quotes.
+fn follows_bare_numbers(text: &str, offset: usize) -> bool {
+    let bare = |value: &str| {
+        value
+            // Every other piece is outside of quotes.
+            .split(['"', '\''])
+            .step_by(2)
+            .flat_map(|piece| piece.split(['[', ',']))
+            .any(|item| item.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+    };
+    let (Some(before), Some(after)) = (text.get(..offset), text.get(offset..)) else {
+        return false;
+    };
+    let end = offset + after.find('\n').unwrap_or(after.len());
+    let lines = text.get(..end).unwrap_or(before).lines().rev();
+    let mut found = false;
+    // A list may go over several lines, with the key in the first.
+    for line in lines.map(|line| line.split('#').next().unwrap_or_default()) {
+        if let Some((key, value)) = line.split_once('=') {
+            return key.trim() == "cores" && (found || bare(value));
+        }
+        found |= bare(line);
+    }
+    false
 }
 
 /// Whether `offset` lies in a double-quoted string of a TOML text, after a
@@ -348,6 +383,9 @@ impl Walker<'_> {
         if let Some(at) = known {
             return T::ALL.get(at).copied();
         }
+        if let Some((_, word)) = T::EARLIER.iter().find(|(word, _)| *word == text) {
+            return Some(*word);
+        }
         let kind = Kind::UnknownValue {
             key,
             value: text.to_owned(),
@@ -373,7 +411,7 @@ impl Walker<'_> {
         }
     }
 
-    fn cores(&mut self, value: &Value<'_>) -> Option<Vec<GroupExpr>> {
+    fn cores(&mut self, value: &Value<'_>, section: Section) -> Option<Vec<GroupExpr>> {
         let errors_before = self.errors.len();
         let items: Vec<&Value<'_>> = match value.get_ref() {
             DeValue::String(_) => vec![value],
@@ -398,6 +436,9 @@ impl Walker<'_> {
                 continue;
             };
             match text.parse::<GroupExpr>() {
+                Ok(group) if group.group == Group::Free && section == Section::Rule => {
+                    self.error(item.span().start, Kind::FreeInRule);
+                }
                 Ok(group) if groups.contains(&group) => {
                     self.error(item.span().start, Kind::RepeatedGroup(group.to_string()));
                 }
@@ -441,7 +482,7 @@ impl Walker<'_> {
 
     fn rule(&mut self, table: &DeTable<'_>, at: usize) -> Option<Rule> {
         let errors_before = self.errors.len();
-        let [name, path, cores, priority, game] = self.fields(table, Section::Rule);
+        let [name, path, cores, priority, main, game] = self.fields(table, Section::Rule);
         let matcher = match (name, path) {
             (Some(name), None) => self.pattern(name, "name", Matcher::name),
             (None, Some(path)) => self.pattern(path, "path", Matcher::path),
@@ -460,7 +501,7 @@ impl Walker<'_> {
             }
         };
         let cores = if let Some(cores) = cores {
-            self.cores(cores)
+            self.cores(cores, Section::Rule)
         } else {
             let kind = Kind::MissingKey {
                 section: Section::Rule,
@@ -470,6 +511,10 @@ impl Walker<'_> {
             None
         };
         let priority = priority.and_then(|priority| self.word(priority, "priority"));
+        if let (Some(_), Some(game)) = (main, game) {
+            self.error(game.span().start, Kind::MainAndGame);
+        }
+        let main = main.and_then(|main| self.boolean(main, "main"));
         let game = game.and_then(|game| self.boolean(game, "game"));
         if self.errors.len() != errors_before {
             return None;
@@ -478,14 +523,14 @@ impl Walker<'_> {
             matcher: matcher?,
             cores: cores?,
             priority,
-            game: game.unwrap_or(false),
+            main: main.or(game).unwrap_or(false),
             line: self.lines.locate(at).0,
         })
     }
 
-    /// Reads `[background]`. `no_game` says that every rule of the file was
-    /// read and none of them is a game.
-    fn background(&mut self, value: &Value<'_>, no_game: bool) -> Option<Background> {
+    /// Reads `[background]`. `no_main` says that every rule of the file was
+    /// read and none of them is for a main program.
+    fn background(&mut self, value: &Value<'_>, no_main: bool) -> Option<Background> {
         let at = value.span().start;
         let errors_before = self.errors.len();
         let DeValue::Table(table) = value.get_ref() else {
@@ -495,7 +540,7 @@ impl Walker<'_> {
         let [cores, when] = self.fields(table, Section::Background);
         let keys_known = self.errors.len() == errors_before;
         let cores = if let Some(cores) = cores {
-            self.cores(cores)
+            self.cores(cores, Section::Background)
         } else {
             let kind = Kind::MissingKey {
                 section: Section::Background,
@@ -508,12 +553,12 @@ impl Walker<'_> {
             Some(when) => self.word(when, "when"),
             None => Some(When::default()),
         };
-        // A table that waits for a game no rule marks would never do
+        // A table that waits for a program no rule marks would never do
         // anything. That is only said where it is known what the table
         // waits for: a key that is not known may be `when`, misspelt. What
         // else is wrong with the table, or with the file, has no bearing.
-        if no_game && keys_known && when == Some(When::GameRunning) {
-            self.error(at, Kind::BackgroundWithoutGame);
+        if no_main && keys_known && when == Some(When::MainRunning) {
+            self.error(at, Kind::BackgroundWithoutMain);
         }
         if self.errors.len() != errors_before {
             return None;
@@ -560,11 +605,11 @@ impl Walker<'_> {
     /// Reads the file as a whole.
     ///
     /// Every problem found is reported, with one exception: that
-    /// `[background]` waits for a game which no rule marks is held back
+    /// `[background]` waits for a main program which no rule marks is held back
     /// unless every rule was read. A rule that was dropped for a problem of
-    /// its own may be the game, and so may a rule under a key that is not
-    /// known here, such as `rule` misspelt. Saying "mark the games" of a file
-    /// that marks them would send its writer looking for a second mistake
+    /// its own may be for one, and so may a rule under a key that is not
+    /// known here, such as `rule` misspelt. Saying "mark them" of a file
+    /// that does would send its writer looking for a second mistake
     /// where there is one.
     fn root(&mut self, table: &DeTable<'_>) -> Config {
         let errors_before = self.errors.len();
@@ -587,8 +632,8 @@ impl Walker<'_> {
             rules_read &= self.errors.len() == errors_before;
         }
         if let Some(background) = background {
-            let no_game = rules_read && !config.rules.iter().any(|rule| rule.game);
-            config.background = self.background(background, no_game);
+            let no_main = rules_read && !config.rules.iter().any(|rule| rule.main);
+            config.background = self.background(background, no_main);
         }
         config
     }
@@ -600,7 +645,7 @@ mod tests {
 
     use super::*;
     use crate::config::{HotkeyError, Named};
-    use crate::topology::{Group, ParseGroupError};
+    use crate::topology::ParseGroupError;
 
     fn group(text: &str) -> GroupExpr {
         text.parse().unwrap()
@@ -661,14 +706,14 @@ when = "always"
                     matcher: Matcher::name("game.exe").unwrap(),
                     cores: vec![group("cache")],
                     priority: None,
-                    game: true,
+                    main: true,
                     line: 4,
                 },
                 Rule {
                     matcher: Matcher::path(r"**\steamapps\common\**").unwrap(),
                     cores: vec![group("cache:no-core0"), group("p-cores")],
                     priority: Some(Priority::AboveNormal),
-                    game: false,
+                    main: false,
                     line: 9,
                 },
             ]
@@ -688,7 +733,7 @@ when = "always"
         // `fields` reports a listed key it has no slot for as unknown, which
         // would make a documented key unusable; these counts are the slots.
         assert_eq!(Section::Top.keys().len(), 4);
-        assert_eq!(Section::Rule.keys().len(), 5);
+        assert_eq!(Section::Rule.keys().len(), 6);
         assert_eq!(Section::Background.keys().len(), 2);
         assert_eq!(Section::Hotkeys.keys().len(), 2);
     }
@@ -708,7 +753,7 @@ when = "always"
             "[[rule]]\nname = 'g.exe'\ncores = 'cache'\ngame = true\n[background]\ncores = 'freq'\n",
         )
         .unwrap();
-        assert_eq!(config.background().unwrap().when, When::GameRunning);
+        assert_eq!(config.background().unwrap().when, When::MainRunning);
     }
 
     #[test]
@@ -753,6 +798,41 @@ when = "always"
     }
 
     #[test]
+    fn main_programs_have_an_earlier_name() {
+        let rule = |more: &str| format!("[[rule]]\nname = 'a.exe'\ncores = 'all'\n{more}\n");
+        let background = |more: &str| format!("[background]\ncores = 'freq'\n{more}\n");
+        for (key, when) in [("main", "main-running"), ("game", "game-running")] {
+            let when = background(&format!("when = '{when}'"));
+            let config = Config::parse(&(rule(&format!("{key} = true")) + &when)).unwrap();
+            assert!(config.rules()[0].main);
+            assert_eq!(config.background().unwrap().when, When::MainRunning);
+            let config = Config::parse(&rule(&format!("{key} = false"))).unwrap();
+            assert!(!config.rules()[0].main);
+        }
+        for both in ["main = true\ngame = true", "main = true\ngame = false"] {
+            assert_eq!(problem(&rule(both)), (5, 8, Kind::MainAndGame));
+        }
+    }
+
+    #[test]
+    fn only_the_background_takes_what_is_free() {
+        let text = "[[rule]]\nname = 'a.exe'\ncores = 'all'\nmain = true\n\
+                    [background]\ncores = ['free:no-core0', '24-31']\n";
+        let config = Config::parse(text).unwrap();
+        let cores = &config.background().unwrap().cores;
+        assert_eq!(cores, &[group("free:no-core0"), group("24-31")]);
+        let text = "[[rule]]\nname = 'a.exe'\ncores = ['cache', 'free']\n";
+        assert_eq!(problem(text), (3, 19, Kind::FreeInRule));
+        // Whatever else is wrong with the list.
+        let text = "[[rule]]\nname = 'a.exe'\ncores = [\n'free',\n'oops']\n";
+        let unknown = ParseGroupError::UnknownGroup("oops".to_owned());
+        assert_eq!(
+            problems(text),
+            [(4, 1, Kind::FreeInRule), (5, 1, Kind::Group(unknown))]
+        );
+    }
+
+    #[test]
     fn invalid_toml_is_reported_where_the_parser_found_it() {
         let (line, column, kind) = problem("[[rule]]\nname = game.exe\n");
         assert_eq!((line, column), (2, 8));
@@ -764,7 +844,7 @@ when = "always"
             kind,
             Kind::Syntax {
                 message: "duplicate key".to_owned(),
-                after_backslash: false
+                hint: None
             }
         );
 
@@ -773,6 +853,50 @@ when = "always"
         let (line, _, kind) = problem("schema = 2\n[[rule]]\nname = game.exe\ncores = 'nope'\n");
         assert_eq!(line, 3);
         assert!(matches!(kind, Kind::Syntax { .. }), "{kind:?}");
+    }
+
+    #[test]
+    fn cpu_numbers_without_quotes_get_a_hint() {
+        for line in [
+            "cores = 0-15",
+            "cores = 2-15",
+            "cores=2-15,20",
+            "  cores = [0-7, 16-23]",
+            "cores = [\"cache\", 0-15]",
+        ] {
+            let message = syntax_message(line);
+            assert!(
+                message.ends_with("; write CPU numbers in quotes, like cores = \"0-15\""),
+                "{line}: {message}"
+            );
+        }
+        for line in [
+            "cores = \"0-7, 16-23\"",
+            "name = 7zip.exe",
+            "cores = cache",
+            "cores = 'all'",
+            "a = 0-15",
+        ] {
+            let message = syntax_message(&format!("{line} x"));
+            assert!(!message.contains("CPU numbers"), "{line}: {message}");
+        }
+    }
+
+    #[test]
+    fn the_hint_about_quotes_covers_a_list_over_several_lines() {
+        let hint = |lines: &str| {
+            let errors = Config::parse(&format!("[[rule]]\n{lines}\n")).unwrap_err();
+            matches!(
+                errors[0].kind,
+                Kind::Syntax {
+                    hint: Some(SyntaxHint::Numbers),
+                    ..
+                }
+            )
+        };
+        assert!(hint("cores = [ # both\n  \"cache\",\n  0-15,\n]"));
+        assert!(!hint("cores = [\n  \"0-15\",\n  cache,\n]"));
+        assert!(!hint("name = [\n  0-15,\n]"));
     }
 
     /// The message for the only problem of a rule whose second line is
@@ -1227,7 +1351,7 @@ when = "always"
     fn background_that_waits_for_a_game_needs_a_game() {
         assert_eq!(
             problem("[[rule]]\nname = 'a.exe'\ncores = 'all'\n\n[background]\ncores = 'freq'\n"),
-            (5, 1, Kind::BackgroundWithoutGame)
+            (5, 1, Kind::BackgroundWithoutMain)
         );
         assert!(Config::parse("[background]\ncores = 'freq'\nwhen = 'always'\n").is_ok());
     }
@@ -1238,7 +1362,7 @@ when = "always"
         let found = problems(text);
         let no_game = found
             .iter()
-            .any(|(_, _, kind)| *kind == Kind::BackgroundWithoutGame);
+            .any(|(_, _, kind)| *kind == Kind::BackgroundWithoutMain);
         (found.iter().map(|(line, _, _)| *line).collect(), no_game)
     }
 
@@ -1252,7 +1376,7 @@ when = "always"
             ),
             [
                 (1, 10, Kind::UnsupportedSchema("2".to_owned())),
-                (6, 1, Kind::BackgroundWithoutGame),
+                (6, 1, Kind::BackgroundWithoutMain),
                 (
                     10,
                     9,
@@ -1640,7 +1764,7 @@ when = "always"
             text("[[rule]]\nname = 'a.exe'\ncores = 'all'\ncore = 1\n"),
             [
                 "line 4, column 1: unknown key 'core' in [[rule]]; expected name, path, cores, \
-              priority or game"
+              priority, main or game"
             ]
         );
         // There is no way to ask for a hard affinity mask: it could not be
@@ -1649,7 +1773,7 @@ when = "always"
             text("[[rule]]\nname = 'a.exe'\ncores = 'all'\nmode = 'affinity'\n"),
             [
                 "line 4, column 1: unknown key 'mode' in [[rule]]; expected name, path, cores, \
-              priority or game"
+              priority, main or game"
             ]
         );
         assert_eq!(
@@ -1662,7 +1786,7 @@ when = "always"
         assert_eq!(
             text("[[rule]]\nname = 'a.exe'\ncores = 7\n"),
             [
-                "line 3, column 9: 'cores' must be a core group in quotes, or a list of them, \
+                "line 3, column 9: 'cores' must be a core group or CPU numbers in quotes, or a list of them, \
               not a whole number"
             ]
         );

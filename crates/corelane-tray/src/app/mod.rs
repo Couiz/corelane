@@ -30,6 +30,7 @@
 //! message only wakes it: see [`Shared::wake`].
 
 mod flyout;
+mod front;
 mod meter;
 mod skins;
 mod unelevated;
@@ -109,6 +110,10 @@ const RETRY_EVERY: u32 = 2000;
 const MOVE: usize = 2;
 /// How long that timer waits, in milliseconds.
 const MOVE_AFTER: u32 = 100;
+/// How long it waits while the icon is covered, in milliseconds. That is
+/// longer than samples are apart, which bring it up to date as well: this is
+/// for when there are none.
+const COVERED_AFTER: u32 = 6_000;
 /// How far apart, at least, the times are at which the news that a taskbar
 /// was made has the icon put in place again at once. Any program can send
 /// that news, and each time costs several exchanges with the taskbar.
@@ -221,8 +226,7 @@ impl Shared {
 
     /// Changes the status and tells the window, without waiting for it.
     fn set(&self, status: Status) {
-        let now = meter::clock();
-        self.bench().enter(&status, now);
+        self.bench().enter(&status);
         self.board().set(status);
         self.poke();
         self.wake();
@@ -473,12 +477,11 @@ fn serve(config: Config, topology: &Topology, inbox: &Inbox, shared: &Shared) ->
                 shared.wake();
             }
             run::Report::Reasserted(results) => {
-                let now = meter::clock();
                 let failure = {
                     let mut bench = shared.bench();
                     // Discard any sample taken before this readback.
                     bench.overtake();
-                    bench.view.answer(&results, now)
+                    bench.view.answer(&results)
                 };
                 shared.bench_wake.notify_one();
                 shared.wake();
@@ -780,7 +783,7 @@ impl App {
             } else {
                 meter::Bars::Still
             };
-            if std::mem::replace(&mut bench.bars, bars) != bars {
+            if bench.follow(bars) {
                 self.shared.bench_wake.notify_one();
             }
             (bench.view.clone(), bars == meter::Bars::Moving)
@@ -830,14 +833,20 @@ impl App {
         // thing there is to say.
         if shown.as_ref().is_some_and(|s| s.status == scene.status) {
             // Nobody sees the icon behind a game that fills the screen. It is
-            // brought up to date by the first sample after that.
+            // brought up to date after that.
             if self.icon_is_covered() {
+                // SAFETY: the call takes no pointers.
+                unsafe { SetTimer(self.window, MOVE, COVERED_AFTER, None) };
                 return None;
             }
             let mut moves = self.moves.get();
             let due = moves.admit(Instant::now());
             self.moves.set(moves);
             if !due {
+                // The next frame that is due draws it, if there are frames.
+                if self.flyout.is_open() && !self.flyout.is_over_game() {
+                    return None;
+                }
                 // SAFETY: the call takes no pointers.
                 unsafe { SetTimer(self.window, MOVE, MOVE_AFTER, None) };
                 return None;
@@ -1610,7 +1619,7 @@ pub fn run() -> ExitCode {
         // to what it points to mutably.
         let app = unsafe { &*app };
         app.show();
-        app.skins.read_again(&app.shared);
+        app.skins.read_first(&app.shared);
         app.send(Errand::Start);
     }
 

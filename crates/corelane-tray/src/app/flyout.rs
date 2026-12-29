@@ -32,15 +32,14 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA,
-    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
-    RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW,
+    IDC_HAND, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_HIDE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_sys::core::w;
 
@@ -51,6 +50,10 @@ use crate::scene::{Repair, Scene};
 use crate::wide::wide;
 
 const WM_MOUSELEAVE: u32 = 0x02a3;
+/// Set in what comes with a mouse message while the left button is down.
+const MK_LBUTTON: WPARAM = 1;
+/// Set in what comes with a key that was down already.
+const HELD: LPARAM = 1 << 30;
 /// The timer of the moving bars.
 const MOTION: usize = 1;
 /// It comes round twice a frame, in milliseconds. Windows is not exact
@@ -58,8 +61,8 @@ const MOTION: usize = 1;
 const MOTION_EVERY: u32 = 16;
 /// How long a long title stays before it moves on by a letter.
 const SCROLL_EVERY: Duration = Duration::from_millis(200);
-/// How often a pinned core map looks which window is in front.
-const WATCH_EVERY: Duration = Duration::from_millis(250);
+/// How often a pinned core map is put above the game in front.
+const RAISE_EVERY: Duration = Duration::from_millis(250);
 /// How near an edge of the screen has to be to pull the window to it.
 const REACH: i32 = 10;
 
@@ -403,17 +406,6 @@ fn create() -> Option<HWND> {
     Some(hwnd)
 }
 
-/// The process of the window in front.
-fn in_front() -> u32 {
-    // SAFETY: no arguments.
-    let window = unsafe { GetForegroundWindow() };
-    let mut process = 0;
-    // SAFETY: null, when no window is in front, is refused by the call.
-    // The process id is writable.
-    unsafe { GetWindowThreadProcessId(window, &raw mut process) };
-    process
-}
-
 /// Whether the window in front fills the screen that has the notification
 /// area, which is the main one.
 fn fills_main_screen() -> bool {
@@ -442,6 +434,29 @@ struct Frame {
     repair: Option<Repair>,
 }
 
+/// A key that was pressed and not let go yet. Only that very key does
+/// something then: the map may have changed under the pointer.
+#[derive(Clone, Debug, PartialEq)]
+struct Pressed {
+    action: Action,
+    /// What that means now: the key that pauses also goes on again.
+    wanted: Option<model::Action>,
+    /// What it would put right.
+    repair: Option<Repair>,
+}
+
+impl Pressed {
+    fn on(action: Action, status: &Status, repair: Option<&Repair>) -> Self {
+        let wanted = wanted(action, status);
+        let repair = repair.filter(|_| action == Action::Fix).cloned();
+        Self {
+            action,
+            wanted,
+            repair,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Flyout {
     window: Cell<HWND>,
@@ -453,8 +468,10 @@ pub(super) struct Flyout {
     spot: Cell<Option<Rect>>,
     /// From the corner of the window to the pointer that pulls it.
     grip: Cell<Option<(i32, i32)>>,
-    /// When a pinned window last looked which window is in front.
-    watched: Cell<Option<Instant>>,
+    /// When a pinned window was last put above a game.
+    raised: Cell<Option<Instant>>,
+    /// What the mouse button was pressed on.
+    pressed: RefCell<Option<Pressed>>,
     /// Whether a game is in front, and gets the clicks.
     over_game: Cell<bool>,
     frame: RefCell<Option<Rc<Frame>>>,
@@ -524,6 +541,10 @@ impl Flyout {
         }
         let buffer = Rc::new(Buffer::new(&display, &fonts)?);
         let bounds = self.bounds(anchor, work, &display, dpi);
+        // A pinned map leaves the keyboard where it is, unless it was opened
+        // with it.
+        let quiet = self.pinned() && !keyboard;
+        let show = SWP_SHOWWINDOW | if quiet { SWP_NOACTIVATE } else { 0 };
         self.present(
             Frame {
                 display,
@@ -536,14 +557,16 @@ impl Flyout {
                 summary: scene.summary(),
                 repair: scene.repair.clone(),
             },
-            true,
+            Some(show),
         )?;
         // SAFETY: the popup is this thread's own, and no function is passed.
         unsafe { SetTimer(hwnd, MOTION, MOTION_EVERY, None) };
-        // SAFETY: the popup belongs to this thread and takes the keyboard.
-        unsafe { SetForegroundWindow(hwnd) };
-        // SAFETY: the window is still owned by this thread.
-        unsafe { SetFocus(hwnd) };
+        if !quiet {
+            // SAFETY: the popup belongs to this thread and takes the keyboard.
+            unsafe { SetForegroundWindow(hwnd) };
+            // SAFETY: the window is still owned by this thread.
+            unsafe { SetFocus(hwnd) };
+        }
         Some(())
     }
 
@@ -595,7 +618,7 @@ impl Flyout {
                 summary: scene.summary(),
                 repair: scene.repair.clone(),
             },
-            false,
+            None,
         )
     }
 
@@ -651,7 +674,7 @@ impl Flyout {
         held
     }
 
-    fn present(&self, frame: Frame, opening: bool) -> Option<()> {
+    fn present(&self, frame: Frame, opening: Option<u32>) -> Option<()> {
         let hwnd = self.window.get();
         let previous = self.current();
         let bounds = frame.bounds.get();
@@ -669,12 +692,8 @@ impl Flyout {
             // SAFETY: the terminated window title outlives the call.
             unsafe { SetWindowTextW(hwnd, text.as_ptr()) };
         }
-        if moved || opening {
-            let flags = if opening {
-                SWP_SHOWWINDOW
-            } else {
-                SWP_NOACTIVATE | SWP_NOZORDER
-            };
+        if moved || opening.is_some() {
+            let flags = opening.unwrap_or(SWP_NOACTIVATE | SWP_NOZORDER);
             // SAFETY: position and size are values. There are no pointers.
             let ok = unsafe {
                 SetWindowPos(
@@ -714,9 +733,6 @@ impl Flyout {
         input.hover = input
             .hover
             .filter(|a| display.targets.iter().any(|t| t.action == *a));
-        if scene.history.is_empty() || scene.repair.is_some() {
-            input.expanded = false;
-        }
         self.input.set(input);
         let summary = scene.summary();
         if let Some(parts) = display.damage(&old.display)
@@ -742,13 +758,14 @@ impl Flyout {
                 summary,
                 repair: scene.repair.clone(),
             },
-            false,
+            None,
         );
     }
 
     /// Shows a frame in which only some parts changed, in the same bitmap.
     fn touch(&self, old: &Frame, display: Display, parts: &[Rect]) {
-        if parts.is_empty() {
+        // A key may have come or gone without a trace on the picture.
+        if parts.is_empty() && display.targets == old.display.targets {
             return;
         }
         old.buffer.repaint(&display, parts);
@@ -773,8 +790,9 @@ impl Flyout {
         if self.frame.take().is_some() {
             self.input.set(self.input.get().fresh());
             self.release();
+            self.pressed.replace(None);
             self.let_through(false);
-            self.watched.set(None);
+            self.raised.set(None);
             if !self.pinned() {
                 self.spot.set(None);
             }
@@ -915,9 +933,11 @@ impl App {
     }
 
     fn game_in_front(&self) -> bool {
-        let front = in_front();
+        // SAFETY: no arguments.
+        let front = super::front::owner(unsafe { GetForegroundWindow() });
         let bench = self.shared.bench();
-        bench.roster.games.iter().any(|g| g.process.pid == front)
+        let mut games = bench.roster.games.iter();
+        games.any(|game| Some(game.process.pid) == front)
     }
 
     /// Whether a game covers the notification area, and with it the icon.
@@ -926,22 +946,26 @@ impl App {
     }
 
     /// Keeps a pinned map above a game, out of the way of its clicks.
-    fn watch_front(&self) {
+    /// Returns whether it is.
+    fn watch_front(&self) -> bool {
         let popup = &self.flyout;
-        let recent = |at: Instant| at.elapsed() < WATCH_EVERY;
-        if !popup.pinned() || popup.watched.get().is_some_and(recent) {
-            return;
+        if !popup.pinned() {
+            return false;
         }
-        popup.watched.set(Some(Instant::now()));
         let game = self.game_in_front();
+        let came = game && !popup.is_over_game();
         popup.let_through(game);
-        if game {
+        let recent = |at: Instant| at.elapsed() < RAISE_EVERY;
+        if came || game && !popup.raised.get().is_some_and(recent) {
+            popup.raised.set(Some(Instant::now()));
             popup.release();
+            popup.pressed.replace(None);
             popup.hover(self, None);
             // A game can be topmost itself, and then covers this window
             // when it comes to the front or changes the screen.
             popup.raise();
         }
+        game
     }
 
     fn pin(&self, frame: &Frame) {
@@ -980,10 +1004,9 @@ impl App {
         self.show();
     }
 
-    fn activate(&self, action: Option<Action>) {
-        let Some(action) = action else {
-            return;
-        };
+    /// Does what a key is for. What it asks of corelane is what it stood for
+    /// when that was looked at: the status may have changed since.
+    fn activate(&self, action: Action, wanted: Option<model::Action>) {
         let Some(frame) = self.flyout.current() else {
             return;
         };
@@ -993,20 +1016,14 @@ impl App {
         match action {
             Action::Close => self.hide_map(false),
             Action::Play | Action::Pause | Action::Open => {
-                // The status may have changed since the key was drawn.
-                let status = self.shared.status();
-                if let Some(wanted) = wanted(action, &status) {
-                    self.act(wanted, &status, super::By::Menu);
+                if let Some(wanted) = wanted {
+                    self.act(wanted, &self.shared.status(), super::By::Menu);
                 }
             }
             Action::Pin => self.pin(&frame),
-            Action::Cores | Action::Alerts => {
+            Action::Cores => {
                 let mut input = self.flyout.input.get();
-                if action == Action::Cores {
-                    input.hide_cores = !input.hide_cores;
-                } else {
-                    input.hide_alerts = !input.hide_alerts;
-                }
+                input.hide_cores = !input.hide_cores;
                 self.flyout.input.set(input);
                 self.flyout.refresh(&self.scene());
             }
@@ -1015,15 +1032,6 @@ impl App {
                     self.repair(button);
                 }
             }
-            Action::Review => {
-                let mut input = self.flyout.input.get();
-                input.expanded = !input.expanded;
-                self.flyout.input.set(input);
-                if input.expanded {
-                    self.shared.bench().view.monitor.review();
-                }
-                self.show();
-            }
         }
     }
 
@@ -1031,7 +1039,11 @@ impl App {
         let mut input = self.flyout.input.get();
         match key {
             VK_ESCAPE => self.hide_map(false),
-            VK_RETURN | VK_SPACE => self.activate(input.focus),
+            VK_RETURN | VK_SPACE => {
+                if let Some(action) = input.focus {
+                    self.activate(action, wanted(action, &self.shared.status()));
+                }
+            }
             VK_TAB => {
                 // SAFETY: the shift virtual key takes no pointers.
                 let back = unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0;
@@ -1060,6 +1072,11 @@ impl App {
                 i16::from_le_bytes([c, d]).into(),
             )
         };
+        let pressed = || {
+            let action = hit()?;
+            let status = self.shared.status();
+            Some(Pressed::on(action, &status, frame.repair.as_ref()))
+        };
         match message {
             WM_PAINT => popup.paint(),
             WM_TIMER if wparam == MOTION => {
@@ -1082,11 +1099,29 @@ impl App {
                     self.hide_map(false);
                 }
             }
+            // One press does one thing, however long the key is held.
+            WM_KEYDOWN
+                if lparam & HELD != 0
+                    && [VK_RETURN, VK_SPACE].map(usize::from).contains(&wparam) => {}
             WM_KEYDOWN if self.map_key(u16::try_from(wparam).ok()?, &frame.display) => {}
-            WM_LBUTTONDOWN if hit().is_none() => popup.grab(&frame),
+            // The game came to the front since the last look, and the click
+            // was meant for it.
+            WM_LBUTTONDOWN if self.watch_front() => {}
+            WM_LBUTTONDOWN => {
+                let on = pressed();
+                if on.is_none() {
+                    popup.grab(&frame);
+                }
+                popup.pressed.replace(on);
+            }
             WM_CAPTURECHANGED => popup.grip.set(None),
             WM_MOUSEMOVE if popup.grip.get().is_some() => {
-                popup.pull(&frame, popup.grip.get()?);
+                // Let go where a window in the background does not hear it.
+                if wparam & MK_LBUTTON == 0 {
+                    popup.release();
+                } else {
+                    popup.pull(&frame, popup.grip.get()?);
+                }
             }
             WM_MOUSEMOVE => {
                 let mut track = TRACKMOUSEEVENT {
@@ -1099,9 +1134,17 @@ impl App {
                 unsafe { TrackMouseEvent(&raw mut track) };
                 popup.hover(self, hit());
             }
-            WM_MOUSELEAVE => popup.hover(self, None),
+            WM_MOUSELEAVE => {
+                popup.pressed.replace(None);
+                popup.hover(self, None);
+            }
             WM_LBUTTONUP if popup.release() => {}
-            WM_LBUTTONUP => self.activate(hit()),
+            WM_LBUTTONUP => {
+                let before = popup.pressed.take();
+                if let Some(key) = before.filter(|key| pressed().as_ref() == Some(key)) {
+                    self.activate(key.action, key.wanted);
+                }
+            }
             WM_SETCURSOR => {
                 let mut point = cursor()?;
                 // SAFETY: the point is writable and belongs to this screen.
@@ -1188,6 +1231,28 @@ mod tests {
             }
             assert!(ink > 0);
         }
+    }
+
+    #[test]
+    fn a_click_is_on_the_key_that_was_pressed_or_on_none() {
+        let repair = |name: &str| Repair {
+            owner: crate::scene::Owner::Apps,
+            cores: "freq cores",
+            name: name.into(),
+            offenders: vec![],
+            enabled: true,
+        };
+        let (render, encode) = (repair("Render"), repair("Encode"));
+        let on = |action, repair| Pressed::on(action, &Status::Running, Some(repair));
+        assert_eq!(on(Action::Fix, &render), on(Action::Fix, &render));
+        // Another program has the wrong cores by now.
+        assert_ne!(on(Action::Fix, &render), on(Action::Fix, &encode));
+        // Which is nothing to the other keys.
+        assert_eq!(on(Action::Pin, &render), on(Action::Pin, &encode));
+        assert_ne!(on(Action::Pause, &render), on(Action::Open, &render));
+        // Paused by the hotkey meanwhile: now it would go on again.
+        let paused = Pressed::on(Action::Pause, &Status::Paused, None);
+        assert_ne!(on(Action::Pause, &render), paused);
     }
 
     #[test]

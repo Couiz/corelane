@@ -111,7 +111,7 @@ fn look(root: &DeTable<'_>, base: &Look, problems: &mut Vec<(usize, String)>) ->
     });
     if let Some(table) = light {
         let mut table = Table::new(table, "light-taskbar", problems);
-        table.ramp("bars", &mut look.light.rows);
+        table.rows("bars", &mut look.light.rows);
         table.colour("cap", &mut look.light.cap);
         table.colour("alert", &mut look.light.alert);
         table.colour("stopped", &mut look.light.stopped);
@@ -145,8 +145,7 @@ fn colours(table: &mut Table<'_, '_, '_>, c: &mut Colours) {
     table.colour("screen", &mut c.screen);
     table.colour("text", &mut c.text);
     table.colour("selected", &mut c.selected);
-    table.colour("hover", &mut c.hover);
-    table.colour("game", &mut c.game);
+    table.colour("main", &mut c.main);
     table.colour("apps", &mut c.apps);
     table.colour("alert", &mut c.alert);
     table.colour("stopped", &mut c.stopped);
@@ -172,7 +171,7 @@ fn colours(table: &mut Table<'_, '_, '_>, c: &mut Colours) {
 }
 
 fn bars(table: &mut Table<'_, '_, '_>, bars: &mut Bars) {
-    table.ramp("colors", &mut bars.rows);
+    table.rows("colors", &mut bars.rows);
     table.colour_or_none("cap", &mut bars.cap);
     table.word(
         "rows",
@@ -325,6 +324,20 @@ impl<'t, 'i, 'p> Table<'t, 'i, 'p> {
         }
     }
 
+    /// The colours of the bars. The highest row is only for a cap, so fewer
+    /// colours than rows end on the one below it.
+    fn rows(&mut self, key: &'static str, to: &mut [Colour; ROWS]) {
+        if let Some(all) = self.colours(key, ROWS) {
+            *to = spread(&all);
+            if all.len() < ROWS {
+                let reached: [Colour; ROWS - 1] = spread(&all);
+                for (row, colour) in to.iter_mut().zip(reached) {
+                    *row = colour;
+                }
+            }
+        }
+    }
+
     /// Reports every key that was not asked for.
     fn done(&mut self) {
         for (key, _) in self.entries {
@@ -378,6 +391,13 @@ mod tests {
     fn problems(text: &str) -> Vec<String> {
         let found = Look::parse(text).unwrap_err();
         found.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn a_bar_at_full_load_has_the_last_of_a_few_colours() {
+        let look = Look::parse("[bars]\ncolors = [\"#000010\", \"#ff0000\"]").unwrap();
+        let [first, .., reached, cap] = look.bars.rows;
+        assert_eq!((first, reached, cap), (0x10, 0xff_00_00, 0xff_00_00));
     }
 
     #[test]

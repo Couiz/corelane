@@ -11,18 +11,17 @@ title = "#ffffff"
 muted = "#8c8c9c"
 # The stripes of a title bar, from the top.
 stripes = ["#ecce7a", "#ffffff", "#45413c", "#a3946a", "#ecce7a"]
-# The cross that closes the map, and the plate under it.
+# The cross that closes the map and the pin beside it, and the plates under them.
 close = ["#b49e61", "#343318"]
 
 # A display, and the dots on it.
 screen = "#000000"
 dots = "#181829"
-# Words and digits on a display, chosen words, and the row under the pointer.
+# Words and digits on a display, and signs under the pointer.
 text = "#00e200"
 selected = "#ffffff"
-hover = "#0000c6"
-# Marks of the game and of managed apps, alerts, and the stop sign.
-game = "#00e200"
+# Marks of the main program and of managed apps, alerts, and the stop sign.
+main = "#00e200"
 apps = "#5c8fff"
 alert = "#ff9958"
 stopped = "#ff7c72"
@@ -41,7 +40,7 @@ key-text = "#2f374d"
 lamp = ["#00d600", "#184a18"]
 
 [bars]
-# From the bottom. One to sixteen colours, spread over the sixteen rows.
+# From the bottom. One to sixteen colours, spread over a bar at full load.
 colors = [
   "#188408", "#299400", "#319c08", "#39b510",
   "#32be10", "#29ce10", "#94de21", "#bdde29",

@@ -8,6 +8,7 @@
 //! the way the configuration is: see [`crate::config::read_own`]. It never
 //! writes there. `corelane skin` does, without those rights.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -80,28 +81,8 @@ pub fn is_name(name: &str) -> bool {
         && !name.ends_with('.')
         && name.trim() == name
         && text::plain(name) == name
-        && !is_device(name)
+        && !text::is_device(name)
         && BuiltIn::from_id(name).is_none()
-}
-
-/// Whether Windows has a device of this name, and so no file, whatever
-/// ending it is given.
-fn is_device(name: &str) -> bool {
-    let first = name.split('.').next().unwrap_or_default();
-    let first = first.trim_end().to_ascii_uppercase();
-    if let Some(port) = first
-        .strip_prefix("COM")
-        .or_else(|| first.strip_prefix("LPT"))
-    {
-        let mut number = port.chars();
-        // Windows takes the raised figures for figures.
-        let is_number = |c: char| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³');
-        return number.next().is_some_and(is_number) && number.next().is_none();
-    }
-    matches!(
-        &*first,
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    )
 }
 
 /// The file of a skin, whose name [`is_name`] has agreed to.
@@ -126,7 +107,7 @@ pub fn stem(file: &str) -> Option<&str> {
 ///
 /// Returns the error of a folder that is there and cannot be listed.
 pub fn list(folder: &Path) -> io::Result<Vec<String>> {
-    names(folder, usize::MAX)
+    names(folder, None)
 }
 
 /// The names of the skins in the folder that the menu has room for: the first
@@ -136,14 +117,21 @@ pub fn list(folder: &Path) -> io::Result<Vec<String>> {
 ///
 /// As for [`list`].
 pub fn list_for_menu(folder: &Path) -> io::Result<Vec<String>> {
-    let mut names = names(folder, MENU_ENTRIES)?;
+    let mut names = names(folder, Some(MENU_ENTRIES))?;
     names.truncate(MENU_FILES);
     Ok(names)
 }
 
+/// Whether two names are those of the same file: Windows does not tell small
+/// letters from capitals.
+#[must_use]
+pub fn same(one: &str, other: &str) -> bool {
+    one == other || one.to_lowercase() == other.to_lowercase()
+}
+
 /// Puts a skin among the names of a list, if it is not there.
 pub fn add(names: &mut Vec<String>, name: String) {
-    if !names.contains(&name) {
+    if !names.iter().any(|other| same(other, &name)) {
         names.push(name);
         sort(names);
     }
@@ -153,20 +141,42 @@ fn sort(names: &mut [String]) {
     names.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
 }
 
-fn names(folder: &Path, most: usize) -> io::Result<Vec<String>> {
+/// The files in the folder that end like a skin and cannot be one, because of
+/// their names.
+///
+/// # Errors
+///
+/// As for [`list`].
+pub fn misnamed(folder: &Path) -> io::Result<Vec<String>> {
+    let mut files = files(folder, None)?;
+    files.retain(|file| stem(file).is_some_and(|name| !is_name(name)));
+    sort(&mut files);
+    Ok(files)
+}
+
+/// All files in the folder, or the error that ended the list early. With a
+/// limit, no more than that many, and those there are up to an error.
+fn files(folder: &Path, most: Option<usize>) -> io::Result<Vec<String>> {
     let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
-    let mut names: Vec<String> = entries
-        .take(most)
-        .filter_map(|entry| {
-            let file = entry.ok()?.file_name().into_string().ok()?;
-            let name = stem(&file).filter(|name| is_name(name))?;
-            Some(name.to_owned())
-        })
-        .collect();
+    let mut files = Vec::new();
+    for entry in entries.take(most.unwrap_or(usize::MAX)) {
+        match entry {
+            Ok(entry) => files.extend(entry.file_name().into_string()),
+            Err(error) if most.is_none() => return Err(error),
+            Err(_) => break,
+        }
+    }
+    Ok(files)
+}
+
+fn names(folder: &Path, most: Option<usize>) -> io::Result<Vec<String>> {
+    let files = files(folder, most)?;
+    let names = files.iter().filter_map(|file| stem(file));
+    let mut names: Vec<_> = names.filter(|name| is_name(name)).map(Into::into).collect();
     sort(&mut names);
     Ok(names)
 }
@@ -194,7 +204,12 @@ pub fn parse(name: &str, text: &str) -> Result<Look, Vec<String>> {
     })
 }
 
-fn read_text(folder: &Path, name: &str) -> Result<String, String> {
+/// Reads the text of a skin from the folder, or says why that cannot be done.
+///
+/// # Errors
+///
+/// Returns that in one line.
+pub fn read_text(folder: &Path, name: &str) -> Result<String, String> {
     read_own_up_to(&path(folder, name), MAX_BYTES).map_err(|error| match error {
         ReadError::NotFound => format!("there is no skin called {name}"),
         // Without the folder, which says nothing and takes up the room.
@@ -202,15 +217,19 @@ fn read_text(folder: &Path, name: &str) -> Result<String, String> {
     })
 }
 
-/// A name for a new skin that none in the folder has.
+/// A name for a new skin that none in the folder has. If the folder cannot
+/// be listed, it shows when the file is made whether the name was free.
 #[must_use]
 pub fn free_name(folder: &Path) -> String {
     const FIRST: &str = "My skin";
+    // Whatever is there, be it a link to nowhere, has the name.
+    let files = files(folder, None).unwrap_or_default();
+    let names = files.iter().filter_map(|file| stem(file));
+    let taken: BTreeSet<_> = names.map(str::to_lowercase).collect();
     let names = (2..).map(|number| format!("{FIRST} {number}"));
     std::iter::once(FIRST.to_owned())
         .chain(names)
-        // Whatever is there, be it a link to nowhere, has the name.
-        .find(|name| fs::symlink_metadata(path(folder, name)).is_err())
+        .find(|name| !taken.contains(&name.to_lowercase()))
         .unwrap_or_default()
 }
 
@@ -332,6 +351,10 @@ mod tests {
             fs::write(folder.join(file), "").unwrap();
         }
         assert_eq!(list(folder).unwrap(), ["A", "b", "c"]);
+        assert_eq!(misnamed(folder).unwrap(), [".toml", "classic.toml"]);
+        let mut one = vec!["ember".to_owned()];
+        add(&mut one, "Ember".into());
+        assert_eq!(one, ["ember"]);
         for i in 0..MENU_FILES {
             fs::write(path(folder, &format!("many {i:03}")), "").unwrap();
         }
@@ -391,6 +414,8 @@ mod tests {
         }
         fs::remove_file(path(folder, "My skin 2")).unwrap();
         assert_eq!(free_name(folder), "My skin 2");
+        fs::write(folder.join("MY SKIN 2.TOML"), "").unwrap();
+        assert_eq!(free_name(folder), "My skin 4");
     }
 
     #[test]

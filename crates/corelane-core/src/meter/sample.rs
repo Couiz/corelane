@@ -1,10 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use super::{Bank, Bounds, CoreMap, CpuTimes, Load, Split};
+use super::{Bank, Bounds, Core, CoreMap, Cores, CpuTimes, Home, Load, Split, Usage, program_name};
 use crate::engine::{Member, Roster};
 use crate::process::{CpuSetIds, Image, Measured, ProcessError, ProcessKey};
-use crate::text;
 use crate::topology::CpuSetId;
 
 type Measurements = BTreeMap<ProcessKey, Result<Measured, ProcessError>>;
@@ -31,8 +30,6 @@ pub struct CoreReading {
     pub number: u8,
     /// Sum over siblings before rounding.
     pub load: Load,
-    /// How many logical processors contributed.
-    pub siblings: u8,
     /// Every sibling reported parked.
     pub parked: bool,
 }
@@ -51,10 +48,8 @@ pub struct Offender {
 pub enum Assignment {
     /// Nobody to measure.
     Absent,
-    /// A game has no target or no default CPU Sets.
+    /// A game has no default CPU Sets, although its rule gives it some.
     Unrestricted,
-    /// The game is meant to use cores outside the upper bank.
-    Elsewhere,
     /// Some defaults could not be read.
     Unknown,
     /// All the defaults were read.
@@ -90,7 +85,17 @@ impl Assignment {
 /// Process time and the limits the bank counters put on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GameReading {
-    /// Name of the oldest game.
+    /// Where all the games belong.
+    pub home: Home,
+    /// Whether the configuration has other programs on the games' own bank
+    /// as well.
+    pub shared: bool,
+    /// Where the managed apps are: across from the games or, if those have no
+    /// bank of their own, where they were moved to.
+    pub aside: Home,
+    /// The program of the oldest game.
+    pub root: Option<Image>,
+    /// Its name.
     pub name: String,
     /// Other distinct games.
     pub more: usize,
@@ -99,18 +104,21 @@ pub struct GameReading {
     pub since: u64,
     /// Time of all the games, including their children.
     pub g: Option<u64>,
+    /// Where they run, and how much of that they take.
+    pub usage: Option<Usage>,
     /// Time of managed apps with unexpected assignments.
     pub x: Option<u64>,
-    /// Busy time on the upper or only bank.
+    /// Busy time on the games' own bank, or on all cores if they have none.
     pub a: Bounds,
-    /// Busy time on the other bank, zero on a single bank.
+    /// Busy time on the other bank, zero if they have none of their own.
     pub b: Bounds,
-    /// The game claimed more than the machine did.
-    pub inconsistent: bool,
     /// What the game can use.
     pub game_sets: Assignment,
     /// What managed apps can use.
     pub app_sets: Assignment,
+    /// The cores managed apps can use and the games cannot, on whichever bank
+    /// they are. Only known of games without a bank of their own.
+    pub apart: Option<Cores>,
 }
 
 impl GameReading {
@@ -139,26 +147,7 @@ pub struct Reading {
     pub game: Option<GameReading>,
 }
 
-fn name(image: Option<&Image>) -> String {
-    let raw = match image {
-        Some(Image::Name(name)) => name.as_ref(),
-        Some(Image::Path(path)) => {
-            let file = path.rsplit(['\\', '/']).next().unwrap_or_default();
-            file.rsplit_once('.')
-                .filter(|(_, ext)| ext.eq_ignore_ascii_case("exe"))
-                .map_or(file, |(base, _)| base)
-        }
-        None => "Unknown",
-    };
-    let plain = text::plain(raw);
-    if plain.chars().count() > 40 {
-        plain.chars().take(39).chain(['…']).collect()
-    } else {
-        plain
-    }
-}
-
-fn games(members: &[Member]) -> Option<(String, usize, u64)> {
+fn games(members: &[Member]) -> Option<(Option<&Image>, usize, u64)> {
     let oldest = members
         .iter()
         .min_by_key(|m| (m.sequence.unwrap_or(u64::MAX), m.process.created))?;
@@ -169,7 +158,7 @@ fn games(members: &[Member]) -> Option<(String, usize, u64)> {
         }
     }
     Some((
-        name(oldest.root.as_ref()),
+        oldest.root.as_ref(),
         roots.len().saturating_sub(1),
         oldest.process.created,
     ))
@@ -182,6 +171,11 @@ impl Bank {
                 .ids()
                 .iter()
                 .all(|id| self.cores.iter().any(|c| c.ids.contains(&CpuSetId(*id))))
+    }
+
+    fn touches(&self, target: &CpuSetIds) -> bool {
+        let mut ids = self.cores.iter().flat_map(|core| &core.ids);
+        ids.any(|id| target.ids().contains(&id.0))
     }
 
     fn read(&self, previous: &Baseline, tick: &Tick<'_>) -> Option<(Vec<CoreReading>, Bounds)> {
@@ -201,7 +195,6 @@ impl Bank {
             readings.push(CoreReading {
                 number: core.number,
                 load,
-                siblings: u8::try_from(core.ids.len()).ok()?,
                 parked: core.ids.iter().all(|id| tick.parked.contains(id)),
             });
         }
@@ -220,11 +213,13 @@ fn assignment<'a>(
     game: bool,
     read: &Measurements,
 ) -> Assignment {
+    // One that may use some cores of the other bank can work there without
+    // anything being wrong, and no counter tells on which of them it did.
+    let strays = |target: &CpuSetIds| !other.touches(target);
     let mut assigned = vec![false; own.cores.len()];
     let mut marks = vec![false; other.cores.len()];
     let mut offenders = Vec::new();
     let mut unknown = false;
-    let mut elsewhere = false;
     let mut present = false;
     for member in members {
         let found = read.get(&member.process);
@@ -235,7 +230,6 @@ fn assignment<'a>(
         let Some(target) = &member.target else {
             return Assignment::Unrestricted;
         };
-        elsewhere |= game && !own.contains(target);
         let Some(Ok(measurement)) = found else {
             unknown = true;
             continue;
@@ -249,7 +243,8 @@ fn assignment<'a>(
         }
         let mut contributes = false;
         for (lit, core) in marks.iter_mut().zip(&other.cores) {
-            if core.ids.iter().any(|&id| extra(id, sets, target)) {
+            // Hardly any has one of these, and only then is the rest asked.
+            if core.ids.iter().any(|&id| extra(id, sets, target)) && strays(target) {
                 *lit = true;
                 contributes = true;
             }
@@ -257,14 +252,12 @@ fn assignment<'a>(
         if contributes {
             offenders.push(Offender {
                 process: member.process,
-                name: name(member.image.as_ref()),
+                name: program_name(member.image.as_ref()),
             });
         }
     }
     if !present {
         Assignment::Absent
-    } else if elsewhere {
-        Assignment::Elsewhere
     } else if unknown {
         Assignment::Unknown
     } else {
@@ -276,11 +269,24 @@ fn assignment<'a>(
     }
 }
 
+/// The two banks as the games see them.
+#[derive(Clone, Copy)]
+struct Sides<'a> {
+    /// Where they belong.
+    own: &'a Bank,
+    other: &'a Bank,
+    /// Which one the other is.
+    aside: Home,
+}
+
 struct Baseline {
     before: Vec<CpuTimes>,
     after: Vec<CpuTimes>,
     times: BTreeMap<ProcessKey, u64>,
     games: BTreeSet<ProcessKey>,
+    home: Home,
+    /// Where the games may run.
+    usage: Option<Usage>,
 }
 
 impl Baseline {
@@ -324,33 +330,190 @@ impl Sampler {
             .retain(|_, r| matches!(r, Err(ProcessError::Denied)));
     }
 
-    fn managed<'a>(&'a self, roster: &'a Roster) -> impl Iterator<Item = &'a Member> {
-        roster.apps.iter().filter(|m| match &self.map {
-            CoreMap::Two { lower, .. } => m.target.as_ref().is_some_and(|t| lower.contains(t)),
-            CoreMap::One(_) => false,
+    /// Starts the times of the processes anew and keeps those of the cores.
+    /// Nothing was placed for a while, so what the programs did since the
+    /// last sample says nothing about their cores.
+    pub fn lapse(&mut self) {
+        if let Some(previous) = &mut self.previous {
+            previous.games.clear();
+            previous.times.clear();
+            previous.usage = None;
+        }
+        // What they may use has changed as well.
+        self.cycle = 4;
+    }
+
+    /// The bank the games belong on and the one the managed apps are on, if
+    /// there are two. Games on both have none of their own. Then it goes by
+    /// the apps, so that what was moved out of the way can still be shown.
+    fn sides(&self, home: Home, roster: &Roster) -> Option<Sides<'_>> {
+        let CoreMap::Two { upper, lower, .. } = &self.map else {
+            return None;
+        };
+        let on = |bank: &Bank| {
+            let targets = roster.apps.iter().filter_map(|m| m.target.as_ref());
+            targets.filter(|target| bank.touches(target)).count()
+        };
+        let below = match home {
+            Home::Upper => true,
+            Home::Lower => false,
+            // Where most of them are: some may have rules of their own.
+            Home::Both => on(lower) >= on(upper),
+        };
+        let (own, other, aside) = if below {
+            (upper, lower, Home::Lower)
+        } else {
+            (lower, upper, Home::Upper)
+        };
+        Some(Sides { own, other, aside })
+    }
+
+    /// Where the games may run. Nothing if Windows does not say so of each:
+    /// a rule only tells what was asked for.
+    fn usage(&self, roster: &Roster) -> Option<Usage> {
+        let mut limits = Vec::new();
+        for member in &roster.games {
+            match self.latest.get(&member.process) {
+                Some(Ok(read)) => limits.push((&read.cpu_sets, read.affinity)),
+                Some(Err(ProcessError::Gone)) => {}
+                _ => return None,
+            }
+        }
+        self.map.usage(limits)
+    }
+
+    fn home(&self, roster: &Roster) -> Home {
+        let CoreMap::Two { upper, lower, .. } = &self.map else {
+            return Home::Both;
+        };
+        let all_on = |bank: &Bank| {
+            let mut targets = roster.games.iter().map(|m| m.target.as_ref());
+            targets.all(|target| target.is_some_and(|t| bank.contains(t)))
+        };
+        if all_on(upper) {
+            Home::Upper
+        } else if all_on(lower) {
+            Home::Lower
+        } else {
+            Home::Both
+        }
+    }
+
+    /// What there is to say about the games, if there are any.
+    fn playing(
+        &self,
+        (previous, current): (&Baseline, &Baseline),
+        tick: &Tick<'_>,
+        (a, b): (Bounds, Bounds),
+    ) -> Option<GameReading> {
+        let roster = tick.roster;
+        let (root, more, since) = games(&roster.games)?;
+        let home = current.home;
+        // Time from before the games were moved to another bank says nothing
+        // about the one they are on now.
+        let g = if previous.games == current.games && previous.home == home {
+            previous.delta(current.games.iter().copied(), tick.measured)
+        } else {
+            None
+        };
+        let then = previous.usage.map(|usage| usage.cpus);
+        let usage = current.usage;
+        let usage = usage.map(|usage| usage.measured(then, g, &previous.before, tick.before));
+        let sides = self.sides(home, roster);
+        let (mut game_sets, mut app_sets) = (Assignment::Absent, Assignment::Absent);
+        let mut shared = false;
+        if let Some(Sides { own, other, .. }) = sides {
+            if home != Home::Both {
+                game_sets = assignment(roster.games.iter(), own, other, true, &self.latest);
+                let mut targets = roster.apps.iter().filter_map(|m| m.target.as_ref());
+                shared = targets.any(|target| own.touches(target));
+            }
+            let apps = roster.apps.iter().filter(|m| {
+                let target = m.target.as_ref();
+                target.is_some_and(|target| other.touches(target))
+            });
+            app_sets = assignment(apps, other, own, false, &self.latest);
+        }
+        let offenders = app_sets.offenders().iter().map(|m| m.process);
+        Some(GameReading {
+            home,
+            shared,
+            aside: sides.map_or(Home::Lower, |sides| sides.aside),
+            root: root.cloned(),
+            name: program_name(root),
+            more,
+            since,
+            g,
+            usage,
+            x: previous.delta(offenders, tick.measured),
+            a,
+            b,
+            game_sets,
+            app_sets,
+            apart: self.apart(home, roster, usage),
         })
     }
 
-    /// Which keys to open this pass. A poke forces fresh app defaults.
-    pub fn requests(&self, roster: &Roster, poke: bool) -> Vec<ProcessKey> {
+    /// The cores that managed apps were given and the games do without. None
+    /// if the games have a bank of their own, or if Windows does not say.
+    fn apart(&self, home: Home, roster: &Roster, usage: Option<Usage>) -> Option<Cores> {
+        let theirs = usage?.cores.filter(|_| home == Home::Both)?;
+        let mut sets = Vec::new();
+        for app in Self::managed(roster, None) {
+            match self.latest.get(&app.process) {
+                Some(Ok(read)) => sets.push(&read.cpu_sets),
+                Some(Err(ProcessError::Gone)) => {}
+                _ => return None,
+            }
+        }
+        let given = |core: &&Core| {
+            let mut ids = core.ids.iter();
+            ids.any(|id| sets.iter().any(|set| set.ids().contains(&id.0)))
+        };
+        let banks = match &self.map {
+            CoreMap::Two { upper, lower, .. } => [Some(upper), Some(lower)],
+            CoreMap::One(bank) => [Some(bank), None],
+        };
+        let cores = banks.into_iter().flatten().flat_map(|bank| &bank.cores);
+        let numbers = cores.filter(given).map(|core| core.number);
+        Some(Cores::of(numbers.filter(|number| !theirs.has(*number))))
+    }
+
+    /// The programs that were given cores: those on the other bank, or all
+    /// of them if the games have no bank of their own. They may have some of
+    /// the games' cores too, if the configuration says so.
+    fn managed<'a>(
+        roster: &'a Roster,
+        sides: Option<Sides<'a>>,
+    ) -> impl Iterator<Item = &'a Member> {
+        roster.apps.iter().filter(move |m| {
+            m.target
+                .as_ref()
+                .is_some_and(|target| sides.is_none_or(|sides| sides.other.touches(target)))
+        })
+    }
+
+    /// Which keys to open this pass. A poke forces fresh app defaults. On a
+    /// single bank those are for the marks of the core map and nothing else,
+    /// so they are only asked for while it is open.
+    pub fn requests(&self, roster: &Roster, poke: bool, open: bool) -> Vec<ProcessKey> {
         if roster.games.is_empty() {
             return Vec::new();
         }
         let all = poke || self.previous.is_none() || self.roster != *roster || self.cycle == 4;
-        let apps = self.managed(roster).filter(|m| {
+        let home = self.home(roster);
+        let sides = self.sides(home, roster);
+        let apps = Self::managed(roster, sides.filter(|_| home != Home::Both)).filter(|m| {
             if all {
-                return true;
+                return open || sides.is_some();
             }
-            let (CoreMap::Two { upper, .. }, Some(target), Some(Ok(read))) =
-                (&self.map, &m.target, self.latest.get(&m.process))
+            let (Some(Sides { own, .. }), Some(target), Some(Ok(read))) =
+                (sides, &m.target, self.latest.get(&m.process))
             else {
                 return false;
             };
-            upper
-                .cores
-                .iter()
-                .flat_map(|c| &c.ids)
-                .any(|&id| extra(id, &read.cpu_sets, target))
+            // Only the time of one that can be held against it is needed.
+            home != Home::Both && !own.touches(target) && own.touches(&read.cpu_sets)
         });
         roster
             .games
@@ -369,10 +532,12 @@ impl Sampler {
             .iter()
             .map(|m| m.process)
             .collect::<BTreeSet<_>>();
-        let current = Baseline {
+        let mut current = Baseline {
             before: tick.before.to_vec(),
             after: tick.after.to_vec(),
             games,
+            home: self.home(tick.roster),
+            usage: None,
             times: tick
                 .measured
                 .iter()
@@ -397,6 +562,7 @@ impl Sampler {
             !current.games.contains(key) || matches!(value, Err(ProcessError::Denied))
         });
         self.latest.extend(tick.measured.clone());
+        current.usage = self.usage(tick.roster);
         let previous = self.previous.replace(current)?;
         let current = self.previous.as_ref()?;
         let (upper, lower, split) = match &self.map {
@@ -412,19 +578,13 @@ impl Sampler {
             Some(bank) => bank.read(&previous, &tick)?,
             None => Default::default(),
         };
-        let game = games_in_interval(&previous, current, &tick, a, b).map(|mut game| {
-            if let Some(lower) = lower {
-                game.game_sets =
-                    assignment(tick.roster.games.iter(), upper, lower, true, &self.latest);
-                game.app_sets =
-                    assignment(self.managed(tick.roster), lower, upper, false, &self.latest);
-                game.x = previous.delta(
-                    game.app_sets.offenders().iter().map(|m| m.process),
-                    tick.measured,
-                );
-            }
-            game
-        });
+        let home = current.home;
+        let (a, b) = match home {
+            Home::Upper => (a, b),
+            Home::Lower => (b, a),
+            Home::Both => (a.and(b)?, Bounds::default()),
+        };
+        let game = self.playing((&previous, current), &tick, (a, b));
         Some(Reading {
             taken: Instant::now(),
             split,
@@ -433,34 +593,6 @@ impl Sampler {
             game,
         })
     }
-}
-
-fn games_in_interval(
-    previous: &Baseline,
-    current: &Baseline,
-    tick: &Tick<'_>,
-    a: Bounds,
-    b: Bounds,
-) -> Option<GameReading> {
-    let (name, more, since) = games(&tick.roster.games)?;
-    let g = if previous.games == current.games {
-        previous.delta(current.games.iter().copied(), tick.measured)
-    } else {
-        None
-    };
-    let inconsistent = g.is_some_and(|time| time > a.max.saturating_add(b.max));
-    Some(GameReading {
-        name,
-        more,
-        since,
-        g,
-        x: None,
-        a,
-        b,
-        inconsistent,
-        game_sets: Assignment::Absent,
-        app_sets: Assignment::Absent,
-    })
 }
 
 #[cfg(test)]
@@ -515,6 +647,7 @@ mod tests {
         Measured {
             cpu_time: time,
             cpu_sets: CpuSetIds::new(ids.iter().copied()),
+            affinity: Some(u64::MAX),
         }
     }
 
@@ -546,13 +679,22 @@ mod tests {
             ])
         };
         assert!(tick(&mut s, 0, &r, &measures(0)).is_none());
-        assert_eq!(s.requests(&r, false), [key(1), key(2)]);
+        assert_eq!(s.requests(&r, false, true), [key(1), key(2)]);
         let reading = tick(&mut s, 10, &r, &measures(10)).unwrap();
         assert!(!reading.upper.first().unwrap().parked);
         assert!(reading.lower.first().unwrap().parked);
         assert_eq!(reading.upper.first().unwrap().load.busy, 20);
         let game = reading.game.unwrap();
         assert_eq!(game.g, Some(10));
+        let usage = game.usage.unwrap();
+        assert_eq!(usage.cpus.to_string(), "0,2");
+        assert_eq!(
+            usage.load,
+            Some(Load {
+                busy: 10,
+                total: 20
+            })
+        );
         assert_eq!(game.x, Some(20));
         assert_eq!(game.a, Bounds { min: 16, max: 24 });
         assert_eq!(game.b, game.a);
@@ -599,6 +741,124 @@ mod tests {
     }
 
     #[test]
+    fn a_share_needs_an_interval_on_the_same_processors() {
+        let mut s = sampler();
+        let r = roster();
+        let mut show = |t, affinity| {
+            let read = Measured {
+                affinity,
+                ..read(t, &[])
+            };
+            let measured = BTreeMap::from([(key(1), Ok(read))]);
+            let usage = tick(&mut s, t, &r, &measured)?.game?.usage?;
+            Some((usage.cpus.to_string(), usage.load.map(|load| load.busy)))
+        };
+        let any = Some(u64::MAX);
+        assert_eq!(show(0, any), None);
+        assert_eq!(show(10, any), Some(("0-3".into(), Some(10))));
+        assert_eq!(show(20, Some(1)), Some(("0".into(), None)));
+        assert_eq!(show(30, Some(1)), Some(("0".into(), Some(10))));
+        assert_eq!(show(35, None), None);
+        // What a rule asks for is not what Windows says.
+        let denied = BTreeMap::from([(key(1), Err(ProcessError::Denied))]);
+        let reading = tick(&mut s, 40, &r, &denied).unwrap();
+        assert_eq!(reading.game.unwrap().usage, None);
+    }
+
+    #[test]
+    fn beside_a_program_on_both_banks_the_rest_has_what_it_leaves() {
+        let core = |number: u8| {
+            let first = 2 * number;
+            Core {
+                number,
+                processors: vec![first, first + 1],
+                ids: [first, first + 1].map(|id| CpuSetId(id.into())).into(),
+            }
+        };
+        let bank = |numbers: [u8; 2]| Bank {
+            cores: numbers.map(core).into(),
+        };
+        let two = CoreMap::Two {
+            split: Split::Cache,
+            upper: bank([0, 1]),
+            lower: bank([2, 3]),
+        };
+        let mut one = bank([0, 1]);
+        one.cores.extend(bank([2, 3]).cores);
+        let on = |of: Member, ids: &[u32]| Member {
+            target: Some(CpuSetIds::new(ids.iter().copied())),
+            ..of
+        };
+        let r = Roster {
+            games: vec![on(member(1, true), &[2, 3, 4, 5])],
+            apps: vec![on(member(2, false), &[0, 1, 6, 7])],
+        };
+        let m = |t, apps: &[u32]| {
+            BTreeMap::from([
+                (key(1), Ok(read(t, &[2, 3, 4, 5]))),
+                (key(2), Ok(read(t, apps))),
+            ])
+        };
+        for map in [two, CoreMap::One(one)] {
+            let mut s = Sampler::new(map);
+            assert_eq!(s.requests(&r, false, true), [key(1), key(2)]);
+            let closed = s.requests(&r, false, false);
+            assert_eq!(
+                closed.len(),
+                if s.sides(Home::Both, &r).is_some() {
+                    2
+                } else {
+                    1
+                }
+            );
+            let mut look = |t: u64, m: &Measurements| {
+                let times = |user| {
+                    [CpuTimes {
+                        user,
+                        ..CpuTimes::default()
+                    }; 8]
+                };
+                let reading = s.tick(Tick {
+                    before: &times(t),
+                    after: &times(t + 2),
+                    parked: &[],
+                    roster: &r,
+                    measured: m,
+                });
+                reading.and_then(|reading| reading.game?.apart)
+            };
+            look(0, &m(0, &[]));
+            let apart = look(10, &m(10, &[0, 1, 6, 7]));
+            assert_eq!(apart, Some(Cores::of([0, 3])));
+            // Not those that both have.
+            let apart = look(20, &m(20, &[0, 1, 2, 3]));
+            assert_eq!(apart, Some(Cores::of([0])));
+            let mut denied = m(30, &[]);
+            denied.insert(key(2), Err(ProcessError::Denied));
+            assert_eq!(look(30, &denied), None);
+        }
+    }
+
+    #[test]
+    fn a_lapse_keeps_the_load_and_starts_the_times_anew() {
+        let mut s = sampler();
+        let r = roster();
+        let m = |t| BTreeMap::from([(key(1), Ok(read(t, &[0]))), (key(2), Ok(read(t, &[2])))]);
+        tick(&mut s, 0, &r, &m(0));
+        tick(&mut s, 10, &r, &m(10));
+        assert_eq!(s.requests(&r, false, true), [key(1)]);
+        s.lapse();
+        // The apps are asked again too.
+        assert_eq!(s.requests(&r, false, true), [key(1), key(2), key(3)]);
+        let reading = tick(&mut s, 20, &r, &m(20)).unwrap();
+        assert_eq!(reading.upper.first().unwrap().load.busy, 20);
+        let game = reading.game.unwrap();
+        assert_eq!((game.g, game.usage.unwrap().load), (None, None));
+        let game = tick(&mut s, 30, &r, &m(30)).unwrap().game.unwrap();
+        assert_eq!(game.g, Some(10));
+    }
+
+    #[test]
     fn a_changed_or_unreadable_game_has_no_delta() {
         let mut s = sampler();
         let mut r = roster();
@@ -611,7 +871,9 @@ mod tests {
         assert_eq!(next(10, &r, &m).g, None);
         assert_eq!(next(20, &r, &m).g, Some(0));
         m.insert(key(4), Ok(read(100, &[1])));
-        assert!(next(30, &r, &m).inconsistent);
+        // More than the machine did, which is for the judge to see.
+        let more = next(30, &r, &m);
+        assert!(more.g.unwrap() > more.a.max + more.b.max);
         m.insert(key(4), Ok(read(1, &[1])));
         assert_eq!(next(40, &r, &m).g, None);
         m.insert(key(4), Err(ProcessError::Gone));
@@ -633,16 +895,21 @@ mod tests {
             )
         };
         assert_eq!(class(&one, &[], true), Assignment::Unrestricted);
-        one.target = None;
-        assert_eq!(class(&one, &[1], true), Assignment::Unrestricted);
         one.target = Some(CpuSetIds::new([0, 2]));
-        assert_eq!(class(&one, &[0, 2], true), Assignment::Elsewhere);
         assert!(matches!(class(&one,&[0,2],false),Assignment::Known{extra,..} if extra==[false]));
-        assert!(matches!(class(&one,&[0,3],false),Assignment::Known{extra,..} if extra==[true]));
+        // It may be on that bank, so being there proves nothing.
+        let more = class(&one, &[0, 3], false);
+        assert_eq!(more.offenders(), []);
+        assert!(matches!(more, Assignment::Known { extra, .. } if extra == [false]));
+        one.target = Some(CpuSetIds::new([0]));
+        assert_eq!(class(&one, &[0, 3], false).offenders().len(), 1);
         let mut s = sampler();
         let mut r = Roster {
             games: vec![member(1, true)],
-            apps: vec![one],
+            apps: vec![Member {
+                target: Some(CpuSetIds::new([0])),
+                ..one
+            }],
         };
         let m = BTreeMap::new();
         tick(&mut s, 0, &r, &m);
@@ -657,6 +924,118 @@ mod tests {
     }
 
     #[test]
+    fn home_is_where_every_rule_puts_the_games() {
+        let mut s = sampler();
+        let on = |ids: &[&[u32]]| Roster {
+            games: (10..)
+                .zip(ids)
+                .map(|(pid, ids)| Member {
+                    target: (!ids.is_empty()).then(|| CpuSetIds::new(ids.iter().copied())),
+                    ..member(pid, true)
+                })
+                .collect(),
+            apps: vec![
+                Member {
+                    target: Some(CpuSetIds::new([1])),
+                    ..member(2, false)
+                },
+                member(3, false),
+            ],
+        };
+        for (ids, home) in [
+            (&[&[0][..], &[0, 1]][..], Home::Upper),
+            (&[&[2], &[2, 3]], Home::Lower),
+            (&[&[0, 2]], Home::Both),
+            // One on each side, and one that is not restricted.
+            (&[&[0], &[2]], Home::Both),
+            (&[&[0], &[]], Home::Both),
+        ] {
+            assert_eq!(s.home(&on(ids)), home, "{ids:?}");
+        }
+
+        // On the lower bank everything is the other way round.
+        let r = on(&[&[2]]);
+        let measures = |t| {
+            BTreeMap::from([
+                (key(10), Ok(read(t, &[0, 2]))),
+                (key(2), Ok(read(2 * t, &[1, 2]))),
+            ])
+        };
+        assert!(tick(&mut s, 0, &r, &measures(0)).is_none());
+        assert_eq!(s.requests(&r, false, true), [key(10), key(2)]);
+        let game = tick(&mut s, 10, &r, &measures(10)).unwrap().game.unwrap();
+        // One app may use this bank, by a rule of its own.
+        assert_eq!((game.home, game.shared), (Home::Lower, true));
+        assert_eq!(game.aside, Home::Upper);
+        assert_eq!(game.x, Some(20));
+        for sets in [&game.game_sets, &game.app_sets] {
+            assert!(matches!(sets, Assignment::Known { assigned, extra, .. }
+                if assigned == &[true] && extra == &[true]));
+        }
+
+        // On both the time of all cores counts, and the lower ones still
+        // show what was moved there.
+        let r = on(&[&[]]);
+        let m = BTreeMap::from([(key(10), Ok(read(1, &[]))), (key(3), Ok(read(1, &[2])))]);
+        tick(&mut s, 20, &r, &m);
+        let game = tick(&mut s, 30, &r, &m).unwrap().game.unwrap();
+        assert_eq!(game.a, Bounds { min: 32, max: 48 });
+        assert_eq!(game.b, Bounds::default());
+        assert_eq!(game.game_sets, Assignment::Absent);
+        assert!(matches!(game.app_sets, Assignment::Known { assigned, .. } if assigned == [true]));
+        assert_eq!(game.aside, Home::Lower);
+        // Nothing hangs on the time of the apps, whatever they were given.
+        let m = BTreeMap::from([(key(10), Ok(read(1, &[]))), (key(3), Ok(read(1, &[0, 2])))]);
+        tick(&mut s, 40, &r, &m);
+        s.cycle = 0;
+        assert_eq!(s.requests(&r, false, true), [key(10)]);
+
+        // Or the upper ones, if it was moved there.
+        let mut r = r;
+        r.apps.pop();
+        let m = BTreeMap::from([(key(10), Ok(read(1, &[]))), (key(2), Ok(read(1, &[1])))]);
+        tick(&mut s, 50, &r, &m);
+        let game = tick(&mut s, 60, &r, &m).unwrap().game.unwrap();
+        assert_eq!(game.aside, Home::Upper);
+        assert!(matches!(game.app_sets, Assignment::Known { assigned, .. } if assigned == [true]));
+    }
+
+    #[test]
+    fn time_from_before_a_move_to_the_other_bank_does_not_count() {
+        let mut s = sampler();
+        let mut r = roster();
+        let m = |time, id| BTreeMap::from([(key(1), Ok(read(time, &[id])))]);
+        tick(&mut s, 0, &r, &m(0, 0));
+        assert_eq!(
+            tick(&mut s, 10, &r, &m(5, 0)).unwrap().game.unwrap().g,
+            Some(5)
+        );
+        r.games[0].target = Some(CpuSetIds::new([2]));
+        let moved = tick(&mut s, 20, &r, &m(9, 2)).unwrap().game.unwrap();
+        assert_eq!((moved.home, moved.g), (Home::Lower, None));
+        assert_eq!(
+            tick(&mut s, 30, &r, &m(12, 2)).unwrap().game.unwrap().g,
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn apps_may_share_cores_with_the_game() {
+        let mut s = sampler();
+        let mut r = roster();
+        r.apps.pop();
+        r.apps[0].target = Some(CpuSetIds::new([1, 2, 3]));
+        let m = BTreeMap::from([
+            (key(1), Ok(read(1, &[0]))),
+            (key(2), Ok(read(1, &[1, 2, 3]))),
+        ]);
+        tick(&mut s, 0, &r, &m);
+        let game = tick(&mut s, 10, &r, &m).unwrap().game.unwrap();
+        assert!(game.shared);
+        assert_eq!(game.app_sets.offenders(), []);
+    }
+
+    #[test]
     fn app_defaults_last_until_the_fifth_pass_and_denial_until_exit() {
         let mut s = sampler();
         let r = roster();
@@ -665,18 +1044,18 @@ mod tests {
             (key(2), Ok(read(1, &[2]))),
             (key(3), Err(ProcessError::Denied)),
         ]);
-        assert_eq!(s.requests(&r, false), [key(1), key(2), key(3)]);
+        assert_eq!(s.requests(&r, false, true), [key(1), key(2), key(3)]);
         tick(&mut s, 0, &r, &m);
-        assert_eq!(s.requests(&r, true), [key(1), key(2)]);
+        assert_eq!(s.requests(&r, true, true), [key(1), key(2)]);
         for t in [10, 20, 30] {
-            assert_eq!(s.requests(&r, false), [key(1)]);
+            assert_eq!(s.requests(&r, false, true), [key(1)]);
             let game = tick(&mut s, t, &r, &BTreeMap::new()).unwrap().game.unwrap();
             assert_eq!(game.app_sets, Assignment::Unknown);
         }
-        assert_eq!(s.requests(&r, false), [key(1), key(2)]);
+        assert_eq!(s.requests(&r, false, true), [key(1), key(2)]);
         tick(&mut s, 40, &Roster::default(), &BTreeMap::new());
-        assert_eq!(s.requests(&r, false), [key(1), key(2), key(3)]);
-        assert_eq!(s.requests(&Roster::default(), false), []);
+        assert_eq!(s.requests(&r, false, true), [key(1), key(2), key(3)]);
+        assert_eq!(s.requests(&Roster::default(), false, true), []);
     }
 
     #[test]
@@ -685,12 +1064,15 @@ mod tests {
         first.root = Some(Image::Path(r"Games\first.EXE".into()));
         let mut second = member(11, true);
         second.root = Some(Image::Name("helper.exe".into()));
+        let (first_root, second_root) = (first.root.clone(), second.root.clone());
+        assert_eq!(program_name(first_root.as_ref()), "first");
+        assert_eq!(program_name(second_root.as_ref()), "helper.exe");
         let mut group = vec![second.clone(), first.clone(), first];
-        assert_eq!(games(&group), Some(("first".to_owned(), 1, 10)));
+        assert_eq!(games(&group), Some((first_root.as_ref(), 1, 10)));
         second.sequence = Some(1);
         group.push(second);
-        assert_eq!(games(&group), Some(("helper.exe".to_owned(), 1, 11)));
-        let long = name(Some(&Image::Path("é".repeat(41).into())));
+        assert_eq!(games(&group), Some((second_root.as_ref(), 1, 11)));
+        let long = program_name(Some(&Image::Path("é".repeat(41).into())));
         assert_eq!(long.chars().count(), 40);
         assert!(long.ends_with('…'));
     }

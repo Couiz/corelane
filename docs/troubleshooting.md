@@ -35,9 +35,9 @@ hybrid.toml is valid: 2 rules.
 
 On AMD Ryzen 9 9950X3D 16-Core Processor:
 
-  line  program    cores    runs on    notes
-  2     game.exe   p-cores  nowhere    game; p-cores: every core has the same efficiency class
-  8     other.exe  cache    CPUs 0-15  game
+  line  program    cores    runs on                notes
+  2     game.exe   p-cores  nowhere                main; p-cores: every core has the same efficiency class
+  8     other.exe  cache    CPUs 0-15 (cores 0-7)  main
 ```
 
 `.\corelane topology` lists the groups you have. For a file that should work on several processors, give alternatives: `cores = ["cache", "p-cores"]` ([core groups](configuration.md#cores)).
@@ -66,31 +66,31 @@ Hotkeys also work only for corelane in the notification area, not for `corelane 
 
 The map names the two groups after what the processor has there. **V-Cache cores** are the group `cache` of the configuration and **freq cores** the group `freq`. On hybrid processors it says **P cores** and **E cores** instead, also in the messages below.
 
-### The core map says “Freq cores parked”
+### The icon says “Freq cores parked”
 
-Windows parked one or more cores on the lower row. If you have an X3D processor, check [Game Mode and parked cores](how-it-works.md#game-mode-and-parked-cores). Run `corelane doctor` to check for AMD's optimizer.
+Windows parked one or more cores of the group the other programs were moved to. For a main program on the freq cores that is the other group, and it says “V-Cache cores parked”. If you have an X3D processor, check [Game Mode and parked cores](how-it-works.md#game-mode-and-parked-cores). Run `corelane doctor` to check for AMD's optimizer.
 
-### The core map says “Game on freq cores”
+### The core map says that a main program is on the other cores
 
-At least 10% of game CPU time ran outside the upper bank. Look for **Extra** marks on the lower bank and check the game's rule and any other tool setting its cores.
+For example “Hades II on freq cores”. At least 10% of its CPU time ran outside the group its rule gives it. Look for **Extra main** on the other group, and check the rule and any other tool that sets the program's cores.
 
-### The core map says “… on V-Cache cores”
+### The core map says that something is on the main program's cores
 
-Other work accounts for at least 20% of busy time on the upper bank. This can happen even with a light game. A program is named only when its CPU time could not have fit on the other bank. Check its rule and any **Extra** marks. “Other work” means the counters could not identify a managed program.
+For example “Render may use V-Cache cores” or, in the tooltip of the icon, “Other work on V-Cache cores” during a game. Other work accounts for at least 20% of busy time on the main program's group. This can happen even next to a light game. A program is named when its rule keeps it off that group and Windows allows it there all the same. The counters cannot tell for sure that it did that work. Check its rule and any **Extra** marks. “Other work” means that no program corelane manages is known to have the wrong cores, also when Windows would not say so of one of them. There is no such message while the configuration itself has other programs on that group, unless one that may use none of it is proven to.
 
-### The core map says “Game unrestricted”
+### The core map says “Not held to its cores”
 
-At least one game process has no target or no default CPU Sets. Run `corelane validate` to check the rule on this processor. Look in recent activity for a change Windows refused.
+At least one process of the main program has no default CPU Sets, although its rule gives it some. Another program may have taken them back. Look in recent activity for a change Windows refused.
 
-### The core map says “Freq cores too busy to tell”
+### The tooltip of the icon says “Freq cores too busy to tell”
 
-The game and the programs corelane moved have the cores they should, but the other cores were busy enough that the counters cannot show the game's time stayed on its own cores. Windows counts busy time per core, not per program on each core, so corelane only shows the check when it can prove it. Nothing needs to change; the check returns when the other cores are quieter.
+The main program and the programs corelane moved have the cores they should, but the other cores were busy enough that the counters cannot show the main program's time stayed on its own. Windows counts busy time per core, not per program on each core, so corelane only shows the check when it can prove it. Nothing needs to change; the check returns when the other cores are quieter.
 
-### The core map says “Placement unclear”
+### The tooltip of the icon says “Placement unclear”
 
-Wait for more samples. The game may be idle, its assignment may span both banks, or Windows may have refused a reading. The counters can also leave several placements possible. A missing check alone does not establish a problem.
+Wait for more samples. The main program may be idle, or Windows may have refused a reading. The counters can also leave several placements possible. A missing check alone does not establish a problem.
 
-### The core map says “App assignments unknown”
+### The tooltip of the icon says “App assignments unknown”
 
 The defaults of at least one managed program could not be read. The map hides its group’s assignment marks until it has a complete reading.
 

@@ -1,0 +1,82 @@
+# An example corelane configuration for rendering, video editing and music.
+#
+# Check a file with:  corelane validate creative.toml
+# Reference:          docs/configuration.md
+#
+# Keep the rules for the programs you use and delete the others. It names
+# groups of cores, not CPU numbers, so that it works on different processors.
+# On one whose cores are all alike, only the rules with "all" do something.
+
+schema = 1
+
+# `main = true` marks a program that the others make room for. What it starts
+# comes along, such as a separate process for plug-ins or for a render.
+#
+# "p-cores" are the performance cores of a hybrid processor. A processor with
+# 3D V-Cache on some of its cores has no such group, so the next one in the
+# list is taken: "cache" for the cores with V-Cache, "freq" for the others.
+
+# Music: Ableton Live in every version and edition, and REAPER.
+[[rule]]
+name = "Ableton Live *.exe"
+cores = ["p-cores", "cache"]
+main = true
+
+[[rule]]
+name = "reaper.exe"
+cores = ["p-cores", "cache"]
+main = true
+
+# Video editing: DaVinci Resolve and Premiere Pro, with its beta. What they
+# export themselves prefers these cores too. If you would rather give them
+# every core, write "all" and add `priority = "below-normal"`, as below.
+[[rule]]
+name = "Resolve.exe"
+cores = ["p-cores", "freq"]
+main = true
+
+[[rule]]
+name = "Adobe Premiere Pro*.exe"
+cores = ["p-cores", "freq"]
+main = true
+
+# Rendering: every core. The others share some of them, and the low priority
+# lets those go first there. It holds for the windows of these programs too;
+# leave it out if they respond too slowly while other programs are busy.
+[[rule]]
+name = "blender.exe"
+cores = "all"
+main = true
+priority = "below-normal"
+
+[[rule]]
+name = "AfterFX.exe"
+cores = "all"
+main = true
+priority = "below-normal"
+
+# Renders After Effects projects from the command line.
+[[rule]]
+name = "aerender.exe"
+cores = "all"
+main = true
+priority = "below-normal"
+
+[[rule]]
+name = "Adobe Media Encoder*.exe"
+cores = "all"
+main = true
+priority = "below-normal"
+
+# Reads Premiere Pro projects for other Adobe programs, without a window.
+[[rule]]
+name = "PProHeadless.exe"
+cores = "all"
+main = true
+priority = "below-normal"
+
+# Every other program moves to the cores that no main program has. If none
+# are free, as during a render on every core, it gets the efficiency cores,
+# or the ones without V-Cache.
+[background]
+cores = ["free", "e-cores", "freq"]

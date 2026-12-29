@@ -37,7 +37,7 @@ impl Section {
     pub fn keys(self) -> &'static [&'static str] {
         match self {
             Self::Top => &["schema", "rule", "background", "hotkeys"],
-            Self::Rule => &["name", "path", "cores", "priority", "game"],
+            Self::Rule => &["name", "path", "cores", "priority", "main", "game"],
             Self::Background => &["cores", "when"],
             Self::Hotkeys => &["pause", "reload"],
         }
@@ -55,6 +55,16 @@ impl fmt::Display for Section {
     }
 }
 
+/// What somebody meant who wrote something that is not TOML.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntaxHint {
+    /// A Windows path in double quotes. TOML reads a backslash there as the
+    /// start of an escape.
+    Path,
+    /// CPU numbers without quotes, which TOML takes for a number or a date.
+    Numbers,
+}
+
 /// What is wrong with a configuration file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigErrorKind {
@@ -64,10 +74,8 @@ pub enum ConfigErrorKind {
     Syntax {
         /// The parser's explanation.
         message: String,
-        /// Whether the problem comes after a backslash inside double
-        /// quotes. TOML reads a backslash there as the start of an escape,
-        /// which is what a Windows path written that way runs into.
-        after_backslash: bool,
+        /// What to write instead, where that can be told.
+        hint: Option<SyntaxHint>,
     },
     /// `schema` names a version this build does not read.
     UnsupportedSchema(String),
@@ -124,8 +132,12 @@ pub enum ConfigErrorKind {
     },
     /// The file has more than [`MAX_RULES`] rules.
     TooManyRules,
-    /// `[background]` waits for a game, but no rule is marked as one.
-    BackgroundWithoutGame,
+    /// `[background]` waits for a main program, but no rule is for one.
+    BackgroundWithoutMain,
+    /// A rule has both `main` and its other name, `game`.
+    MainAndGame,
+    /// A rule asks for the cores no main program has.
+    FreeInRule,
     /// A value in `[hotkeys]` is not a key combination.
     Hotkey {
         /// The key the value belongs to.
@@ -159,18 +171,18 @@ impl fmt::Display for ConfigErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TooLarge => write!(f, "the file is larger than {} KiB", MAX_CONFIG_BYTES / 1024),
-            Self::Syntax {
-                message,
-                after_backslash,
-            } => {
+            Self::Syntax { message, hint } => {
                 f.write_str(message)?;
-                if *after_backslash {
-                    f.write_str(
+                f.write_str(match hint {
+                    Some(SyntaxHint::Path) => {
                         "; write Windows paths in single quotes, like 'C:\\Games\\**', \
-                         or with forward slashes",
-                    )?;
-                }
-                Ok(())
+                         or with forward slashes"
+                    }
+                    Some(SyntaxHint::Numbers) => {
+                        "; write CPU numbers in quotes, like cores = \"0-15\""
+                    }
+                    None => "",
+                })
             }
             Self::UnsupportedSchema(found) => write!(
                 f,
@@ -206,9 +218,16 @@ impl fmt::Display for ConfigErrorKind {
                 one_of(f, expected)
             }
             Self::TooManyRules => write!(f, "the file has more than {MAX_RULES} rules"),
-            Self::BackgroundWithoutGame => f.write_str(
-                "[background] applies while a game is running, but no rule has \
-                 'game = true'; mark the games, or set 'when = \"always\"'",
+            Self::BackgroundWithoutMain => f.write_str(
+                "[background] applies while a main program is running, but no rule has \
+                 'main = true'; mark the main programs, such as games, or set \
+                 'when = \"always\"'",
+            ),
+            Self::MainAndGame => {
+                f.write_str("'game' is another name for 'main'; a rule takes one of them")
+            }
+            Self::FreeInRule => f.write_str(
+                "'free' is what main programs leave to the others; only [background] takes it",
             ),
             Self::Hotkey { key, error } => write!(f, "'{key}': {error}"),
             Self::RepeatedHotkey(hotkey) => write!(

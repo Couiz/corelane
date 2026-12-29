@@ -20,7 +20,8 @@ pub(crate) mod testing;
 mod windows;
 
 pub use dump::{DumpError, DumpErrorKind};
-pub use group::{Group, GroupExpr, ParseGroupError, Selection, Unavailable};
+pub(crate) use group::ranges;
+pub use group::{Cpus, Group, GroupExpr, ParseGroupError, Selection, Taken, Unavailable};
 #[cfg(windows)]
 pub use windows::{DetectError, detect, parked};
 
@@ -252,6 +253,21 @@ impl Topology {
             .map(|p| (p.group, p.core))
             .collect::<BTreeSet<_>>()
             .len()
+    }
+
+    /// The number of every physical core, by its processor group and by what
+    /// Windows calls it. They are counted from 0 over the whole machine, by
+    /// their first logical processors, as the core map shows them. What
+    /// Windows calls a core does not have to follow that, and leaves out
+    /// every other number where a core has two.
+    #[must_use]
+    pub fn core_numbers(&self) -> BTreeMap<(u16, u8), usize> {
+        let mut numbers = BTreeMap::new();
+        for p in &self.processors {
+            let next = numbers.len();
+            numbers.entry((p.group, p.core)).or_insert(next);
+        }
+        numbers
     }
 
     /// Number of L3 domains, which is one more than the largest valid `N` in

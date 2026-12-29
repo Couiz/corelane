@@ -15,9 +15,10 @@
 //! Rules are tried from top to bottom and the first one that matches a
 //! program decides where it runs. `[background]` is for every program that
 //! no rule matched. `[hotkeys]` names key combinations that pause corelane
-//! or have the file read again. Cores are named by role rather than by number (see
-//! [`GroupExpr`]), so one file works on different processors; a rule whose
-//! groups do not exist on a processor does nothing there.
+//! or have the file read again. Cores are named by role (see
+//! [`GroupExpr`]), so that one file works on different processors, or by
+//! number; a rule whose groups do not exist on a processor does nothing
+//! there.
 //!
 //! The file is untrusted input: it may have been downloaded, and the process
 //! reading it may be elevated. Its size is capped, a key that is not
@@ -32,7 +33,7 @@ mod parse;
 mod pattern;
 mod plan;
 
-pub use error::{ConfigError, ConfigErrorKind, Section};
+pub use error::{ConfigError, ConfigErrorKind, Section, SyntaxHint};
 #[cfg(windows)]
 pub use file::elevated_from_limited;
 pub use file::{ReadError, read, read_own, read_own_up_to, read_up_to};
@@ -155,9 +156,10 @@ pub struct Rule {
     pub cores: Vec<GroupExpr>,
     /// The priority class to give the programs; `None` leaves it alone.
     pub priority: Option<Priority>,
-    /// Whether the programs are games: what `[background]` waits for, and
-    /// what the processes a program starts are placed with.
-    pub game: bool,
+    /// Whether these are main programs, such as games: what `[background]`
+    /// waits for and makes room for, and what the processes a program starts
+    /// are placed with. `main = true` in the file, or `game = true`.
+    pub main: bool,
     /// Line the rule starts on, counted from 1.
     pub line: usize,
 }
@@ -207,23 +209,23 @@ impl Priority {
 /// When `[background]` applies (`when`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum When {
-    /// `game-running`: only while a program matched by a rule with
-    /// `game = true` is running. The default.
+    /// `main-running`, or `game-running`: only while a program matched by a
+    /// rule with `main = true` is running. The default.
     #[default]
-    GameRunning,
+    MainRunning,
     /// `always`
     Always,
 }
 
 impl When {
     /// The words `when` takes.
-    pub const WORDS: &[&str] = &["game-running", "always"];
+    pub const WORDS: &[&str] = &["main-running", "always"];
 
     /// The word for this condition.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::GameRunning => "game-running",
+            Self::MainRunning => "main-running",
             Self::Always => "always",
         }
     }
@@ -235,6 +237,7 @@ mod tests {
     use crate::topology::testing;
 
     const EXAMPLE: &str = include_str!("../../../../examples/corelane.toml");
+    const CREATIVE: &str = include_str!("../../../../examples/creative.toml");
 
     /// The program whose executable is at `path`.
     fn at(path: &str) -> Image {
@@ -265,9 +268,9 @@ mod tests {
     #[test]
     fn the_rules_of_the_starter_do_what_it_says_of_them() {
         let config = Config::parse(&starter_switched_on()).unwrap();
-        assert_eq!(config.rules().len(), 4);
+        assert_eq!(config.rules().len(), 5);
         assert!(config.background().is_some());
-        assert!(config.rules()[0].game && config.rules()[1].game);
+        assert!(config.rules()[0].main && config.rules()[1].main);
 
         // "Kept off the first core", on a processor with cache cores and
         // on one with performance and efficiency cores alike.
@@ -352,7 +355,7 @@ mod tests {
         let cores = |path: &str| {
             let rule = config.rule_for(&at(path)).unwrap();
             let groups: Vec<String> = rule.cores.iter().map(ToString::to_string).collect();
-            (groups.join(" "), rule.game)
+            (groups.join(" "), rule.main)
         };
         assert_eq!(cores(r"C:\Games\game.exe"), ("cache".to_owned(), true));
         assert_eq!(
@@ -365,7 +368,7 @@ mod tests {
         );
         assert_eq!(cores(r"C:\Apps\VoiceChat.exe"), ("all".to_owned(), false));
         assert_eq!(config.rule_for(&at(r"C:\Apps\browser.exe")), None);
-        assert_eq!(config.background().unwrap().when, When::GameRunning);
+        assert_eq!(config.background().unwrap().when, When::MainRunning);
 
         // Every rule finds cores on the processor the project is built around.
         let topology = testing::ryzen_9950x3d();
@@ -384,5 +387,76 @@ mod tests {
             .map(active)
             .collect();
         assert_eq!(active, [false, true, true, true, true]);
+    }
+
+    #[test]
+    fn the_creative_example_does_what_its_comments_say() {
+        let config = Config::parse(CREATIVE).unwrap();
+        assert!(config.rules().iter().all(|rule| rule.main));
+        assert_eq!(config.background().unwrap().when, When::MainRunning);
+
+        // The CPUs of a program, and where the others go while it runs.
+        // None is for a rule that does nothing.
+        let cpus = |placement: &Placement<'_>| match placement {
+            Placement::Cores { selection, .. } => {
+                let processors = selection.processors();
+                Some((processors[0].index, processors[processors.len() - 1].index))
+            }
+            Placement::Inactive { .. } => None,
+        };
+        let places = |topology: &crate::topology::Topology, name: &str| {
+            let path = format!(r"C:\Programs\{name}");
+            let rule = config.rule_index_for(&at(&path)).unwrap();
+            let plan = config.resolve(topology);
+            let (_, others) = plan.beside.iter().find(|(at, _)| *at == rule).unwrap();
+            (cpus(&plan.rules[rule]), cpus(others))
+        };
+
+        let music = ["Ableton Live 12 Suite.exe", "reaper.exe"];
+        let video = [
+            "Resolve.exe",
+            "Adobe Premiere Pro.exe",
+            "Adobe Premiere Pro (Beta).exe",
+        ];
+        let rendering = [
+            "blender.exe",
+            "AfterFX.exe",
+            "aerender.exe",
+            "Adobe Media Encoder.exe",
+            "Adobe Media Encoder (Beta).exe",
+            "PProHeadless.exe",
+        ];
+        let (all, lower, upper) = (Some((0, 31)), Some((0, 15)), Some((16, 31)));
+
+        let v_cache = testing::ryzen_9950x3d();
+        let hybrid = testing::intel_8p_16e();
+        for name in music {
+            assert_eq!(places(&v_cache, name), (lower, upper), "{name}");
+            assert_eq!(places(&hybrid, name), (lower, upper), "{name}");
+        }
+        for name in video {
+            assert_eq!(places(&v_cache, name), (upper, lower), "{name}");
+            assert_eq!(places(&hybrid, name), (lower, upper), "{name}");
+        }
+        for name in rendering {
+            assert_eq!(places(&v_cache, name), (all, upper), "{name}");
+            assert_eq!(places(&hybrid, name), (all, upper), "{name}");
+        }
+
+        // Where the efficiency cores have less cache, or none, `freq` is
+        // those cores: a program for the performance cores must not get it.
+        let topology = testing::hybrid_ecores_without_l3();
+        let plan = config.resolve(&topology);
+        for (rule, placement) in config.rules().iter().zip(&plan.rules) {
+            let Placement::Cores { group, .. } = placement else {
+                panic!("line {} does nothing", rule.line);
+            };
+            assert!(["p-cores", "all"].contains(&group.to_string().as_str()));
+        }
+
+        // Cores that are all alike: only `all` exists, and nobody moves.
+        let uniform = testing::ryzen_9800x3d();
+        assert_eq!(places(&uniform, "reaper.exe"), (None, None));
+        assert_eq!(places(&uniform, "blender.exe"), (Some((0, 15)), None));
     }
 }

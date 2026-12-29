@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use corelane_core::config::{Hotkey, Hotkeys};
-use corelane_core::skin::files::Choice;
+use corelane_core::skin::files::{self, Choice};
 
 /// What corelane is doing, as far as its icon tells.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -582,7 +582,7 @@ pub fn menu(status: &Status, skins: &[Choice], worn: &Choice, large: Option<bool
         .map(|(at, skin)| Entry::Skin {
             at,
             name: skin.name().replace('&', "&&"),
-            worn: skin == worn,
+            worn: files::same(skin.id(), worn.id()),
         })
         .collect();
     wardrobe.extend([
