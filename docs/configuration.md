@@ -22,7 +22,9 @@ main = true
 cores = "freq"
 ```
 
-A longer one is in [`examples/corelane.toml`](../examples/corelane.toml).
+A longer one is in [`examples/corelane.toml`](../examples/corelane.toml), and
+one for rendering, video editing and music in
+[`examples/creative.toml`](../examples/creative.toml).
 
 ## Rules
 
