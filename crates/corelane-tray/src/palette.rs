@@ -122,7 +122,7 @@ impl Contrast {
                 text,
                 selected: text,
                 hover: canvas,
-                game: text,
+                main: text,
                 apps: text,
                 alert: text,
                 stopped: text,
@@ -215,7 +215,7 @@ mod tests {
             for ink in [
                 panel.colours.text,
                 panel.colours.selected,
-                panel.colours.game,
+                panel.colours.main,
                 panel.colours.alert,
                 panel.colours.stopped,
             ] {
@@ -255,7 +255,7 @@ mod tests {
             {
                 assert!(ratio(row, panel.colours.screen) >= 3.9);
             }
-            assert!(ratio(panel.colours.game, panel.colours.apps) >= 1.7);
+            assert!(ratio(panel.colours.main, panel.colours.apps) >= 1.7);
         }
     }
 }

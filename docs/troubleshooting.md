@@ -68,27 +68,31 @@ The map names the two groups after what the processor has there. **V-Cache cores
 
 ### The core map says “Freq cores parked”
 
-Windows parked one or more cores on the lower row. If you have an X3D processor, check [Game Mode and parked cores](how-it-works.md#game-mode-and-parked-cores). Run `corelane doctor` to check for AMD's optimizer.
+Windows parked one or more cores of the group the other programs were moved to. For a main program on the freq cores that is the other group, and the map says “V-Cache cores parked”. If you have an X3D processor, check [Game Mode and parked cores](how-it-works.md#game-mode-and-parked-cores). Run `corelane doctor` to check for AMD's optimizer.
 
-### The core map says “Game on freq cores”
+### The core map says that a main program is on the other cores
 
-At least 10% of game CPU time ran outside the upper bank. Look for **Extra** marks on the lower bank and check the game's rule and any other tool setting its cores.
+For example “Hades II on freq cores”. At least 10% of its CPU time ran outside the group its rule gives it. Look for **Extra main** on the other group, and check the rule and any other tool that sets the program's cores.
 
-### The core map says “… on V-Cache cores”
+### The core map says that something is on the main program's cores
 
-Other work accounts for at least 20% of busy time on the upper bank. This can happen even with a light game. A program is named only when its CPU time could not have fit on the other bank. Check its rule and any **Extra** marks. “Other work” means the counters could not identify a managed program.
+For example “Render on V-Cache cores” during a game. Other work accounts for at least 20% of busy time on the main program's group. This can happen even next to a light game. A program is named only when its CPU time could not have fit on the other bank. Check its rule and any **Extra** marks. “Other work” means the counters could not identify a managed program.
 
-### The core map says “Game unrestricted”
+### The core map says “Not held to its cores”
 
-At least one game process has no target or no default CPU Sets. Run `corelane validate` to check the rule on this processor. Look in recent activity for a change Windows refused.
+At least one process of the main program has no default CPU Sets, although its rule gives it some. Another program may have taken them back. Look in recent activity for a change Windows refused.
+
+### The core map says “Uses both groups of cores”
+
+Nothing is wrong. The rule of the main program names cores in both groups, as with `cores = "all"`, or does nothing on this processor. Two main programs in different groups say the same. There is no right place to compare with, so there is no check and no alert.
 
 ### The core map says “Freq cores too busy to tell”
 
-The game and the programs corelane moved have the cores they should, but the other cores were busy enough that the counters cannot show the game's time stayed on its own cores. Windows counts busy time per core, not per program on each core, so corelane only shows the check when it can prove it. Nothing needs to change; the check returns when the other cores are quieter.
+The main program and the programs corelane moved have the cores they should, but the other cores were busy enough that the counters cannot show the main program's time stayed on its own. Windows counts busy time per core, not per program on each core, so corelane only shows the check when it can prove it. Nothing needs to change; the check returns when the other cores are quieter.
 
 ### The core map says “Placement unclear”
 
-Wait for more samples. The game may be idle, its assignment may span both banks, or Windows may have refused a reading. The counters can also leave several placements possible. A missing check alone does not establish a problem.
+Wait for more samples. The main program may be idle, or Windows may have refused a reading. The counters can also leave several placements possible. A missing check alone does not establish a problem.
 
 ### The core map says “App assignments unknown”
 

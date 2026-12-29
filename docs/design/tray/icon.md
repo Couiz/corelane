@@ -15,7 +15,7 @@ Bars move only while the flyout is open: loads every 100 ms, frames every 33 ms,
 | 24 | 3 / 4 | 11 / 10 | 2 | 6×18 | 16 |
 | 32 | 4 / 5 | 14 / 12 | 4 | 8×24 | 20 |
 
-Keep one baseline pixel (two at 32). With a game, insert a central stripe. Its solid length rounds down the minimum fraction of game CPU time on the top group. Checkerboard leaves the rest unresolved. Totals cannot support individual game stacks. One group gets a tall row with minimum game share of busy time underneath and no alerts.
+Keep one baseline pixel (two at 32). With a main program, insert a central stripe. Its solid length rounds down the minimum fraction of a main program's CPU time on its own group. Checkerboard leaves the rest unresolved. Totals cannot support individual game stacks. One group gets a tall row with the minimum share of busy time underneath and no alerts. A main program on both groups gets the same share between the two rows.
 
 Active alerts recolor the affected row on both surfaces and break its baseline into equal dashes and spaces (2/2/3/4 px). Earlier trouble compresses that row to reserve detached, stripe-thick dashes at its outer edge until Review alert. Hover explains. Starting uses three lanes, missing game time diagonal ticks. Pause and stop replace everything.
 

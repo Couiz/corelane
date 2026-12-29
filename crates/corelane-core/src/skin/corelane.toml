@@ -21,8 +21,8 @@ dots = "none"
 text = "#35c6e6"
 selected = "#f0f6fc"
 hover = "#262c36"
-# Marks of the game and of managed apps, alerts, and the stop sign.
-game = "#62d9f2"
+# Marks of the main program and of managed apps, alerts, and the stop sign.
+main = "#62d9f2"
 apps = "#9d86ff"
 alert = "#ff9958"
 stopped = "#ff7c72"

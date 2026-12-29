@@ -88,6 +88,16 @@ pub struct Bounds {
     pub max: u64,
 }
 
+impl Bounds {
+    /// Of two banks together.
+    pub(super) fn and(self, other: Self) -> Option<Self> {
+        Some(Self {
+            min: self.min.checked_add(other.min)?,
+            max: self.max.checked_add(other.max)?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

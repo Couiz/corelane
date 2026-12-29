@@ -1,11 +1,11 @@
-use super::{Assignment, Reading};
+use super::{Assignment, Home, Reading};
 
 /// A fraction for the game stripe, before rounding to pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Share {
-    /// Time known to belong to the game on the upper bank.
+    /// Time known to belong to the game on its own bank.
     pub on: u64,
-    /// Game time, or all busy time on a single bank.
+    /// Game time, or all busy time if the game has no bank of its own.
     pub of: u64,
 }
 
@@ -14,15 +14,15 @@ impl Reading {
     pub fn share(&self) -> Option<Share> {
         let game = self.game.as_ref()?;
         let g = game.g?;
-        Some(if self.split.is_some() {
-            Share {
-                on: g.saturating_sub(game.b.max),
-                of: g,
-            }
-        } else {
+        Some(if game.home == Home::Both {
             Share {
                 on: g.min(game.a.max),
                 of: game.a.max,
+            }
+        } else {
+            Share {
+                on: g.saturating_sub(game.b.max),
+                of: g,
             }
         })
     }
@@ -36,12 +36,12 @@ pub enum Alert {
         /// Number of parked physical cores.
         cores: usize,
     },
-    /// Game time that could not have fit on the upper bank.
+    /// Game time that could not have fit on its own bank.
     Spill {
         /// Minimum percent of game time on the other bank.
         percent: u8,
     },
-    /// Work other than the game on the upper bank.
+    /// Work other than the game on the game's bank.
     Contention {
         /// Who provably contributed, if known.
         source: Option<String>,
@@ -51,16 +51,22 @@ pub enum Alert {
 }
 
 impl Alert {
-    /// Upper bank zero, lower bank one.
-    pub fn bank(&self) -> usize {
-        usize::from(!matches!(self, Self::Contention { .. }))
+    /// The bank it is about, for games that belong on `home`: upper bank
+    /// zero, lower bank one.
+    pub fn bank(&self, home: Home) -> usize {
+        let own = home.bank().unwrap_or_default();
+        if matches!(self, Self::Contention { .. }) {
+            own
+        } else {
+            1 - own.min(1)
+        }
     }
 }
 
 /// Why a check cannot be given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
-    /// No restriction on at least one game process.
+    /// At least one game process has lost its restriction.
     GameUnrestricted,
     /// A managed app could not be read.
     AppsUnknown,
@@ -74,10 +80,10 @@ pub enum Why {
 /// What one interval proves.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Finding {
-    /// No game or no split.
+    /// No game, no split, or no bank the game belongs on.
     #[default]
     None,
-    /// Assignments agree and at least nine tenths stayed on the upper bank.
+    /// Assignments agree and at least nine tenths stayed on the game's bank.
     Kept,
     /// Evidence of trouble.
     Alert(Alert),
@@ -102,10 +108,15 @@ pub fn judge(reading: &Reading) -> Finding {
     let (Some(_), Some(game)) = (reading.split, &reading.game) else {
         return Finding::None;
     };
+    let others = match game.home {
+        Home::Upper => &reading.lower,
+        Home::Lower => &reading.upper,
+        Home::Both => return Finding::None,
+    };
     if game.game_sets == Assignment::Unrestricted {
         return Finding::Unclear(Why::GameUnrestricted);
     }
-    let cores = reading.lower.iter().filter(|c| c.parked).count();
+    let cores = others.iter().filter(|c| c.parked).count();
     if cores > 0 {
         return Finding::Alert(Alert::Parked { cores });
     }
@@ -122,9 +133,12 @@ pub fn judge(reading: &Reading) -> Finding {
         });
     }
     let crowd = game.a.min.saturating_sub(g);
-    if game.a.min > 0 && 5 * u128::from(crowd) >= u128::from(game.a.min) {
-        let proven = game.x.unwrap_or_default().saturating_sub(game.b.max);
-        let source = game.app_sets.source().filter(|_| proven > 0);
+    let proven = game.x.unwrap_or_default().saturating_sub(game.b.max);
+    let source = game.app_sets.source().filter(|_| proven > 0);
+    // Work that is allowed there is no trouble, unless it is shown to come
+    // from a program that is not.
+    let wrong = !game.shared || source.is_some();
+    if wrong && game.a.min > 0 && 5 * u128::from(crowd) >= u128::from(game.a.min) {
         let percent = if source.is_some() {
             percent(proven, game.a.max)
         } else {
@@ -159,6 +173,8 @@ pub(super) fn interval(a: u64, b: u64, g: Option<u64>) -> Reading {
         game: Some(GameReading {
             a: exact(a),
             b: exact(b),
+            home: Home::Upper,
+            shared: false,
             name: "game".into(),
             more: 0,
             since: 0,
@@ -284,6 +300,60 @@ mod tests {
     }
 
     #[test]
+    fn the_groups_change_places_for_a_program_on_the_lower_one() {
+        let mut r = interval(100, 1, Some(100));
+        r.upper.push(CoreReading {
+            parked: true,
+            ..Default::default()
+        });
+        assert_eq!(judge(&r), Finding::Kept);
+        r.game.as_mut().unwrap().home = Home::Lower;
+        assert_eq!(judge(&r), Finding::Alert(Alert::Parked { cores: 1 }));
+        r.lower.append(&mut r.upper);
+        assert_eq!(judge(&r), Finding::Kept);
+        // Without a bank of its own nothing can be out of place.
+        r.game.as_mut().unwrap().home = Home::Both;
+        r.game.as_mut().unwrap().g = Some(10);
+        assert_eq!(judge(&r), Finding::None);
+        assert_eq!(r.share(), Some(Share { on: 10, of: 100 }));
+        let contention = Alert::Contention {
+            source: None,
+            percent: 20,
+        };
+        let spill = Alert::Spill { percent: 20 };
+        for (home, own, other) in [(Home::Upper, 0, 1), (Home::Lower, 1, 0)] {
+            assert_eq!(contention.bank(home), own);
+            assert_eq!(spill.bank(home), other);
+            assert_eq!(Alert::Parked { cores: 1 }.bank(home), other);
+        }
+    }
+
+    #[test]
+    fn work_that_may_be_there_is_no_contention() {
+        let mut r = interval(150, 5, Some(100));
+        r.game.as_mut().unwrap().shared = true;
+        assert_eq!(judge(&r), Finding::Kept);
+        // A program that may not is one all the same.
+        let game = r.game.as_mut().unwrap();
+        game.x = Some(35);
+        game.app_sets = Assignment::Known {
+            assigned: vec![true],
+            extra: vec![true],
+            offenders: vec![Offender {
+                process: ProcessKey { pid: 1, created: 1 },
+                name: "Render".into(),
+            }],
+        };
+        assert_eq!(
+            judge(&r),
+            Finding::Alert(Alert::Contention {
+                source: Some("Render".into()),
+                percent: 20
+            })
+        );
+    }
+
+    #[test]
     fn restrictions_parking_and_missing_time() {
         let mut r = interval(100, 1, None);
         assert_eq!(judge(&r), Finding::Unclear(Why::Inconclusive));
@@ -298,6 +368,7 @@ mod tests {
         r.game.as_mut().unwrap().game_sets = Assignment::Unrestricted;
         assert_eq!(judge(&r), Finding::Unclear(Why::GameUnrestricted));
         r.split = None;
+        r.game.as_mut().unwrap().home = Home::Both;
         r.game.as_mut().unwrap().g = Some(110);
         assert_eq!(judge(&r), Finding::None);
         assert_eq!(r.share(), Some(Share { on: 100, of: 100 }));

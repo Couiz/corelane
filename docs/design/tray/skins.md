@@ -15,7 +15,7 @@ edge   = "#553a30"
 screen = "#140d0b"
 title  = "#fff1e6"
 text   = "#ffb066"
-game   = "#ffd9a8"
+main   = "#ffd9a8"
 lamp   = "#ffb066"
 key    = "#362620"
 

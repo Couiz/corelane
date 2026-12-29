@@ -1,4 +1,4 @@
-use super::{Alert, Finding, Reading, Split, judge};
+use super::{Alert, Finding, Home, Reading, Split, judge};
 
 /// Local time at the end of an alert.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -16,6 +16,8 @@ pub struct Past {
     pub alert: Alert,
     /// The game at the time.
     pub game: String,
+    /// Where it belonged.
+    pub home: Home,
     /// When it ended.
     pub at: Clock,
 }
@@ -31,6 +33,7 @@ pub struct Monitor {
     latest: Option<usize>,
     reviewed: bool,
     split: Option<Split>,
+    home: Home,
 }
 
 impl Finding {
@@ -69,6 +72,12 @@ impl Monitor {
             self.fixed(now);
             return;
         };
+        if game.home != self.home {
+            // Another program, which belongs elsewhere: what was found
+            // about the one before says nothing about it.
+            self.fixed(now);
+            self.home = game.home;
+        }
         let next = judge(reading);
         if game.g.is_none() && !matches!(next, Finding::Alert(Alert::Parked { .. })) {
             return;
@@ -123,11 +132,12 @@ impl Monitor {
 
     fn resolve(&mut self, now: Clock) {
         if let Finding::Alert(alert) = std::mem::take(&mut self.shown) {
-            let bank = alert.bank();
+            let bank = alert.bank(self.home);
             if let Some(slot) = self.past.get_mut(bank) {
                 *slot = Some(Past {
                     alert,
                     game: std::mem::take(&mut self.game),
+                    home: self.home,
                     at: now,
                 });
                 self.latest = Some(bank);
@@ -197,6 +207,7 @@ mod tests {
             Some(&Past {
                 alert: Alert::Spill { percent: 40 },
                 game: "game".into(),
+                home: Home::Upper,
                 at: Clock::default()
             })
         );
@@ -225,6 +236,27 @@ mod tests {
         m.dismiss();
         assert_eq!(m.past(0), None);
         assert_eq!(m.past(1), None);
+    }
+
+    #[test]
+    fn a_program_that_belongs_elsewhere_starts_with_a_clean_slate() {
+        let mut m = Monitor::default();
+        three(&mut m, &interval(80, 40, Some(100)));
+        let on = |home| {
+            let mut r = interval(80, 40, Some(100));
+            r.game.as_mut().unwrap().home = home;
+            r
+        };
+        m.take(&on(Home::Lower), NOW);
+        assert_eq!(m.shown(), &Finding::None);
+        assert_eq!(m.past(1).unwrap().home, Home::Upper);
+        three(&mut m, &on(Home::Lower));
+        assert_eq!(m.shown(), &Finding::Alert(Alert::Spill { percent: 20 }));
+        // Its trouble is on the other bank.
+        three(&mut m, &on(Home::Both));
+        assert_eq!(m.shown(), &Finding::None);
+        assert_eq!(m.past(0).unwrap().home, Home::Lower);
+        assert_eq!(m.latest(), Some(0));
     }
 
     #[test]

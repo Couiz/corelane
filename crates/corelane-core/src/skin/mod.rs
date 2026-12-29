@@ -68,8 +68,8 @@ pub struct Colours {
     pub selected: Colour,
     /// The row under the pointer.
     pub hover: Colour,
-    /// Marks of the game.
-    pub game: Colour,
+    /// Marks of the main program.
+    pub main: Colour,
     /// Marks of managed apps.
     pub apps: Colour,
     /// Alerts.
@@ -252,7 +252,7 @@ impl Look {
             ("text", c.text, "screen", c.screen, 4.5),
             ("selected", c.selected, "hover", c.hover, 4.5),
             ("selected", c.selected, "screen", c.screen, 4.5),
-            ("game", c.game, "screen", c.screen, 4.5),
+            ("main", c.main, "screen", c.screen, 4.5),
             ("apps", c.apps, "screen", c.screen, 4.5),
             ("alert", c.alert, "screen", c.screen, 4.5),
             ("scale", c.scale, "screen", c.screen, 3.),

@@ -7,7 +7,7 @@ use crate::model::Status;
 use crate::palette::{Colour, Palette};
 use crate::scene::{Bank, Mark, Owner, Repair, Scene};
 use crate::spectrum::{Level, ROWS};
-use corelane_core::meter::{Finding, Load};
+use corelane_core::meter::{Finding, Home, Load};
 
 /// Every title bar, for the test that looks for missing letters.
 #[cfg(test)]
@@ -29,8 +29,8 @@ const E_CORES: &str = "E CORES";
 const ALL_CORES: &str = "ALL CORES";
 const ASSIGNED: &str = "ASSIGNED";
 const EXTRA_APPS: &str = "EXTRA APPS";
-const EXTRA_GAME: &str = "EXTRA GAME";
-const GAME: &str = "game";
+const EXTRA_MAIN: &str = "EXTRA MAIN";
+const MAIN: &str = "main";
 const APPS: &str = "apps";
 const KEPT: &str = "kept";
 const ALERT: &str = "alert";
@@ -44,7 +44,9 @@ const NO_ALERTS: &str = "No alerts";
 const PERCENT: &str = "%";
 const AT_LEAST: &str = "≥";
 const ON_CACHE: &str = "% on V-Cache cores";
+const ON_FREQ: &str = "% on freq cores";
 const ON_P: &str = "% on P cores";
+const ON_E: &str = "% on E cores";
 const OF_BUSY: &str = "% of busy time";
 
 /// The measures of the panel that go with the size of its letters. What is
@@ -696,7 +698,7 @@ impl Builder<'_> {
         self.shut();
     }
 
-    /// The name of the game in the lettering of the skin. A long one goes
+    /// The name of the program in the lettering of the skin. A long one goes
     /// round letter by letter. Windows writes one that has other letters.
     fn song(&mut self, title: &str, screen: Rect) {
         self.out.strip = screen;
@@ -1137,7 +1139,8 @@ impl Builder<'_> {
         if works || down { ink } else { self.idle_ink() }
     }
 
-    /// The least of the game's time that ran where it should.
+    /// The least of the program's time that ran where it should, or of all
+    /// busy time if it may run anywhere.
     fn share(&mut self, scene: &Scene, left: i32) {
         let (top, width, height) = self.room.share;
         let field = Rect::new(left, self.y + self.px(top), self.px(width), self.px(height));
@@ -1161,9 +1164,13 @@ impl Builder<'_> {
         } else {
             self.theme.colours.muted
         };
-        let on = match scene.banks.as_slice() {
-            [_] => OF_BUSY,
-            [bank, _] if bank.name == "P cores" => ON_P,
+        let home = scene.home.bank().and_then(|bank| scene.banks.get(bank));
+        let on = match (home.map(|bank| bank.name), scene.banks.len()) {
+            (_, 1) => OF_BUSY,
+            (Some("Freq cores"), _) => ON_FREQ,
+            (Some("P cores"), _) => ON_P,
+            (Some("E cores"), _) => ON_E,
+            _ if scene.home == Home::Both => OF_BUSY,
             _ => ON_CACHE,
         };
         self.caption(
@@ -1216,8 +1223,8 @@ impl Builder<'_> {
         let lit = |on: bool| on.then_some(self.theme.colours.text);
         let (playing, managed) = (lit(scene.playing), lit(scene.tag.is_some()));
         let apps = right - self.px(2) - self.lamp_width(APPS);
-        let game = apps - self.px(self.room.lamps_apart) - self.lamp_width(GAME);
-        self.lamp(GAME, game, center, playing);
+        let main = apps - self.px(self.room.lamps_apart) - self.lamp_width(MAIN);
+        self.lamp(MAIN, main, center, playing);
         self.lamp(APPS, apps, center, managed);
     }
 
@@ -1463,7 +1470,7 @@ impl Builder<'_> {
 
     fn mark(&mut self, bank: &Bank, mark: &Mark) {
         let ink = match mark.owner {
-            Owner::Game => self.theme.colours.game,
+            Owner::Game => self.theme.colours.main,
             Owner::Apps => self.theme.colours.apps,
         };
         let colour = if mark.extra {
@@ -1473,7 +1480,7 @@ impl Builder<'_> {
         };
         let name = match (mark.extra, mark.owner) {
             (false, _) => ASSIGNED,
-            (true, Owner::Game) => EXTRA_GAME,
+            (true, Owner::Game) => EXTRA_MAIN,
             (true, Owner::Apps) => EXTRA_APPS,
         };
         let center = self.y + self.px(self.room.row.1);
@@ -1817,7 +1824,7 @@ pub(super) mod tests {
             display.shapes.iter().filter(glow).count()
         };
         assert_eq!(
-            (glows(theme.colours.game), glows(theme.colours.apps)),
+            (glows(theme.colours.main), glows(theme.colours.apps)),
             (0, 8)
         );
         for (core, ink) in [("7", theme.colours.number), ("8", theme.colours.apps)] {
@@ -2204,8 +2211,9 @@ pub(super) mod tests {
     #[test]
     fn the_lettering_has_every_caption() {
         for text in [
-            ASSIGNED, EXTRA_APPS, EXTRA_GAME, GAME, APPS, KEPT, ALERT, UNCLEAR, LOAD, HOURS, CORE,
-            PIN, CORES, ALERTS, PERCENT, AT_LEAST, ON_CACHE, ON_P, OF_BUSY, AGAIN, NO_ALERTS,
+            ASSIGNED, EXTRA_APPS, EXTRA_MAIN, MAIN, APPS, KEPT, ALERT, UNCLEAR, LOAD, HOURS, CORE,
+            PIN, CORES, ALERTS, PERCENT, AT_LEAST, ON_CACHE, ON_FREQ, ON_P, ON_E, OF_BUSY, AGAIN,
+            NO_ALERTS,
         ] {
             for set in [Set::Classic, Set::Visitor, Set::Large] {
                 assert!(pixel::width(text, (set, true)).is_some(), "{text}");
@@ -2718,6 +2726,13 @@ mod unchanged {
         game.a = Bounds { min: 75, max: 75 };
         game.b = Bounds { min: 25, max: 25 };
         out.push(("astray", of(astray.clone()), still));
+        let mut other = reading();
+        other.game.as_mut().unwrap().home = Home::Lower;
+        out.push(("on the lower cores", of(other.clone()), still));
+        let game = other.game.as_mut().unwrap();
+        game.home = Home::Both;
+        game.game_sets = Assignment::Absent;
+        out.push(("on every core", of(other), still));
         let mut bench = BenchView::default();
         for r in [contention(1), reading(), astray, reading()] {
             take(&mut bench, r);

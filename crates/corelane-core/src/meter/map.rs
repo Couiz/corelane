@@ -48,6 +48,30 @@ pub enum Split {
     Hybrid,
 }
 
+/// Where the games running at the moment belong, going by their rules.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Home {
+    /// On the upper bank, all of them.
+    #[default]
+    Upper,
+    /// On the lower bank, all of them.
+    Lower,
+    /// On no bank in particular, or there is only one. Then there is
+    /// nothing to compare.
+    Both,
+}
+
+impl Home {
+    /// Upper bank zero, lower bank one, if it is one of them.
+    pub fn bank(self) -> Option<usize> {
+        match self {
+            Self::Upper => Some(0),
+            Self::Lower => Some(1),
+            Self::Both => None,
+        }
+    }
+}
+
 /// The banks the processor has, independent of the configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreMap {
@@ -55,9 +79,9 @@ pub enum CoreMap {
     Two {
         /// How the groups were picked.
         split: Split,
-        /// The game bank.
+        /// The cores with more cache, or the P cores.
         upper: Bank,
-        /// The other bank.
+        /// The other cores.
         lower: Bank,
     },
     /// All cores, without a comparison.

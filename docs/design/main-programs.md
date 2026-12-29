@@ -1,12 +1,12 @@
 # Main programs: corelane for more than games
 
-Plan. Steps 1 and 2 are built, the rest is not.
+The four steps are built. What is left is at the end.
 
 corelane keeps other programs out of the way of a game. The same helps
 somebody who renders in Blender, cuts video or makes music. The engine hardly
 knows what a game is: to it, a game is a program that the rest makes room for.
-What ties corelane to games is the words, one fixed place for the rest, and a
-core map that expects the program on the upper group.
+What tied corelane to games was the words, one fixed place for the rest, and a
+core map that expected the program on the upper group.
 
 ## What a configuration can say
 

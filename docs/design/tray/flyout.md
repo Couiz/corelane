@@ -7,7 +7,7 @@ All skins have the same windows, contents and keys in the same order. One look f
 
 | Window | Contents |
 |---|---|
-| CORELANE | State sign and time since the oldest game started (mm:ss, h:mm from an hour), game or state as the song title, floored minimum share after “≥”, glowing words kept/alert/unclear, game, apps, all bars once more under the clock, keys, reason if any |
+| CORELANE | State sign and time since the oldest main program started (mm:ss, h:mm from an hour), main program or state as the song title, floored minimum share after “≥”, glowing words kept/alert/unclear, main, apps, all bars once more under the clock, keys, reason if any |
 | One per bank | Mean load in digits, bars with a gold scale, numbers of the cores, Assigned and Extra marks |
 | ALERTS | “No alerts”, or repair as a silver button with a green lamp, live alert, earlier alerts as a list with the time on the right |
 
@@ -32,15 +32,17 @@ A flat key does not sink, so the sign on one held down stays level with the othe
 
 Match the tray: the same bars at the same moment ([motion](icon.md#tray)), on the display of the skin, 48 px high in rows of 3. “V-Cache cores” above “Freq cores” (“P cores”/“E cores” on hybrids): the names of the groups in the configuration, because the processor makes them and not what runs there. Every text on the map uses the same names. GetSystemCpuSetInformation maps siblings. Bars show “Total load”, exact mean sibling busy fraction from NtQuerySystemInformation(SystemProcessorPerformanceInformation) deltas: 100 ms while the flyout is open, falling as [the icon specification](icon.md#tray) says. Verdicts always use one-second deltas. Pause marks replace idle bars where every sibling reports Parked. “Freq cores parked” explains the lower alert.
 
-The controller identifies “Hades” including children. Overlapping windows identify “Managed apps” only. “Assigned” numbers show each group’s exact union of GetProcessDefaultCpuSets at readback, one per physical core with any selected sibling. “Extra” stripes flag unexpected defaults. These indicate permission, never execution. Hide affected rows and withhold checks for “App assignments unknown” or “Game unrestricted”.
+What follows says game for any main program. Its home is the group that holds the targets of all running games. Everything below is said of a game at home on the upper group; on the lower one the groups swap places in every check, name and mark. Targets in both groups, or none, give no home: “Uses both groups of cores”, the share of busy time, no verdict, and only the marks of managed apps. A change of home ends a live alert at once.
 
-Align GetProcessTimes game G and app X with upper/lower busy totals A/B. Widen bounds for skew. KEPT requires matching assignments (cache/freq or p-cores/e-cores), G>0 and G−B≥90% G. ALERT and the dashed bank flag G−A≥10% G (spill), A−G≥20% A (contention), or parking. “Placement unclear” covers inconclusive, missing, inconsistent or zero-game samples. The tray floors max(0,G−B)/G to pixels.
+The controller identifies “Hades” including children. Overlapping windows identify “Managed apps” only. “Assigned” numbers show each group’s exact union of GetProcessDefaultCpuSets at readback, one per physical core with any selected sibling. “Extra” stripes flag unexpected defaults. These indicate permission, never execution. Hide affected rows and withhold checks for “App assignments unknown” or “Not held to its cores”.
+
+Align GetProcessTimes game G and app X with upper/lower busy totals A/B. Widen bounds for skew. KEPT requires matching assignments (cache/freq or p-cores/e-cores), G>0 and G−B≥90% G. ALERT and the dashed bank flag G−A≥10% G (spill), A−G≥20% A (contention), or parking. Contention needs a proven offender when the configuration lets managed apps use some of the game’s group. “Placement unclear” covers inconclusive, missing, inconsistent or zero-game samples. The tray floors max(0,G−B)/G to pixels.
 
 “Move Render to freq cores” or “Keep Hades on V-Cache cores” reapplies unambiguous managed targets via SetProcessDefaultCpuSets after identity and rule checks. Verify readback and resample. Demo simulates success.
 
-Keep latest resolved alert per bank through exit. GetLocalTime HH:mm and “Game on freq cores” or “{Render|Other work} on V-Cache cores” distinguish past from live “Now”. Repair takes priority. Otherwise expanding clears detached dashes and shows floored minima alongside live cores. “At least N% of game CPU time ran on freq cores.” uses (G−A)/G. “{source} used at least N% of busy time on V-Cache cores.” uses (X−B)/A for proven Render, otherwise (A−G)/A.
+Keep latest resolved alert per bank through exit. GetLocalTime HH:mm and “Hades on freq cores” or “{Render|Other work} on V-Cache cores” distinguish past from live “Now”. Repair takes priority. Otherwise expanding clears detached dashes and shows floored minima alongside live cores. “At least N% of its CPU time ran on freq cores.” uses (G−A)/G. “{source} used at least N% of busy time on V-Cache cores.” uses (X−B)/A for proven Render, otherwise (A−G)/A.
 
-Tray states supply “No game”, “Paused”, “Stopped” with reason. “Paused” keeps the bars and the history, without game, share, marks or verdict: nothing is placed, so nothing is judged. The icon keeps its pause pillars. Single group gets “All cores”, “No split needed”.
+Tray states supply “No main program”, “Paused”, “Stopped” with reason. “Paused” keeps the bars and the history, without game, share, marks or verdict: nothing is placed, so nothing is judged. The icon keeps its pause pillars. Single group gets “All cores”, “No split needed”.
 
 Keys do only what the menu does in the same state: ▶ Resume or Start, ⏸ Pause or Resume, ⏏ Edit. Reload is only in the menu and on a hotkey: it is needed after an edit alone, and beside moving bars it looks as if it refreshed them. CORES and ALERTS hide windows until the tray ends. PIN is always on top, which Winamp has as the A beside its clock. No seek bar, volume, stop, previous or next: they would do nothing.
 

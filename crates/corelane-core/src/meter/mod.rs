@@ -1,5 +1,7 @@
 //! How busy each core is and what the counters can tell us about a game.
 //!
+//! What the code calls a game is any main program, as in [`crate::engine`].
+//!
 //! Only the counter reads need Windows. The same snapshots can be played
 //! back here without running a game or changing any process.
 
@@ -12,7 +14,7 @@ mod track;
 mod windows;
 
 pub use judge::{Alert, Finding, Share, Why, judge};
-pub use map::{Bank, Core, CoreMap, Split};
+pub use map::{Bank, Core, CoreMap, Home, Split};
 pub use sample::{Assignment, CoreReading, GameReading, Offender, Reading, Sampler, Tick};
 pub use times::{Bounds, CpuTimes, Load};
 pub use track::{Clock, Monitor, Past};

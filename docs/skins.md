@@ -34,7 +34,7 @@ window = "#241916"
 edge = "#553a30"
 screen = "#140d0b"
 text = "#ffb066"
-game = "#ffd9a8"
+main = "#ffd9a8"
 lamp = "#ffb066"
 key = "#362620"
 
@@ -60,7 +60,7 @@ A colour is written as on the web: `"#ffb066"`, or `"#fb6"` for short.
 | `screen` | 1 | The displays. |
 | `dots` | 1 or `"none"` | The dots on a display. |
 | `text`, `selected`, `hover` | 1 | Words and digits on a display, chosen words, and the row under the pointer. |
-| `game`, `apps` | 1 | Marks of the game, and of managed apps. |
+| `main`, `apps` | 1 | Marks of the main program, and of managed apps. |
 | `alert`, `stopped` | 1 | Alerts, and the stop sign. |
 | `scale`, `axis`, `number` | 1, `axis` up to 2 | The figures beside the bars, the dotted lines beside and under them, and the numbers of cores that are not assigned. |
 | `key` | 1 or 2 | A key, and a key under the pointer. |
