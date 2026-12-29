@@ -21,7 +21,7 @@ mod windows;
 
 pub use dump::{DumpError, DumpErrorKind};
 pub(crate) use group::ranges;
-pub use group::{Cpus, Group, GroupExpr, ParseGroupError, Selection, Unavailable};
+pub use group::{Cpus, Group, GroupExpr, ParseGroupError, Selection, Taken, Unavailable};
 #[cfg(windows)]
 pub use windows::{DetectError, detect, parked};
 

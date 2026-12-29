@@ -254,7 +254,7 @@ pub fn on_record(
 fn source(source: Source) -> String {
     match source {
         Source::Rule { line } => format!("rule on line {line}"),
-        Source::Game { line } => format!("started by a game, rule on line {line}"),
+        Source::Game { line } => format!("started by a main program, rule on line {line}"),
         Source::Background => "background".to_owned(),
     }
 }
@@ -491,7 +491,7 @@ mod tests {
                 Ok(Applied::Changed)
             )
             .unwrap(),
-            "helper.exe (1234): priority above-normal (started by a game, rule on line 12)"
+            "helper.exe (1234): priority above-normal (started by a main program, rule on line 12)"
         );
         assert_eq!(
             placed(

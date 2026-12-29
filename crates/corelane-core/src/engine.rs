@@ -9,15 +9,19 @@
 //!   executable file is matched by the name Windows knows it by, and so by
 //!   `name` rules only (see [`Image`]).
 //! - **A game brings along what it starts.** A process started by one that
-//!   a `game = true` rule placed is placed the same way, unless a rule of
+//!   a `main = true` rule placed is placed the same way, unless a rule of
 //!   its own says otherwise. A launcher that starts the real executable and
 //!   a game that starts helpers are both covered by one rule.
 //! - **Everything else makes room.** With a `[background]` table, programs
 //!   no rule matched are moved to its cores, all the time or only while a
 //!   game is running, and get back what they had when the last game is
-//!   gone. Programs that Windows, games or graphics drivers depend on are
+//!   gone. Which cores those are can depend on the games that run, since
+//!   `free` is what they leave. Programs that Windows, games or graphics drivers depend on are
 //!   left alone, and so is every process that has no executable file (see
 //!   [`Skip`]).
+//!
+//! What the code calls a game is any main program: whatever a rule with
+//! `main = true` is for, be it a game, a renderer or a video editor.
 //!
 //! The engine does not look at the operating system. What it knows about a
 //! process comes in as [`Facts`], what it does goes through an [`Applier`],
@@ -59,7 +63,7 @@ use crate::apply::{Applied, Applier, ApplyError, Release, Released};
 use crate::config::{Config, Matcher, PatternError, Placement, Priority, When};
 use crate::journal::{Change, JournalError};
 use crate::process::{CpuSetIds, Image, ProcessError, ProcessKey, Processes, Property, Value};
-use crate::topology::{Group, GroupExpr, Topology};
+use crate::topology::{Group, GroupExpr, Taken, Topology};
 
 /// File names of programs `[background]` never moves, whatever folder they
 /// are in. A rule that names one of them still applies to it.
@@ -99,6 +103,14 @@ const LEFT_ALONE: &[&str] = &[
     "GameBar*.exe",
     "RTSS*.exe",
     "MSIAfterburner.exe",
+    // Drivers of pen tablets: a pen must not lag because the rest is busy.
+    "Wacom_Tablet*.exe",
+    "Wacom_TouchUser.exe",
+    "WacomHost.exe",
+    "WTabletService*.exe",
+    "HuionTablet*.exe",
+    "Huion Tablet*.exe",
+    "PenTablet.exe",
 ];
 
 /// What the engine has to know about where it runs.
@@ -120,9 +132,9 @@ pub struct Setup {
     /// What each rule gives the processes it places, in the order of
     /// [`Config::rules`]. Nothing, for a rule that does nothing here.
     rules: Vec<Vec<Value>>,
-    /// The CPU Sets `[background]` gives and when, if it does anything
-    /// here.
-    background: Option<(Value, When)>,
+    /// The cores a game by each rule has, in the same order.
+    taken: Vec<Taken>,
+    topology: Topology,
     /// Everything in the Windows directory.
     system: Matcher,
     /// The programs of [`LEFT_ALONE`].
@@ -150,10 +162,7 @@ impl Setup {
             .zip(&plan.rules)
             .map(|(rule, placement)| values(placement, rule.priority))
             .collect();
-        let background = config
-            .background()
-            .zip(plan.background.as_ref())
-            .and_then(|(background, placement)| Some((cpu_sets(placement)?, background.when)));
+        let taken = plan.rules.iter().map(|p| p.takes(topology)).collect();
         let windows = host.windows.trim_end_matches(['\\', '/']);
         let system = Matcher::path(&format!("{windows}/**"))?;
         let listed = LEFT_ALONE
@@ -163,7 +172,8 @@ impl Setup {
         Ok(Self {
             config,
             rules,
-            background,
+            taken,
+            topology: topology.clone(),
             system,
             listed,
             host,
@@ -174,6 +184,30 @@ impl Setup {
     #[must_use]
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// The CPU Sets `[background]` gives while games by these rules are
+    /// running. None if it does not apply then, or does nothing here.
+    fn room(&self, games: &BTreeSet<usize>) -> Option<Value> {
+        let background = self.config.background()?;
+        if background.when == When::MainRunning && games.is_empty() {
+            return None;
+        }
+        let mut taken = Taken::default();
+        for game in games {
+            taken.add(self.taken.get(*game)?);
+        }
+        let placement = Placement::beside(&background.cores, &self.topology, &taken);
+        let all = self.topology.processors().len();
+        match &placement {
+            // Everything is free, which is no restriction.
+            Placement::Cores { group, selection }
+                if group.group == Group::Free && selection.processors().len() == all =>
+            {
+                None
+            }
+            _ => cpu_sets(&placement),
+        }
     }
 
     /// Why `[background]` leaves a process alone, if it does.
@@ -457,12 +491,12 @@ fn slot(property: Property) -> usize {
 impl Setup {
     /// What a process in this role should have for a property, and what
     /// says so.
-    fn wanted(
-        &self,
+    fn wanted<'a>(
+        &'a self,
         role: Role,
         property: Property,
-        background_on: bool,
-    ) -> Option<(&Value, Source)> {
+        background: Option<&'a Value>,
+    ) -> Option<(&'a Value, Source)> {
         match role {
             Role::Rule(index) | Role::GameChild(index) => {
                 let line = self.config.rules()[index].line;
@@ -476,10 +510,9 @@ impl Setup {
                     .find(|value| value.property() == property)
                     .map(|value| (value, source))
             }
-            Role::Background if background_on && property == Property::CpuSets => self
-                .background
-                .as_ref()
-                .map(|(cores, _)| (cores, Source::Background)),
+            Role::Background if property == Property::CpuSets => {
+                background.map(|cores| (cores, Source::Background))
+            }
             Role::Background | Role::LeftAlone(_) => None,
         }
     }
@@ -488,7 +521,7 @@ impl Setup {
     /// is one.
     fn game_rule(&self, role: Role) -> Option<usize> {
         match role {
-            Role::Rule(index) if self.config.rules()[index].game => Some(index),
+            Role::Rule(index) if self.config.rules()[index].main => Some(index),
             Role::GameChild(index) => Some(index),
             _ => None,
         }
@@ -499,7 +532,7 @@ impl Setup {
     fn game_rule_for(&self, image: &Image) -> Option<usize> {
         self.config
             .rule_index_for(image)
-            .filter(|&index| self.config.rules()[index].game)
+            .filter(|&index| self.config.rules()[index].main)
     }
 }
 
@@ -569,7 +602,7 @@ pub struct Engine<P> {
     /// The process that has each id.
     by_pid: BTreeMap<u32, ProcessKey>,
     /// The game each process was shown to belong to because of who started
-    /// it: what Windows calls the program of the process a `game = true`
+    /// it: what Windows calls the program of the process a `main = true`
     /// rule placed, which started it or started what did. That is the path
     /// of an executable, or a name alone where the game is a process
     /// without one; a rule is looked for with it as with any other image.
@@ -601,8 +634,11 @@ pub struct Engine<P> {
     /// placing is paused, and a change left by an earlier run never gets
     /// in.
     priority_since: BTreeMap<ProcessKey, u64>,
-    /// Whether `[background]` applies at the moment.
-    background_on: bool,
+    /// What `[background]` gives at the moment, if it applies.
+    background: Option<Value>,
+    /// The rules by which there are games running, which decide about that.
+    /// None if it is to be decided anew, whatever is running.
+    games: Option<BTreeSet<usize>>,
     /// Values that could not be taken back. They are tried again when the
     /// engine goes over every process, not at every start and exit.
     stuck: BTreeSet<(ProcessKey, Property)>,
@@ -640,7 +676,8 @@ impl<P: Processes> Engine<P> {
             lineage: BTreeMap::new(),
             latest: None,
             priority_since: BTreeMap::new(),
-            background_on: false,
+            background: None,
+            games: None,
             stuck: BTreeSet::new(),
             unreturned: BTreeMap::new(),
         };
@@ -658,7 +695,7 @@ impl<P: Processes> Engine<P> {
     /// Whether `[background]` applies at the moment.
     #[must_use]
     pub fn background_applies(&self) -> bool {
-        self.background_on
+        self.background.is_some()
     }
 
     /// Lists the games and managed programs last known to be running.
@@ -671,7 +708,7 @@ impl<P: Processes> Engine<P> {
             let target =
                 match self
                     .setup
-                    .wanted(tracked.role, Property::CpuSets, self.background_on)
+                    .wanted(tracked.role, Property::CpuSets, self.background.as_ref())
                 {
                     Some((Value::CpuSets(ids), _)) => Some(ids.clone()),
                     _ => None,
@@ -724,7 +761,7 @@ impl<P: Processes> Engine<P> {
             };
             if let Some((value, source)) =
                 self.setup
-                    .wanted(tracked.role, Property::CpuSets, self.background_on)
+                    .wanted(tracked.role, Property::CpuSets, self.background.as_ref())
             {
                 positions.push(position);
                 requests.push(Request {
@@ -985,6 +1022,7 @@ impl<P: Processes> Engine<P> {
     /// As for [`Engine::started`].
     pub fn reconfigure(&mut self, setup: Setup) -> Result<Vec<Notice>, JournalError> {
         self.setup = setup;
+        self.games = None;
         // The position of a rule in the old configuration says nothing in
         // the new one, so no role is kept. What was asked of each process
         // is, and so is the game it belongs to, which is remembered by
@@ -1052,7 +1090,8 @@ impl<P: Processes> Engine<P> {
         self.stuck.clear();
         // What happens to a process from here on goes unseen.
         self.priority_since.clear();
-        self.background_on = false;
+        self.background = None;
+        self.games = None;
     }
 
     /// Undoes everything the engine changed.
@@ -1323,29 +1362,26 @@ impl<P: Processes> Engine<P> {
         let game = match parent.role {
             // A game by a rule of its own: what it starts is placed like
             // it, whatever game it belongs to itself.
-            Role::Rule(index) if self.setup.config.rules()[index].game => parent.image.clone()?,
+            Role::Rule(index) if self.setup.config.rules()[index].main => parent.image.clone()?,
             Role::GameChild(_) => self.lineage.get(&holder)?.clone(),
             _ => return None,
         };
         self.applier.is_running(holder).then_some(game)
     }
 
-    /// Whether `[background]` should apply, going by the games that are
-    /// known to be running.
+    /// The rules by which there are games known to be running.
     ///
     /// A game that was missing from the last list of running processes
     /// does not count, even while its exit cannot be confirmed and the
     /// record of what it had is kept: keeping a record too long costs
     /// nothing, but taking a game that is gone for one that runs would
     /// keep every other program out of the way for no one.
-    fn background_wanted(&self) -> bool {
-        match self.setup.background {
-            None => false,
-            Some((_, When::Always)) => true,
-            Some((_, When::GameRunning)) => self.known.values().any(|tracked| {
-                !tracked.unaccounted && self.setup.game_rule(tracked.role).is_some()
-            }),
-        }
+    fn games_running(&self) -> BTreeSet<usize> {
+        self.known
+            .values()
+            .filter(|tracked| !tracked.unaccounted)
+            .filter_map(|tracked| self.setup.game_rule(tracked.role))
+            .collect()
     }
 
     /// Brings every process in line with what it should have. With
@@ -1358,14 +1394,16 @@ impl<P: Processes> Engine<P> {
         // The programs rules are for go first: a game that turns out to be
         // gone must not count when the background is decided.
         self.reconcile(false, notices)?;
-        let wanted = self.background_wanted();
-        if wanted != self.background_on {
-            self.background_on = wanted;
-            notices.push(if wanted {
-                Notice::BackgroundOn
-            } else {
-                Notice::BackgroundOff
-            });
+        let games = self.games_running();
+        if self.games.as_ref() != Some(&games) {
+            let background = self.setup.room(&games);
+            match (&self.background, &background) {
+                (None, Some(_)) => notices.push(Notice::BackgroundOn),
+                (Some(_), None) => notices.push(Notice::BackgroundOff),
+                _ => {}
+            }
+            self.background = background;
+            self.games = Some(games);
         }
         self.reconcile(true, notices)?;
         // A value that is no longer on record is no longer to be taken
@@ -1412,7 +1450,7 @@ impl<P: Processes> Engine<P> {
             for property in Property::ALL {
                 let wanted = self
                     .setup
-                    .wanted(tracked.role, property, self.background_on);
+                    .wanted(tracked.role, property, self.background.as_ref());
                 let Some((value, source)) = wanted else {
                     continue;
                 };
@@ -1501,7 +1539,7 @@ impl<P: Processes> Engine<P> {
             for property in Property::ALL {
                 let wanted = self
                     .setup
-                    .wanted(tracked.role, property, self.background_on);
+                    .wanted(tracked.role, property, self.background.as_ref());
                 let asked = &mut tracked.asked[slot(property)];
                 match (wanted, journal.get(*process, property)) {
                     (Some((value, _)), Some(change)) if settled_on(change, value) => {

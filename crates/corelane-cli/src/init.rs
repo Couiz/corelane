@@ -122,7 +122,7 @@ mod tests {
         }
 
         let config = Config::parse(&switched_on).unwrap();
-        assert_eq!(config.rules().len(), 4);
+        assert_eq!(config.rules().len(), 5);
         assert!(config.background().is_some());
     }
 

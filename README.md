@@ -51,7 +51,7 @@ Half the cores of a Ryzen 9 X3D have 3D V-Cache. The usual fix parks the others 
    [[rule]]
    path = "**/steamapps/common/**"
    cores = "cache"
-   game = true
+   main = true
 
    # Everything else moves aside while a game runs.
    [background]
@@ -67,8 +67,8 @@ Half the cores of a Ryzen 9 X3D have 3D V-Cache. The usual fix parks the others 
    On AMD Ryzen 9 9950X3D 16-Core Processor:
 
      line  program                 cores  runs on                  notes
-     59    **/steamapps/common/**  cache  CPUs 0-15 (cores 0-7)    game
-     65    everything else         freq   CPUs 16-31 (cores 8-15)  while a game is running
+     59    **/steamapps/common/**  cache  CPUs 0-15 (cores 0-7)    main
+     65    everything else         freq   CPUs 16-31 (cores 8-15)  while a main program is running
    ```
 
    `.\corelane topology` shows your processor.

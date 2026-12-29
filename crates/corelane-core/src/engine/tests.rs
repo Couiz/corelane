@@ -4006,3 +4006,117 @@ fn placing_again_checks_the_write_and_forgets_the_departed() {
     assert_eq!(engine.known(), 0);
     assert!(!engine.background_applies());
 }
+
+/// Main programs in three places, and the rest wherever they leave room.
+const MAINS: &str = r#"
+[[rule]]
+name = "game*.exe"
+cores = "cache"
+main = true
+
+[[rule]]
+name = "cut.exe"
+cores = "freq:no-smt"
+main = true
+
+[[rule]]
+name = "render.exe"
+cores = "all"
+main = true
+
+[background]
+cores = ["free", "24-31"]
+"#;
+
+#[test]
+fn the_rest_goes_where_no_main_program_is() {
+    let machine = Machine::new("engine-free");
+    let mut engine = machine.engine_with(MAINS, &ryzen_9950x3d());
+    run(&machine, &mut engine, program(100, "browser.exe"));
+    assert_eq!(machine.cores(100), anywhere());
+
+    // What runs, and where the rest is then.
+    run(&machine, &mut engine, program(200, "game.exe"));
+    assert_eq!(machine.cores(100), sets("freq"));
+    // Another one with the same cores changes nothing.
+    let second = run(&machine, &mut engine, program(210, "game2.exe"));
+    assert_eq!(second.len(), 1, "{second:?}");
+    // Between them they have everything.
+    run(&machine, &mut engine, program(300, "cut.exe"));
+    assert_eq!(machine.cores(100), sets("24-31"));
+    // Whoever starts now goes there too.
+    run(&machine, &mut engine, program(110, "mail.exe"));
+    assert_eq!(machine.cores(110), sets("24-31"));
+
+    end(&machine, &mut engine, 200);
+    assert_eq!(machine.cores(100), sets("24-31"), "a game is left");
+    end(&machine, &mut engine, 210);
+    assert_eq!(machine.cores(100), sets("cache"));
+    assert!(engine.background_applies());
+
+    run(&machine, &mut engine, program(400, "render.exe"));
+    assert_eq!(machine.cores(100), sets("24-31"));
+    assert_eq!(machine.cores(400), anywhere());
+
+    // However often it moved, it gets back what it had at first.
+    end(&machine, &mut engine, 300);
+    let notices = end(&machine, &mut engine, 400);
+    assert!(notices.contains(&Notice::BackgroundOff));
+    assert!(!engine.background_applies());
+    for pid in [100, 110] {
+        assert_eq!(machine.cores(pid), anywhere());
+    }
+}
+
+#[test]
+fn the_rest_stays_where_it_was_if_nothing_is_free() {
+    let machine = Machine::new("engine-nothing-free");
+    let config = MAINS.replace("[\"free\", \"24-31\"]", "\"free\"");
+    let mut engine = machine.engine_with(&config, &ryzen_9950x3d());
+    run(&machine, &mut engine, program(100, "browser.exe"));
+    let notices = run(&machine, &mut engine, program(400, "render.exe"));
+    assert_eq!(notices, []);
+    assert_eq!(machine.cores(100), anywhere());
+    // It goes back there when a second main program leaves it no room.
+    run(&machine, &mut engine, program(200, "game.exe"));
+    assert_eq!(machine.cores(100), anywhere());
+    end(&machine, &mut engine, 400);
+    assert_eq!(machine.cores(100), sets("freq"));
+    run(&machine, &mut engine, program(400, "render.exe"));
+    assert_eq!(machine.cores(100), anywhere());
+}
+
+#[test]
+fn free_without_a_main_program_is_no_restriction() {
+    let machine = Machine::new("engine-free-always");
+    let config = MAINS.replace("[background]", "[background]\nwhen = \"always\"");
+    let mut engine = machine.engine_with(&config, &ryzen_9950x3d());
+    let notices = run(&machine, &mut engine, program(100, "browser.exe"));
+    assert_eq!(notices, []);
+    run(&machine, &mut engine, program(200, "game.exe"));
+    assert_eq!(machine.cores(100), sets("freq"));
+    end(&machine, &mut engine, 200);
+    assert_eq!(machine.cores(100), anywhere());
+}
+
+#[test]
+fn another_configuration_moves_the_rest_though_the_same_program_runs() {
+    let machine = Machine::new("engine-free-reload");
+    let mut engine = machine.engine_with(MAINS, &ryzen_9950x3d());
+    run(&machine, &mut engine, program(100, "browser.exe"));
+    run(&machine, &mut engine, program(200, "game.exe"));
+    assert_eq!(machine.cores(100), sets("freq"));
+
+    // The rule keeps its position, but gives the game other cores.
+    let config = MAINS.replacen("\"cache\"", "\"freq\"", 1);
+    engine
+        .reconfigure(setup(&config, &ryzen_9950x3d()))
+        .unwrap();
+    assert_eq!(machine.cores(100), sets("cache"));
+
+    // The drivers of pen tablets are none of the rest.
+    for (pid, name) in [(120, "Wacom_TabletUser.exe"), (130, "HuionTabletCore.exe")] {
+        run(&machine, &mut engine, program(pid, name));
+        assert_eq!(machine.cores(pid), anywhere());
+    }
+}

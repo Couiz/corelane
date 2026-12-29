@@ -46,6 +46,27 @@ pub enum Group {
     /// are the ones Task Manager shows. Available where the processor has
     /// all of them.
     Cpus(Cpus),
+    /// `free`: the cores that no running main program has. What that comes
+    /// to is a question of the moment, see [`Topology::resolve_beside`].
+    Free,
+}
+
+/// Physical cores that are spoken for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Taken(BTreeSet<(u16, u8)>);
+
+impl Taken {
+    /// The cores that processors belong to. One logical processor takes its
+    /// whole core: what runs on the other one would slow it down.
+    #[must_use]
+    pub fn by(processors: &[&LogicalProcessor]) -> Self {
+        Self(processors.iter().map(|p| (p.group, p.core)).collect())
+    }
+
+    /// Takes the cores of another as well.
+    pub fn add(&mut self, other: &Self) {
+        self.0.extend(&other.0);
+    }
 }
 
 /// Numbers of logical processors, of which there is at least one.
@@ -148,6 +169,7 @@ impl fmt::Display for GroupExpr {
             Group::PCores => f.write_str("p-cores")?,
             Group::ECores => f.write_str("e-cores")?,
             Group::Cpus(cpus) => write!(f, "{cpus}")?,
+            Group::Free => f.write_str("free")?,
         }
         if self.no_smt {
             write!(f, ":{NO_SMT}")?;
@@ -210,6 +232,7 @@ impl FromStr for GroupExpr {
             "freq" => Group::Freq,
             "p-cores" => Group::PCores,
             "e-cores" => Group::ECores,
+            "free" => Group::Free,
             _ if name.trim_start().starts_with(|c: char| c.is_ascii_digit()) => Cpus::parse(name)
                 .map(Group::Cpus)
                 .ok_or_else(|| ParseGroupError::BadNumbers(name.to_owned()))?,
@@ -262,6 +285,8 @@ pub enum Unavailable {
     /// CPUs were named by number on a machine with several processor
     /// groups, where each group counts its own from 0.
     SeveralGroups,
+    /// The main programs have every core.
+    NothingFree,
     /// `:no-core0` removed every processor the group had.
     OnlyFirstCore,
 }
@@ -282,6 +307,7 @@ impl fmt::Display for Unavailable {
             Self::SeveralGroups => {
                 f.write_str("CPU numbers have no single meaning with several processor groups")
             }
+            Self::NothingFree => f.write_str("main programs have every core"),
             Self::OnlyFirstCore => f.write_str("the group holds nothing but the first core"),
         }
     }
@@ -319,6 +345,21 @@ impl Topology {
     /// some other set of cores would silently do something the configuration
     /// did not ask for.
     pub fn resolve(&self, expr: GroupExpr) -> Result<Selection<'_>, Unavailable> {
+        self.resolve_beside(expr, &Taken::default())
+    }
+
+    /// Resolves a core group as [`Topology::resolve`] does, while main
+    /// programs have some of the cores. That makes a difference to `free`
+    /// and to no other group.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Topology::resolve`].
+    pub fn resolve_beside(
+        &self,
+        expr: GroupExpr,
+        taken: &Taken,
+    ) -> Result<Selection<'_>, Unavailable> {
         let all = self.processors();
         let l3_size = |p: &LogicalProcessor| p.l3.map_or(0, |l3| l3.size_kib);
         let largest_l3 = all.iter().map(l3_size).max().unwrap_or(0);
@@ -367,6 +408,14 @@ impl Topology {
                     return Err(Unavailable::NoSuchCpus(Cpus(cpus.0 & !here)));
                 }
                 all.iter().filter(|p| cpus.has(p.index)).collect()
+            }
+            Group::Free => {
+                let free = |p: &&LogicalProcessor| !taken.0.contains(&(p.group, p.core));
+                let free: Vec<_> = all.iter().filter(free).collect();
+                if free.is_empty() {
+                    return Err(Unavailable::NothingFree);
+                }
+                free
             }
         };
 
@@ -484,6 +533,40 @@ mod tests {
             indices(&testing::two_groups(), "0-3"),
             Err(Unavailable::SeveralGroups)
         );
+    }
+
+    #[test]
+    fn free_is_what_nobody_has_down_to_the_whole_core() {
+        let topology = testing::ryzen_9950x3d();
+        let free = |has: &[&str], text: &str| {
+            let mut taken = Taken::default();
+            for group in has {
+                let has = topology.resolve(parse(group).unwrap()).unwrap();
+                taken.add(&Taken::by(has.processors()));
+            }
+            let found = topology.resolve_beside(parse(text).unwrap(), &taken)?;
+            Ok(found
+                .processors()
+                .iter()
+                .map(|p| p.index)
+                .collect::<Vec<_>>())
+        };
+        assert_eq!(free(&[], "free"), Ok(range(0..32)));
+        assert_eq!(free(&["cache"], "free"), Ok(range(16..32)));
+        assert_eq!(free(&["freq"], "free"), Ok(range(0..16)));
+        // The other half of a core is not free.
+        assert_eq!(free(&["cache:no-smt"], "free"), Ok(range(16..32)));
+        assert_eq!(free(&["2-15"], "free:no-core0"), Ok(range(16..32)));
+        assert_eq!(
+            free(&["2-15"], "free"),
+            Ok([range(0..2), range(16..32)].concat())
+        );
+        assert_eq!(
+            free(&["cache", "freq"], "free"),
+            Err(Unavailable::NothingFree)
+        );
+        // Every other group stays what it is.
+        assert_eq!(free(&["all"], "cache"), Ok(range(0..16)));
     }
 
     #[test]

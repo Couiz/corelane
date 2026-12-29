@@ -134,7 +134,7 @@ Open a timed alert to see the evidence and clear its detached dashes. The most r
 
 The core map closes when you click something else. Press **PIN** and it stays, above all other windows and above a game. Pull it by any part without a key to where you want it. It goes to an edge of the screen that is near. The icon and the cross still hide it, and it comes back pinned in the same place until corelane is started again. Turn **CORES** and **ALERTS** off to keep only the small window at the top.
 
-While a game with a `game = true` rule is in front, clicks go through the map to the game, so press its keys before you play or after you switch away. A game in exclusive full-screen mode draws over every other window. If the map is not there, choose borderless or windowed mode in the game.
+While a game with a `main = true` rule is in front, clicks go through the map to the game, so press its keys before you play or after you switch away. A game in exclusive full-screen mode draws over every other window. If the map is not there, choose borderless or windowed mode in the game.
 
 Windows has to put the map and the game together into one picture, which can cost a little latency or turn off variable refresh rate, depending on the graphics card. A picture that never changes can also wear an OLED screen.
 

@@ -18,19 +18,28 @@ schema = 1
 
 # A game, by the name of its executable. On a processor with cache cores it
 # gets those; on one with performance and efficiency cores, the performance
-# cores; on any other, the rule does nothing.
+# cores; on any other, the rule does nothing. "main" marks a program that
+# the others make room for.
 #
 # [[rule]]
 # name = "game.exe"
 # cores = ["cache", "p-cores"]
-# game = true
+# main = true
 
 # Every game in a Steam library, on any drive, kept off the first core.
 #
 # [[rule]]
 # path = "**/steamapps/common/**"
 # cores = ["cache:no-core0", "p-cores:no-core0"]
-# game = true
+# main = true
+
+# A program that uses every core, such as a renderer, and still has the
+# others make room.
+#
+# [[rule]]
+# name = "blender.exe"
+# cores = "all"
+# main = true
 
 # A program that stays off the cores games get, whether or not one runs.
 #
@@ -45,8 +54,9 @@ schema = 1
 # name = "voicechat.exe"
 # cores = "all"
 
-# Every other program moves aside while a game is running, and gets its
-# cores back when the game exits.
+# Every other program moves aside while a main program is running, and gets
+# its cores back when that exits. "free" stands for the cores no main program
+# has, and a list is tried in order: ["free", "24-31"].
 #
 # [background]
 # cores = ["freq", "e-cores"]

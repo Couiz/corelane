@@ -156,9 +156,10 @@ pub struct Rule {
     pub cores: Vec<GroupExpr>,
     /// The priority class to give the programs; `None` leaves it alone.
     pub priority: Option<Priority>,
-    /// Whether the programs are games: what `[background]` waits for, and
-    /// what the processes a program starts are placed with.
-    pub game: bool,
+    /// Whether these are main programs, such as games: what `[background]`
+    /// waits for and makes room for, and what the processes a program starts
+    /// are placed with. `main = true` in the file, or `game = true`.
+    pub main: bool,
     /// Line the rule starts on, counted from 1.
     pub line: usize,
 }
@@ -208,23 +209,23 @@ impl Priority {
 /// When `[background]` applies (`when`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum When {
-    /// `game-running`: only while a program matched by a rule with
-    /// `game = true` is running. The default.
+    /// `main-running`, or `game-running`: only while a program matched by a
+    /// rule with `main = true` is running. The default.
     #[default]
-    GameRunning,
+    MainRunning,
     /// `always`
     Always,
 }
 
 impl When {
     /// The words `when` takes.
-    pub const WORDS: &[&str] = &["game-running", "always"];
+    pub const WORDS: &[&str] = &["main-running", "always"];
 
     /// The word for this condition.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::GameRunning => "game-running",
+            Self::MainRunning => "main-running",
             Self::Always => "always",
         }
     }
@@ -266,9 +267,9 @@ mod tests {
     #[test]
     fn the_rules_of_the_starter_do_what_it_says_of_them() {
         let config = Config::parse(&starter_switched_on()).unwrap();
-        assert_eq!(config.rules().len(), 4);
+        assert_eq!(config.rules().len(), 5);
         assert!(config.background().is_some());
-        assert!(config.rules()[0].game && config.rules()[1].game);
+        assert!(config.rules()[0].main && config.rules()[1].main);
 
         // "Kept off the first core", on a processor with cache cores and
         // on one with performance and efficiency cores alike.
@@ -353,7 +354,7 @@ mod tests {
         let cores = |path: &str| {
             let rule = config.rule_for(&at(path)).unwrap();
             let groups: Vec<String> = rule.cores.iter().map(ToString::to_string).collect();
-            (groups.join(" "), rule.game)
+            (groups.join(" "), rule.main)
         };
         assert_eq!(cores(r"C:\Games\game.exe"), ("cache".to_owned(), true));
         assert_eq!(
@@ -366,7 +367,7 @@ mod tests {
         );
         assert_eq!(cores(r"C:\Apps\VoiceChat.exe"), ("all".to_owned(), false));
         assert_eq!(config.rule_for(&at(r"C:\Apps\browser.exe")), None);
-        assert_eq!(config.background().unwrap().when, When::GameRunning);
+        assert_eq!(config.background().unwrap().when, When::MainRunning);
 
         // Every rule finds cores on the processor the project is built around.
         let topology = testing::ryzen_9950x3d();

@@ -1,6 +1,6 @@
 # Main programs: corelane for more than games
 
-Plan. Step 1 is built, the rest is not.
+Plan. Steps 1 and 2 are built, the rest is not.
 
 corelane keeps other programs out of the way of a game. The same helps
 somebody who renders in Blender, cuts video or makes music. The engine hardly
@@ -69,10 +69,10 @@ The cores that no running main program has. Only in `[background]`.
 - A main program without a restriction, by `cores = "all"` or because its
   groups do not exist here, takes all of them.
 - If nothing is left, `free` does not exist, and the next entry in the list
-  is tried. If there is none, the rest stays where it is.
+  is tried. If there is none, the rest goes back to where it was at first.
 - `free` is taken literally. With a game on `"2-15"`, the first core is free
   as well, and the rest may use it next to the game's cache. Whoever does not
-  want that writes `"freq"`.
+  want that writes `"freq"` or `"free:no-core0"`.
 
 ## Two main programs at once
 
@@ -123,8 +123,9 @@ Each is a pull request of its own, tested and useful by itself.
   and without corelane, and how quickly the desktop answers meanwhile. The
   expected gain is a desktop that stays smooth, more than a shorter render.
 - **What must not be moved.** The list of programs `[background]` leaves alone
-  was made for games. Drivers of pen tablets and audio interfaces may suffer
-  on four busy cores. Their names have to be looked up, not guessed.
+  was made for games. Drivers of pen tablets are on it now. Drivers of audio
+  interfaces mostly run inside the programs that use them. Whether mixers
+  such as Voicemeeter suffer on four busy cores is not known.
 
 ## Later
 

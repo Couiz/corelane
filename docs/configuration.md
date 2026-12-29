@@ -15,7 +15,7 @@ one until they are stopped.
 [[rule]]
 name = "game.exe"
 cores = "cache"
-game = true
+main = true
 
 # Everything else moves to the other cores while the game is running.
 [background]
@@ -34,7 +34,7 @@ to bottom, and the first one that matches a program decides where it runs.
 | `name`     | text  | The file name of the executable, such as `"game.exe"`, or the name of a [program that has none](#programs-without-an-executable-file). |
 | `path`     | text  | The full path of the executable, such as `"**/steamapps/common/**"`. |
 | `cores`    | text or a list of text | The [core group](#cores) or [CPU numbers](#cpu-numbers) to run on. Required. |
-| `game`     | `true` or `false` | Whether the program is a game. Default `false`. |
+| `main`     | `true` or `false` | Whether this is a [main program](#main), which the others make room for. Default `false`. |
 | `priority` | `"below-normal"`, `"normal"` or `"above-normal"` | The priority class to give the program. Left alone unless set. |
 
 A rule has either `name` or `path`, never both.
@@ -109,7 +109,7 @@ none of its groups, and then writes nothing to the log either:
   the Details tab of Task Manager.
 - `path` never matches such a process, because it has no path.
 - [`[background]`](#background) never moves one, whatever session it is in.
-  Only a rule of its own places it, or the rule of a [game](#game) that
+  Only a rule of its own places it, or the rule of a [main program](#main) that
   started it.
 
 Such a rule works like any other: what it changes is written to the log, and
@@ -124,19 +124,21 @@ names but refuse the change, and corelane says in its log that it could not
 set their cores. `System` and `Secure System` have no name corelane can read,
 so no rule can match them.
 
-### `game`
+### `main`
 
-Rules with `game = true` are what [`[background]`](#background) waits for.
+`main = true` marks a program that the others make room for: a game, a
+renderer, a video editor. It is what [`[background]`](#background) waits for.
+`game = true` is its earlier name and means the same. A rule takes one of them.
 
-- A game rule also covers the processes the game starts, and what those
+- Such a rule also covers the processes the program starts, and what those
   start in turn: they get the same cores and priority, unless a rule of their
   own matches them. One rule therefore covers a launcher that starts the real
   executable, and a game together with its helpers.
-- A game counts as running until the last of those processes is gone. If one
-  stays behind after you close the game, the background stays where it was
+- A main program counts as running until the last of those processes is gone. If one
+  stays behind after you close it, the background stays where it was
   moved until that process exits too.
-- A process corelane has taken for a game's stays the game's for as long as
-  it runs, also after the game that started it has exited. Pausing and
+- What follows is said of a game, and holds for every main program. A process
+  corelane has taken for a game's stays the game's for as long as it runs, also after the game that started it has exited. Pausing and
   resuming does not change that. Neither does reloading the configuration, as
   long as the program that was the game is still a game in it: the process is
   then placed as the new configuration places that game.
@@ -187,14 +189,66 @@ The optional `[background]` table places every program that no rule matched.
 
 | Key     | Value | Meaning |
 | ------- | ----- | ------- |
-| `cores` | text or a list of text | The [core group](#cores) to run on. Required. |
-| `when`  | `"game-running"` or `"always"` | When programs are moved. Default `"game-running"`. |
+| `cores` | text or a list of text | The [core group](#cores), [CPU numbers](#cpu-numbers) or [`free`](#free) to run on. Required. |
+| `when`  | `"main-running"` or `"always"` | When programs are moved. Default `"main-running"`, whose earlier name `"game-running"` means the same. |
 
-With `when = "game-running"`, background programs are only moved while a
-program matched by a `game = true` rule is running. Afterwards corelane puts
+With `when = "main-running"`, background programs are only moved while a
+program matched by a `main = true` rule is running. Afterwards corelane puts
 back the cores each one had, if the program still has the cores corelane gave
-it and Windows lets it. A configuration that asks for this but marks no
-rule as a game is rejected, because the table would never do anything.
+it and Windows lets it. A configuration that asks for this but has no
+rule for a main program is rejected, because the table would never do anything.
+
+### `free`
+
+`free` stands for the cores that no running main program has. Only
+`[background]` takes it. With it, main programs can run in different places,
+and the rest finds out where there is room:
+
+```toml
+[[rule]]
+name = "game.exe"
+cores = "cache"
+main = true
+
+[[rule]]
+name = "video-editor.exe"
+cores = "freq"
+main = true
+
+[[rule]]
+name = "renderer.exe"
+cores = "all"
+main = true
+
+[background]
+cores = ["free", "24-31"]
+```
+
+| Running | Everything else |
+| ------- | --------------- |
+| the game | `freq` |
+| the video editor | `cache` |
+| the renderer | CPUs 24-31, because nothing is free |
+| the game and the video editor | CPUs 24-31, for the same reason |
+| none of them | where it was |
+
+- No main program decides about another. Each runs where its own rule says.
+- A core counts as taken as a whole, also if a main program has only one of
+  its logical processors, as with `:no-smt`.
+- A main program that is not restricted takes every core: one with
+  `cores = "all"`, or with groups that do not exist on the processor.
+- If nothing is free, the next entry of the list is tried. Without one,
+  everything else has the cores it had at first.
+- `free` is taken literally. While a game has CPUs 2-15, the first core is
+  free too, although it shares the cache with the game. `free:no-core0`
+  leaves it out.
+
+Everything else moves only when a main program starts or exits and the free
+cores change with it. `corelane validate` shows where it goes beside each main
+program, and says so if that is fewer than four cores.
+
+### What it never moves
+
 
 Some programs are never moved by `[background]`, because moving them could
 do more harm than good:
@@ -203,8 +257,9 @@ do more harm than good:
   of other users;
 - everything in the Windows directory, such as the desktop compositor and the
   audio engine;
-- anti-cheat services, game launchers and their helpers, and the companions
-  and overlays of graphics drivers, by their file names;
+- anti-cheat services, game launchers and their helpers, the companions and
+  overlays of graphics drivers, and the drivers of pen tablets by Wacom, Huion
+  and XP-Pen, by their file names;
 - [programs without an executable file](#programs-without-an-executable-file),
   such as the virtual machine of WSL 2, whatever session they are in;
 - programs Windows will not let corelane look at or change.
@@ -346,8 +401,8 @@ cores = ["cache", "p-cores"]
 
 If none of the groups exists, the rule changes nothing about the programs it
 matches on that processor, their `priority` included. corelane never
-substitutes other cores for a group it cannot find. A `game = true` rule
-still counts its programs as games there, for `when = "game-running"`.
+substitutes other cores for a group it cannot find. The programs of a
+`main = true` rule still count as main programs there.
 
 ### What a group means on another processor
 
@@ -398,11 +453,11 @@ examples/corelane.toml is valid: 4 rules and a background rule.
 On AMD Ryzen 9 9950X3D 16-Core Processor:
 
   line  program                 cores           runs on                  notes
-  12    game.exe                cache           CPUs 0-15 (cores 0-7)    game
-  20    **/steamapps/common/**  cache:no-core0  CPUs 2-15 (cores 1-7)    game
+  12    game.exe                cache           CPUs 0-15 (cores 0-7)    main
+  20    **/steamapps/common/**  cache:no-core0  CPUs 2-15 (cores 1-7)    main
   26    encoder.exe             freq            CPUs 16-31 (cores 8-15)  priority below-normal
   33    voicechat.exe           all             CPUs 0-31 (cores 0-15)
-  38    everything else         freq            CPUs 16-31 (cores 8-15)  while a game is running
+  38    everything else         freq            CPUs 16-31 (cores 8-15)  while a main program is running
 ```
 
 Problems are listed with their position, together rather than one per run (a
@@ -426,9 +481,9 @@ A few problems only show once another one is out of the way:
 - A value with more than one thing wrong with it gets the first:
   `"Ctrl+Ctrl+Escape"` is told that `Ctrl` is named twice, and only the next
   time that `Escape` is no key corelane knows.
-- That `[background]` waits for a game no rule marks is held back while
-  something else may be the reason. A rule with a problem of its own may be
-  the game, and so may one in a table whose name corelane does not know; a key
+- That `[background]` waits for a main program no rule is for is held back
+  while something else may be the reason. A rule with a problem of its own may
+  be that one, and so may one in a table whose name corelane does not know; a key
   of `[background]` that it does not know may be `when`.
 - What is past a [limit](#strictness-and-limits) is not looked at: the rules
   and the core groups beyond the most there may be, and all of a file that is

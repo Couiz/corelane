@@ -36,8 +36,8 @@ hybrid.toml is valid: 2 rules.
 On AMD Ryzen 9 9950X3D 16-Core Processor:
 
   line  program    cores    runs on                notes
-  2     game.exe   p-cores  nowhere                game; p-cores: every core has the same efficiency class
-  8     other.exe  cache    CPUs 0-15 (cores 0-7)  game
+  2     game.exe   p-cores  nowhere                main; p-cores: every core has the same efficiency class
+  8     other.exe  cache    CPUs 0-15 (cores 0-7)  main
 ```
 
 `.\corelane topology` lists the groups you have. For a file that should work on several processors, give alternatives: `cores = ["cache", "p-cores"]` ([core groups](configuration.md#cores)).

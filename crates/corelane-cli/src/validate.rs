@@ -1,5 +1,6 @@
 //! The `corelane validate` command.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use corelane_core::config::{Config, Placement, Priority, When};
@@ -38,8 +39,8 @@ pub(crate) fn report(name: &str, config: &Config, topology: Result<&Topology, &s
     let mut rows = vec![["line", "program", "cores", "runs on", "notes"].map(str::to_owned)];
     for (rule, placement) in config.rules().iter().zip(&plan.rules) {
         let mut notes = Vec::new();
-        if rule.game {
-            notes.push("game".to_owned());
+        if rule.main {
+            notes.push("main".to_owned());
         }
         if let Some(priority) = rule.priority {
             notes.push(format!("priority {}", Priority::as_str(priority)));
@@ -53,20 +54,39 @@ pub(crate) fn report(name: &str, config: &Config, topology: Result<&Topology, &s
         ));
     }
     if let (Some(background), Some(placement)) = (config.background(), &plan.background) {
-        let when = match background.when {
-            When::GameRunning => "while a game is running",
-            When::Always => "always",
+        let mut add = |placement: &Placement<'_>, when: String| {
+            let mut notes = vec![when];
+            notes.extend(cramped(placement, topology));
+            let line = background.line;
+            rows.push(row(line, "everything else", placement, notes, topology));
         };
-        rows.push(row(
-            background.line,
-            "everything else",
-            placement,
-            vec![when.to_owned()],
-            topology,
-        ));
+        for (at, placement) in &plan.beside {
+            let program = config.rules().get(*at).map_or("", |r| r.matcher.as_str());
+            add(placement, format!("while {program} is running"));
+        }
+        match (background.when, plan.beside.is_empty()) {
+            (When::MainRunning, true) => add(placement, "while a main program is running".into()),
+            // Each of them has a line of its own.
+            (When::MainRunning, false) => {}
+            (When::Always, true) => add(placement, "always".into()),
+            (When::Always, false) => add(placement, "while no main program is running".into()),
+        }
     }
     table(&mut out, &rows);
     out
+}
+
+/// A warning if everything else has to share fewer cores than it needs on a
+/// processor that has more.
+fn cramped(placement: &Placement<'_>, topology: &Topology) -> Option<String> {
+    const ENOUGH: usize = 4;
+    let Placement::Cores { selection, .. } = placement else {
+        return None;
+    };
+    let cores = selection.processors().iter().map(|p| (p.group, p.core));
+    let cores = cores.collect::<BTreeSet<_>>().len();
+    (cores < ENOUGH && topology.core_count() > ENOUGH)
+        .then(|| format!("few cores for so many programs: {cores}"))
 }
 
 /// That a configuration is valid and how much is in it, in a sentence.
@@ -191,10 +211,10 @@ corelane.toml is valid: 3 rules and a background rule.
 On AMD Ryzen 9 9950X3D 16-Core Processor:
 
   line  program                 cores           runs on                  notes
-  2     game.exe                cache:no-core0  CPUs 2-15 (cores 1-7)    game
-  7     **/steamapps/common/**  cache           CPUs 0-15 (cores 0-7)    game; priority above-normal
+  2     game.exe                cache:no-core0  CPUs 2-15 (cores 1-7)    main
+  7     **/steamapps/common/**  cache           CPUs 0-15 (cores 0-7)    main; priority above-normal
   13    browser.exe             all             CPUs 0-31 (cores 0-15)
-  17    everything else         freq            CPUs 16-31 (cores 8-15)  while a game is running
+  17    everything else         freq            CPUs 16-31 (cores 8-15)  while a main program is running
 ";
         assert_eq!(report_on(CONFIG, RYZEN_9950X3D), expected);
     }
@@ -207,12 +227,58 @@ corelane.toml is valid: 3 rules and a background rule.
 On Model: four identical cores:
 
   line  program                 cores                    runs on               notes
-  2     game.exe                cache:no-core0, p-cores  nowhere               game; cache:no-core0: every core has the same amount of L3 cache; p-cores: every core has the same efficiency class
-  7     **/steamapps/common/**  cache                    nowhere               game; priority above-normal; cache: every core has the same amount of L3 cache
+  2     game.exe                cache:no-core0, p-cores  nowhere               main; cache:no-core0: every core has the same amount of L3 cache; p-cores: every core has the same efficiency class
+  7     **/steamapps/common/**  cache                    nowhere               main; priority above-normal; cache: every core has the same amount of L3 cache
   13    browser.exe             all                      CPUs 0-3 (cores 0-1)
-  17    everything else         freq                     nowhere               while a game is running; freq: every core has the same amount of L3 cache
+  17    everything else         freq                     nowhere               while a main program is running; freq: every core has the same amount of L3 cache
 ";
         assert_eq!(report_on(CONFIG, UNIFORM), expected);
+    }
+
+    #[test]
+    fn says_where_the_rest_goes_beside_each_main_program() {
+        let config = "\
+[[rule]]
+name = 'game.exe'
+cores = '2-15'
+main = true
+
+[[rule]]
+name = 'cut.exe'
+cores = 'freq'
+main = true
+
+[[rule]]
+name = 'render.exe'
+cores = 'all'
+main = true
+
+[background]
+cores = ['free:no-core0', '28-31']
+";
+        let expected = "\
+  line  program          cores          runs on                  notes
+  1     game.exe         2-15           CPUs 2-15 (cores 1-7)    main
+  6     cut.exe          freq           CPUs 16-31 (cores 8-15)  main
+  11    render.exe       all            CPUs 0-31 (cores 0-15)   main
+  16    everything else  free:no-core0  CPUs 16-31 (cores 8-15)  while game.exe is running
+  16    everything else  free:no-core0  CPUs 2-15 (cores 1-7)    while cut.exe is running
+  16    everything else  28-31          CPUs 28-31 (cores 14-15)  while render.exe is running; few cores for so many programs: 2
+";
+        let report = report_on(config, RYZEN_9950X3D);
+        let words = |text: &str| -> Vec<String> {
+            let lines = text
+                .lines()
+                .map(|l| l.split_whitespace().collect::<Vec<_>>());
+            lines.map(|words| words.join(" ")).collect()
+        };
+        assert!(words(&report).ends_with(&words(expected)), "{report}");
+        let always = config.replace("[background]", "[background]\nwhen = 'always'");
+        let report = report_on(&always, RYZEN_9950X3D);
+        assert!(
+            report.ends_with("while no main program is running\n"),
+            "{report}"
+        );
     }
 
     #[test]

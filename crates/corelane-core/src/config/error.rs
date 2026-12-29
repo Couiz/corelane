@@ -37,7 +37,7 @@ impl Section {
     pub fn keys(self) -> &'static [&'static str] {
         match self {
             Self::Top => &["schema", "rule", "background", "hotkeys"],
-            Self::Rule => &["name", "path", "cores", "priority", "game"],
+            Self::Rule => &["name", "path", "cores", "priority", "main", "game"],
             Self::Background => &["cores", "when"],
             Self::Hotkeys => &["pause", "reload"],
         }
@@ -132,8 +132,12 @@ pub enum ConfigErrorKind {
     },
     /// The file has more than [`MAX_RULES`] rules.
     TooManyRules,
-    /// `[background]` waits for a game, but no rule is marked as one.
-    BackgroundWithoutGame,
+    /// `[background]` waits for a main program, but no rule is for one.
+    BackgroundWithoutMain,
+    /// A rule has both `main` and its other name, `game`.
+    MainAndGame,
+    /// A rule asks for the cores no main program has.
+    FreeInRule,
     /// A value in `[hotkeys]` is not a key combination.
     Hotkey {
         /// The key the value belongs to.
@@ -214,9 +218,16 @@ impl fmt::Display for ConfigErrorKind {
                 one_of(f, expected)
             }
             Self::TooManyRules => write!(f, "the file has more than {MAX_RULES} rules"),
-            Self::BackgroundWithoutGame => f.write_str(
-                "[background] applies while a game is running, but no rule has \
-                 'game = true'; mark the games, or set 'when = \"always\"'",
+            Self::BackgroundWithoutMain => f.write_str(
+                "[background] applies while a main program is running, but no rule has \
+                 'main = true'; mark the main programs, such as games, or set \
+                 'when = \"always\"'",
+            ),
+            Self::MainAndGame => {
+                f.write_str("'game' is another name for 'main'; a rule takes one of them")
+            }
+            Self::FreeInRule => f.write_str(
+                "'free' is what main programs leave to the others; only [background] takes it",
             ),
             Self::Hotkey { key, error } => write!(f, "'{key}': {error}"),
             Self::RepeatedHotkey(hotkey) => write!(

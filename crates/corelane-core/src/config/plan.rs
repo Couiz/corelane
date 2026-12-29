@@ -1,7 +1,7 @@
 //! What a configuration means on one particular processor.
 
 use super::Config;
-use crate::topology::{GroupExpr, Selection, Topology, Unavailable};
+use crate::topology::{Group, GroupExpr, Selection, Taken, Topology, Unavailable};
 
 /// Where a rule puts its programs on one particular processor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,14 +26,31 @@ impl<'a> Placement<'a> {
     /// Picks the first of `cores` that exists on `topology`.
     #[must_use]
     pub fn of(cores: &[GroupExpr], topology: &'a Topology) -> Self {
+        Self::beside(cores, topology, &Taken::default())
+    }
+
+    /// Picks the first of `cores` that exists on `topology` while main
+    /// programs have the cores in `taken`.
+    #[must_use]
+    pub fn beside(cores: &[GroupExpr], topology: &'a Topology, taken: &Taken) -> Self {
         let mut reasons = Vec::new();
         for &group in cores {
-            match topology.resolve(group) {
+            match topology.resolve_beside(group, taken) {
                 Ok(selection) => return Self::Cores { group, selection },
                 Err(reason) => reasons.push((group, reason)),
             }
         }
         Self::Inactive { reasons }
+    }
+
+    /// The cores a main program with this placement has. One that is not
+    /// restricted can be anywhere, so it has all of them.
+    #[must_use]
+    pub fn takes(&self, topology: &Topology) -> Taken {
+        match self {
+            Self::Cores { selection, .. } => Taken::by(selection.processors()),
+            Self::Inactive { .. } => Taken::by(&topology.processors().iter().collect::<Vec<_>>()),
+        }
     }
 }
 
@@ -42,8 +59,13 @@ impl<'a> Placement<'a> {
 pub struct Plan<'a> {
     /// One placement per rule, in the order of [`Config::rules`].
     pub rules: Vec<Placement<'a>>,
-    /// The placement of `[background]`, when the configuration has one.
+    /// The placement of `[background]` while no main program is running,
+    /// when the configuration has one.
     pub background: Option<Placement<'a>>,
+    /// The placement of `[background]` while one main program is running,
+    /// for each rule for one, by its position. Empty if that makes no
+    /// difference, which it does only to `free`.
+    pub beside: Vec<(usize, Placement<'a>)>,
 }
 
 impl Config {
@@ -51,15 +73,23 @@ impl Config {
     /// `topology`.
     #[must_use]
     pub fn resolve<'a>(&self, topology: &'a Topology) -> Plan<'a> {
+        let place = |cores: &[GroupExpr]| Placement::of(cores, topology);
+        let rules: Vec<_> = self.rules().iter().map(|rule| place(&rule.cores)).collect();
+        let background = self.background().map(|background| &background.cores);
+        let depends = background.filter(|cores| cores.iter().any(|expr| expr.group == Group::Free));
+        let mut beside = Vec::new();
+        if let Some(cores) = depends {
+            for (at, (rule, placement)) in self.rules().iter().zip(&rules).enumerate() {
+                if rule.main {
+                    let taken = placement.takes(topology);
+                    beside.push((at, Placement::beside(cores, topology, &taken)));
+                }
+            }
+        }
         Plan {
-            rules: self
-                .rules()
-                .iter()
-                .map(|rule| Placement::of(&rule.cores, topology))
-                .collect(),
-            background: self
-                .background()
-                .map(|background| Placement::of(&background.cores, topology)),
+            rules,
+            background: background.map(|cores| place(cores)),
+            beside,
         }
     }
 }
