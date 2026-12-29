@@ -1447,6 +1447,12 @@ impl<P: Processes> Engine<P> {
             if (tracked.role == Role::Background) != background {
                 continue;
             }
+            // Not known to be there. A refusal now would say nothing about
+            // the process, and would keep it from being asked once it is
+            // listed again.
+            if tracked.unaccounted {
+                continue;
+            }
             for property in Property::ALL {
                 let wanted = self
                     .setup
@@ -1544,8 +1550,11 @@ impl<P: Processes> Engine<P> {
                 match (wanted, journal.get(*process, property)) {
                     (Some((value, _)), Some(change)) if settled_on(change, value) => {
                         // Where it should be; if it was to be taken back
-                        // and was not, all the better.
+                        // and was not, all the better. What it refused in
+                        // between is another matter by now.
                         self.stuck.remove(&(*process, property));
+                        asked.value = Some(value.clone());
+                        asked.refused = false;
                     }
                     // Nothing asks for what the journal holds, or what is
                     // asked for is another value, which the process was

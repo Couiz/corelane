@@ -64,6 +64,9 @@ pub(crate) fn report(name: &str, config: &Config, topology: Result<&Topology, &s
             let program = config.rules().get(*at).map_or("", |r| r.matcher.as_str());
             add(placement, format!("while {program} is running"));
         }
+        if let Some(placement) = &plan.together {
+            add(placement, "while all of these are running".into());
+        }
         match (background.when, plan.beside.is_empty()) {
             (When::MainRunning, true) => add(placement, "while a main program is running".into()),
             // Each of them has a line of its own.
@@ -76,8 +79,8 @@ pub(crate) fn report(name: &str, config: &Config, topology: Result<&Topology, &s
     out
 }
 
-/// A warning if everything else has to share fewer cores than it needs on a
-/// processor that has more.
+/// A warning if everything else has to share fewer cores than it needs, and
+/// the processor has more.
 fn cramped(placement: &Placement<'_>, topology: &Topology) -> Option<String> {
     const ENOUGH: usize = 4;
     let Placement::Cores { selection, .. } = placement else {
@@ -85,7 +88,7 @@ fn cramped(placement: &Placement<'_>, topology: &Topology) -> Option<String> {
     };
     let cores = selection.processors().iter().map(|p| (p.group, p.core));
     let cores = cores.collect::<BTreeSet<_>>().len();
-    (cores < ENOUGH && topology.core_count() > ENOUGH)
+    (cores < ENOUGH.min(topology.core_count()))
         .then(|| format!("few cores for so many programs: {cores}"))
 }
 
@@ -273,6 +276,11 @@ cores = ['free:no-core0', '28-31']
             lines.map(|words| words.join(" ")).collect()
         };
         assert!(words(&report).ends_with(&words(expected)), "{report}");
+        let two = config.replace("cores = 'all'\nmain = true", "cores = 'all'");
+        let report = report_on(&two, RYZEN_9950X3D);
+        let last = "28-31 CPUs 28-31 (cores 14-15) while all of these are running; \
+                    few cores for so many programs: 2";
+        assert!(words(&report).last().unwrap().ends_with(last), "{report}");
         let always = config.replace("[background]", "[background]\nwhen = 'always'");
         let report = report_on(&always, RYZEN_9950X3D);
         assert!(

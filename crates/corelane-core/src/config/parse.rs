@@ -150,23 +150,28 @@ impl<'t> Locator<'t> {
 /// Whether the text breaks off in the value of `cores`, at or after a number
 /// that is not in quotes.
 fn follows_bare_numbers(text: &str, offset: usize) -> bool {
-    let start = text
-        .get(..offset)
-        .map_or(0, |before| before.rfind('\n').map_or(0, |end| end + 1));
-    let line = text.get(start..).and_then(|rest| rest.lines().next());
-    let Some((key, value)) = line.and_then(|line| line.split_once('=')) else {
-        return false;
-    };
-    key.trim() == "cores"
-        && value
-            .split('#')
-            .next()
-            .unwrap_or_default()
+    let bare = |value: &str| {
+        value
             // Every other piece is outside of quotes.
             .split(['"', '\''])
             .step_by(2)
             .flat_map(|piece| piece.split(['[', ',']))
             .any(|item| item.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+    };
+    let (Some(before), Some(after)) = (text.get(..offset), text.get(offset..)) else {
+        return false;
+    };
+    let end = offset + after.find('\n').unwrap_or(after.len());
+    let lines = text.get(..end).unwrap_or(before).lines().rev();
+    let mut found = false;
+    // A list may go over several lines, with the key in the first.
+    for line in lines.map(|line| line.split('#').next().unwrap_or_default()) {
+        if let Some((key, value)) = line.split_once('=') {
+            return key.trim() == "cores" && (found || bare(value));
+        }
+        found |= bare(line);
+    }
+    false
 }
 
 /// Whether `offset` lies in a double-quoted string of a TOML text, after a
@@ -406,7 +411,7 @@ impl Walker<'_> {
         }
     }
 
-    fn cores(&mut self, value: &Value<'_>) -> Option<Vec<GroupExpr>> {
+    fn cores(&mut self, value: &Value<'_>, section: Section) -> Option<Vec<GroupExpr>> {
         let errors_before = self.errors.len();
         let items: Vec<&Value<'_>> = match value.get_ref() {
             DeValue::String(_) => vec![value],
@@ -431,6 +436,9 @@ impl Walker<'_> {
                 continue;
             };
             match text.parse::<GroupExpr>() {
+                Ok(group) if group.group == Group::Free && section == Section::Rule => {
+                    self.error(item.span().start, Kind::FreeInRule);
+                }
                 Ok(group) if groups.contains(&group) => {
                     self.error(item.span().start, Kind::RepeatedGroup(group.to_string()));
                 }
@@ -492,13 +500,8 @@ impl Walker<'_> {
                 None
             }
         };
-        let cores = if let Some(value) = cores {
-            let cores = self.cores(value);
-            let free = |expr: &GroupExpr| expr.group == Group::Free;
-            if cores.as_ref().is_some_and(|cores| cores.iter().any(free)) {
-                self.error(value.span().start, Kind::FreeInRule);
-            }
-            cores
+        let cores = if let Some(cores) = cores {
+            self.cores(cores, Section::Rule)
         } else {
             let kind = Kind::MissingKey {
                 section: Section::Rule,
@@ -537,7 +540,7 @@ impl Walker<'_> {
         let [cores, when] = self.fields(table, Section::Background);
         let keys_known = self.errors.len() == errors_before;
         let cores = if let Some(cores) = cores {
-            self.cores(cores)
+            self.cores(cores, Section::Background)
         } else {
             let kind = Kind::MissingKey {
                 section: Section::Background,
@@ -819,7 +822,14 @@ when = "always"
         let cores = &config.background().unwrap().cores;
         assert_eq!(cores, &[group("free:no-core0"), group("24-31")]);
         let text = "[[rule]]\nname = 'a.exe'\ncores = ['cache', 'free']\n";
-        assert_eq!(problem(text), (3, 9, Kind::FreeInRule));
+        assert_eq!(problem(text), (3, 19, Kind::FreeInRule));
+        // Whatever else is wrong with the list.
+        let text = "[[rule]]\nname = 'a.exe'\ncores = [\n'free',\n'oops']\n";
+        let unknown = ParseGroupError::UnknownGroup("oops".to_owned());
+        assert_eq!(
+            problems(text),
+            [(4, 1, Kind::FreeInRule), (5, 1, Kind::Group(unknown))]
+        );
     }
 
     #[test]
@@ -870,6 +880,23 @@ when = "always"
             let message = syntax_message(&format!("{line} x"));
             assert!(!message.contains("CPU numbers"), "{line}: {message}");
         }
+    }
+
+    #[test]
+    fn the_hint_about_quotes_covers_a_list_over_several_lines() {
+        let hint = |lines: &str| {
+            let errors = Config::parse(&format!("[[rule]]\n{lines}\n")).unwrap_err();
+            matches!(
+                errors[0].kind,
+                Kind::Syntax {
+                    hint: Some(SyntaxHint::Numbers),
+                    ..
+                }
+            )
+        };
+        assert!(hint("cores = [ # both\n  \"cache\",\n  0-15,\n]"));
+        assert!(!hint("cores = [\n  \"0-15\",\n  cache,\n]"));
+        assert!(!hint("name = [\n  0-15,\n]"));
     }
 
     /// The message for the only problem of a rule whose second line is

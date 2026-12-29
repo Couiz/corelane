@@ -247,7 +247,8 @@ cores = ["free", "24-31"]
 
 Everything else moves only when a main program starts or exits and the free
 cores change with it. `corelane validate` shows where it goes beside each main
-program, and says so if that is fewer than four cores.
+program and beside all of them at once, and says so if that is fewer than four
+cores.
 
 ### What it never moves
 
@@ -455,11 +456,11 @@ examples/corelane.toml is valid: 4 rules and a background rule.
 On AMD Ryzen 9 9950X3D 16-Core Processor:
 
   line  program                 cores           runs on                  notes
-  12    game.exe                cache           CPUs 0-15 (cores 0-7)    main
-  20    **/steamapps/common/**  cache:no-core0  CPUs 2-15 (cores 1-7)    main
-  26    encoder.exe             freq            CPUs 16-31 (cores 8-15)  priority below-normal
-  33    voicechat.exe           all             CPUs 0-31 (cores 0-15)
-  38    everything else         freq            CPUs 16-31 (cores 8-15)  while a main program is running
+  13    game.exe                cache           CPUs 0-15 (cores 0-7)    main
+  21    **/steamapps/common/**  cache:no-core0  CPUs 2-15 (cores 1-7)    main
+  27    encoder.exe             freq            CPUs 16-31 (cores 8-15)  priority below-normal
+  34    voicechat.exe           all             CPUs 0-31 (cores 0-15)
+  39    everything else         freq            CPUs 16-31 (cores 8-15)  while a main program is running
 ```
 
 Problems are listed with their position, together rather than one per run (a

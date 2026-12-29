@@ -4120,3 +4120,48 @@ fn another_configuration_moves_the_rest_though_the_same_program_runs() {
         assert_eq!(machine.cores(pid), anywhere());
     }
 }
+
+#[test]
+fn a_program_that_refused_to_move_is_asked_again_the_next_time() {
+    let machine = Machine::new("engine-free-refused");
+    let mut engine = machine.engine_with(MAINS, &ryzen_9950x3d());
+    run(&machine, &mut engine, program(100, "browser.exe"));
+    run(&machine, &mut engine, program(110, "mail.exe"));
+    run(&machine, &mut engine, program(200, "game.exe"));
+
+    // It takes neither the other cores nor what it had before.
+    machine.fake.refusing.borrow_mut().insert(100);
+    run(&machine, &mut engine, program(300, "cut.exe"));
+    assert_eq!(machine.cores(100), sets("freq"));
+    assert_eq!(machine.cores(110), sets("24-31"));
+    machine.fake.refusing.borrow_mut().clear();
+    // By now it is where it belongs again.
+    end(&machine, &mut engine, 300);
+    assert_eq!(machine.cores(100), sets("freq"));
+
+    run(&machine, &mut engine, program(301, "cut.exe"));
+    for pid in [100, 110] {
+        assert_eq!(machine.cores(pid), sets("24-31"));
+    }
+}
+
+#[test]
+fn a_program_missing_while_the_rest_moves_is_moved_when_it_is_back() {
+    let machine = Machine::new("engine-free-missing");
+    let mut engine = machine.engine_with(MAINS, &ryzen_9950x3d());
+    let (browser, game) = (program(100, "browser.exe"), program(200, "game.exe"));
+    run(&machine, &mut engine, browser.clone());
+    run(&machine, &mut engine, game.clone());
+
+    // Not in the list, and it cannot be looked at either.
+    machine.fake.closed.borrow_mut().insert(100);
+    machine.fake.refusing.borrow_mut().insert(100);
+    engine.sync(vec![game.clone()]).unwrap();
+    let cut = program(300, "cut.exe");
+    run(&machine, &mut engine, cut.clone());
+    machine.fake.closed.borrow_mut().clear();
+    machine.fake.refusing.borrow_mut().clear();
+
+    engine.sync(vec![browser, game, cut]).unwrap();
+    assert_eq!(machine.cores(100), sets("24-31"));
+}

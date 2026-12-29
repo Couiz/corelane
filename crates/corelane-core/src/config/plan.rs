@@ -66,6 +66,9 @@ pub struct Plan<'a> {
     /// for each rule for one, by its position. Empty if that makes no
     /// difference, which it does only to `free`.
     pub beside: Vec<(usize, Placement<'a>)>,
+    /// The placement of `[background]` while main programs of all those
+    /// rules are running, if that is another than beside any one of them.
+    pub together: Option<Placement<'a>>,
 }
 
 impl Config {
@@ -78,18 +81,24 @@ impl Config {
         let background = self.background().map(|background| &background.cores);
         let depends = background.filter(|cores| cores.iter().any(|expr| expr.group == Group::Free));
         let mut beside = Vec::new();
+        let mut together = None;
         if let Some(cores) = depends {
+            let mut all = Taken::default();
             for (at, (rule, placement)) in self.rules().iter().zip(&rules).enumerate() {
                 if rule.main {
                     let taken = placement.takes(topology);
+                    all.add(&taken);
                     beside.push((at, Placement::beside(cores, topology, &taken)));
                 }
             }
+            together = Some(Placement::beside(cores, topology, &all))
+                .filter(|all| beside.iter().all(|(_, one)| one != all));
         }
         Plan {
             rules,
             background: background.map(|cores| place(cores)),
             beside,
+            together,
         }
     }
 }
