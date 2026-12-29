@@ -59,7 +59,8 @@ A colour is written as on the web: `"#ffb066"`, or `"#fb6"` for short.
 | `close` | 1 or 2 | The cross that closes the map and the pin beside it, and the plates under them. While the map is pinned, the pin has the colour of a lit `lamp`. |
 | `screen` | 1 | The displays. |
 | `dots` | 1 or `"none"` | The dots on a display. |
-| `text`, `selected` | 1 | Words and digits on a display, and signs under the pointer. |
+| `text` | 1 | Words and digits on a display. |
+| `selected` | 1 | The cross and the pin under the pointer, and the line around what the keyboard is on. |
 | `main`, `apps` | 1 | Marks of the main program, and of managed apps. |
 | `alert`, `stopped` | 1 | Alerts, and the stop sign. |
 | `scale`, `axis`, `number` | 1, `axis` up to 2 | The figures beside the bars, the dotted lines beside and under them, and the numbers of cores that are not assigned. |

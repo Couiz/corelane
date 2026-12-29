@@ -626,7 +626,7 @@ mod tests {
         Measured {
             cpu_time: time,
             cpu_sets: CpuSetIds::new(ids.iter().copied()),
-            affinity: None,
+            affinity: Some(u64::MAX),
         }
     }
 
@@ -732,10 +732,12 @@ mod tests {
             let usage = tick(&mut s, t, &r, &measured)?.game?.usage?;
             Some((usage.cpus.to_string(), usage.load.map(|load| load.busy)))
         };
-        assert_eq!(show(0, None), None);
-        assert_eq!(show(10, None), Some(("0-3".into(), Some(10))));
+        let any = Some(u64::MAX);
+        assert_eq!(show(0, any), None);
+        assert_eq!(show(10, any), Some(("0-3".into(), Some(10))));
         assert_eq!(show(20, Some(1)), Some(("0".into(), None)));
         assert_eq!(show(30, Some(1)), Some(("0".into(), Some(10))));
+        assert_eq!(show(35, None), None);
         // What a rule asks for is not what Windows says.
         let denied = BTreeMap::from([(key(1), Err(ProcessError::Denied))]);
         let reading = tick(&mut s, 40, &r, &denied).unwrap();

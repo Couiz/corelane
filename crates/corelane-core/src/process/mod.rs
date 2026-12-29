@@ -228,7 +228,8 @@ pub struct Measured {
     /// Default CPU Sets at readback.
     pub cpu_sets: CpuSetIds,
     /// Its hard affinity mask, which corelane never sets, with a bit for
-    /// each logical processor. Nothing where Windows has no single one.
+    /// each logical processor, all of them if it is held to none. Nothing if
+    /// Windows would not say, or if it has no single one.
     pub affinity: Option<u64>,
 }
 

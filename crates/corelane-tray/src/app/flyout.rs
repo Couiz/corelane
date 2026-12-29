@@ -745,7 +745,8 @@ impl Flyout {
 
     /// Shows a frame in which only some parts changed, in the same bitmap.
     fn touch(&self, old: &Frame, display: Display, parts: &[Rect]) {
-        if parts.is_empty() {
+        // A key may have come or gone without a trace on the picture.
+        if parts.is_empty() && display.targets == old.display.targets {
             return;
         }
         old.buffer.repaint(&display, parts);
@@ -905,7 +906,11 @@ impl App {
             self.flyout.toggle.set(toggle);
         }
         self.flyout.clear();
-        self.shared.bench().view.dismiss();
+        {
+            let mut bench = self.shared.bench();
+            bench.follow(super::meter::Bars::Still);
+            bench.view.dismiss();
+        }
         if !self.over.get() {
             self.show();
         }

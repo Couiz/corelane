@@ -241,6 +241,7 @@ impl Look {
         let c = &self.colours;
         let [edge, middle] = c.window;
         let [face, over] = c.key;
+        let [_, plate] = c.close;
         let [lowest, ..] = self.bars.rows;
         let mut found = Vec::new();
         for (name, ink, under, on, least) in [
@@ -248,7 +249,7 @@ impl Look {
             ("title", c.title, "window", middle, 4.5),
             ("muted", c.muted, "window", edge, 2.),
             ("text", c.text, "screen", c.screen, 4.5),
-            ("selected", c.selected, "screen", c.screen, 4.5),
+            ("selected", c.selected, "close", plate, 3.),
             ("main", c.main, "screen", c.screen, 4.5),
             ("apps", c.apps, "screen", c.screen, 4.5),
             ("alert", c.alert, "screen", c.screen, 4.5),
@@ -320,12 +321,12 @@ mod tests {
 
     #[test]
     fn what_is_hard_to_read_is_named() {
-        let text = "[colors]\nselected = \"#0d1117\"";
+        let text = "[colors]\nclose = [\"#111111\", \"#ffffff\"]\nselected = \"#ffffff\"";
         let found = Look::parse(text).unwrap().hard_to_read();
         assert!(
             found
                 .iter()
-                .any(|f| f.starts_with("selected on screen is hard"))
+                .any(|f| f.starts_with("selected on close is hard"))
         );
         let text = "[colors]\nscreen = \"#ffffff\"\ntext = \"#eeeeee\"";
         let found = Look::parse(text).unwrap().hard_to_read();

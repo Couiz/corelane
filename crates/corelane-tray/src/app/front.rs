@@ -6,7 +6,7 @@ use std::ptr::null_mut;
 use std::time::{Duration, SystemTime};
 
 use corelane_core::meter::{CoreMap, CpuTimes, Front, processor_times, program_name};
-use corelane_core::process::{Image, ProcessError, ProcessKey, System};
+use corelane_core::process::{Details, Image, ProcessError, ProcessKey, System};
 use corelane_core::topology::Cpus;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -184,13 +184,29 @@ fn ticks() -> u64 {
     u64::try_from(now.as_nanos() / 100).unwrap_or_default()
 }
 
+/// What a process is, or nothing if Windows never said.
+type Known = Option<(ProcessKey, Image)>;
+
+/// What a process is after it was asked again. One that does not answer now
+/// is still what it was: whether it is there shows when it is measured.
+fn renewed(known: Known, answer: Result<Details, ProcessError>) -> Known {
+    match answer {
+        Ok(Details { process, image, .. }) => match image {
+            Some(image) => Some((process, image)),
+            None => known.filter(|(key, _)| *key == process),
+        },
+        Err(ProcessError::Gone) => None,
+        Err(_) => known,
+    }
+}
+
 /// Follows the program in front from one look to the next.
 #[derive(Default)]
 pub(super) struct Watch {
     /// Its process, which stays the answer while the desktop is in front.
-    process: Option<u32>,
+    process: Option<ProcessKey>,
     /// What every process is, as far as Windows says.
-    known: BTreeMap<u32, Option<(ProcessKey, Image)>>,
+    known: BTreeMap<u32, Known>,
     /// Counts the looks.
     round: u32,
     before: Option<Before>,
@@ -200,14 +216,24 @@ impl Watch {
     /// The program in front now, and whether this is the first look at it,
     /// which cannot say how much it uses.
     pub(super) fn look(&mut self, map: &CoreMap) -> Option<(Front, bool)> {
-        let last = self.process;
-        self.process = in_front().or(last).or_else(uppermost);
-        let found = self.read(map, self.process?);
-        if found.is_none() {
-            // It is gone. The next look finds another.
-            self.process = None;
+        self.follow(map, in_front())
+    }
+
+    fn follow(&mut self, map: &CoreMap, front: Option<u32>) -> Option<(Front, bool)> {
+        // If it is gone, the next look finds another.
+        let last = self.process.take().filter(|_| front.is_none());
+        let id = front.or(last.map(|key| key.pid)).or_else(uppermost)?;
+        let found = self.read(map, id)?;
+        let process = ProcessKey {
+            pid: id,
+            created: found.0.since,
+        };
+        // Another program may have its id by now, with no window in front.
+        if last.is_some_and(|last| last != process) {
+            return None;
         }
-        found
+        self.process = Some(process);
+        Some(found)
     }
 
     fn read(&mut self, map: &CoreMap, process: u32) -> Option<(Front, bool)> {
@@ -218,9 +244,8 @@ impl Watch {
             // Ids are multiples of four.
             let due = id == process || id / 4 % ROUNDS == self.round;
             if due || !self.known.contains_key(&id) {
-                let details = System.details(id).ok();
-                let found = details.and_then(|found| Some((found.process, found.image?)));
-                self.known.insert(id, found);
+                let known = self.known.remove(&id).flatten();
+                self.known.insert(id, renewed(known, System.details(id)));
             }
         }
         let (key, image) = self.known.get(&process)?.clone()?;
@@ -338,6 +363,44 @@ mod tests {
         assert_eq!(spent(&[(key(4, 120), 30)]), Some(30));
         assert_eq!(spent(&[(key(4, 1), 60), (key(12, 90), 5)]), None);
         assert_eq!(spent(&[(key(4, 1), 40)]), None);
+    }
+
+    #[test]
+    fn a_process_that_does_not_answer_is_still_what_it_was() {
+        let own = System.details(std::process::id()).unwrap();
+        let known = Some((own.process, own.image.clone().unwrap()));
+        let silent = |mut details: Details| {
+            details.image = None;
+            Ok(details)
+        };
+        assert_eq!(renewed(None, Ok(own.clone())), known);
+        assert_eq!(renewed(known.clone(), silent(own.clone())), known);
+        let denied = Err(ProcessError::Denied);
+        assert_eq!(renewed(known.clone(), denied), known);
+        assert_eq!(renewed(known.clone(), Err(ProcessError::Gone)), None);
+        let mut other = own;
+        other.process.created += 1;
+        assert_eq!(renewed(known, silent(other)), None);
+    }
+
+    #[test]
+    fn a_program_that_took_over_the_id_was_not_in_front() {
+        let Some(map) = CoreMap::of(&topology::detect().unwrap()) else {
+            return;
+        };
+        let own = System.details(std::process::id()).unwrap().process;
+        let mut watch = Watch::default();
+        assert!(watch.follow(&map, Some(own.pid)).is_some());
+        assert_eq!(watch.process, Some(own));
+        // The desktop is in front now.
+        assert!(watch.follow(&map, None).is_some());
+        let before = ProcessKey { created: 1, ..own };
+        watch.process = Some(before);
+        assert!(watch.follow(&map, None).is_none());
+        assert_eq!(watch.process, None);
+        // With a window in front it is the one.
+        watch.process = Some(before);
+        assert!(watch.follow(&map, Some(own.pid)).is_some());
     }
 
     #[test]

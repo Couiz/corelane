@@ -151,9 +151,10 @@ impl Bench {
         if std::mem::replace(&mut self.bars, bars) == bars {
             return false;
         }
+        // What is in front now may not be when it is opened again, and the
+        // first picture is drawn before that is known.
+        self.view.front = None;
         if bars == Bars::Moving {
-            // What was in front the last time may not be by now.
-            self.view.front = None;
             self.unseen = true;
             self.poke = true;
         }
@@ -401,8 +402,9 @@ fn run(shared: &Shared) {
             // How much it uses takes a second look, which need not wait.
             let first = front.as_ref().is_some_and(|(_, first)| *first);
             bench.poke |= first;
-            // Opened again in the meantime: the next look finds it.
-            let front = front.map(|(front, _)| front).filter(|_| !bench.unseen);
+            // Closed in the meantime, or opened again: the next look finds it.
+            let current = bench.bars == Bars::Moving && !bench.unseen;
+            let front = front.map(|(front, _)| front).filter(|_| current);
             changed |= bench.view.front != front;
             bench.view.front = front;
         }
@@ -481,8 +483,9 @@ mod tests {
         bench.unseen = false;
         bench.view.front = Some(crate::scene::tests::front());
         assert!(bench.follow(Bars::Still) && !bench.unseen);
-        assert!(bench.follow(Bars::Moving) && bench.unseen);
+        // Before it is opened again, for its first picture.
         assert_eq!(bench.view.front, None);
+        assert!(bench.follow(Bars::Moving) && bench.unseen);
     }
 
     #[test]

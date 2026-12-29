@@ -1443,9 +1443,15 @@ impl Builder<'_> {
                 let height = pixel::HEIGHT * one;
                 let around = Rect::new(x, center - height / 2, width, height);
                 if self.plain() {
-                    // Clear of the row below.
-                    let free = (self.px(self.room.row.0) - height) / 2;
-                    let around = inset(around, -free.min(2 * one));
+                    // Clear of the row below and of the number beside it.
+                    let above = ((self.px(self.room.row.0) - height) / 2).min(2 * one);
+                    let beside = ((pitch - width) / 2).min(2 * one);
+                    let around = Rect::new(
+                        x - beside,
+                        around.y - above,
+                        width + 2 * beside,
+                        height + 2 * above,
+                    );
                     let apps = mark.is_some_and(|m| m.owner == Owner::Apps);
                     let dash = if apps { one } else { 0 };
                     self.shape(around, colour, Pattern::Outline { width: one, dash });
@@ -1873,8 +1879,11 @@ pub(super) mod tests {
         assert_eq!(ready.tab(None, false), Some(Action::Fix));
         assert!(written(&ready).iter().any(|line| line.starts_with("MOVE ")));
         assert!(says(&ready, "Render may use V-Cache cores"));
+        let scene = scene::compose(&Status::Running, &bench, Instant::now());
+        let what = scene.repair.unwrap();
         bench.fix = Fix::Asked {
             since: Instant::now(),
+            what: what.clone(),
         };
         let waiting = show(&bench);
         assert_eq!(waiting.tab(None, false), Some(Action::Pause));
@@ -1886,7 +1895,10 @@ pub(super) mod tests {
             "corelane could not take that just now",
             "Windows denied access to the process",
         ] {
-            bench.fix = Fix::Failed(why.into());
+            bench.fix = Fix::Failed {
+                why: why.into(),
+                what: what.clone(),
+            };
             let failed = show(&bench);
             assert_eq!(failed.tab(None, false), Some(Action::Fix));
             assert!(failed.height > ready.height);
@@ -2551,6 +2563,31 @@ pub(super) mod tests {
                 assert!(above.bottom() <= below.y, "at {dpi}: {above:?} {below:?}");
             }
         }
+        // Sixteen numbers of two digits stand close together.
+        let bank = scene.banks.first_mut().unwrap();
+        bank.cores.extend(bank.cores.clone());
+        for (number, core) in (8..).zip(&mut bank.cores) {
+            core.number = number;
+        }
+        bank.levels.extend(bank.levels.clone());
+        bank.marks.truncate(1);
+        bank.marks[0].cells = vec![true; 16];
+        let mut numbers = 0;
+        for dpi in [96, 120, 144, 168, 192, 240, 288] {
+            let shown = super::layout(&scene, dpi, Interaction::default(), &Fixed(dpi));
+            let boxes: Vec<_> = (shown.shapes.iter())
+                .filter(|s| matches!(s.pattern, Pattern::Outline { dash: 0, .. }))
+                .map(|s| s.rect)
+                .filter(|r| r.h < scale(16, dpi) && r.w < scale(16, dpi))
+                .collect();
+            // Where they do not fit there are blocks.
+            assert!([0, 16].contains(&boxes.len()), "at {dpi}");
+            numbers += boxes.len() / 16;
+            for pair in boxes.windows(2) {
+                assert!(pair[0].right() <= pair[1].x, "at {dpi}: {pair:?}");
+            }
+        }
+        assert!(numbers >= 3);
     }
 
     #[test]
@@ -2648,7 +2685,12 @@ pub(super) mod tests {
             ];
             for pair in looks.windows(2) {
                 let (old, new) = (&pair[0], &pair[1]);
-                let Some(parts) = new.damage(old) else {
+                // Words that come and go are other shapes, and need the whole
+                // window. The same words with other figures do not.
+                let count = |d: &Display| d.shapes.len();
+                let parts = new.damage(old);
+                assert_eq!(parts.is_some(), count(old) == count(new));
+                let Some(parts) = parts else {
                     continue;
                 };
                 let mut pixels = crate::flyout::paint(old);
@@ -2834,7 +2876,11 @@ mod unchanged {
         let mut bench = BenchView::default();
         take(&mut bench, contention(1));
         out.push(("repair", show(&Status::Running, &bench), still));
-        bench.fix = Fix::Failed("nothing to change".into());
+        let what = show(&Status::Running, &bench).repair.unwrap();
+        bench.fix = Fix::Failed {
+            why: "nothing to change".into(),
+            what,
+        };
         out.push(("failed repair", show(&Status::Running, &bench), still));
         let input = Interaction {
             hide_cores: true,

@@ -61,7 +61,8 @@ pub fn program_name(image: Option<&Image>) -> String {
 
 impl CoreMap {
     /// Where processes with these CPU Sets and hard affinities may run.
-    /// Nothing if there are no processes. How much they take is not known
+    /// Nothing if there are no processes, or if the affinity of one is not
+    /// known: it may be held to less than it seems. How much they take is not known
     /// yet: see [`Cpus::load`].
     pub fn usage<'a>(
         &self,
@@ -78,7 +79,7 @@ impl CoreMap {
         let all = mask(None);
         let mut allowed = 0;
         for (sets, affinity) in limits {
-            let hard = all & affinity.unwrap_or(all);
+            let hard = all & affinity?;
             let soft = mask(Some(sets).filter(|sets| !sets.ids().is_empty()));
             // Windows does not mind CPU Sets that leave nothing of the
             // affinity.
@@ -139,7 +140,7 @@ mod tests {
             user: 30,
         }; 32];
         let of = |sets: &[CpuSetIds], time| {
-            let usage = map.usage(sets.iter().map(|s| (s, None)))?;
+            let usage = map.usage(sets.iter().map(|s| (s, Some(u64::MAX))))?;
             assert_eq!(usage.load, None);
             let load = usage.cpus.load(time, &before, &after);
             let load = load.map(|load| (load.busy, load.total));
@@ -155,7 +156,7 @@ mod tests {
         // Never more than there is, and no guess about what is not known.
         assert_eq!(of(&[ids("4")], 900), shown("4", Some((100, 100))));
         assert_eq!(of(&[], 1), None);
-        let four = map.usage([(&ids("4"), None)]).unwrap().cpus;
+        let four = map.usage([(&ids("4"), Some(u64::MAX))]).unwrap().cpus;
         assert_eq!(four.load(1, &after, &before), None);
         assert_eq!(four.load(1, &before, &before), None);
         assert_eq!(four.load(1, &[], &[]), None);
@@ -197,8 +198,8 @@ mod tests {
         };
         let shown = |cpus: &str, cores: Option<Vec<u8>>| (cpus.to_owned(), cores);
         let half = Some(0xffff);
-        assert_eq!(of(&[(&free, None)]), shown("0-31", None));
-        assert_eq!(of(&[(&free, Some(u64::MAX))]), shown("0-31", None));
+        let any = Some(u64::MAX);
+        assert_eq!(of(&[(&free, any)]), shown("0-31", None));
         assert_eq!(of(&[(&free, half)]), shown("0-15", Some((0..8).collect())));
         // Both at once: what is in both, or else the affinity.
         let some = ids("2-19");
@@ -206,10 +207,12 @@ mod tests {
         let other = ids("16-31");
         assert_eq!(of(&[(&other, half)]), shown("0-15", Some((0..8).collect())));
         // One of several processes may be anywhere.
-        assert_eq!(of(&[(&free, half), (&free, None)]), shown("0-31", None));
+        assert_eq!(of(&[(&free, half), (&free, any)]), shown("0-31", None));
         // A core with one of its two threads counts.
         let apart = ids("0-1,17");
-        assert_eq!(of(&[(&apart, None)]), shown("0-1,17", Some(vec![0, 8])));
+        assert_eq!(of(&[(&apart, any)]), shown("0-1,17", Some(vec![0, 8])));
+        // One of which it is not known makes it unknown for all.
+        assert_eq!(map.usage([(&free, half), (&free, None)]), None);
         assert!(!Cores::of([1, 200]).has(200));
     }
 }

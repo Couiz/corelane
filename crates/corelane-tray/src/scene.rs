@@ -50,9 +50,16 @@ pub enum Fix {
     Asked {
         /// When the button was pressed.
         since: Instant,
+        /// What it said.
+        what: Repair,
     },
-    /// The reason the change was not confirmed.
-    Failed(String),
+    /// The change was not confirmed.
+    Failed {
+        /// The reason.
+        why: String,
+        /// What the button said.
+        what: Repair,
+    },
 }
 
 impl BenchView {
@@ -61,25 +68,53 @@ impl BenchView {
         if !button.enabled || compose(&Status::Running, self, now).repair.as_ref() != Some(button) {
             return false;
         }
-        self.fix = Fix::Asked { since: now };
+        self.fix = Fix::Asked {
+            since: now,
+            what: button.clone(),
+        };
         true
+    }
+
+    fn fail(&mut self, why: &str) {
+        if let Fix::Asked { what, .. } = std::mem::take(&mut self.fix) {
+            self.fix = Fix::Failed {
+                why: why.into(),
+                what,
+            };
+        }
+    }
+
+    /// What to say of the last request, beside the button there is now.
+    fn failure(&self, button: Option<&Repair>) -> Option<String> {
+        let Fix::Failed { why, what } = &self.fix else {
+            return None;
+        };
+        match button {
+            None => Some(format!("Not confirmed: {why} ({})", what.name)),
+            Some(now) => {
+                let mut offenders = now.offenders.iter();
+                // It is not about the programs of another button.
+                let same = offenders.any(|process| what.offenders.contains(process));
+                same.then(|| format!("Not confirmed: {why}"))
+            }
+        }
     }
 
     /// The engine did not accept the request.
     pub fn refused(&mut self) -> &'static str {
         let why = "corelane could not take that just now";
-        self.fix = Fix::Failed(why.into());
+        self.fail(why);
         why
     }
 
     /// Let the user try again after five seconds without an answer.
     pub fn expire(&mut self, now: Instant) -> Option<&'static str> {
-        if let Fix::Asked { since } = self.fix
+        if let Fix::Asked { since, .. } = self.fix
             && now.saturating_duration_since(since) > Duration::from_secs(5)
         {
             self.expired = self.expired.saturating_add(1);
             let why = "corelane did not answer";
-            self.fix = Fix::Failed(why.into());
+            self.fail(why);
             return Some(why);
         }
         None
@@ -105,7 +140,7 @@ impl BenchView {
             })
         };
         if let Some(why) = &failure {
-            self.fix = Fix::Failed(why.clone());
+            self.fail(why);
         } else {
             self.monitor.fixed();
             self.fix = Fix::Idle;
@@ -115,7 +150,7 @@ impl BenchView {
 
     /// Forget a visible error on closing the map. A pending request lives on.
     pub fn dismiss(&mut self) {
-        if matches!(self.fix, Fix::Failed(_)) {
+        if matches!(self.fix, Fix::Failed { .. }) {
             self.fix = Fix::Idle;
         }
     }
@@ -369,10 +404,13 @@ fn marks(
     });
     // Where the program of the title may run, if that is not everywhere. The
     // one in front is marked like a main one.
-    if astray.is_none()
-        && let Some(to) = usage.and_then(|usage| usage.cores)
-    {
-        let cells: Vec<_> = cores.iter().map(|core| to.has(core.number)).collect();
+    if let Some(to) = usage.and_then(|usage| usage.cores) {
+        let extra = |at| astray.as_ref().and_then(|extra| extra.get(at)) == Some(&true);
+        let cells: Vec<_> = cores
+            .iter()
+            .enumerate()
+            .map(|(at, core)| to.has(core.number) && !extra(at))
+            .collect();
         if cells.contains(&true) {
             mark(Owner::Game, false, cells);
         }
@@ -552,10 +590,8 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
             scene.front = true;
         }
     }
-    if let Fix::Failed(why) = &bench.fix
-        && running
-    {
-        scene.failure = Some(format!("Not confirmed: {why}"));
+    if running {
+        scene.failure = bench.failure(scene.repair.as_ref());
     }
     let apart = game.filter(|_| reading.split.is_some());
     for (i, (name, cores)) in [(upper, &reading.upper), (lower, &reading.lower)]
@@ -1067,28 +1103,38 @@ pub(crate) mod tests {
     fn extra_marks_are_those_the_repair_is_about() {
         let known = |extra: Vec<bool>| Assignment::Known {
             assigned: vec![true; 8],
+            offenders: extra
+                .contains(&true)
+                .then(|| corelane_core::meter::Offender {
+                    process: ProcessKey { pid: 4, created: 1 },
+                    name: "Game".into(),
+                })
+                .into_iter()
+                .collect(),
             extra,
-            offenders: vec![],
         };
+        let two = [vec![true; 2], vec![false; 6]].concat();
         for apps in [Assignment::Absent, known(vec![false; 8])] {
             let mut r = reading();
             let game = r.game.as_mut().unwrap();
             game.a = Bounds { min: 80, max: 80 };
-            game.game_sets = known([vec![true; 2], vec![false; 6]].concat());
+            game.b = Bounds { min: 20, max: 20 };
+            game.game_sets = known(two.clone());
             game.app_sets = apps;
             game.usage.as_mut().unwrap().cores = Some(Cores::of([0, 8]));
-            let scene = frame(r);
-            let lower = scene.banks.last().unwrap();
-            let own: Vec<_> = lower
-                .marks
-                .iter()
-                .filter(|m| m.owner == Owner::Game)
-                .collect();
-            let [extra] = own.as_slice() else {
-                panic!("{own:?}");
+            let own = |r: &Reading| -> Vec<_> {
+                let scene = frame(r.clone());
+                assert_eq!(scene.repair.unwrap().label, "Keep Game on V-Cache cores");
+                let marks = &scene.banks.last().unwrap().marks;
+                let own = marks.iter().filter(|m| m.owner == Owner::Game);
+                own.map(|m| (m.extra, m.cells.clone())).collect()
             };
-            assert!(extra.extra);
-            assert_eq!(extra.cells, [vec![true; 2], vec![false; 6]].concat());
+            assert_eq!(own(&r), [(true, two.clone())]);
+            // A hard affinity leaves it another one there.
+            let game = r.game.as_mut().unwrap();
+            game.usage.as_mut().unwrap().cores = Some(Cores::of([10]));
+            let third = (0..8).map(|at| at == 2).collect();
+            assert_eq!(own(&r), [(false, third), (true, two.clone())]);
         }
     }
 
@@ -1213,7 +1259,8 @@ pub(crate) mod tests {
         ] {
             assert!(bench.begin(&button, now));
             assert_eq!(bench.answer(&answers), Some(why.clone()));
-            assert_eq!(bench.fix, Fix::Failed(why));
+            let what = button.clone();
+            assert_eq!(bench.fix, Fix::Failed { why, what });
             assert_ne!(bench.monitor.shown(), &Finding::None);
         }
         assert!(bench.begin(&button, now));
@@ -1240,14 +1287,30 @@ pub(crate) mod tests {
         bench.reading.as_mut().unwrap().taken = later;
         assert!(bench.begin(&button, later));
         assert_eq!(bench.answer(&[result(Reassertion::Verified)]), None);
-        assert_eq!(bench.fix, Fix::Asked { since: later });
+        assert!(matches!(bench.fix, Fix::Asked { since, .. } if since == later));
         bench.reading.as_mut().unwrap().game = None;
         assert_eq!(bench.answer(&[]), Some("nothing to change".into()));
         let scene = compose(&Status::Running, &bench, later);
         assert_eq!(
             scene.failure.as_deref(),
-            Some("Not confirmed: nothing to change")
+            Some("Not confirmed: nothing to change (Render)")
         );
+        // Beside a button for others it would seem to be about them.
+        let failure = |count, created| {
+            let mut bench = bench.clone();
+            let mut r = contention(count);
+            if let Assignment::Known { offenders, .. } = &mut r.game.as_mut().unwrap().app_sets {
+                offenders[0].process.created = created;
+            }
+            take(&mut bench, r);
+            let scene = compose(&Status::Running, &bench, Instant::now());
+            assert!(scene.repair.is_some());
+            scene.failure
+        };
+        let same = Some("Not confirmed: nothing to change".to_owned());
+        assert_eq!(failure(1, 1), same);
+        assert_eq!(failure(2, 1), same);
+        assert_eq!(failure(1, 7), None);
         bench.dismiss();
         assert_eq!(bench.fix, Fix::Idle);
     }

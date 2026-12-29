@@ -1,5 +1,9 @@
-use super::{Alert, Finding, Home, Reading, judge};
+use super::{Alert, Finding, GameReading, Home, Reading, judge};
 use crate::process::Image;
+
+/// After how many samples without the time of the program nothing is left of
+/// what the ones before said.
+const SILENT: u8 = 10;
 
 /// Waits for three matching samples before it changes what it says.
 #[derive(Clone, Debug, Default)]
@@ -7,6 +11,8 @@ pub struct Monitor {
     shown: Finding,
     candidate: Finding,
     count: u8,
+    /// Samples in a row that could not decide.
+    silent: u8,
     home: Home,
     program: Option<Image>,
     since: u64,
@@ -22,26 +28,30 @@ impl Finding {
         }
     }
 
-    fn peak(&self) -> usize {
-        match self {
-            Self::Alert(Alert::Parked { cores }) => *cores,
-            Self::Alert(Alert::Spill { percent } | Alert::Contention { percent, .. }) => {
-                usize::from(*percent)
-            }
-            _ => 0,
-        }
+    fn parked(&self) -> bool {
+        matches!(self, Self::Alert(Alert::Parked { .. }))
     }
 
-    fn refresh(&mut self, new: Self) {
-        // Keep the source with the evidence for it.
-        if new.peak() >= self.peak() {
-            *self = new;
+    /// Takes the newest evidence of the same kind. A program once shown to
+    /// be the source stays it while it is still the one with wrong cores:
+    /// the proof comes and goes from one second to the next.
+    fn refresh(&mut self, mut new: Self, game: &GameReading) {
+        if let (
+            Self::Alert(Alert::Contention { source: known, .. }),
+            Self::Alert(Alert::Contention { source, .. }),
+        ) = (&*self, &mut new)
+            && source.is_none()
+            && *known == game.app_sets.source()
+        {
+            source.clone_from(known);
         }
+        *self = new;
     }
 }
 
 impl Monitor {
     /// Counts an interval unless a missing game delta leaves it undecided.
+    /// Whether cores are parked is known without one.
     pub fn take(&mut self, reading: &Reading) {
         let Some(game) = &reading.game else {
             self.fixed();
@@ -57,12 +67,18 @@ impl Monitor {
             self.since = game.since;
         }
         let next = judge(reading);
-        if game.g.is_none() && !matches!(next, Finding::Alert(Alert::Parked { .. })) {
+        let parking = [&next, &self.shown, &self.candidate];
+        if game.g.is_none() && !parking.iter().any(|finding| finding.parked()) {
+            self.silent = self.silent.saturating_add(1);
+            if self.silent >= SILENT {
+                self.fixed();
+            }
             return;
         }
+        self.silent = 0;
         if self.shown.same_kind(&next) {
             self.count = 0;
-            self.shown.refresh(next);
+            self.shown.refresh(next, game);
             return;
         }
         if self.count == 0 || !self.candidate.same_kind(&next) {
@@ -70,7 +86,7 @@ impl Monitor {
             self.candidate = next;
             return;
         }
-        self.candidate.refresh(next);
+        self.candidate.refresh(next, game);
         self.count = self.count.saturating_add(1);
         if self.count >= 3 {
             self.shown = std::mem::take(&mut self.candidate);
@@ -88,6 +104,7 @@ impl Monitor {
         self.shown = Finding::None;
         self.candidate = Finding::None;
         self.count = 0;
+        self.silent = 0;
     }
 }
 
@@ -113,12 +130,92 @@ mod tests {
         assert_eq!(m.shown(), &Finding::None);
         m.take(&spill);
         m.take(&interval(60, 40, Some(100)));
+        assert_eq!(m.shown(), &Finding::Alert(Alert::Spill { percent: 40 }));
+        // What it says is the newest.
         m.take(&spill);
         m.take(&clean);
         m.take(&clean);
-        assert_eq!(m.shown(), &Finding::Alert(Alert::Spill { percent: 40 }));
+        assert_eq!(m.shown(), &Finding::Alert(Alert::Spill { percent: 20 }));
         m.take(&clean);
         assert_eq!(m.shown(), &Finding::Kept);
+    }
+
+    #[test]
+    fn a_source_is_named_only_while_its_cores_are_wrong() {
+        use super::super::{Assignment, Offender};
+        use crate::process::ProcessKey;
+        let crowd = |a, x, name: &str| {
+            let mut r = interval(a, 0, Some(100));
+            let game = r.game.as_mut().unwrap();
+            game.x = Some(x);
+            game.app_sets = Assignment::Known {
+                assigned: vec![true],
+                extra: vec![true],
+                offenders: vec![Offender {
+                    process: ProcessKey { pid: 4, created: 1 },
+                    name: name.into(),
+                }],
+            };
+            r
+        };
+        let source = |m: &Monitor| match m.shown() {
+            Finding::Alert(Alert::Contention { source, .. }) => source.clone(),
+            other => panic!("{other:?}"),
+        };
+        let mut m = Monitor::default();
+        three(&mut m, &crowd(200, 100, "Render"));
+        assert_eq!(source(&m).as_deref(), Some("Render"));
+        // Not shown again, but it still has the wrong cores.
+        three(&mut m, &crowd(130, 0, "Render"));
+        assert_eq!(source(&m).as_deref(), Some("Render"));
+        // It is over. The next one has not been shown to be the source.
+        m.take(&crowd(130, 0, "Encode"));
+        assert_eq!(source(&m), None);
+    }
+
+    #[test]
+    fn missing_time_neither_holds_up_parking_nor_keeps_an_alert_for_good() {
+        use super::super::{CoreReading, Load};
+        let parked = |parked, g| {
+            let mut r = interval(100, 0, g);
+            r.lower = vec![CoreReading {
+                number: 8,
+                load: Load::default(),
+                siblings: 2,
+                parked,
+            }];
+            r
+        };
+        let mut m = Monitor::default();
+        three(&mut m, &parked(true, None));
+        assert!(m.shown().parked());
+        m.take(&parked(false, None));
+        m.take(&parked(false, None));
+        assert!(m.shown().parked());
+        m.take(&parked(false, None));
+        assert!(!m.shown().parked());
+        // Three in a row, also without the time.
+        let mut m = Monitor::default();
+        for _ in 0..2 {
+            m.take(&parked(true, None));
+            m.take(&parked(true, None));
+            m.take(&parked(false, None));
+        }
+        assert!(!m.shown().parked());
+
+        let mut m = Monitor::default();
+        let spill = interval(80, 40, Some(100));
+        three(&mut m, &spill);
+        for _ in 1..SILENT {
+            m.take(&interval(80, 40, None));
+        }
+        assert_eq!(m.shown(), &Finding::Alert(Alert::Spill { percent: 20 }));
+        m.take(&spill);
+        for _ in 0..SILENT {
+            assert_ne!(m.shown(), &Finding::None);
+            m.take(&interval(80, 40, None));
+        }
+        assert_eq!(m.shown(), &Finding::None);
     }
 
     #[test]
