@@ -1207,7 +1207,7 @@ impl Builder<'_> {
     /// room. Those in the mark glow.
     fn numbers(&mut self, bank: &Bank, mark: Option<&Mark>, colour: Colour) -> bool {
         let cells = self.cells(bank.cores.len(), 1);
-        let texts: Vec<_> = bank.cores.iter().map(|c| c.cpu.to_string()).collect();
+        let texts: Vec<_> = bank.cores.iter().map(|c| c.number.to_string()).collect();
         let pitch = match cells.as_slice() {
             [a, b, ..] => b.x - a.x,
             _ => self.px(24),
@@ -1597,14 +1597,17 @@ pub(super) mod tests {
             (glows(theme.colours.game), glows(theme.colours.apps)),
             (0, 8)
         );
-        for (cpu, ink) in [("14", theme.colours.number), ("16", theme.colours.apps)] {
-            assert!(says(&display, cpu));
-            let first = Pattern::Pixels(pixel::rows(cpu.chars().next().unwrap()).unwrap());
+        for (core, ink) in [("7", theme.colours.number), ("8", theme.colours.apps)] {
+            assert!(says(&display, core));
+            let first = Pattern::Pixels(pixel::rows(core.chars().next().unwrap()).unwrap());
             let lit = |s: &Shape| s.pattern == first && s.colour == ink;
-            assert!(display.shapes.iter().any(lit), "{cpu}");
+            assert!(display.shapes.iter().any(lit), "{core}");
         }
         let mut r = reading();
         r.lower.extend(r.upper.clone());
+        for (core, number) in r.lower.iter_mut().zip(8..) {
+            core.number = number;
+        }
         r.upper.first_mut().unwrap().parked = true;
         let scene = frame(r);
         let display = panel(&scene);

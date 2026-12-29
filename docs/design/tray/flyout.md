@@ -21,7 +21,7 @@ The parts of Classic. The corelane skin has the same measures, without what its 
 | Clock | Digits 9×13, one-pixel strokes, 12 apart, no unlit segments, “H” for the colon from an hour on |
 | Small bars | Three pixels and a gap, 16 rows of one, a bar's room between banks, narrower for more than 17 cores |
 | Keys | 23×18 with outlined signs, switches 14 high with a lamp. Held down: darker, sunk, sign one pixel lower. Grey lettering when they do nothing |
-| Core numbers | First logical processor, as in Task Manager and the configuration. Assigned ones glow (a box in contrast themes). Blocks where they do not fit |
+| Core numbers | Physical cores from 0 over the whole processor, because a bar is a core and not a thread. Assigned ones glow (a box in contrast themes). Blocks where they do not fit |
 | Load | The same digits twice as large, a one only as wide as it looks |
 | Display | Dots every 2 px, blue dotted scale left of and under the bars, bars three quarters of their pitch |
 | Long title | Moves on by a letter every 200 ms while the flyout is open, “***” before it starts again |

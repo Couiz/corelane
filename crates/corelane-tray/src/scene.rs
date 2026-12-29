@@ -573,7 +573,7 @@ pub(crate) mod tests {
         };
         let bank = |first: u8| {
             (0..8).map(move |i| CoreReading {
-                cpu: first + 2 * i,
+                number: first + i,
                 load: Load { busy: 1, total: 2 },
                 siblings: 2,
                 parked: false,
@@ -583,7 +583,7 @@ pub(crate) mod tests {
             taken: Instant::now(),
             split: Some(Split::Cache),
             upper: bank(0).collect(),
-            lower: bank(16).collect(),
+            lower: bank(8).collect(),
             game: Some(GameReading {
                 name: "Game".into(),
                 more: 0,
