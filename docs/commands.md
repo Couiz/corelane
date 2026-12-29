@@ -99,7 +99,11 @@ Changes that are still on record, because a corelane was ended without the chanc
 
 | Icon | Meaning |
 | ---- | ------- |
-| Three bars | Starting, or placing programs. |
+| Three horizontal bars | Starting, or waiting for a fresh reading. |
+| Columns | Total core load, busiest first. The upper row is the cache or P cores, the lower row the other cores. Similar cores share a single row. |
+| Stripe | A game is running. The solid part shows the minimum share of game CPU time on the upper cores. With one row it shows the game's share of busy time. A checkerboard fills the remainder. Diagonal ticks mean game time is unavailable. |
+| Dashed baseline | A live alert on that row. Rest the pointer on the icon to read it. |
+| Detached dashes | An earlier alert on that row. |
 | Two upright bars | Paused: everything is put back, and nothing is placed until you resume. |
 | A square | Not running. The menu says why. |
 

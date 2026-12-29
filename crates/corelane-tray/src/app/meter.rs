@@ -1,0 +1,234 @@
+//! One thread reads the counters. It never keeps a process handle or
+//! holds the lock while it talks to Windows.
+
+use std::ptr::null_mut;
+use std::sync::{Arc, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use corelane_core::engine::Roster;
+use corelane_core::meter::{Clock, CoreMap, Reading, Sampler, Tick, processor_times};
+use corelane_core::process::System;
+use corelane_core::topology;
+use windows_sys::Win32::Foundation::SYSTEMTIME;
+use windows_sys::Win32::Graphics::Gdi::{
+    COLOR_HIGHLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor, SYS_COLOR_INDEX,
+};
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
+use windows_sys::core::w;
+
+use super::Shared;
+use crate::palette::{Appearance, Colour, Contrast};
+use crate::scene::BenchView;
+
+fn colour(index: SYS_COLOR_INDEX) -> Colour {
+    // SAFETY: the index is a system colour, no pointers are passed.
+    let [red, green, blue, _] = unsafe { GetSysColor(index) }.to_le_bytes();
+    u32::from_be_bytes([0, red, green, blue])
+}
+
+impl Appearance {
+    fn probe() -> Self {
+        let mut light = 0u32;
+        let mut length = 4u32;
+        // SAFETY: both names are terminated and the output holds a DWORD.
+        let result = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+                w!("SystemUsesLightTheme"),
+                RRF_RT_REG_DWORD,
+                null_mut(),
+                (&raw mut light).cast(),
+                &raw mut length,
+            )
+        };
+        let mut theme = HIGHCONTRASTW {
+            cbSize: u32::try_from(size_of::<HIGHCONTRASTW>()).unwrap_or_default(),
+            ..Default::default()
+        };
+        // SAFETY: theme is writable and its size is set in both places.
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETHIGHCONTRAST,
+                theme.cbSize,
+                (&raw mut theme).cast(),
+                0,
+            )
+        };
+        let contrast = (ok != 0 && theme.dwFlags & HCF_HIGHCONTRASTON != 0).then(|| Contrast {
+            canvas: colour(COLOR_WINDOW),
+            text: colour(COLOR_WINDOWTEXT),
+            highlight: colour(COLOR_HIGHLIGHT),
+        });
+        Self {
+            light: result == 0 && light != 0,
+            contrast,
+        }
+    }
+}
+
+pub(super) fn clock() -> Clock {
+    let mut time = SYSTEMTIME::default();
+    // SAFETY: the output is valid for a write.
+    unsafe { GetLocalTime(&raw mut time) };
+    Clock {
+        hour: u8::try_from(time.wHour).unwrap_or_default(),
+        minute: u8::try_from(time.wMinute).unwrap_or_default(),
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    #[default]
+    Idle,
+    Running,
+    Stop,
+}
+
+#[derive(Default)]
+pub(super) struct Bench {
+    pub(super) view: BenchView,
+    pub(super) roster: Roster,
+    pub(super) map: Option<CoreMap>,
+    pub(super) mode: Mode,
+    pub(super) reset: bool,
+    pub(super) poke: bool,
+}
+
+impl Shared {
+    pub(super) fn bench(&self) -> MutexGuard<'_, Bench> {
+        self.bench.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn poke(&self) {
+        self.bench().poke = true;
+        self.bench_wake.notify_one();
+    }
+
+    fn wait(&self, last: Option<Instant>) -> MutexGuard<'_, Bench> {
+        let mut bench = self.bench();
+        while bench.mode != Mode::Stop {
+            let Some(last) = last else {
+                break;
+            };
+            let interval = if bench.poke {
+                Duration::from_millis(250)
+            } else if bench.mode == Mode::Running {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_secs(5)
+            };
+            let left = interval.saturating_sub(last.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            (bench, _) = self
+                .bench_wake
+                .wait_timeout(bench, left)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        bench
+    }
+}
+
+fn measure(sampler: &mut Sampler, roster: &Roster, poke: bool) -> Result<Option<Reading>, String> {
+    let keys = sampler.requests(roster, poke);
+    let before = processor_times().map_err(|e| e.to_string())?;
+    let measured = keys.into_iter().map(|k| (k, System.measure(k))).collect();
+    let after = processor_times().map_err(|e| e.to_string())?;
+    let parked = topology::parked().map_err(|e| e.to_string())?;
+    Ok(sampler.tick(Tick {
+        before: &before,
+        after: &after,
+        parked: &parked,
+        roster,
+        measured: &measured,
+    }))
+}
+
+fn run(shared: &Shared) {
+    let mut sampler = None;
+    let mut last = None;
+    let mut problem = None;
+    loop {
+        let mut bench = shared.wait(last);
+        if bench.mode == Mode::Stop {
+            return;
+        }
+        let poke = std::mem::take(&mut bench.poke);
+        if std::mem::take(&mut bench.reset) {
+            sampler = bench.map.clone().map(Sampler::new);
+        }
+        let mode = bench.mode;
+        let roster = bench.roster.clone();
+        drop(bench);
+        last = Some(Instant::now());
+        let appearance = Appearance::probe();
+        let reading = match (&mut sampler, mode == Mode::Running) {
+            (Some(s), true) => match measure(s, &roster, poke) {
+                Ok(reading) => {
+                    problem = None;
+                    reading
+                }
+                Err(why) => {
+                    s.forget();
+                    if problem.as_ref() != Some(&why) {
+                        shared.say(&format!("could not measure core load: {why}"));
+                        problem = Some(why);
+                    }
+                    None
+                }
+            },
+            (Some(s), false) => {
+                s.forget();
+                None
+            }
+            (None, _) => None,
+        };
+        let now = clock();
+        let mut bench = shared.bench();
+        let mut changed = bench.view.appearance != appearance;
+        bench.view.appearance = appearance;
+        // A pause, a new engine or a newer roster overtook the sample.
+        if !bench.reset && bench.mode == mode && bench.roster == roster {
+            changed |= reading.is_some() || bench.view.reading.is_some();
+            if let Some(r) = &reading {
+                bench.view.monitor.take(r, now);
+            }
+            bench.view.reading = reading;
+        }
+        drop(bench);
+        if changed {
+            shared.wake();
+        }
+    }
+}
+
+pub(super) fn start(shared: &Arc<Shared>) -> Option<JoinHandle<()>> {
+    let owner = Arc::clone(shared);
+    match thread::Builder::new()
+        .name("corelane-meter".into())
+        .spawn(move || run(&owner))
+    {
+        Ok(thread) => Some(thread),
+        Err(error) => {
+            shared.say(&format!("could not start the core meter: {error}"));
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_taskbar_theme_and_local_time_can_be_read() {
+        let _ = Appearance::probe();
+        let time = clock();
+        assert!(time.hour < 24 && time.minute < 60);
+    }
+}
