@@ -86,7 +86,7 @@ Half the cores of a Ryzen 9 X3D have 3D V-Cache. The usual fix parks the others 
    .\corelane install
    ```
 
-   This copies corelane, usually to `C:\Program Files\corelane`, and starts it in the notification area at every sign-in. It also asks for a start right away and says whether it saw one. Its menu has Pause, Edit configuration and Reload configuration; optional [hotkeys](docs/configuration.md#hotkeys) work even in a game.
+   This copies corelane, usually to `C:\Program Files\corelane`, and starts it in the notification area at every sign-in. It also asks for a start right away and says whether it saw one. Left-click the icon for the [core map](docs/commands.md#the-icon-and-its-menu) or right-click for Pause, Edit configuration and Reload configuration. Optional [hotkeys](docs/configuration.md#hotkeys) work even in a game.
 
 ## Undo
 
