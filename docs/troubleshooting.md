@@ -76,7 +76,7 @@ For example “Hades II on freq cores”. At least 10% of its CPU time ran outsi
 
 ### The core map says that something is on the main program's cores
 
-For example “Render may use V-Cache cores” or, in the tooltip of the icon, “Other work on V-Cache cores” during a game. Other work accounts for at least 20% of busy time on the main program's group. This can happen even next to a light game. A program is named when its rule keeps it off that group and Windows allows it there all the same. The counters cannot tell for sure that it did that work. Check its rule and any **Extra** marks. “Other work” means that no program corelane manages has the wrong cores. There is no such message while the configuration itself has other programs on that group, unless one that may use none of it is proven to.
+For example “Render may use V-Cache cores” or, in the tooltip of the icon, “Other work on V-Cache cores” during a game. Other work accounts for at least 20% of busy time on the main program's group. This can happen even next to a light game. A program is named when its rule keeps it off that group and Windows allows it there all the same. The counters cannot tell for sure that it did that work. Check its rule and any **Extra** marks. “Other work” means that no program corelane manages is known to have the wrong cores, also when Windows would not say so of one of them. There is no such message while the configuration itself has other programs on that group, unless one that may use none of it is proven to.
 
 ### The core map says “Not held to its cores”
 

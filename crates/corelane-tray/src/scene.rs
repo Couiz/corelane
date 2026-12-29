@@ -150,7 +150,14 @@ impl BenchView {
         let whys: Vec<_> = results.iter().filter_map(why).collect();
         let first = whys.first().map(|(_, why)| why.clone());
         self.fix = if first.is_some() {
-            let name = what.name.clone();
+            let (failed, asked) = (whys.len(), what.offenders.len());
+            // Then the name is how many there were.
+            let some = what.owner == Owner::Apps && failed < asked;
+            let name = if some {
+                format!("{failed} of {}", what.name)
+            } else {
+                what.name.clone()
+            };
             Fix::Failed { name, whys }
         } else {
             self.monitor.fixed();
@@ -1246,6 +1253,23 @@ pub(crate) mod tests {
         Reasserted {
             process: ProcessKey { pid: 1, created: 1 },
             outcome,
+        }
+    }
+
+    #[test]
+    fn a_repair_that_failed_for_some_is_not_said_to_have_failed_for_all() {
+        for (outcomes, name) in [
+            ([Reassertion::Verified, Reassertion::Differs], "1 of 2 apps"),
+            ([Reassertion::Differs, Reassertion::Differs], "2 apps"),
+        ] {
+            let mut bench = BenchView::default();
+            take(&mut bench, contention(2));
+            let now = Instant::now();
+            let button = compose(&Status::Running, &bench, now).repair.unwrap();
+            assert!(bench.begin(&button, now));
+            assert!(bench.answer(&outcomes.map(result)).is_some());
+            let text = format!("Not confirmed: the cores read back differ ({name})");
+            assert_eq!(bench.failure(None), Some(text));
         }
     }
 

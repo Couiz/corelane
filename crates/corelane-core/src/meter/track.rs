@@ -69,6 +69,10 @@ impl Monitor {
         if parked && self.parked.shown {
             // Nothing else is looked at meanwhile.
             self.placement = Settled::default();
+        } else if parked && matches!(self.placement.next, Finding::Alert(_)) {
+            // What comes before and after is not three in a row. Cores that
+            // park now and then do not hold up the end of an alert, though.
+            self.placement.count = 0;
         }
         if game.g.is_some() {
             self.silent = 0;
@@ -180,6 +184,21 @@ mod tests {
             m.take(&parked(on, None));
         }
         assert_eq!(m.shown(), Finding::None);
+        // Nor does it add up what is not in a row, and it can still end.
+        let mut m = Monitor::default();
+        for _ in 0..SILENT {
+            m.take(&spill);
+            m.take(&spill);
+            m.take(&parked(true, Some(100)));
+        }
+        assert_eq!(m.shown(), Finding::None);
+        three(&mut m, &spill);
+        for _ in 0..3 {
+            assert_eq!(m.shown(), Finding::Alert(Alert::Spill));
+            m.take(&parked(true, Some(100)));
+            m.take(&parked(false, Some(100)));
+        }
+        assert_eq!(m.shown(), Finding::Kept);
 
         let mut m = Monitor::default();
         three(&mut m, &spill);
