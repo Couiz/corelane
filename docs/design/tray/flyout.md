@@ -26,7 +26,7 @@ The parts of Classic. The corelane skin has the same measures, without what its 
 | Display | Dots every 2 px, blue dotted scale left of and under the bars, bars three quarters of their pitch |
 | Long title | Moves on by a letter every 200 ms while the flyout is open, “***” before it starts again |
 
-What differs in the letters of the corelane skin: 7×7 in lines of 12 or 5×5 in lines of 10, as chosen in the menu, and capitals only. They also write wrapped notices and the list. Under many cores, the numbers take the small figures, and then the narrower classic ones. Dashed lines behind the bars mark 50% and 100%, one pixel high, where a bar of that load ends.
+What differs in the letters of the corelane skin: 7×7 in lines of 13 or 5×5 in lines of 10, as chosen in the menu, and capitals only. A window that would be higher than the screen with the larger ones takes the small ones. They also write wrapped notices and the list. Under many cores, the numbers take the small figures, and then the narrower classic ones. Dashed lines behind the bars mark 50% and 100%, one pixel high, where a bar of that load ends.
 
 A flat key does not sink, so the sign on one held down stays level with the others. The sign of the program is in front of the name. Both stand in the middle together, level with the cross.
 

@@ -513,14 +513,14 @@ impl Flyout {
         self.input.set(self.input.get().fresh());
         self.opened.set(Some(Instant::now()));
         let scene = app.scene();
-        let mut display = flyout::layout(&scene, dpi, self.input.get(), fonts.as_ref());
+        let mut display = self.lay_out(&scene, dpi, self.input.get(), &fonts, work);
         if keyboard {
             let focus = display.tab(None, false);
             self.input.set(Interaction {
                 focus,
                 ..self.input.get()
             });
-            display = flyout::layout(&scene, dpi, self.input.get(), fonts.as_ref());
+            display = self.lay_out(&scene, dpi, self.input.get(), &fonts, work);
         }
         let buffer = Rc::new(Buffer::new(&display, &fonts)?);
         let bounds = self.bounds(anchor, work, &display, dpi);
@@ -547,6 +547,22 @@ impl Flyout {
         Some(())
     }
 
+    /// Lays out the window for the height there is where it goes.
+    fn lay_out(
+        &self,
+        scene: &Scene,
+        dpi: u32,
+        input: Interaction,
+        fonts: &Fonts,
+        work: Rect,
+    ) -> Display {
+        let most = match self.spot.get().and_then(monitor) {
+            Some((_, screen)) => screen.h,
+            None => work.h - 2 * scale(12, dpi),
+        };
+        flyout::layout_within(scene, dpi, input, fonts, most)
+    }
+
     fn bounds(&self, anchor: Rect, work: Rect, display: &Display, dpi: u32) -> Rect {
         let size = (display.width, display.height);
         if let Some(spot) = self.spot.get()
@@ -564,7 +580,7 @@ impl Flyout {
         // SAFETY: the popup is this thread's own.
         let dpi = unsafe { GetDpiForWindow(self.window.get()) }.clamp(48, 768);
         let fonts = Rc::new(Fonts::new(dpi)?);
-        let display = flyout::layout(scene, dpi, self.input.get(), fonts.as_ref());
+        let display = self.lay_out(scene, dpi, self.input.get(), &fonts, old.work);
         let buffer = Rc::new(Buffer::new(&display, &fonts)?);
         let bounds = self.bounds(old.anchor, old.work, &display, dpi);
         self.present(
@@ -691,7 +707,7 @@ impl Flyout {
             let steps = at.elapsed().as_millis() / SCROLL_EVERY.as_millis();
             usize::try_from(steps).unwrap_or_default()
         });
-        let display = flyout::layout(scene, dpi, input, old.fonts.as_ref());
+        let display = self.lay_out(scene, dpi, input, &old.fonts, old.work);
         input.focus = input
             .focus
             .filter(|a| display.targets.iter().any(|t| t.action == *a));

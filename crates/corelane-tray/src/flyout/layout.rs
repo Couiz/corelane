@@ -256,6 +256,25 @@ struct Builder<'a> {
     start: (usize, i32),
 }
 
+/// Lays out the panel as [`layout`] does, but with the smaller letters if it
+/// would be higher than `most` with the larger ones: its end would be off the
+/// screen.
+pub fn layout_within(
+    scene: &Scene,
+    dpi: u32,
+    input: Interaction,
+    measure: &dyn Measure,
+    most: i32,
+) -> Display {
+    let shown = layout(scene, dpi, input, measure);
+    if shown.height <= most || shown.width == scale(SMALL.width, dpi) {
+        return shown;
+    }
+    let mut scene = scene.clone();
+    scene.large = false;
+    layout(&scene, dpi, input, measure)
+}
+
 /// Lay out the panel in client coordinates.
 pub fn layout(scene: &Scene, dpi: u32, input: Interaction, measure: &dyn Measure) -> Display {
     let theme = scene.appearance.panel(&scene.look);
@@ -543,7 +562,15 @@ impl Builder<'_> {
         } else {
             self.room.head
         };
-        top + self.px(4) + 7 * self.px(1) + self.px(2) + self.px(more)
+        let line = self.px(4) + 7 * self.px(1) + self.px(2) + self.px(more);
+        // Under the cross and the sign too, which some scales round down less.
+        let size = 9 * self.px(1);
+        let signs = if self.theme.style.stripes {
+            0
+        } else {
+            self.level() - size / 2 + size
+        };
+        top + line.max(signs)
     }
 
     /// Ends the window under what was drawn last, and puts metal behind it.
@@ -737,6 +764,14 @@ impl Builder<'_> {
         Some(lines)
     }
 
+    /// From one line of lettering to the next. Never less than in pixels of
+    /// the skin, or accents would run into the line above where those are
+    /// rounded up.
+    fn line(&self) -> i32 {
+        let line = self.room.line;
+        self.px(line).max(line * self.px(1))
+    }
+
     /// Wraps a text into at most so many lines. Returns them if they can be
     /// written in the lettering, or else Windows breaks them, and how high
     /// they are.
@@ -744,7 +779,7 @@ impl Builder<'_> {
         let count = |lines: &Vec<String>| i32::try_from(lines.len()).unwrap_or(i32::MAX);
         let lines = self.flow(text, width).filter(|l| count(l) <= most);
         let height = match &lines {
-            Some(lines) => count(lines) * self.px(self.room.line),
+            Some(lines) => count(lines) * self.line(),
             None => self.lines(text, width, most) * self.px(14),
         };
         (lines, height)
@@ -756,10 +791,10 @@ impl Builder<'_> {
             self.wrapped(text, rect, colour);
             return;
         };
-        let mut center = rect.y + self.px(self.room.line) / 2;
+        let mut center = rect.y + self.line() / 2;
         for line in lines {
             self.letters(&line, rect.x, center, colour);
-            center += self.px(self.room.line);
+            center += self.line();
         }
     }
 
@@ -872,8 +907,12 @@ impl Builder<'_> {
         // The colon, or the letter that says these are hours.
         let middle = screen.x + self.px(60);
         if long {
-            let half = self.caption_width(HOURS) / 2;
-            self.caption(HOURS, middle + self.px(2) - half, center, lit);
+            // In the middle between the digits on its left and right.
+            let from = screen.x + self.px(36) + self.px(pitch) + self.px(width);
+            let free = screen.x + self.px(66) - from - self.caption_width(HOURS);
+            self.caption(HOURS, from + (free + 1) / 2, center, lit);
+            // The colon has two dots.
+            self.nothing();
         } else {
             for y in [3, 8] {
                 let dash = Rect::new(middle, top + self.px(y), self.px(3), self.px(1));
@@ -1383,12 +1422,10 @@ impl Builder<'_> {
             _ => self.px(self.room.pitch),
         };
         // Narrower figures where those of the skin do not fit.
-        let fits = |set: &Set| {
-            let widest = texts.iter().map(|t| self.width_in(*set, t)).max();
-            widest.is_some_and(|w| w + self.px(2) <= pitch)
-        };
-        let sets = [self.set, self.set.smaller(), Set::Classic];
-        let Some(set) = sets.into_iter().find(fits) else {
+        let room = pitch - self.px(2);
+        let fits = |set: &Set| texts.iter().all(|t| self.width_in(*set, t) <= room);
+        let mut sets = std::iter::successors(Some(self.set), |set| set.narrower());
+        let Some(set) = sets.find(fits) else {
             return false;
         };
         let one = self.px(1);
@@ -1526,7 +1563,13 @@ impl Builder<'_> {
             self.text(&label, rect, Style::Bold, colour);
         }
         if repair.enabled {
-            self.focus(rect, action, 3, self.theme.colours.key_text);
+            // Around the key, where accents would run into it. The classic
+            // letters have none.
+            let (by, ink) = match self.set {
+                Set::Classic => (3, self.theme.colours.key_text),
+                _ => (-2, self.theme.colours.selected),
+            };
+            self.focus(rect, action, by, ink);
             self.out.targets.push(Target { rect, action });
         }
         self.y += rect.h;
@@ -2315,6 +2358,144 @@ pub(super) mod tests {
         assert_eq!(show(3600 + 120), (6 + 2 + 6 + 5, true));
     }
 
+    /// The pixels of what is written in letters.
+    fn dots(shape: &Shape) -> Vec<(i32, i32)> {
+        let Pattern::Pixels(rows) = shape.pattern else {
+            return Vec::new();
+        };
+        let one = scale(1, shape.dpi);
+        let mut out = Vec::new();
+        for (y, row) in (0..).zip(rows.split(' ')) {
+            for (x, _) in (0..).zip(row.chars()).filter(|(_, c)| *c == '#') {
+                out.push((shape.rect.x + x * one, shape.rect.y + y * one));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_hours_stand_free_between_the_digits() {
+        for (large, dpi) in [false, true]
+            .into_iter()
+            .flat_map(|l| (96..=288).map(move |d| (l, d)))
+        {
+            let mut scene = look(BuiltIn::Corelane, &frame(reading()));
+            scene.large = large;
+            let mut show = |seconds| {
+                scene.played = Some(std::time::Duration::from_secs(seconds));
+                super::layout(&scene, dpi, Interaction::default(), &Fixed(dpi))
+            };
+            // It is the only letter on the clock.
+            let shown = show(3600);
+            let clock = Rect::new(0, 0, scale(104, dpi), shown.height);
+            let letter = |s: &&Shape| {
+                let set = Set::of(scene_letters(), large && large_fits(dpi));
+                let rows = pixel::letter((set, true), 'H').unwrap().rows;
+                s.pattern == Pattern::Pixels(rows) && s.rect.right() < clock.w
+            };
+            let hours = shown.shapes.iter().find(letter).unwrap().rect;
+            let digits = (shown.shapes.iter())
+                .filter(|s| s.pattern == Pattern::Solid && s.colour == shown_ink(&shown, hours))
+                .filter(|s| s.rect.w > 0 && s.rect.y < hours.bottom() && s.rect.right() < clock.w);
+            for digit in digits {
+                let free = digit.rect.right() < hours.x || digit.rect.x > hours.right();
+                assert!(free, "at {dpi}: {:?} {hours:?}", digit.rect);
+            }
+            assert_eq!(show(3599).shapes.len(), shown.shapes.len());
+        }
+    }
+
+    fn scene_letters() -> corelane_core::skin::Letters {
+        BuiltIn::Corelane.look().style.letters
+    }
+
+    fn shown_ink(shown: &Display, at: Rect) -> Colour {
+        shown.shapes.iter().find(|s| s.rect == at).unwrap().colour
+    }
+
+    #[test]
+    fn accents_keep_clear_of_what_is_above_them() {
+        let mut scene = look(BuiltIn::Corelane, &frame(reading()));
+        scene.flaw = Some("ĄĘ,;".repeat(7) + " " + &"ŚĆ".repeat(14));
+        for (large, dpi) in [false, true]
+            .into_iter()
+            .flat_map(|l| (96..=288).map(move |d| (l, d)))
+        {
+            scene.large = large;
+            let shown = super::layout(&scene, dpi, Interaction::default(), &Fixed(dpi));
+            let mut seen = std::collections::HashSet::new();
+            for dot in shown.shapes.iter().flat_map(dots) {
+                assert!(seen.insert(dot), "{dot:?} at {dpi}, {large}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_ring_of_the_repair_keeps_clear_of_its_words() {
+        use crate::scene::tests::contention;
+        let mut scene = look(BuiltIn::Corelane, &frame(contention(1)));
+        let repair = scene.repair.as_mut().unwrap();
+        repair.label = Repair::text(repair.owner, "Światło");
+        let input = Interaction {
+            focus: Some(Action::Fix),
+            ..Interaction::default()
+        };
+        for (large, dpi) in [false, true]
+            .into_iter()
+            .flat_map(|l| (96..=288).map(move |d| (l, d)))
+        {
+            scene.large = large;
+            let shown = super::layout(&scene, dpi, input, &Fixed(dpi));
+            let ring = |s: &&Shape| matches!(s.pattern, Pattern::Outline { .. });
+            let ring = shown.shapes.iter().find(ring).unwrap().rect;
+            let key = (shown.targets.iter())
+                .find(|t| t.action == Action::Fix)
+                .unwrap()
+                .rect;
+            assert!(ring.y + scale(1, dpi) <= key.y && ring.bottom() > key.bottom());
+        }
+    }
+
+    #[test]
+    fn signs_stay_above_the_engraved_line() {
+        let mut scene = look(BuiltIn::Corelane, &frame(reading()));
+        scene.look.style.raised = true;
+        for (large, dpi) in [false, true]
+            .into_iter()
+            .flat_map(|l| (96..=288).map(move |d| (l, d)))
+        {
+            scene.large = large;
+            let shown = super::layout(&scene, dpi, Interaction::default(), &Fixed(dpi));
+            let cross = (shown.shapes.iter()).find(|s| s.pattern == Pattern::Cross);
+            let cross = cross.unwrap().rect;
+            // The line on the left, from under the title to the end.
+            let line = (shown.shapes.iter())
+                .filter(|s| s.rect.x == scale(5, dpi) && s.rect.h > cross.h)
+                .map(|s| s.rect.y)
+                .min();
+            assert!(
+                line.unwrap() >= cross.bottom(),
+                "at {dpi}: {line:?} {cross:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn letters_get_smaller_before_the_end_is_off_the_screen() {
+        let scene = look(BuiltIn::Corelane, &frame(reading()));
+        let show = |scene: &Scene, most| {
+            layout_within(scene, 96, Interaction::default(), &Fixed(96), most)
+        };
+        let large = show(&scene, i32::MAX);
+        assert_eq!(large.width, LARGE.width);
+        assert_eq!(show(&scene, large.height), large);
+        let small = show(&scene, large.height - 1);
+        assert_eq!(small.width, SMALL.width);
+        assert!(small.height < large.height);
+        // There is nothing smaller than that.
+        assert_eq!(show(&scene, 1), small);
+    }
+
     /// It once had the colour of what lies under it.
     #[test]
     fn the_cross_shows_under_the_pointer_in_a_contrast_theme() {
@@ -2467,7 +2648,7 @@ mod unchanged {
         self, BenchView, Fix,
         tests::{contention, reading, take},
     };
-    use corelane_core::meter::Bounds;
+    use corelane_core::meter::{Assignment, Bounds};
     use corelane_core::skin::BuiltIn;
     use std::time::{Duration, Instant};
 
@@ -2513,7 +2694,17 @@ mod unchanged {
         r.split = None;
         out.push(("one bank", of(r), still));
         let mut r = reading();
-        r.lower.extend(r.upper.clone());
+        r.lower.extend(r.lower.clone());
+        for (number, core) in (8..).zip(&mut r.lower) {
+            core.number = number;
+        }
+        if let Some(Assignment::Known {
+            assigned, extra, ..
+        }) = r.game.as_mut().map(|game| &mut game.app_sets)
+        {
+            assigned.resize(16, true);
+            extra.resize(16, false);
+        }
         r.upper.first_mut().unwrap().parked = true;
         out.push(("many cores", of(r), still));
         let mut astray = reading();

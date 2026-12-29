@@ -9,7 +9,7 @@ mod visitor;
 mod visitor_large;
 
 pub use draw::{Pattern, Shape, paint, repaint};
-pub use layout::{Interaction, Measure, layout, scale};
+pub use layout::{Interaction, Measure, layout, layout_within, scale};
 pub use pixel::Sign;
 pub use place::{Toggle, drag, place, stay};
 

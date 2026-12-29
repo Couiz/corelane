@@ -131,11 +131,12 @@ impl Set {
         }
     }
 
-    /// The next smaller size, if there is one.
-    pub(super) fn smaller(self) -> Self {
+    /// The next one with narrower letters, if there is one.
+    pub(super) fn narrower(self) -> Option<Self> {
         match self {
-            Self::Large => Self::Visitor,
-            other => other,
+            Self::Large => Some(Self::Visitor),
+            Self::Visitor => Some(Self::Classic),
+            Self::Classic => None,
         }
     }
 }
