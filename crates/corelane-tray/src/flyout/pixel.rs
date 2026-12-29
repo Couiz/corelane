@@ -193,8 +193,6 @@ pub enum Sign {
     Rest,
     /// On the key that opens the configuration.
     Eject,
-    /// On the key that reads it again.
-    Again,
 }
 
 impl Sign {
@@ -220,9 +218,6 @@ impl Sign {
                 ".....#..... ....#.#.... ...#...#... ..#.....#.. .#.......#. ########### ........... ########### #.........# ###########"
             }
             Self::Up => "...#... ..#.#.. .#...#. #.....#",
-            Self::Again => {
-                "...####..#. ..#....#.#. .#......##. #......###. #.......... #.......... #.......... .#......#.. ..#....#... ...####...."
-            }
         }
     }
 
@@ -380,7 +375,6 @@ mod tests {
             Sign::Go,
             Sign::Rest,
             Sign::Eject,
-            Sign::Again,
         ] {
             let wide = usize::try_from(sign.size().0).unwrap();
             assert!(sign.rows().split(' ').all(|row| row.len() == wide));

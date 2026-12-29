@@ -26,7 +26,7 @@ The parts of Classic. The corelane skin has the same measures, without what its 
 | Display | Dots every 2 px, blue dotted scale left of and under the bars, bars three quarters of their pitch |
 | Long title | Moves on by a letter every 200 ms while the flyout is open, “***” before it starts again |
 
-What differs in the letters of the corelane skin: 5×5, capitals only, in lines of 10. They also write wrapped notices and the list. Two of its figures are 11 wide, so the narrower classic ones take over under many cores. Dashed lines behind the bars mark 50% and 100%, one pixel high, where a bar of that load ends. RELOAD would run into ⏏ at 150%, so it is a ↻ key beside it.
+What differs in the letters of the corelane skin: 5×5, capitals only, in lines of 10. They also write wrapped notices and the list. Two of its figures are 11 wide, so the narrower classic ones take over under many cores. Dashed lines behind the bars mark 50% and 100%, one pixel high, where a bar of that load ends.
 
 A flat key does not sink, so the sign on one held down stays level with the others. The sign of the program is in front of the name. Both stand in the middle together, level with the cross.
 
@@ -42,7 +42,7 @@ Keep latest resolved alert per bank through exit. GetLocalTime HH:mm and “Game
 
 Tray states supply “No game”, “Paused”, “Stopped” with reason. “Paused” keeps the bars and the history, without game, share, marks or verdict: nothing is placed, so nothing is judged. The icon keeps its pause pillars. Single group gets “All cores”, “No split needed”.
 
-Keys do only what the menu does in the same state: ▶ Resume or Start, ⏸ Pause or Resume, ⏏ Edit, RELOAD or ↻ Reload. CORES and ALERTS hide windows until the tray ends. PIN is always on top, which Winamp has as the A beside its clock. No seek bar, volume, stop, previous or next: they would do nothing.
+Keys do only what the menu does in the same state: ▶ Resume or Start, ⏸ Pause or Resume, ⏏ Edit. Reload is only in the menu and on a hotkey: it is needed after an edit alone, and beside moving bars it looks as if it refreshed them. CORES and ALERTS hide windows until the tray ends. PIN is always on top, which Winamp has as the A beside its clock. No seek bar, volume, stop, previous or next: they would do nothing.
 
 Pinned: stays on deactivation, kept in place until the tray ends, pulled by anything that is no key, drawn to screen and work-area edges within 10 px, clamped to the monitor, growing away from the nearer edge. Never takes the keyboard. While a process of a running game is in front it is raised four times a second, lets clicks through (WS_EX_TRANSPARENT) and leaves the icon at one change a second. Nothing is injected into the game or read from it.
 

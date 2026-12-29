@@ -120,8 +120,7 @@ The keys do the same as the menu of the icon:
 |---|---|
 | ▶ | Resumes after a pause, or starts again after corelane stopped. It is held down while corelane is running. |
 | ⏸ | Pauses: every program gets back the cores it had before corelane changed them. It is held down during a pause, and then resumes. |
-| ⏏ | Opens the configuration in an editor. |
-| ↻, or **RELOAD** in the classic skin | Reads the configuration again. |
+| ⏏ | Opens the configuration in an editor. After saving, choose **Reload configuration** from the [menu](#the-menu). |
 | **PIN** | [Keeps the map on the screen](#keep-the-core-map-on-the-screen), or lets it close again. The lamp is lit while it is pinned. |
 | **CORES**, **ALERTS** | Show and hide those windows, until corelane is started again. The lamp is lit while a window shows, and orange when an alert waits in a hidden list. |
 

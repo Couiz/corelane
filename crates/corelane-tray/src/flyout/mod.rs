@@ -101,8 +101,6 @@ pub enum Action {
     Pause,
     /// Open the configuration.
     Open,
-    /// Read the configuration again.
-    Reload,
     /// Keep the core map on the screen, or let it close again.
     Pin,
     /// Show or hide the banks.

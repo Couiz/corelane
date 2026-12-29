@@ -858,9 +858,6 @@ fn wanted(key: Action, status: &Status) -> Option<model::Action> {
         (Action::Play | Action::Pause, Status::Paused) => Some(model::Action::Resume),
         (Action::Pause, Status::Starting | Status::Running) => Some(model::Action::Pause),
         (Action::Open, _) => Some(model::Action::Edit),
-        (Action::Reload, Status::Starting | Status::Running | Status::Paused) => {
-            Some(model::Action::Reload)
-        }
         _ => None,
     }
 }
@@ -979,7 +976,7 @@ impl App {
         }
         match action {
             Action::Close => self.hide_map(false),
-            Action::Play | Action::Pause | Action::Open | Action::Reload => {
+            Action::Play | Action::Pause | Action::Open => {
                 // The status may have changed since the key was drawn.
                 let status = self.shared.status();
                 if let Some(wanted) = wanted(action, &status) {
@@ -1237,7 +1234,7 @@ mod tests {
         let stopped = Status::Stopped("why".into());
         for status in [Status::Starting, Status::Running, Status::Paused, stopped] {
             let offered = model::menu(&status, &[], &Choice::default());
-            for key in [Action::Play, Action::Pause, Action::Open, Action::Reload] {
+            for key in [Action::Play, Action::Pause, Action::Open] {
                 if let Some(action) = wanted(key, &status) {
                     assert!(
                         offered.contains(&model::Entry::Item(action)),

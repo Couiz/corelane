@@ -39,7 +39,6 @@ const UNCLEAR: &str = "unclear";
 const LOAD: &str = "LOAD";
 const HOURS: &str = "H";
 const CORE: &str = "CORE";
-const RELOAD: &str = "RELOAD";
 const PIN: &str = "PIN";
 const CORES: &str = "CORES";
 const NO_ALERTS: &str = "No alerts";
@@ -863,18 +862,11 @@ impl Builder<'_> {
         let going = !paused && !stopped;
         let (width, height) = (self.px(23), self.px(18));
         let mut x = self.px(LEFT);
-        // The words on the keys are wider in the other letters, so there one
-        // of them is a sign.
-        let signs = self.theme.style.letters == Letters::Visitor;
-        let again = signs.then_some((Sign::Again, Action::Reload, false, !stopped));
         for (sign, action, down, works) in [
             (Sign::Go, Action::Play, going, !going),
             (Sign::Rest, Action::Pause, paused, !stopped),
             (Sign::Eject, Action::Open, false, true),
-        ]
-        .into_iter()
-        .chain(again)
-        {
+        ] {
             if action == Action::Open {
                 x += self.px(6);
             }
@@ -898,25 +890,19 @@ impl Builder<'_> {
         let alerts = lamp(self.input.hide_alerts, waiting);
         let mut right = self.px(RIGHT);
         let first = self.keys.len();
-        for (name, action, lamp, works, after) in [
-            (ALERTS, Action::Alerts, Some(alerts), shown, 1),
-            (CORES, Action::Cores, Some(cores), shown, 1),
-            (PIN, Action::Pin, Some(pin), true, 6),
-            (RELOAD, Action::Reload, None, !stopped, 0),
+        for (name, action, lamp, works) in [
+            (ALERTS, Action::Alerts, alerts, shown),
+            (CORES, Action::Cores, cores, shown),
+            (PIN, Action::Pin, pin, true),
         ] {
-            if signs && action == Action::Reload {
-                continue;
-            }
-            let before = self.px(if lamp.is_some() { 12 } else { 6 });
+            let before = self.px(12);
             let width = before + self.caption_width(name) + self.px(6);
             let rect = Rect::new(right - width, self.y + self.px(2), width, self.px(14));
             let ink = self.press(rect, action, false, works);
             let center = rect.y + rect.h / 2;
-            if let Some(colour) = lamp {
-                self.led(rect.x + self.px(5), center, colour);
-            }
+            self.led(rect.x + self.px(5), center, lamp);
             self.caption(name, rect.x + before, center, ink);
-            right = rect.x - self.px(after);
+            right = rect.x - self.px(1);
         }
         // From left to right for the keyboard.
         if let Some(switches) = self.keys.get_mut(first..) {
@@ -1547,14 +1533,10 @@ pub(super) mod tests {
         r.split = None;
         assert_eq!(panel(&frame(r)).height, 262);
         let (play, pause, open) = (Action::Play, Action::Pause, Action::Open);
-        let (reload, pin, close) = (Action::Reload, Action::Pin, Action::Close);
+        let (pin, close) = (Action::Pin, Action::Close);
         for (status, height, wanted) in [
-            (Status::Starting, 98, vec![pause, open, reload, pin, close]),
-            (
-                Status::Paused,
-                98,
-                vec![play, pause, open, reload, pin, close],
-            ),
+            (Status::Starting, 98, vec![pause, open, pin, close]),
+            (Status::Paused, 98, vec![play, pause, open, pin, close]),
             (
                 Status::Stopped("Problem".into()),
                 116,
@@ -1817,12 +1799,11 @@ pub(super) mod tests {
         assert_eq!((least.height, lamps(&least, on)), (98, 0));
         // The keys stay, in the order they are seen, and the cross is last.
         let actions: Vec<_> = least.targets.iter().map(|t| t.action).collect();
-        let (reload, cores, alerts) = (Action::Reload, Action::Cores, Action::Alerts);
+        let (cores, alerts) = (Action::Cores, Action::Alerts);
         let pin = Action::Pin;
         let wanted = [
             Action::Pause,
             Action::Open,
-            reload,
             pin,
             cores,
             alerts,
@@ -1992,8 +1973,7 @@ pub(super) mod tests {
     fn the_lettering_has_every_caption() {
         for text in [
             ASSIGNED, EXTRA_APPS, EXTRA_GAME, GAME, APPS, KEPT, ALERT, UNCLEAR, LOAD, HOURS, CORE,
-            RELOAD, PIN, CORES, ALERTS, PERCENT, AT_LEAST, ON_GAME, ON_P, OF_BUSY, AGAIN,
-            NO_ALERTS,
+            PIN, CORES, ALERTS, PERCENT, AT_LEAST, ON_GAME, ON_P, OF_BUSY, AGAIN, NO_ALERTS,
         ] {
             for set in [Letters::Classic, Letters::Visitor] {
                 assert!(pixel::width(text, (set, true)).is_some(), "{text}");
@@ -2165,7 +2145,7 @@ pub(super) mod tests {
                 };
                 super::layout(&scene, dpi, input, &Fixed(dpi))
             };
-            let new = show(3599, 74, Some(Action::Reload), false);
+            let new = show(3599, 74, Some(Action::Pin), false);
             for (old, most) in [
                 // Every digit of the clock, the load of a bank, a lit key.
                 (show(1427, 38, None, false), 6),
@@ -2282,7 +2262,7 @@ mod unchanged {
         let mut out = vec![("game", of(reading()), still)];
         for (name, action) in [
             ("hover play", Action::Pause),
-            ("hover reload", Action::Reload),
+            ("hover pin", Action::Pin),
             ("hover close", Action::Close),
         ] {
             let input = Interaction {
@@ -2338,7 +2318,7 @@ mod unchanged {
             highlight: 0x20_c0_ff,
         });
         let input = Interaction {
-            hover: Some(Action::Reload),
+            hover: Some(Action::Pin),
             focus: Some(Action::Fix),
             ..still
         };
