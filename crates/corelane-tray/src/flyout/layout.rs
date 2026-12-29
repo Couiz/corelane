@@ -41,6 +41,8 @@ const CORES: &str = "CORES";
 const NO_ALERTS: &str = "No alerts";
 const PERCENT: &str = "%";
 const OF_THREADS: &str = "% of threads";
+const OF: &str = "% of";
+const THREADS: &str = "threads";
 
 /// The measures of the panel that go with the size of its letters. What is
 /// around larger letters grows with them.
@@ -1151,35 +1153,49 @@ impl Builder<'_> {
     }
 
     /// Which threads the program of the title runs on, and how much of them
-    /// it takes.
+    /// it takes. Both are on displays, with plain words around them.
     fn usage(&mut self, scene: &Scene, left: i32, right: i32) {
         let (top, width, height) = self.room.share;
+        let (end, after) = (self.px(self.room.share_end), self.px(self.room.share_after));
         let field = Rect::new(left, self.y + self.px(top), self.px(width), self.px(height));
         self.screen(field, false);
         let center = field.y + field.h / 2;
         let load = scene.usage.and_then(|usage| usage.load);
         let part = load.map_or_else(String::new, |load| load.percent().to_string());
-        let x = field.right() - self.px(self.room.share_end) - self.caption_width(&part);
-        self.caption(&part, x, center, self.theme.colours.text);
+        let lit = self.theme.colours.text;
+        let x = field.right() - end - self.caption_width(&part);
+        self.caption(&part, x, center, lit);
         // As many letters as the longest one has.
         for _ in part.chars().count()..3 {
             self.nothing();
         }
-        let x = field.right() + self.px(self.room.share_after);
-        let (text, ink) = match scene.usage.map(|usage| usage.cpus) {
-            Some(cpus) => {
-                let whole = format!("{OF_THREADS} {cpus}");
-                // A long list, as without the second thread of each core.
-                let text = if self.caption_width(&whole) <= right - x {
-                    whole
-                } else {
-                    format!("% of {} threads", cpus.count())
-                };
-                (text, self.theme.colours.title)
+        let x = field.right() + after;
+        let cpus = scene.usage.map(|usage| usage.cpus);
+        let list = cpus.map_or_else(String::new, |cpus| cpus.to_string());
+        let around = self.caption_width(OF_THREADS) + after + 2 * end;
+        // A long list, as without the second thread of each core, gives way
+        // to how many there are.
+        let (before, shown, behind) = match cpus {
+            Some(cpus) if x + around + self.caption_width(&list) > right => {
+                (OF, cpus.count().to_string(), THREADS)
             }
-            None => (OF_THREADS.to_owned(), self.theme.colours.muted),
+            _ => (OF_THREADS, list, ""),
         };
-        self.caption(&text, x, center, ink);
+        let ink = match cpus {
+            Some(_) => self.theme.colours.title,
+            None => self.theme.colours.muted,
+        };
+        self.caption(before, x, center, ink);
+        // Where nothing is known, it is as empty and as wide as the first.
+        let wide = match cpus {
+            Some(_) => self.caption_width(&shown) + 2 * end,
+            None => field.w,
+        };
+        let x = x + self.caption_width(before) + after;
+        let field = Rect::new(x, field.y, wide, field.h);
+        self.screen(field, false);
+        self.caption(&shown, field.x + end, center, lit);
+        self.caption(behind, field.right() + after, center, ink);
     }
 
     /// A number in digits twice as large as those of the clock and without
@@ -2220,6 +2236,8 @@ pub(super) mod tests {
             ALERTS,
             PERCENT,
             OF_THREADS,
+            OF,
+            THREADS,
             "0123456789,-",
             AGAIN,
             NO_ALERTS,
@@ -2504,26 +2522,51 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn threads_are_listed_while_there_is_room() {
+    fn threads_are_listed_on_a_display_while_there_is_room() {
         use corelane_core::meter::Usage;
         use corelane_core::topology::Cpus;
-        let words = |skin, cpus: &[u8]| {
-            let mut scene = look(skin, &frame(reading()));
-            let cpus = Cpus::of(cpus.iter().copied()).unwrap();
-            scene.usage = Some(Usage { cpus, load: None });
-            let shown =
-                |scene: &Scene| super::layout(scene, 96, Interaction::default(), &Fixed(96));
-            let last = shown(&scene);
-            // Nothing leaves the window.
-            assert!(last.shapes.iter().all(|s| s.rect.right() <= last.width));
-            last.shapes.len()
-        };
-        let every: Vec<u8> = (0..16).collect();
-        let half: Vec<u8> = (0..32).step_by(2).collect();
         for skin in [BuiltIn::Corelane, BuiltIn::Classic] {
-            // "0-15" and "of 16 threads", not sixteen numbers.
-            let (short, long) = (words(skin, &every), words(skin, &half));
-            assert!(long.abs_diff(short) < 10, "{short} {long}");
+            for dpi in [96, 120, 144, 192] {
+                let mut scene = look(skin, &frame(reading()));
+                let screen = crate::palette::Appearance::default()
+                    .panel(skin.look())
+                    .colours
+                    .screen;
+                let mut show = |cpus: Option<&[u8]>| {
+                    let cpus = cpus.map(|cpus| Cpus::of(cpus.iter().copied()).unwrap());
+                    scene.usage = cpus.map(|cpus| Usage { cpus, load: None });
+                    super::layout(&scene, dpi, Interaction::default(), &Fixed(dpi))
+                };
+                // The display beside that of the share, and what is on it.
+                let list = |shown: &Display| {
+                    let solid = |s: &&Shape| s.pattern == Pattern::Solid && s.colour == screen;
+                    let all: Vec<_> = shown.shapes.iter().filter(solid).map(|s| s.rect).collect();
+                    let title = all.iter().find(|r| **r == shown.strip).unwrap();
+                    let mut fields = all.iter().filter(|r| r.y > title.y && r.x >= title.x);
+                    let (share, list) = (fields.next().unwrap(), fields.next().unwrap());
+                    assert_eq!((share.y, share.h), (list.y, list.h));
+                    assert!(list.x > share.right() && list.right() <= title.right());
+                    let within = |s: &&Shape| {
+                        let r = s.rect;
+                        matches!(s.pattern, Pattern::Pixels(_))
+                            && (r.x >= list.x && r.right() <= list.right())
+                            && (r.y >= list.y && r.bottom() <= list.bottom())
+                    };
+                    shown.shapes.iter().filter(within).count()
+                };
+                let every: Vec<u8> = (0..16).collect();
+                let half: Vec<u8> = (0..32).step_by(2).collect();
+                let apart: Vec<u8> = (0..2).chain(16..32).collect();
+                assert_eq!(list(&show(Some(&every))), "0-15".len());
+                // Letters come in whole pixels, so they are wider for their
+                // window at 150 %.
+                if dpi != 144 {
+                    assert_eq!(list(&show(Some(&apart))), "0-1,16-31".len());
+                }
+                // Not sixteen numbers, but how many there are.
+                assert_eq!(list(&show(Some(&half))), "16".len());
+                assert_eq!(list(&show(None)), 0);
+            }
         }
     }
 
