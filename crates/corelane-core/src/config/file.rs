@@ -27,6 +27,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Read as _};
 use std::path::Path;
+use std::time::SystemTime;
 
 use super::MAX_CONFIG_BYTES;
 
@@ -126,17 +127,35 @@ pub fn read_own_up_to(path: &Path, most: usize) -> Result<String, ReadError> {
     read_from(path, true, most)
 }
 
+/// What tells one version of a file from another without reading it: when it
+/// was written, and how large it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    /// When it was written the last time.
+    pub written: SystemTime,
+    /// How large it is, in bytes.
+    pub size: u64,
+}
+
+/// Looks which version of a file is there now. The file is opened by the same
+/// rules as for reading it, but only to ask about it, which works also while
+/// an editor has it to itself.
+///
+/// # Errors
+///
+/// Returns a [`ReadError`] when there is no such file, when what is there is
+/// not an ordinary file, or when Windows will not say.
+pub fn stamp(path: &Path) -> Result<Stamp, ReadError> {
+    let about = open_ordinary(path, For::Asking)?.metadata();
+    let about = about.map_err(ReadError::Io)?;
+    Ok(Stamp {
+        written: about.modified().map_err(ReadError::Io)?,
+        size: about.len(),
+    })
+}
+
 fn read_from(path: &Path, own: bool, most: usize) -> Result<String, ReadError> {
-    let file = open(path).map_err(|error| {
-        if says_absent(&error, path) {
-            ReadError::NotFound
-        } else {
-            ReadError::Io(error)
-        }
-    })?;
-    if !is_ordinary(&file) {
-        return Err(ReadError::NotAFile);
-    }
+    let file = open_ordinary(path, For::Reading)?;
     if own && !readable_without_elevation(&file).map_err(ReadError::Io)? {
         return Err(ReadError::Protected);
     }
@@ -149,6 +168,29 @@ fn read_from(path: &Path, own: bool, most: usize) -> Result<String, ReadError> {
         return Err(ReadError::TooLarge(most));
     }
     String::from_utf8(bytes).map_err(|_| ReadError::NotText)
+}
+
+/// What a file is opened for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum For {
+    Reading,
+    /// To ask when it was written and how large it is.
+    Asking,
+}
+
+fn open_ordinary(path: &Path, what_for: For) -> Result<File, ReadError> {
+    let file = open(path, what_for).map_err(|error| {
+        if says_absent(&error, path) {
+            ReadError::NotFound
+        } else {
+            ReadError::Io(error)
+        }
+    })?;
+    if is_ordinary(&file) {
+        Ok(file)
+    } else {
+        Err(ReadError::NotAFile)
+    }
 }
 
 /// Whether an error from opening `path` says that no file is there.
@@ -217,19 +259,23 @@ fn names_missing_drive(path: &Path) -> bool {
 /// and all. A pipe on another machine is not bound by it; like any pipe,
 /// it is turned away before anything is read from it.
 #[cfg(windows)]
-fn open(path: &Path) -> io::Result<File> {
+fn open(path: &Path, what_for: For) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt as _;
 
-    use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, SECURITY_IDENTIFICATION};
 
-    File::options()
-        .read(true)
+    let mut options = File::options();
+    match what_for {
+        For::Reading => options.read(true),
+        For::Asking => options.access_mode(FILE_READ_ATTRIBUTES),
+    };
+    options
         .security_qos_flags(SECURITY_IDENTIFICATION)
         .open(path)
 }
 
 #[cfg(not(windows))]
-fn open(path: &Path) -> io::Result<File> {
+fn open(path: &Path, _what_for: For) -> io::Result<File> {
     File::open(path)
 }
 
@@ -467,6 +513,33 @@ mod tests {
         assert_eq!(read(&file).unwrap(), "schema = 1\n");
         // A file of the account's own, in a folder of its own.
         assert_eq!(read_own(&file).unwrap(), "schema = 1\n");
+    }
+
+    #[test]
+    fn a_version_of_a_file_is_told_by_its_time_and_size() {
+        let dir = TempDir::new("config-stamp");
+        let file = dir.path().join("config.toml");
+        assert!(matches!(stamp(&file), Err(ReadError::NotFound)));
+        fs::write(&file, "one").unwrap();
+        let first = stamp(&file).unwrap();
+        assert_eq!((first.size, stamp(&file).unwrap()), (3, first));
+        fs::write(&file, "three").unwrap();
+        assert_eq!(stamp(&file).unwrap().size, 5);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_an_editor_has_to_itself_can_still_be_asked_about() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let dir = TempDir::new("config-alone");
+        let file = dir.path().join("config.toml");
+        fs::write(&file, "one").unwrap();
+        let alone = File::options().read(true).share_mode(0).open(&file);
+        assert_eq!(stamp(&file).unwrap().size, 3);
+        assert!(matches!(read_own(&file), Err(ReadError::Io(_))));
+        drop(alone);
+        assert!(matches!(stamp(Path::new("NUL")), Err(ReadError::NotAFile)));
     }
 
     #[test]

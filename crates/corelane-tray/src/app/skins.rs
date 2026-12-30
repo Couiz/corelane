@@ -23,12 +23,12 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel}
 use std::thread;
 use std::time::{Duration, Instant};
 
+use corelane_core::config;
 use corelane_core::paths;
 use corelane_core::skin::files::{self, Choice};
 use corelane_core::skin::{BuiltIn, Letters, Look, MAX_PROBLEMS};
 use corelane_core::text;
 
-use super::saved::stamp;
 use super::{App, By, Kind, MOST_LINES, Shared, open, unelevated};
 use crate::model;
 
@@ -501,7 +501,7 @@ fn changes(
         // Looked at before the file is read: if it changes in between, that
         // is found the next time.
         let folder = (reader.folder)().ok();
-        let now = folder.and_then(|folder| stamp(&files::path(&folder, name)));
+        let now = folder.and_then(|folder| config::stamp(&files::path(&folder, name)).ok());
         // That may have taken long enough for nobody to want it any more.
         if gone.try_recv() == Err(TryRecvError::Disconnected) {
             return;

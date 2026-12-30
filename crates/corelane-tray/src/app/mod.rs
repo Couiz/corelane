@@ -49,6 +49,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use corelane_core::config::{self, Config, Hotkey, Hotkeys, Modifiers, ReadError};
 use corelane_core::datadir::DataDir;
+use corelane_core::engine;
 use corelane_core::logfile::{self, LogFile};
 use corelane_core::output::Lines;
 use corelane_core::run::{self, Inbox, Recovered, Remote, RunError, Served};
@@ -212,6 +213,8 @@ struct Shared {
     log: Mutex<Option<Lines>>,
     /// What the window LOGS of the core map tells.
     logs: Mutex<Logs>,
+    /// Which version of the configuration was read last.
+    version: saved::Version,
     /// Whether the configuration was saved and nobody has read it since.
     saved: AtomicBool,
     /// Whether that could not be done just now, and is to be told once more.
@@ -336,12 +339,32 @@ impl From<String> for Unread {
     }
 }
 
+impl Unread {
+    /// Something that passes when whoever writes the file is done.
+    fn passing(why: &str) -> Self {
+        Self {
+            passing: true,
+            ..why.to_owned().into()
+        }
+    }
+}
+
 /// Reads the person's configuration, or says why it cannot be used.
+///
+/// For a file that was just saved, `left` is how many times it can be tried
+/// once more. It has to be the same for a moment after it was read, or what
+/// was read may be the half of it. An empty one is a configuration too, with
+/// which corelane lets go of everything, and as a rule one whose editor is not
+/// done: it is only taken the last time.
 ///
 /// This reads a file from the person's folders, and takes as long as that
 /// takes: it is not for the window's thread.
-fn load() -> Result<Config, Unread> {
-    let path = config_file()?;
+fn load(version: &saved::Version, left: Option<u32>) -> Result<Config, Unread> {
+    let path = config_file().inspect_err(|_| version.is(None))?;
+    let now = || config::stamp(&path).ok();
+    // Before it is read: one that is saved meanwhile is news.
+    let before = now();
+    version.is(before);
     let text = match config::read_own(&path) {
         Ok(text) => text,
         Err(ReadError::NotFound) => {
@@ -352,7 +375,7 @@ fn load() -> Result<Config, Unread> {
                     path.display()
                 ),
                 brief: "there is no configuration yet".to_owned(),
-                passing: false,
+                passing: left.is_some(),
             });
         }
         Err(error) => {
@@ -363,6 +386,15 @@ fn load() -> Result<Config, Unread> {
             });
         }
     };
+    if let Some(left) = left {
+        thread::sleep(saved::SETTLE);
+        if now() != before {
+            return Err(Unread::passing("the file is still being written"));
+        }
+        if left > 0 && text.trim().is_empty() {
+            return Err(Unread::passing("the file is empty"));
+        }
+    }
     Config::parse(&text).map_err(|problems| Unread {
         whole: text::problems(&path.display().to_string(), &problems),
         brief: text::first_problem(&problems),
@@ -372,25 +404,29 @@ fn load() -> Result<Config, Unread> {
 
 /// The same for whoever asked for it in this way. A file that was just saved
 /// is tried a few times: nobody would ask for it again.
-fn load_for(by: By) -> Result<Config, Unread> {
-    let tries = if matches!(by, By::Save) { 5 } else { 1 };
-    patiently(tries, Duration::from_secs(1), load)
+fn load_for(by: By, version: &saved::Version) -> Result<Config, Unread> {
+    if matches!(by, By::Save) {
+        patiently(5, Duration::from_secs(1), |left| load(version, Some(left)))
+    } else {
+        load(version, None)
+    }
 }
 
 /// Tries up to so many times, with this long in between, unless it works or
-/// what is wrong will not pass by itself.
+/// what is wrong will not pass by itself. Each time it is told how many are
+/// left.
 fn patiently<T>(
     tries: u32,
     apart: Duration,
-    mut load: impl FnMut() -> Result<T, Unread>,
+    mut load: impl FnMut(u32) -> Result<T, Unread>,
 ) -> Result<T, Unread> {
-    let mut found = load();
-    for _ in 1..tries {
+    let mut found = load(tries - 1);
+    for left in (0..tries - 1).rev() {
         if !found.as_ref().is_err_and(|why| why.passing) {
             break;
         }
         thread::sleep(apart);
-        found = load();
+        found = load(left);
     }
     found
 }
@@ -442,7 +478,7 @@ impl Errand {
     fn run(self, shared: &Shared) -> Back {
         match self {
             Self::Start(by) => {
-                let found = load_for(by).and_then(|config| {
+                let found = load_for(by, &shared.version).and_then(|config| {
                     let topology = topology::detect().map_err(|error| {
                         format!("could not read the processor topology: {error}")
                     })?;
@@ -456,7 +492,7 @@ impl Errand {
                 }
                 Back::Start(found, by)
             }
-            Self::Reload(by) => Back::Reload(load_for(by), by),
+            Self::Reload(by) => Back::Reload(load_for(by, &shared.version), by),
             Self::Edit => Back::Opened {
                 made: None,
                 told: edit(),
@@ -487,13 +523,16 @@ fn recover(shared: &Shared) {
     // same, and no more is said than that the record was gone through.
     let topology = topology::detect().ok();
     let mut unsaid = false;
-    let recovered = run::recover(|report| match &topology {
-        Some(topology) => {
-            if let Some(line) = text::report(&report, topology) {
-                shared.say(&line);
+    let recovered = run::recover(|report| {
+        match &topology {
+            Some(topology) => {
+                if let Some(line) = text::report(&report, topology) {
+                    shared.say(&line);
+                }
             }
+            None => unsaid = true,
         }
-        None => unsaid = true,
+        remain(&report, shared);
     });
     if unsaid {
         shared.say(
@@ -545,6 +584,27 @@ fn open(what: &str, path: &Path) -> Result<(), String> {
     })
 }
 
+/// Has the window LOGS tell of settings that stay changed: those of an earlier
+/// run nobody knows any more, and those that a program would not have back.
+/// Which program that is stands in the log.
+fn remain(report: &run::Report, shared: &Shared) {
+    match report {
+        run::Report::DamagedJournal(_) => shared.record(
+            "the record of an earlier run could not be read; `corelane doctor` says more",
+            true,
+        ),
+        run::Report::Notice(
+            engine::Notice::Recovered(release) | engine::Notice::Released { release, .. },
+        ) if release.outcome.is_err() => {
+            shared.record(
+                "settings of a program could not be put back; the log says which",
+                true,
+            );
+        }
+        _ => {}
+    }
+}
+
 /// Serves until told to stop or until it cannot go on, and leaves the
 /// status saying which. What went wrong, and how much could not be put
 /// back, is said in the log and returned.
@@ -556,6 +616,7 @@ fn serve(config: Config, topology: &Topology, inbox: &Inbox, shared: &Shared) ->
         if let Some(status) = model::after(&report) {
             shared.set(status);
         }
+        remain(&report, shared);
         match report {
             run::Report::Roster(roster) => {
                 shared.bench().enrol(roster);
@@ -575,10 +636,6 @@ fn serve(config: Config, topology: &Topology, inbox: &Inbox, shared: &Shared) ->
                     shared.trouble(&format!("Not confirmed: {why}"));
                 }
             }
-            run::Report::DamagedJournal(_) => shared.record(
-                "the record of an earlier run could not be read; `corelane doctor` says more",
-                true,
-            ),
             run::Report::Ready { .. } => shared.record("corelane is running", false),
             run::Report::Reloaded => shared.record("the configuration was read again", false),
             _ => {}
@@ -1153,6 +1210,10 @@ impl App {
             Action::Resume => {
                 self.ask(by, Remote::resume);
             }
+            // Not by what the menu was opened with: a saved configuration may
+            // have started it since. Whoever serves then is not to be waited
+            // for, because nobody has told it to stop.
+            Action::Start if !matches!(self.shared.status(), Status::Stopped(_)) => {}
             Action::Start => self.send(Errand::Start(By::Menu)),
             Action::Reload => {
                 self.send(Errand::Reload(by));
@@ -1709,6 +1770,7 @@ pub fn run() -> ExitCode {
         bench_wake: Condvar::new(),
         log: Mutex::new(Some(log)),
         logs: Mutex::default(),
+        version: saved::Version::default(),
         saved: AtomicBool::new(false),
         again: AtomicBool::new(false),
         window: AtomicPtr::new(null_mut()),
@@ -1738,7 +1800,7 @@ pub fn run() -> ExitCode {
     let app = Box::into_raw(Box::new(App {
         window,
         shared: Arc::clone(&shared),
-        flyout: flyout::Flyout::remembered(shared.data.path(), |what| shared.say(what)),
+        flyout: flyout::Flyout::remembered(shared.data.path(), |what| shared.trouble(what)),
         skins: skins::Skins::remembered(shared.data.path()),
         spectrum: RefCell::default(),
         icon_size: Cell::new(16),
@@ -1823,8 +1885,9 @@ mod tests {
     fn what_may_pass_is_tried_again_and_a_mistake_is_not() {
         let tried = |passing: bool, works_at: u32| {
             let mut tries = 0;
-            let found = patiently(5, Duration::ZERO, || {
+            let found = patiently(5, Duration::ZERO, |left| {
                 tries += 1;
+                assert_eq!(left, 5 - tries);
                 let why = Unread {
                     passing,
                     ..String::from("why").into()

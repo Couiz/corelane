@@ -536,7 +536,7 @@ fn run(shared: &Shared) {
         let (front, busy, first) = match &map {
             Some(map) if open && mode == Mode::Running => {
                 let rules = || shared.bench().rules.clone();
-                programs.look(map, &roster, others, rules, |what| shared.say(what))
+                programs.look(map, &roster, others, rules, |what| shared.trouble(what))
             }
             _ => {
                 programs.rest();
