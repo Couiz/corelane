@@ -759,6 +759,11 @@ impl Builder<'_> {
             title.push_str(file);
         }
         let Some(width) = self.letters_width(&title) else {
+            // Windows cuts off the end of what is too long, and that is not
+            // to be the file.
+            if let Some(file) = file {
+                title = [file, BESIDE, name].concat();
+            }
             let rect = Rect::new(x, screen.y, room, screen.h);
             self.text(&title, rect, Style::Body, ink);
             return;
@@ -2273,6 +2278,11 @@ pub(super) mod tests {
         let other = show(&scene, 0, 96);
         assert_eq!(other.song, []);
         assert!(other.texts.iter().any(|t| t.value == "Ведьмак"));
+        // The file is not what is cut off.
+        scene.file = Some("witcher.exe".into());
+        let other = show(&scene, 0, 96);
+        let title = "witcher.exe · Ведьмак";
+        assert!(other.texts.iter().any(|t| t.value == title));
     }
 
     #[test]
