@@ -48,6 +48,10 @@ pub struct Usage {
 pub struct Front {
     /// Its name.
     pub name: String,
+    /// Its file, without the folder.
+    pub file: String,
+    /// What it calls itself, if it does.
+    pub about: Option<String>,
     /// When the process with the window was started, in the 100-nanosecond
     /// ticks since 1601 in which Windows counts.
     pub since: u64,
@@ -61,6 +65,15 @@ pub fn program_name(image: Option<&Image>) -> String {
         Some(Image::Name(name)) => shown(name),
         Some(Image::Path(path)) => file_name(path.rsplit(['\\', '/']).next().unwrap_or_default()),
         None => shown("Unknown"),
+    }
+}
+
+/// The file of a program without the folder, such as `game.exe`, or the name
+/// of a process that has none.
+pub fn program_file(image: Option<&Image>) -> String {
+    match image {
+        Some(Image::Path(path)) => shown(path.rsplit(['\\', '/']).next().unwrap_or_default()),
+        image => program_name(image),
     }
 }
 

@@ -15,8 +15,12 @@ use std::fmt;
 use std::sync::Arc;
 
 #[cfg(windows)]
+mod about;
+#[cfg(windows)]
 mod windows;
 
+#[cfg(windows)]
+pub use about::description;
 #[cfg(windows)]
 pub use windows::{Details, System, session_of};
 

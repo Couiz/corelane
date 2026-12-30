@@ -418,6 +418,11 @@ pub struct Scene {
     pub flaw: Option<String>,
     /// First line.
     pub title: String,
+    /// What the map has for it: a program by what it calls itself or, if that
+    /// is not known, by its file.
+    pub song: String,
+    /// The file of the program, if that is not the song already.
+    pub file: Option<String>,
     /// Reason for stopping.
     pub subtitle: Option<String>,
     /// Tooltip and window verdict.
@@ -585,6 +590,7 @@ impl Scene {
         self.since = game.since;
         self.usage = game.usage;
         self.title = game.title();
+        self.song = game.files();
         if game.home == Home::Both {
             return;
         }
@@ -625,6 +631,8 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
         large: true,
         flaw: None,
         title: title.into(),
+        song: title.into(),
+        file: None,
         subtitle: match status {
             Status::Stopped(why) => why.lines().next().map(corelane_core::text::plain),
             _ => None,
@@ -670,8 +678,15 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
         scene.repair = repair(&scene, game, &bench.fix, names);
     } else if running {
         NO_MAIN.clone_into(&mut scene.title);
+        NO_MAIN.clone_into(&mut scene.song);
         if let Some(front) = &bench.front {
             scene.title.clone_from(&front.name);
+            scene.song.clone_from(&front.file);
+            if let Some(about) = &front.about {
+                scene.title.clone_from(about);
+                scene.song.clone_from(about);
+                scene.file = Some(front.file.clone());
+            }
             scene.since = front.since;
             scene.usage = front.usage;
             scene.front = true;
@@ -752,6 +767,7 @@ pub(crate) mod tests {
                 aside: Home::Lower,
                 root: None,
                 name: "Game".into(),
+                file: "Game.exe".into(),
                 more: 0,
                 since: 0,
                 g: Some(100),
@@ -1008,6 +1024,8 @@ pub(crate) mod tests {
     pub(crate) fn front() -> Front {
         Front {
             name: "browser".into(),
+            file: "browser.exe".into(),
+            about: None,
             since: 11_644_473_600 * 10_000_000,
             usage: Some(Usage {
                 cpus: Cpus::of(0..32).unwrap(),
@@ -1029,6 +1047,7 @@ pub(crate) mod tests {
         let scene = show(&bench, Status::Running);
         assert!(scene.playing && !scene.front);
         assert_eq!(scene.title, "Game");
+        assert_eq!((scene.song.as_str(), &scene.file), ("Game.exe", &None));
         assert_eq!(scene.usage.unwrap().cpus.to_string(), "0-15");
 
         let mut r = reading();
@@ -1037,6 +1056,20 @@ pub(crate) mod tests {
         let mut scene = show(&bench, Status::Running);
         assert!(!scene.playing && scene.front);
         assert_eq!(scene.title, "browser");
+        assert_eq!((scene.song.as_str(), &scene.file), ("browser.exe", &None));
+        // Once it says what it is, that comes first.
+        let named = Front {
+            about: Some("A Browser".into()),
+            ..front()
+        };
+        let named = BenchView {
+            front: Some(named),
+            ..bench.clone()
+        };
+        let named = show(&named, Status::Running);
+        assert_eq!(named.summary(), "A Browser");
+        assert_eq!(named.song, "A Browser");
+        assert_eq!(named.file.as_deref(), Some("browser.exe"));
         assert_eq!(scene.usage, front().usage);
         scene.time(SystemTime::UNIX_EPOCH + Duration::from_secs(90));
         assert_eq!(scene.played, Some(Duration::from_secs(90)));

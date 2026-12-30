@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ptr::null_mut;
 use std::time::SystemTime;
 
-use corelane_core::meter::{CoreMap, CpuTimes, Front, processor_times, program_name};
-use corelane_core::process::{Details, Image, ProcessError, ProcessKey, System};
+use corelane_core::meter::{CoreMap, CpuTimes, Front, processor_times, program_file, program_name};
+use corelane_core::process::{Details, Image, ProcessError, ProcessKey, System, description};
 use corelane_core::topology::Cpus;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -155,6 +155,8 @@ fn uppermost() -> Option<u32> {
 /// What was read about a program the last time.
 struct Before {
     image: Image,
+    /// What it calls itself. Its file is read once, not with every look.
+    about: Option<String>,
     /// When, in the ticks in which Windows counts.
     taken: u64,
     processors: Vec<CpuTimes>,
@@ -294,13 +296,23 @@ impl Watch {
             }
             None => usage,
         });
+        let about = match (&before, &image) {
+            (Some(before), _) => before.about.clone(),
+            // This is never a main program, whose file is left alone: while
+            // one runs, nobody looks who is in front.
+            (None, Image::Path(path)) => description(path),
+            (None, Image::Name(_)) => None,
+        };
         let front = Front {
             name: program_name(Some(&image)),
+            file: program_file(Some(&image)),
+            about: about.clone(),
             since: key.created,
             usage,
         };
         self.before = Some(Before {
             image,
+            about,
             taken,
             processors,
             times,
@@ -371,6 +383,7 @@ mod tests {
     fn new_processes_count_in_full_and_unknown_ones_make_it_unknown() {
         let key = |pid, created| ProcessKey { pid, created };
         let before = Before {
+            about: None,
             image: Image::Name("a.exe".into()),
             taken: 100,
             processors: Vec::new(),

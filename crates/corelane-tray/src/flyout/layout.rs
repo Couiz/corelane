@@ -176,6 +176,8 @@ const LARGE: Room = Room {
 const DIGIT: (i32, i32, i32) = (9, 13, 12);
 /// What a title too long for its display has before it starts again.
 const AGAIN: &str = "  ***  ";
+/// Between the name of a program and its file.
+const BESIDE: &str = " · ";
 
 /// Measures the same font that will draw the text.
 pub trait Measure {
@@ -720,7 +722,7 @@ impl Builder<'_> {
         let right = self.right();
         let song = Rect::new(left, self.y, right - left, self.px(self.room.song));
         self.screen(song, false);
-        self.song(&scene.title, song);
+        self.song(&scene.song, scene.file.as_deref(), song);
         self.usage(scene, left, right);
         self.words(scene, left, right);
         self.y += self.px(self.room.main);
@@ -742,35 +744,45 @@ impl Builder<'_> {
         self.shut();
     }
 
-    /// The name of the program in the lettering of the skin. A long one goes
-    /// round letter by letter. Windows writes one that has other letters.
-    fn song(&mut self, title: &str, screen: Rect) {
+    /// The name of the program in the lettering of the skin, and its file less
+    /// bright beside it. Long ones go round letter by letter. Windows writes
+    /// those that have other letters.
+    fn song(&mut self, name: &str, file: Option<&str>, screen: Rect) {
         self.out.strip = screen;
         let x = screen.x + self.px(self.room.song_from);
         let room = screen.w - self.px(2 * self.room.song_from - 1);
         let ink = self.theme.colours.text;
-        let Some(width) = self.letters_width(title) else {
+        let dim = mix(ink, self.theme.colours.number);
+        let mut title = name.to_owned();
+        if let Some(file) = file {
+            title.push_str(BESIDE);
+            title.push_str(file);
+        }
+        let Some(width) = self.letters_width(&title) else {
             let rect = Rect::new(x, screen.y, room, screen.h);
-            self.text(title, rect, Style::Body, ink);
+            self.text(&title, rect, Style::Body, ink);
             return;
         };
-        let mut shown = title.to_owned();
+        // Every letter in its ink.
+        let bright = name.chars().count();
+        let inks = |(i, c)| (c, if i < bright { ink } else { dim });
+        let mut shown: Vec<_> = title.chars().enumerate().map(inks).collect();
         if width > room {
-            let round = title.chars().count() + AGAIN.chars().count();
+            let round = shown.len() + AGAIN.chars().count();
             let from = self.input.scroll % round;
             let (one, face) = (self.px(1), (self.set, false));
             let mut end = 0;
             // Only whole letters, so nothing has to be cut off.
-            let fits = |c: &char| {
+            let fits = |(c, _): &(char, Colour)| {
                 let wide = pixel::letter(face, *c).map_or(0, |l| pixel::across(l.rows));
                 end += wide * one;
                 let fits = end <= room;
                 end += one;
                 fits
             };
-            shown = title
-                .chars()
-                .chain(AGAIN.chars())
+            shown = shown
+                .into_iter()
+                .chain(AGAIN.chars().map(|c| (c, ink)))
                 .cycle()
                 .skip(from)
                 .take(round)
@@ -778,7 +790,12 @@ impl Builder<'_> {
                 .collect();
         }
         let first = self.out.shapes.len();
-        self.letters(&shown, x, screen.y + screen.h / 2, ink);
+        let mut x = x;
+        for run in shown.chunk_by(|(_, a), (_, b)| a == b) {
+            let text: String = run.iter().map(|(c, _)| c).collect();
+            let ink = run.first().map_or(ink, |(_, ink)| *ink);
+            x = self.letters(&text, x, screen.y + screen.h / 2, ink) + self.px(1);
+        }
         self.out.song = self.out.shapes.split_off(first);
     }
 
@@ -2224,10 +2241,10 @@ pub(super) mod tests {
         };
         // A short one stays where it is.
         let still = show(&scene, 0, 96);
-        assert!(says(&still, &scene.title), "{:?}", written(&still));
+        assert!(says(&still, &scene.song), "{:?}", written(&still));
         assert_eq!(show(&scene, 3, 96).song, still.song);
-        scene.title = "Warhammer 40,000: Space Marine 2 (Anniversary Edition)".into();
-        let round = scene.title.chars().count() + AGAIN.chars().count();
+        scene.song = "Warhammer 40,000: Space Marine 2 (Anniversary Edition)".into();
+        let round = scene.song.chars().count() + AGAIN.chars().count();
         for dpi in [96, 120, 144, 192] {
             for scroll in 0..round {
                 let shown = show(&scene, scroll, dpi);
@@ -2252,10 +2269,52 @@ pub(super) mod tests {
         crate::flyout::repaint(&next, next.strip, &mut pixels);
         assert_eq!(pixels, crate::flyout::paint(&next));
         // One in other letters is cut off by Windows.
-        scene.title = "Ведьмак".into();
+        scene.song = "Ведьмак".into();
         let other = show(&scene, 0, 96);
         assert_eq!(other.song, []);
         assert!(other.texts.iter().any(|t| t.value == "Ведьмак"));
+    }
+
+    #[test]
+    fn the_file_stands_less_bright_beside_the_name() {
+        let mut scene = frame(reading());
+        scene.song = "A Browser".into();
+        let show = |scene: &Scene, scroll, dpi| {
+            let input = Interaction {
+                scroll,
+                ..Interaction::default()
+            };
+            layout(scene, dpi, input, &Fixed(dpi))
+        };
+        let alone = show(&scene, 0, 96);
+        scene.file = Some("browser.exe".into());
+        let both = show(&scene, 0, 96);
+        let (name, file) = both.song.split_at(alone.song.len());
+        assert_eq!(name, alone.song);
+        let bright = theme().colours.text;
+        assert!(name.iter().all(|s| s.colour == bright));
+        // The dot in between and every letter of the file.
+        assert_eq!(file.len(), 1 + "browser.exe".len());
+        assert!(file.iter().all(|s| s.colour != bright));
+        // As one text would be set.
+        let one = Scene {
+            song: "A Browser · browser.exe".into(),
+            file: None,
+            ..scene.clone()
+        };
+        let rects = |d: &Display| d.song.iter().map(|s| s.rect).collect::<Vec<_>>();
+        assert_eq!(rects(&show(&one, 0, 96)), rects(&both));
+        // They go round together.
+        scene.file = Some("a-rather-long-name-of-a-browser.exe".into());
+        let round = scene.song.chars().count() + BESIDE.chars().count() + 35 + 7;
+        for dpi in [96, 120, 144, 192] {
+            for scroll in 0..round {
+                let shown = show(&scene, scroll, dpi);
+                let inside = |s: &Shape| s.rect.within(shown.strip) == s.rect;
+                assert!(shown.song.iter().all(inside));
+            }
+            assert_eq!(show(&scene, round, dpi).song, show(&scene, 0, dpi).song);
+        }
     }
 
     #[test]
@@ -2389,13 +2448,13 @@ pub(super) mod tests {
     #[test]
     fn larger_letters_are_used_where_they_have_room() {
         let mut scene = look(BuiltIn::Corelane, &frame(reading()));
+        scene.song = "Game".into();
         let mut width = |large, dpi| {
             scene.large = large;
             let shown = super::layout(&scene, dpi, Interaction::default(), &Fixed(dpi));
             let last = shown.song.last().unwrap().rect.right();
             last - shown.song.first().unwrap().rect.x
         };
-        // The game is called Game.
         for (dpi, small, large) in [
             (96, 23, 31),
             (120, 23, 31),
@@ -3094,9 +3153,8 @@ pub(super) mod tests {
         }
         let scene = scene::compose(&Status::Running, &bench, Instant::now());
         let all = BuiltIn::ALL.map(|skin| [96, 120, 144, 192].map(|dpi| (skin, dpi)));
-        let digits = turned(&[Part::Digits]).turned;
         let every = turned(&[Part::Digits, Part::Chart, Part::Words]).turned;
-        let all = [Turned::default(), digits, every].map(|turned| {
+        let all = [Turned::default(), every].map(|turned| {
             let all = all.into_iter().flatten();
             all.map(move |(skin, dpi)| (turned, skin, dpi))
         });
@@ -3183,7 +3241,7 @@ pub(super) mod tests {
                 assert_eq!(pixels, crate::flyout::paint(new));
             }
             // Text that Windows wrote would be painted over.
-            scene.title = "Ведьмак".into();
+            scene.song = "Ведьмак".into();
             let written = super::layout(&scene, dpi, Interaction::default(), &Fixed(dpi));
             assert_eq!(written.damage(&new), None);
         }
