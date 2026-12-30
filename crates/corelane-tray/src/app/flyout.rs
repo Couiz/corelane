@@ -687,14 +687,10 @@ impl Flyout {
     }
 
     /// Takes hold of the window at the pointer.
-    fn grab(&self, frame: &Frame) {
-        if let Some(at) = cursor() {
-            let bounds = frame.bounds.get();
-            let grip = (at.x - bounds.x, at.y - bounds.y);
-            self.grip.set(Some(grip));
-            // SAFETY: the popup is this thread's own.
-            unsafe { SetCapture(self.window.get()) };
-        }
+    fn grab(&self, at: (i32, i32)) {
+        self.grip.set(Some(at));
+        // SAFETY: the popup is this thread's own.
+        unsafe { SetCapture(self.window.get()) };
     }
 
     /// Moves the window along with the pointer that holds it.
@@ -1185,11 +1181,15 @@ impl App {
                 // A display can be clicked, and the window pulled by it.
                 let loose = |key: &Pressed| matches!(key.action, Action::Turn(_));
                 if on.as_ref().is_none_or(loose) {
-                    popup.grab(&frame);
+                    popup.grab(at);
                 }
                 popup.pressed.replace(on);
             }
-            WM_CAPTURECHANGED => popup.grip.set(None),
+            // Another window has the mouse now, and hears it let go.
+            WM_CAPTURECHANGED => {
+                popup.grip.set(None);
+                popup.pressed.replace(None);
+            }
             WM_MOUSEMOVE if popup.grip.get().is_some() => {
                 // Let go where a window in the background does not hear it.
                 let grip = popup.grip.get()?;
@@ -1220,8 +1220,9 @@ impl App {
                 // It may have gone far without a message on the way.
                 let grip = popup.grip.get();
                 let slight = grip.is_none_or(|grip| frame.slight(grip, at));
-                popup.release();
+                // Before the mouse is let go of, which forgets it.
                 let before = popup.pressed.take();
+                popup.release();
                 let same = |key: &Pressed| slight && pressed().as_ref() == Some(key);
                 if let Some(key) = before.filter(same) {
                     self.activate(key.action, key.wanted);
