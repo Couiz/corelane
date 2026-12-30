@@ -1194,10 +1194,12 @@ impl App {
                 Back::Start(Err(why)) => self.not_started(why),
                 Back::Reload(Ok(config), by) => {
                     let hotkeys = *config.hotkeys();
+                    let rules = Arc::new(config.clone());
                     // The hotkeys go with the configuration that is in
                     // use: not with one that was turned down.
                     if self.ask(by, |remote| remote.reload(config)) {
                         self.bind(hotkeys);
+                        self.shared.bench().rules = Some(rules);
                     }
                 }
                 Back::Reload(Err(why), by) => {
@@ -1247,6 +1249,7 @@ impl App {
             let mut bench = self.shared.bench();
             bench.view.reset_requests();
             bench.map = map;
+            bench.rules = Some(Arc::new(config.clone()));
             bench.roster = corelane_core::engine::Roster::default();
             bench.reset = true;
         }

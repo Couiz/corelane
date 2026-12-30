@@ -3,8 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ptr::null_mut;
+use std::sync::Arc;
 use std::time::SystemTime;
 
+use corelane_core::config::Config;
 use corelane_core::meter::{CoreMap, CpuTimes, Front, processor_times, program_file, program_name};
 use corelane_core::process::{Details, Image, ProcessError, ProcessKey, System, description};
 use corelane_core::topology::Cpus;
@@ -213,9 +215,29 @@ pub(super) struct Watch {
     /// Counts the looks.
     round: u32,
     before: Option<Before>,
+    /// The rules in use, which say what a main program is.
+    rules: Option<Arc<Config>>,
+}
+
+/// The file a program may be asked for what it calls itself. There is none
+/// for one that has a main rule: corelane leaves those alone, and does not
+/// open their files for a nicer name either. The engine tells of a main
+/// program a moment after it was started, when its window may be in front
+/// already, so this goes by the rules.
+fn open_to_us<'a>(rules: Option<&Config>, image: &'a Image) -> Option<&'a str> {
+    let rule = rules?.rule_for(image);
+    match image {
+        Image::Path(path) if !rule.is_some_and(|rule| rule.main) => Some(path),
+        _ => None,
+    }
 }
 
 impl Watch {
+    /// Goes by these rules from now on.
+    pub(super) fn obey(&mut self, rules: Option<Arc<Config>>) {
+        self.rules = rules;
+    }
+
     /// The program in front now, and whether this is the first look at it,
     /// which cannot say how much it uses.
     pub(super) fn look(&mut self, map: &CoreMap) -> Option<(Front, bool)> {
@@ -296,12 +318,9 @@ impl Watch {
             }
             None => usage,
         });
-        let about = match (&before, &image) {
-            (Some(before), _) => before.about.clone(),
-            // This is never a main program, whose file is left alone: while
-            // one runs, nobody looks who is in front.
-            (None, Image::Path(path)) => description(path),
-            (None, Image::Name(_)) => None,
+        let about = match &before {
+            Some(before) => before.about.clone(),
+            None => open_to_us(self.rules.as_deref(), &image).and_then(description),
         };
         let front = Front {
             name: program_name(Some(&image)),
@@ -336,7 +355,10 @@ impl Watch {
     /// Forgets everything: nobody looks.
     pub(super) fn rest(&mut self) {
         if self.process.is_some() || !self.known.is_empty() {
-            *self = Self::default();
+            *self = Self {
+                rules: self.rules.take(),
+                ..Self::default()
+            };
         }
     }
 }
@@ -348,6 +370,37 @@ mod tests {
     use corelane_core::topology;
 
     use super::*;
+
+    #[test]
+    fn the_file_of_a_main_program_is_left_alone() {
+        let rules = Config::parse(
+            r#"
+            schema = 1
+
+            [[rule]]
+            name = "launcher.exe"
+            cores = "all"
+
+            [[rule]]
+            path = "C:/Games/**"
+            cores = "all"
+            main = true
+            "#,
+        );
+        let rules = rules.unwrap();
+        let asked = |rules, path: &str| {
+            let image = Image::Path(path.into());
+            open_to_us(rules, &image).is_some()
+        };
+        assert!(!asked(Some(&rules), r"C:\Games\one\game.exe"));
+        assert!(asked(Some(&rules), r"C:\Tools\editor.exe"));
+        // The first rule that matches decides, as it does for placing.
+        assert!(asked(Some(&rules), r"C:\Games\one\launcher.exe"));
+        // Nor is any file opened before the rules are known.
+        assert!(!asked(None, r"C:\Tools\editor.exe"));
+        let bare = Image::Name("vmmemWSL".into());
+        assert_eq!(open_to_us(Some(&rules), &bare), None);
+    }
 
     #[test]
     fn a_program_is_measured_from_the_second_look_on() {

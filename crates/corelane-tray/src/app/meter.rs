@@ -7,6 +7,7 @@ use std::sync::{Arc, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use corelane_core::config::Config;
 use corelane_core::engine::{Member, Roster};
 use corelane_core::meter::{
     Busiest, Busy, CoreMap, CpuTimes, Front, Load, Reading, Sampler, Tick, processor_times,
@@ -106,6 +107,8 @@ pub(super) enum Bars {
 pub(super) struct Bench {
     pub(super) view: BenchView,
     pub(super) roster: Roster,
+    /// The configuration in use.
+    pub(super) rules: Option<Arc<Config>>,
     /// The roster that came in during a pause, for when it is over.
     held: Option<Roster>,
     pub(super) map: Option<CoreMap>,
@@ -496,6 +499,7 @@ fn run(shared: &Shared) {
         let mut gone = bench.kept();
         let open = bench.bars == Bars::Moving;
         let others = bench.others;
+        programs.watch.obey(bench.rules.clone());
         if std::mem::take(&mut bench.unseen) {
             programs.rest();
         }
