@@ -15,7 +15,7 @@ Recent activity shows a line such as `game.exe (25116): CPUs 0-15 (rule on line 
 - **No rule matches it.** Find the name of its executable in Task Manager (the **Details** tab, while the game runs) and give it a rule: `name = "game.exe"`.
 - **Another rule matches it first.** Rules are tried from top to bottom and the first match decides. Move the rule for the game up.
 - **Its launcher was gone too soon.** A game rule covers what the game starts, but not if the launcher exits the moment it has started the real executable. Give that executable a rule of its own.
-- **corelane has not read your change.** After saving, choose **Reload configuration**.
+- **corelane has not read your change.** It reads the file by itself within a few seconds after you save it, unless there is a mistake in it: **LOGS** on the core map says in which line.
 
 Then check the file with `.\corelane validate`.
 
@@ -58,7 +58,7 @@ A program with a rule of its own is never moved as background, and `cores = "all
 
 ### A hotkey does nothing
 
-Another program has that key combination: corelane's menu shows the hotkeys it did get next to Pause and Reload. Choose another combination under [`[hotkeys]`](configuration.md#hotkeys), then **Reload configuration**.
+Another program has that key combination: corelane's menu shows the hotkeys it did get next to Pause and Reload. Choose another combination under [`[hotkeys]`](configuration.md#hotkeys) and save.
 
 Hotkeys also work only for corelane in the notification area, not for `corelane run`, and only while it is running or paused: while the icon is a square, the keys are back with your other programs.
 

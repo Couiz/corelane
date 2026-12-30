@@ -10,6 +10,7 @@ All skins have the same windows, contents and keys in the same order. One look f
 | CORELANE | State sign and load of the whole processor, main program, program in front or state as the song title, what it takes of its threads and their numbers, glowing words main program or in focus, all bars once more under the digits, keys, reason if any |
 | One per bank | Mean load in digits, bars with a gold scale, numbers of the cores with whose they are, Extra marks |
 | ALERT | Only with a repair, or while one has failed: what is wrong, the repair as a silver button with a green lamp, and why it failed |
+| LOGS | Only while its key is on: time and text of what went wrong and of when the configuration was read, newest first, at most ten lines |
 
 The parts of Classic. The corelane skin has the same measures, without what its switches turn off. With larger letters, displays, keys, rows and what is free around words grow too:
 
@@ -56,7 +57,9 @@ The verdict is not on the map, where it helped nobody: KEPT, the reasons for non
 
 Tray states supply “No main program”, “Paused”, “Stopped” with reason. “Paused” keeps the bars, without game, share, marks or verdict: nothing is placed, so nothing is judged. The icon keeps its pause pillars. Single group gets “All cores”.
 
-Keys do only what the menu does in the same state: ▶ Resume or Start, ⏸ Pause or Resume, ⏏ Edit. Reload is only in the menu and on a hotkey: it is needed after an edit alone, and beside moving bars it looks as if it refreshed them. CORES hides the banks until the tray ends. The pin beside the cross is always on top, which Winamp has as the A beside its clock. It hides nothing and starts nothing, so it is with the cross, which is about the window too. It has the colour of a lit lamp while pinned. No seek bar, volume, stop, previous or next: they would do nothing.
+Keys do only what the menu does in the same state: ▶ Resume or Start, ⏸ Pause or Resume, ⏏ Edit. Reload is only in the menu and on a hotkey: a saved configuration is read by itself, and beside moving bars it looks as if it refreshed them. CORES hides the banks until the tray ends. LOGS shows its window until then. Its lamp has the color of an alert while something went wrong that was not seen, so a problem in the configuration does not take room on the map by itself. Programs that could not be placed are not told there: Windows refuses some of them every time they start, and they would push out everything else. The log has them.
+
+A thread asks every two seconds when the configuration was written and how large it is. It opens nothing, and works for a folder on a server too. A change counts once the file stays the same for a fifth of a second. The pin beside the cross is always on top, which Winamp has as the A beside its clock. It hides nothing and starts nothing, so it is with the cross, which is about the window too. It has the colour of a lit lamp while pinned. No seek bar, volume, stop, previous or next: they would do nothing.
 
 Pinned: stays on deactivation, kept in place until the tray ends, pulled by anything that is no key, drawn to screen and work-area edges within 10 px, clamped to the monitor, growing away from the nearer edge. Never takes the keyboard. While a process of a running game is in front it is raised four times a second, lets clicks through (WS_EX_TRANSPARENT) and leaves the icon at one change a second. Nothing is injected into the game or read from it.
 

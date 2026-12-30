@@ -401,6 +401,16 @@ pub fn problems(name: &str, errors: &[ConfigError]) -> String {
     out
 }
 
+/// The first problem of a file on one line, and how many more there are.
+#[must_use]
+pub fn first_problem(errors: &[ConfigError]) -> String {
+    let first = errors.first().map(ToString::to_string).unwrap_or_default();
+    match total(errors).saturating_sub(1) {
+        0 => first,
+        more => format!("{first} (and {more} more)"),
+    }
+}
+
 /// How many problems a file has, counting the ones that were left out of the
 /// list because there were too many.
 fn total(errors: &[ConfigError]) -> usize {
@@ -953,6 +963,10 @@ mod tests {
         assert_eq!(listed.lines().count(), 102);
         assert!(listed.contains("my.toml: line 101, column 1: 150 more problems are not listed\n"));
         assert!(listed.ends_with("250 problems found; nothing in this file would be applied\n"));
+        let first = first_problem(&errors);
+        assert!(first.starts_with("line 1, column 1: "), "{first}");
+        assert!(first.ends_with(" (and 249 more)"), "{first}");
+        assert_eq!(first_problem(&errors[..1]), errors[0].to_string());
     }
 
     /// Reads a configuration file, giving up once it is larger than any

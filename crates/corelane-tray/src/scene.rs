@@ -405,6 +405,7 @@ pub struct Bank {
 
 /// All the data to display for one frame.
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)] // Each says something of its own.
 pub struct Scene {
     /// Status for the static looks.
     pub status: Status,
@@ -416,6 +417,11 @@ pub struct Scene {
     pub large: bool,
     /// What is wrong with the file of the skin.
     pub flaw: Option<String>,
+    /// What the window LOGS tells while it is open, the newest first: when,
+    /// what, and whether something went wrong.
+    pub logs: Vec<(String, String, bool)>,
+    /// Whether something went wrong that nobody has seen there.
+    pub unseen: bool,
     /// First line.
     pub title: String,
     /// What the map has for it: a program by what it calls itself or, if that
@@ -630,6 +636,8 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
         look: *BuiltIn::default().look(),
         large: true,
         flaw: None,
+        logs: Vec::new(),
+        unseen: false,
         title: title.into(),
         song: title.into(),
         file: None,

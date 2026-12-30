@@ -32,6 +32,7 @@
 mod flyout;
 mod front;
 mod meter;
+mod saved;
 mod skins;
 mod unelevated;
 
@@ -77,6 +78,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_NULL, WM_QUERYENDSESSION, WM_TIMER, WNDCLASSEXW,
 };
 
+use crate::logs::Logs;
 use crate::model::{
     self, Action, Board, Chosen, Entry, Notice, Parting, Press, Registrar, Status, Step, Throttle,
 };
@@ -145,6 +147,8 @@ enum By {
     /// With a hotkey: whoever asked is looking at something else, most
     /// likely a game, and a message put in front of it would be in the way.
     Key,
+    /// By saving the configuration: whoever did is looking at an editor.
+    Save,
 }
 
 /// What kind of news a message is.
@@ -206,6 +210,10 @@ struct Shared {
     bench_wake: Condvar,
     /// The log, until the last line was said.
     log: Mutex<Option<Lines>>,
+    /// What the window LOGS of the core map tells.
+    logs: Mutex<Logs>,
+    /// Whether the configuration was saved and nobody has read it since.
+    saved: AtomicBool,
     /// The window to wake when something changes; null before there is
     /// one, and after it stopped listening.
     window: AtomicPtr<core::ffi::c_void>,
@@ -268,6 +276,22 @@ impl Shared {
         }
     }
 
+    fn logs(&self) -> std::sync::MutexGuard<'_, Logs> {
+        self.logs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Has the window LOGS tell something, and not the log.
+    fn record(&self, what: &str, trouble: bool) {
+        self.logs().add(logfile::stamp(), what, trouble);
+        self.wake();
+    }
+
+    /// Adds what went wrong to the log, and has the window LOGS tell it.
+    fn trouble(&self, what: &str) {
+        self.say(what);
+        self.record(what, true);
+    }
+
     /// Waits for the log to be written, but not for long. Nothing can be
     /// said after this. What is not written by then is written all the
     /// same, if the program lives long enough: the thread that writes
@@ -289,24 +313,47 @@ fn config_file() -> Result<PathBuf, String> {
     paths::config_file().map_err(text::no_settings_folder)
 }
 
+/// Why there is nothing to serve with.
+struct Unread {
+    /// All there is to say.
+    whole: String,
+    /// The same on one line, without the path of the file.
+    brief: String,
+}
+
+impl From<String> for Unread {
+    fn from(why: String) -> Self {
+        Self {
+            brief: why.clone(),
+            whole: why,
+        }
+    }
+}
+
 /// Reads the person's configuration, or says why it cannot be used.
 ///
 /// This reads a file from the person's folders, and takes as long as that
 /// takes: it is not for the window's thread.
-fn load() -> Result<Config, String> {
+fn load() -> Result<Config, Unread> {
     let path = config_file()?;
     let text = match config::read_own(&path) {
         Ok(text) => text,
         Err(ReadError::NotFound) => {
-            return Err(format!(
-                "there is no configuration yet. Run `corelane init` in a terminal that is not \
-                 elevated, then choose Start from this menu. It will be {}",
-                path.display()
-            ));
+            return Err(Unread {
+                whole: format!(
+                    "there is no configuration yet. Run `corelane init` in a terminal that is \
+                     not elevated. It will be {}",
+                    path.display()
+                ),
+                brief: "there is no configuration yet".to_owned(),
+            });
         }
-        Err(error) => return Err(text::unreadable(&path, &error)),
+        Err(error) => return Err(text::unreadable(&path, &error).into()),
     };
-    Config::parse(&text).map_err(|problems| text::problems(&path.display().to_string(), &problems))
+    Config::parse(&text).map_err(|problems| Unread {
+        whole: text::problems(&path.display().to_string(), &problems),
+        brief: text::first_problem(&problems),
+    })
 }
 
 /// What a thread is sent away to do, so that the window's thread does not
@@ -331,8 +378,8 @@ enum Errand {
 
 /// What came of an errand.
 enum Back {
-    Start(Result<(Config, Topology), String>),
-    Reload(Result<Config, String>, By),
+    Start(Result<(Config, Topology), Unread>),
+    Reload(Result<Config, Unread>, By),
     /// Something was opened.
     Opened {
         /// The skin that was made for it, if one was, and how many times one
@@ -418,7 +465,7 @@ fn recover(shared: &Shared) {
     match recovered {
         // Another corelane has the record, and looks after it.
         Ok(Recovered::Done { left: 0 } | Recovered::InUse) => {}
-        Ok(Recovered::Done { left }) => shared.say(&left_on_record(left)),
+        Ok(Recovered::Done { left }) => shared.trouble(&left_on_record(left)),
         Err(error) => shared.say(&format!(
             "error: what an earlier corelane may have left changed could not be seen to: {error}"
         )),
@@ -486,14 +533,17 @@ fn serve(config: Config, topology: &Topology, inbox: &Inbox, shared: &Shared) ->
                 shared.bench_wake.notify_one();
                 shared.wake();
                 if let Some(why) = failure {
-                    shared.say(&format!("Not confirmed: {why}"));
+                    shared.trouble(&format!("Not confirmed: {why}"));
                 }
             }
+            run::Report::Ready { .. } => shared.record("corelane is running", false),
+            run::Report::Reloaded => shared.record("the configuration was read again", false),
             _ => {}
         }
     });
     for error in &served.errors {
         shared.say(&format!("error: {error}"));
+        shared.record(&error.to_string(), true);
     }
     let why = match served.errors.first() {
         None => {
@@ -503,7 +553,7 @@ fn serve(config: Config, topology: &Topology, inbox: &Inbox, shared: &Shared) ->
         Some(error) => error.to_string(),
     };
     if served.left > 0 {
-        shared.say(&left_on_record(served.left));
+        shared.trouble(&left_on_record(served.left));
     }
     shared.set(Status::Stopped(why));
     served
@@ -724,6 +774,8 @@ struct App {
     away: Cell<bool>,
     /// The same for errands about skins, which go by themselves.
     away_for_skins: Cell<bool>,
+    /// Keeps the thread that follows the configuration.
+    saves: RefCell<Option<Sender<()>>>,
     /// The hotkeys Windows has given this window. They are had while
     /// corelane serves and given back when it has stopped.
     bound: Cell<Hotkeys>,
@@ -799,6 +851,19 @@ impl App {
         scene.look = self.skins.look();
         scene.large = self.skins.large();
         scene.flaw = self.skins.flaw();
+        {
+            let mut logs = self.shared.logs();
+            if open && self.flyout.shows_logs() {
+                logs.see();
+                let now = logfile::stamp();
+                let told = |entry: &crate::logs::Entry| {
+                    let when = entry.when(&now).to_owned();
+                    (when, entry.text.clone(), entry.trouble)
+                };
+                scene.logs = logs.entries().map(told).collect();
+            }
+            scene.unseen = logs.unseen();
+        }
         self.watch_skin();
         scene.time(SystemTime::now());
         let mut spectrum = self.spectrum.borrow_mut();
@@ -983,6 +1048,9 @@ impl App {
                 self.shared.say(text);
                 self.notify(text);
             }
+            // The open map tells it with the lamp of its key LOGS.
+            By::Save if self.flyout.is_open() => {}
+            By::Save => self.notify(text),
         }
     }
 
@@ -1081,6 +1149,7 @@ impl App {
         }
         self.back();
         self.skins_back();
+        self.read_saved();
         self.changed();
     }
 
@@ -1132,7 +1201,7 @@ impl App {
         let (bound, refused) = model::rebind(&asked, &mut Windows(self.window));
         self.bound.set(bound);
         for hotkey in refused {
-            self.shared.say(&format!(
+            self.shared.trouble(&format!(
                 "the hotkey {hotkey} could not be had; another program may have it"
             ));
         }
@@ -1180,7 +1249,7 @@ impl App {
             self.away(for_skins).set(false);
             let why = format!("could not start a thread: {error}");
             if start {
-                self.not_started(why);
+                self.not_started(why.clone(), &why);
             } else {
                 self.complain(by, &format!("{why}."));
             }
@@ -1196,7 +1265,7 @@ impl App {
                     self.bind(*config.hotkeys());
                     self.serve(config, topology);
                 }
-                Back::Start(Err(why)) => self.not_started(why),
+                Back::Start(Err(why)) => self.not_started(why.whole, &why.brief),
                 Back::Reload(Ok(config), by) => {
                     let hotkeys = *config.hotkeys();
                     let rules = Arc::new(config.clone());
@@ -1208,11 +1277,14 @@ impl App {
                     }
                 }
                 Back::Reload(Err(why), by) => {
+                    let Unread { whole: why, brief } = why;
                     self.shared
                         .say(&format!("the configuration was not read again: {why}"));
+                    let brief = format!("configuration not read: {brief}");
+                    self.shared.record(&brief, true);
                     let lines = match by {
                         By::Menu => MOST_LINES,
-                        By::Key => 2,
+                        By::Key | By::Save => 2,
                     };
                     self.complain(
                         by,
@@ -1236,8 +1308,9 @@ impl App {
         }
     }
 
-    fn not_started(&self, why: String) {
+    fn not_started(&self, why: String, brief: &str) {
         self.shared.say(&format!("not started: {why}"));
+        self.shared.record(&format!("not started: {brief}"), true);
         self.shared.set(Status::Stopped(why));
     }
 
@@ -1269,7 +1342,10 @@ impl App {
                 *self.remote.borrow_mut() = Some(remote);
                 *self.serving.borrow_mut() = Some(thread);
             }
-            Err(error) => self.not_started(format!("could not start a thread: {error}")),
+            Err(error) => {
+                let why = format!("could not start a thread: {error}");
+                self.not_started(why.clone(), &why);
+            }
         }
     }
 
@@ -1303,6 +1379,7 @@ impl App {
             return;
         }
         self.flyout.destroy();
+        self.saves.replace(None);
         self.shared.bench().mode = meter::Mode::Stop;
         self.shared.bench_wake.notify_one();
         let remote = self.remote.borrow_mut().take();
@@ -1572,6 +1649,8 @@ pub fn run() -> ExitCode {
         bench: Mutex::default(),
         bench_wake: Condvar::new(),
         log: Mutex::new(Some(log)),
+        logs: Mutex::default(),
+        saved: AtomicBool::new(false),
         window: AtomicPtr::new(null_mut()),
         news: AtomicBool::new(false),
         data,
@@ -1611,6 +1690,7 @@ pub fn run() -> ExitCode {
         errands: channel(),
         away: Cell::new(false),
         away_for_skins: Cell::new(false),
+        saves: RefCell::new(None),
         bound: Cell::new(Hotkeys::default()),
         placed: Cell::new(false),
         remakes: Cell::new(Throttle::new(REMAKE_APART)),
@@ -1629,6 +1709,7 @@ pub fn run() -> ExitCode {
         let app = unsafe { &*app };
         app.show();
         app.skins.read_first(&app.shared);
+        app.saves.replace(saved::follow(&app.shared));
         app.send(Errand::Start);
     }
 

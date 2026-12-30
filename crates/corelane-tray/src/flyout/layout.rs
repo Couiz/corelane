@@ -14,9 +14,10 @@ use std::time::Duration;
 
 /// Every title bar, for the test that looks for missing letters.
 #[cfg(test)]
-pub(super) const TITLES: [&str; 7] = [
+pub(super) const TITLES: [&str; 8] = [
     NAME,
     ALERT,
+    LOGS,
     "V-CACHE CORES",
     "FREQ CORES",
     "P CORES",
@@ -25,6 +26,11 @@ pub(super) const TITLES: [&str; 7] = [
 ];
 const NAME: &str = "CORELANE";
 const ALERT: &str = "ALERT";
+const LOGS: &str = "LOGS";
+/// What that window says when there is nothing to tell.
+const NOTHING: &str = "Nothing yet";
+/// Most lines it has.
+const MOST_LINES: i32 = 10;
 /// Whose cores the numbers of a row are, in the words of the configuration
 /// and of the lamps.
 const ON_MAIN: &str = "MAIN";
@@ -187,6 +193,7 @@ pub trait Measure {
 
 /// Local state of the open window.
 #[derive(Clone, Copy, Debug, Default)]
+#[allow(clippy::struct_excessive_bools)] // Each is a choice of its own.
 pub struct Interaction {
     /// What is under the pointer.
     pub hover: Option<Action>,
@@ -196,6 +203,8 @@ pub struct Interaction {
     pub pinned: bool,
     /// Whether the banks are hidden.
     pub hide_cores: bool,
+    /// Whether what went wrong is shown.
+    pub logs: bool,
     /// What the displays show.
     pub turned: Turned,
     /// Whether the screen has no room for them.
@@ -210,6 +219,7 @@ impl Interaction {
         Self {
             pinned: self.pinned,
             hide_cores: self.hide_cores,
+            logs: self.logs,
             turned: self.turned,
             ..Self::default()
         }
@@ -326,6 +336,9 @@ pub fn layout(scene: &Scene, dpi: u32, input: Interaction, measure: &dyn Measure
     }
     if scene.repair.is_some() || scene.failure.is_some() {
         b.alert(scene);
+    }
+    if input.logs {
+        b.logs(scene);
     }
     b.out.height = b.y;
     // Last in tab order: what the panel offers comes first.
@@ -1258,21 +1271,39 @@ impl Builder<'_> {
         // What can be hidden.
         let shown = !scene.banks.is_empty();
         let cramped = self.input.cramped;
-        let lamp = self.led_ink(shown && !self.input.hide_cores && !cramped);
-        let (lit, before, after) = self.room.switch_in;
-        let before = self.px(before);
-        let width = before + self.caption_width(CORES) + self.px(after);
+        let cores = self.led_ink(shown && !self.input.hide_cores && !cramped);
+        let logs = match self.input.logs {
+            // Something went wrong, and nobody has looked.
+            false if scene.unseen => self.theme.colours.alert,
+            open => self.led_ink(open),
+        };
+        let right = self.right();
+        let left = right - self.switch_width(CORES);
+        let gap = self.px(self.room.above_keys);
+        self.switch(LOGS, left - gap, (Action::Logs, true), logs);
+        self.switch(CORES, right, (Action::Cores, shown && !cramped), cores);
+        self.y += height;
+    }
+
+    fn switch_width(&self, name: &str) -> i32 {
+        let (_, before, after) = self.room.switch_in;
+        self.px(before) + self.caption_width(name) + self.px(after)
+    }
+
+    /// A key with a word and a lamp in this colour, which ends at `right`.
+    fn switch(&mut self, name: &str, right: i32, (action, works): (Action, bool), lamp: Colour) {
+        let (lit, before, _) = self.room.switch_in;
+        let width = self.switch_width(name);
         let rect = Rect::new(
-            self.right() - width,
+            right - width,
             self.y + self.px(2),
             width,
             self.px(self.room.switch),
         );
-        let ink = self.press(rect, Action::Cores, false, shown && !cramped);
+        let ink = self.press(rect, action, false, works);
         let center = rect.y + rect.h / 2;
         self.led(rect.x + self.px(lit), center, lamp);
-        self.caption(CORES, rect.x + before, center, ink);
-        self.y += height;
+        self.caption(name, rect.x + self.px(before), center, ink);
     }
 
     /// A key that does something if it works. Returns the ink for its face.
@@ -1733,6 +1764,58 @@ impl Builder<'_> {
         self.shut();
     }
 
+    /// What went wrong and when the configuration was read, the newest first
+    /// and as many as there is room for, with the time in front.
+    fn logs(&mut self, scene: &Scene) {
+        self.open(LOGS, self.theme.colours.title, (6, 5));
+        let left = self.px(self.room.left);
+        let inner = self.px(self.room.inner);
+        let end = self.right() - self.px(self.room.end);
+        let (above, around) = self.room.lines;
+        let (above, around) = (self.px(above), self.px(around));
+        let line = self.line();
+        // The texts start below each other.
+        let times = scene.logs.iter().map(|(when, ..)| self.caption_width(when));
+        let from = inner + times.max().unwrap_or_default() + self.px(8);
+        let mut rows = Vec::new();
+        let mut high = 0;
+        for (when, what, trouble) in &scene.logs {
+            let short = self.letters_width(what).is_some_and(|w| w <= end - from);
+            let (lines, height) = if short {
+                (Some(vec![what.clone()]), line)
+            } else {
+                self.wrap(what, end - from, 5)
+            };
+            if high + height > MOST_LINES * line {
+                break;
+            }
+            rows.push((when, what, *trouble, lines, high, height));
+            high += height;
+        }
+        let top = self.y + above;
+        let screen = Rect::new(left, self.y, self.right() - left, high.max(line) + around);
+        self.screen(screen, false);
+        if rows.is_empty() {
+            let ink = self.theme.colours.scale;
+            self.letters(NOTHING, inner, top + line / 2, ink);
+        }
+        for (when, what, trouble, lines, down, height) in rows {
+            let y = top + down;
+            // Level with the first line, whoever writes that.
+            let first = if lines.is_some() { line } else { self.px(14) };
+            self.caption(when, inner, y + first / 2, self.theme.colours.scale);
+            let ink = if trouble {
+                self.theme.colours.alert
+            } else {
+                self.theme.colours.text
+            };
+            let rect = Rect::new(from, y, end - from, height);
+            self.paragraph(what, lines, rect, ink);
+        }
+        self.y = screen.bottom();
+        self.shut();
+    }
+
     /// A key with its lamp, as wide as its words.
     fn button(&mut self, repair: &Repair) {
         let action = Action::Fix;
@@ -1903,13 +1986,18 @@ pub(super) mod tests {
         assert_eq!(panel(&frame(r)).height, 200);
         let (play, pause, open) = (Action::Play, Action::Pause, Action::Open);
         let (pin, close) = (Action::Pin, Action::Close);
+        let logs = Action::Logs;
         for (status, height, wanted) in [
-            (Status::Starting, 98, vec![pause, open, pin, close]),
-            (Status::Paused, 98, vec![play, pause, open, pin, close]),
+            (Status::Starting, 98, vec![pause, open, logs, pin, close]),
+            (
+                Status::Paused,
+                98,
+                vec![play, pause, open, logs, pin, close],
+            ),
             (
                 Status::Stopped("Problem".into()),
                 116,
-                vec![play, open, pin, close],
+                vec![play, open, logs, pin, close],
             ),
         ] {
             let solo = panel(&scene::compose(
@@ -2142,6 +2230,7 @@ pub(super) mod tests {
         let wanted = [
             Action::Pause,
             Action::Open,
+            Action::Logs,
             Action::Cores,
             Action::Turn(Part::Chart),
             Action::Turn(Part::Words),
@@ -2270,6 +2359,58 @@ pub(super) mod tests {
         }
     }
 
+    /// Something for the window LOGS.
+    fn told(when: &str, what: &str, trouble: bool) -> (String, String, bool) {
+        (when.into(), what.into(), trouble)
+    }
+
+    #[test]
+    fn a_key_shows_what_went_wrong_and_its_lamp_calls_for_it() {
+        let mut scene = look(BuiltIn::Corelane, &frame(reading()));
+        let theme = crate::palette::Appearance::default().panel(BuiltIn::Corelane.look());
+        let show = |scene: &Scene, logs| {
+            let input = Interaction {
+                logs,
+                ..Interaction::default()
+            };
+            assert_eq!(input.fresh().logs, logs);
+            super::layout(scene, 96, input, &Fixed(96))
+        };
+        let lamp = |display: &Display| {
+            let key = display.targets.iter().find(|t| t.action == Action::Logs);
+            let key = key.unwrap().rect;
+            let small = |s: &&Shape| (s.rect.w, s.rect.h) == (4, 3) && s.rect.within(key) == s.rect;
+            display.shapes.iter().find(small).unwrap().colour
+        };
+        let [lit, dark] = theme.colours.lamp;
+        let closed = show(&scene, false);
+        assert_eq!(lamp(&closed), dark);
+        scene.unseen = true;
+        assert_eq!(lamp(&show(&scene, false)), theme.colours.alert);
+        scene.unseen = false;
+        // It is as high as what is in it, up to a limit.
+        let empty = show(&scene, true);
+        assert_eq!(lamp(&empty), lit);
+        assert!(empty.height > closed.height);
+        scene.logs = vec![told("23:51:40", "Line 12: wrong", true)];
+        let one = show(&scene, true);
+        assert_eq!(one.height, empty.height);
+        let inks = |display: &Display, ink| {
+            let below = |s: &&Shape| s.rect.y > closed.height && s.colour == ink;
+            display.shapes.iter().filter(below).count()
+        };
+        assert_eq!(inks(&one, theme.colours.alert), "Line12:wrong".len());
+        scene.logs = vec![told("23:20:02", "Corelane is running", false)];
+        assert_eq!(inks(&show(&scene, true), theme.colours.alert), 0);
+        scene.logs = (0..30)
+            .map(|i| told("12-30 23:47", &"many words ".repeat(1 + i % 9), true))
+            .collect();
+        let full = show(&scene, true);
+        let line = |lines| lines * LARGE.line;
+        assert!(full.height > one.height + line(5));
+        assert!(full.height <= one.height + line(MOST_LINES - 1));
+    }
+
     #[test]
     fn the_title_is_the_name_the_file_or_both() {
         let mut scene = frame(reading());
@@ -2370,6 +2511,8 @@ pub(super) mod tests {
             CORE,
             CORES,
             ALERT,
+            LOGS,
+            NOTHING,
             PERCENT,
             OF_THREADS,
             OF,
@@ -3311,10 +3454,18 @@ pub(super) mod tests {
             let every = turned(&[Part::Digits, Part::Chart, Part::Words]);
             // Both ways at the odd scales, so that none is left out.
             let input = if dpi % 48 == 0 {
-                every
+                Interaction {
+                    logs: true,
+                    ..every
+                }
             } else {
                 Interaction::default()
             };
+            scene.logs = vec![
+                told("23:51:40", "Configuration not read: line 12", true),
+                told("12-30 23:47", &"many words ".repeat(9), true),
+                told("12-30 23:46", "Żółw, Ведьмак", false),
+            ];
             let show = |scene: &Scene| super::layout(scene, dpi, input, &Fixed(dpi));
             let without = show(&scene).height;
             let flaw = "Ember, line 12: there is no `windw` in [colors]; did you mean `window`?";
@@ -3392,6 +3543,31 @@ mod unchanged {
         bench
     }
 
+    /// What the keys and the displays that can be clicked show.
+    fn chosen(mut scene: Scene) -> Vec<(&'static str, Scene, Interaction)> {
+        let still = Interaction::default();
+        let turned = Turned::of("time minute background");
+        let mut out = Vec::new();
+        scene.busiest = Some(busy());
+        out.push(("turned", scene.clone(), Interaction { turned, ..still }));
+        scene.busiest = None;
+        let logs = Interaction {
+            hide_cores: true,
+            logs: true,
+            ..still
+        };
+        out.push(("nothing in the logs", scene.clone(), logs));
+        scene.unseen = true;
+        out.push(("unseen", scene.clone(), still));
+        scene.logs = vec![
+            ("23:51:40".into(), "Line 12: wrong".into(), true),
+            ("23:20:02".into(), "Corelane is running".into(), false),
+        ];
+        out.push(("logs", scene.clone(), logs));
+        out.push(("not known yet", scene, Interaction { turned, ..still }));
+        out
+    }
+
     fn scenes() -> Vec<(&'static str, Scene, Interaction)> {
         let show = |status: &Status, bench: &BenchView| {
             let scene = scene::compose(status, bench, Instant::now());
@@ -3400,7 +3576,6 @@ mod unchanged {
             scene
         };
         let still = Interaction::default();
-        let turned = Turned::of("time minute background");
         let of = |r| {
             let mut bench = BenchView::default();
             take(&mut bench, r);
@@ -3471,11 +3646,7 @@ mod unchanged {
         out.push(("paused", show(&Status::Paused, &bench), still));
         let stopped = Status::Stopped("Problem".into());
         out.push(("stopped", show(&stopped, &bench), still));
-        let mut scene = of(reading());
-        scene.busiest = Some(busy());
-        out.push(("turned", scene.clone(), Interaction { turned, ..still }));
-        scene.busiest = None;
-        out.push(("not known yet", scene, Interaction { turned, ..still }));
+        out.extend(chosen(of(reading())));
         let mut scene = show(&Status::Running, &bench);
         scene.appearance.contrast = Some(Contrast {
             canvas: 0x10_10_10,

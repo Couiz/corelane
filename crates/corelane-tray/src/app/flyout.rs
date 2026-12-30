@@ -538,6 +538,11 @@ impl Flyout {
         self.input.get().turned.words
     }
 
+    /// Whether the map has the window LOGS.
+    pub(super) fn shows_logs(&self) -> bool {
+        self.input.get().logs
+    }
+
     pub(super) fn is_open(&self) -> bool {
         self.current().is_some()
     }
@@ -959,7 +964,7 @@ impl App {
             if self.flyout.current().is_some() {
                 self.hide_map(false);
             } else if self.flyout.open(self, x, y, keyboard).is_none() {
-                self.shared.say("could not open the core map");
+                self.shared.trouble("could not open the core map");
             }
         }
     }
@@ -1047,7 +1052,7 @@ impl App {
         let file = self.shared.data.path().join(TURNED);
         if let Err(error) = fs::write(file, input.turned.text()) {
             self.shared
-                .say(&format!("what the map shows could not be kept: {error}"));
+                .trouble(&format!("what the map shows could not be kept: {error}"));
         }
         self.flyout.refresh(&self.scene());
     }
@@ -1120,7 +1125,7 @@ impl App {
         };
         if ready && !remote.is_some_and(|r| r.reassert(button.offenders.clone())) {
             let why = self.shared.bench().view.refused();
-            self.shared.say(&format!("Not confirmed: {why}"));
+            self.shared.trouble(&format!("Not confirmed: {why}"));
         }
         self.show();
     }
@@ -1146,6 +1151,12 @@ impl App {
             Action::Cores => {
                 let mut input = self.flyout.input.get();
                 input.hide_cores = !input.hide_cores;
+                self.flyout.input.set(input);
+                self.flyout.refresh(&self.scene());
+            }
+            Action::Logs => {
+                let mut input = self.flyout.input.get();
+                input.logs = !input.logs;
                 self.flyout.input.set(input);
                 self.flyout.refresh(&self.scene());
             }

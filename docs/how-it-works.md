@@ -23,7 +23,7 @@ Windows tells corelane the moment a program starts or exits. It takes a few mega
 
 Reports of starts and exits can get lost, and Windows does not always say so. So corelane does not rely on them alone: it looks over every running program when it starts, when it sees that reports came faster than it could take them, and every 30 seconds in any case.
 
-While running or paused, the tray icon reads the busy time of each processor once a second, and ten times a second while the core map is open. While a game runs, and corelane is not paused, it also reads processor time, default CPU Sets and hard affinity for the game, its children and the programs it manages on the other cores. Without a game, and only while the core map is open, it reads them for the program you are working with, and looks up once a second which one that is. It closes each process handle after reading the counters and saves none of these measurements to disk.
+While running or paused, the tray icon reads the busy time of each processor once a second, and ten times a second while the core map is open. While a game runs, and corelane is not paused, it also reads processor time, default CPU Sets and hard affinity for the game, its children and the programs it manages on the other cores. Without a game, and only while the core map is open, it reads them for the program you are working with, and looks up once a second which one that is. It takes the name of that program from its file, once, which it never does for a main program. While the map names the busiest program in the background, corelane asks Windows once a second for the processor time of all processes, which opens none of them. It closes each process handle after reading the counters and saves none of these measurements to disk.
 
 It asks for each setting once. If you or another tool then give a program other cores, corelane does not fight over it.
 
@@ -75,7 +75,7 @@ What keeps those rights from reaching further:
 | ----- | ---- | --------------- |
 | `C:\Program Files\corelane` | `corelane.exe` and `corelane-tray.exe` | Every user of this PC. Only administrators can change it. |
 | `C:\Program Files\corelane.old` | A program that was still in use when it was replaced or removed, until Windows is next started | Every user of this PC. Only administrators can change it. |
-| `C:\ProgramData\corelane` | The record of changes, the log and the name of the [skin](skins.md) you chose | Administrators only. |
+| `C:\ProgramData\corelane` | The record of changes, the log, the name of the [skin](skins.md) you chose and [what the map shows](commands.md#what-the-displays-show) | Administrators only. |
 | Task Scheduler | A task named `corelane` that starts it at sign-in | — |
 | `%APPDATA%\corelane\config.toml` | Your configuration | You. corelane only reads it, except for `init`, which creates it and [is refused](commands.md#the-configuration-file) in an elevated terminal wherever there is another kind. |
 | `%APPDATA%\corelane\skins` | Your [skins](skins.md) | You. corelane only reads them, except for `skin new`, which goes by the same rule as `init`. |

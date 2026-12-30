@@ -21,13 +21,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use corelane_core::paths;
 use corelane_core::skin::files::{self, Choice};
 use corelane_core::skin::{BuiltIn, Letters, Look, MAX_PROBLEMS};
 use corelane_core::text;
 
+use super::saved::stamp;
 use super::{App, By, Kind, MOST_LINES, Shared, open, unelevated};
 use crate::model;
 
@@ -456,12 +457,6 @@ impl Skins {
     }
 }
 
-/// What tells whether a file changed: when it was written, and its size.
-fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
-    let about = fs::metadata(path).ok()?;
-    Some((about.modified().ok()?, about.len()))
-}
-
 /// The look a text stands for, or what is wrong with it or kept it from being
 /// read.
 fn parsed(name: &str, text: Result<String, String>) -> Result<Look, Vec<String>> {
@@ -623,7 +618,7 @@ impl App {
     /// Changes between the larger and the smaller letters.
     pub(super) fn resize_letters(&self) {
         if let Err(error) = self.skins.resize(self.shared.data.path()) {
-            self.shared.say(&format!(
+            self.shared.trouble(&format!(
                 "the size of the letters could not be kept: {error}"
             ));
         }
@@ -652,7 +647,7 @@ impl App {
     fn remember_skin(&self) {
         if let Err(error) = self.skins.remember(self.shared.data.path()) {
             self.shared
-                .say(&format!("the choice of a skin could not be kept: {error}"));
+                .trouble(&format!("the choice of a skin could not be kept: {error}"));
         }
     }
 
@@ -664,6 +659,9 @@ impl App {
                 Left::Remember => self.remember_skin(),
                 Left::Refuse(why) => {
                     let why = why.join("\n");
+                    let first = why.lines().next().unwrap_or_default();
+                    self.shared
+                        .record(&format!("the skin cannot be used: {first}"), true);
                     self.shared
                         .say(&format!("the skin that was chosen cannot be used:\n{why}"));
                     let why = model::brief(&why, MOST_LINES);
@@ -672,7 +670,9 @@ impl App {
                     );
                     self.tell(Kind::Warning, &text);
                 }
-                Left::Log(flaw) => self.shared.say(&format!("the skin cannot be used: {flaw}")),
+                Left::Log(flaw) => self
+                    .shared
+                    .trouble(&format!("the skin cannot be used: {flaw}")),
             }
         }
     }

@@ -521,7 +521,7 @@ fn run(shared: &Shared) {
                 Err(why) => {
                     s.forget();
                     if problem.as_ref() != Some(&why) {
-                        shared.say(&format!("could not measure core load: {why}"));
+                        shared.trouble(&format!("could not measure core load: {why}"));
                         problem = Some(why);
                     }
                     Err(())
@@ -562,7 +562,7 @@ fn run(shared: &Shared) {
         }
         drop(bench);
         if let Some(why) = failure {
-            shared.say(&format!("Not confirmed: {why}"));
+            shared.trouble(&format!("Not confirmed: {why}"));
         }
         if changed || failure.is_some() {
             shared.wake();
@@ -578,7 +578,7 @@ pub(super) fn start(shared: &Arc<Shared>) -> Option<JoinHandle<()>> {
     {
         Ok(thread) => Some(thread),
         Err(error) => {
-            shared.say(&format!("could not start the core meter: {error}"));
+            shared.trouble(&format!("could not start the core meter: {error}"));
             None
         }
     }

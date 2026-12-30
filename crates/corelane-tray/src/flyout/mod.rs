@@ -104,6 +104,8 @@ pub enum Action {
     Pin,
     /// Show or hide the banks.
     Cores,
+    /// Show or hide what went wrong.
+    Logs,
     /// Have a part of the main window show something else.
     Turn(Part),
     /// Shut the core map.
