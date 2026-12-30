@@ -319,6 +319,9 @@ struct Unread {
     whole: String,
     /// The same on one line, without the path of the file.
     brief: String,
+    /// Whether this may pass with nobody doing anything: an editor has the
+    /// file to itself for a moment, or a server is away.
+    passing: bool,
 }
 
 impl From<String> for Unread {
@@ -326,6 +329,7 @@ impl From<String> for Unread {
         Self {
             brief: why.clone(),
             whole: why,
+            passing: false,
         }
     }
 }
@@ -346,14 +350,47 @@ fn load() -> Result<Config, Unread> {
                     path.display()
                 ),
                 brief: "there is no configuration yet".to_owned(),
+                passing: false,
             });
         }
-        Err(error) => return Err(text::unreadable(&path, &error).into()),
+        Err(error) => {
+            return Err(Unread {
+                whole: text::unreadable(&path, &error),
+                brief: error.to_string(),
+                passing: matches!(error, ReadError::Io(_)),
+            });
+        }
     };
     Config::parse(&text).map_err(|problems| Unread {
         whole: text::problems(&path.display().to_string(), &problems),
         brief: text::first_problem(&problems),
+        passing: false,
     })
+}
+
+/// The same for whoever asked for it in this way. A file that was just saved
+/// is tried a few times: nobody would ask for it again.
+fn load_for(by: By) -> Result<Config, Unread> {
+    let tries = if matches!(by, By::Save) { 5 } else { 1 };
+    patiently(tries, Duration::from_secs(1), load)
+}
+
+/// Tries up to so many times, with this long in between, unless it works or
+/// what is wrong will not pass by itself.
+fn patiently<T>(
+    tries: u32,
+    apart: Duration,
+    mut load: impl FnMut() -> Result<T, Unread>,
+) -> Result<T, Unread> {
+    let mut found = load();
+    for _ in 1..tries {
+        if !found.as_ref().is_err_and(|why| why.passing) {
+            break;
+        }
+        thread::sleep(apart);
+        found = load();
+    }
+    found
 }
 
 /// What a thread is sent away to do, so that the window's thread does not
@@ -361,7 +398,7 @@ fn load() -> Result<Config, Unread> {
 #[derive(Clone)]
 enum Errand {
     /// Read the configuration and the processor, to start serving.
-    Start,
+    Start(By),
     /// Read the configuration, to hand it to whoever serves.
     Reload(By),
     /// Open the configuration in the person's editor.
@@ -378,7 +415,7 @@ enum Errand {
 
 /// What came of an errand.
 enum Back {
-    Start(Result<(Config, Topology), Unread>),
+    Start(Result<(Config, Topology), Unread>, By),
     Reload(Result<Config, Unread>, By),
     /// Something was opened.
     Opened {
@@ -402,8 +439,8 @@ impl Errand {
 
     fn run(self, shared: &Shared) -> Back {
         match self {
-            Self::Start => {
-                let found = load().and_then(|config| {
+            Self::Start(by) => {
+                let found = load_for(by).and_then(|config| {
                     let topology = topology::detect().map_err(|error| {
                         format!("could not read the processor topology: {error}")
                     })?;
@@ -415,9 +452,9 @@ impl Errand {
                     // changed.
                     recover(shared);
                 }
-                Back::Start(found)
+                Back::Start(found, by)
             }
-            Self::Reload(by) => Back::Reload(load(), by),
+            Self::Reload(by) => Back::Reload(load_for(by), by),
             Self::Edit => Back::Opened {
                 made: None,
                 told: edit(),
@@ -466,7 +503,7 @@ fn recover(shared: &Shared) {
         // Another corelane has the record, and looks after it.
         Ok(Recovered::Done { left: 0 } | Recovered::InUse) => {}
         Ok(Recovered::Done { left }) => shared.trouble(&left_on_record(left)),
-        Err(error) => shared.say(&format!(
+        Err(error) => shared.trouble(&format!(
             "error: what an earlier corelane may have left changed could not be seen to: {error}"
         )),
     }
@@ -536,6 +573,10 @@ fn serve(config: Config, topology: &Topology, inbox: &Inbox, shared: &Shared) ->
                     shared.trouble(&format!("Not confirmed: {why}"));
                 }
             }
+            run::Report::DamagedJournal(_) => shared.record(
+                "the record of an earlier run could not be read; `corelane doctor` says more",
+                true,
+            ),
             run::Report::Ready { .. } => shared.record("corelane is running", false),
             run::Report::Reloaded => shared.record("the configuration was read again", false),
             _ => {}
@@ -851,19 +892,7 @@ impl App {
         scene.look = self.skins.look();
         scene.large = self.skins.large();
         scene.flaw = self.skins.flaw();
-        {
-            let mut logs = self.shared.logs();
-            if open && self.flyout.shows_logs() {
-                logs.see();
-                let now = logfile::stamp();
-                let told = |entry: &crate::logs::Entry| {
-                    let when = entry.when(&now).to_owned();
-                    (when, entry.text.clone(), entry.trouble)
-                };
-                scene.logs = logs.entries().map(told).collect();
-            }
-            scene.unseen = logs.unseen();
-        }
+        self.tell_logs(&mut scene, open);
         self.watch_skin();
         scene.time(SystemTime::now());
         let mut spectrum = self.spectrum.borrow_mut();
@@ -875,6 +904,22 @@ impl App {
             spectrum.rest();
         }
         scene
+    }
+
+    /// Puts what the window LOGS tells on the map, if that is open and has
+    /// the window.
+    fn tell_logs(&self, scene: &mut scene::Scene, open: bool) {
+        let mut logs = self.shared.logs();
+        if open && self.flyout.shows_logs() {
+            logs.see();
+            let now = logfile::stamp();
+            let told = |entry: &crate::logs::Entry| {
+                let when = entry.when(&now).to_owned();
+                (when, entry.text.clone(), entry.trouble)
+            };
+            scene.logs = logs.entries().map(told).collect();
+        }
+        scene.unseen = logs.unseen();
     }
 
     /// Draws the next frame of the moving bars, if its time has come.
@@ -1048,9 +1093,12 @@ impl App {
                 self.shared.say(text);
                 self.notify(text);
             }
-            // The open map tells it with the lamp of its key LOGS.
-            By::Save if self.flyout.is_open() => {}
-            By::Save => self.notify(text),
+            // This is about corelane not getting to it, not about the file.
+            // It is read when there is news the next time.
+            By::Save => {
+                self.shared.say(text);
+                self.shared.saved.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -1103,7 +1151,7 @@ impl App {
             Action::Resume => {
                 self.ask(by, Remote::resume);
             }
-            Action::Start => self.send(Errand::Start),
+            Action::Start => self.send(Errand::Start(By::Menu)),
             Action::Reload => {
                 self.send(Errand::Reload(by));
                 self.reload_skin(by);
@@ -1219,7 +1267,7 @@ impl App {
     /// [`App::back`], and the window's thread is woken to take it.
     fn send(&self, errand: Errand) {
         let by = match errand {
-            Errand::Reload(by) => by,
+            Errand::Start(by) | Errand::Reload(by) => by,
             _ => By::Menu,
         };
         let for_skins = errand.is_for_skins();
@@ -1232,7 +1280,7 @@ impl App {
         }
         // Only now that the errand is under way: a start that was turned
         // down must leave the status as it was.
-        let start = matches!(errand, Errand::Start);
+        let start = matches!(errand, Errand::Start(_));
         if start {
             self.shared.set(Status::Starting);
         }
@@ -1249,7 +1297,7 @@ impl App {
             self.away(for_skins).set(false);
             let why = format!("could not start a thread: {error}");
             if start {
-                self.not_started(why.clone(), &why);
+                self.not_started(why.clone(), &why, by);
             } else {
                 self.complain(by, &format!("{why}."));
             }
@@ -1261,11 +1309,11 @@ impl App {
         while let Ok((for_skins, found)) = self.errands.1.try_recv() {
             self.away(for_skins).set(false);
             match found {
-                Back::Start(Ok((config, topology))) => {
+                Back::Start(Ok((config, topology)), _) => {
                     self.bind(*config.hotkeys());
                     self.serve(config, topology);
                 }
-                Back::Start(Err(why)) => self.not_started(why.whole, &why.brief),
+                Back::Start(Err(why), by) => self.not_started(why.whole, &why.brief, by),
                 Back::Reload(Ok(config), by) => {
                     let hotkeys = *config.hotkeys();
                     let rules = Arc::new(config.clone());
@@ -1277,7 +1325,9 @@ impl App {
                     }
                 }
                 Back::Reload(Err(why), by) => {
-                    let Unread { whole: why, brief } = why;
+                    let Unread {
+                        whole: why, brief, ..
+                    } = why;
                     self.shared
                         .say(&format!("the configuration was not read again: {why}"));
                     let brief = format!("configuration not read: {brief}");
@@ -1286,14 +1336,17 @@ impl App {
                         By::Menu => MOST_LINES,
                         By::Key | By::Save => 2,
                     };
-                    self.complain(
-                        by,
-                        &format!(
-                            "The configuration was not read again, and the one in use stays in \
-                             use.\n\n{}",
-                            model::brief(&why, lines)
-                        ),
+                    let text = format!(
+                        "The configuration was not read again, and the one in use stays in \
+                         use.\n\n{}",
+                        model::brief(&why, lines)
                     );
+                    match by {
+                        By::Menu | By::Key => self.complain(by, &text),
+                        // The open map tells it with the lamp of its key LOGS.
+                        By::Save if self.flyout.is_open() => {}
+                        By::Save => self.notify(&text),
+                    }
                 }
                 Back::Opened { made, told } => {
                     // Unless another one was chosen while it was made.
@@ -1308,10 +1361,14 @@ impl App {
         }
     }
 
-    fn not_started(&self, why: String, brief: &str) {
+    fn not_started(&self, why: String, brief: &str, by: By) {
         self.shared.say(&format!("not started: {why}"));
         self.shared.record(&format!("not started: {brief}"), true);
         self.shared.set(Status::Stopped(why));
+        if matches!(by, By::Save) && self.flyout.is_open() {
+            // Whoever is at work on the file has the reason on the map.
+            self.shared.board().hush();
+        }
     }
 
     /// Starts the thread that serves.
@@ -1344,7 +1401,7 @@ impl App {
             }
             Err(error) => {
                 let why = format!("could not start a thread: {error}");
-                self.not_started(why.clone(), &why);
+                self.not_started(why.clone(), &why, By::Menu);
             }
         }
     }
@@ -1710,7 +1767,7 @@ pub fn run() -> ExitCode {
         app.show();
         app.skins.read_first(&app.shared);
         app.saves.replace(saved::follow(&app.shared));
-        app.send(Errand::Start);
+        app.send(Errand::Start(By::Menu));
     }
 
     let mut message = MSG::default();
@@ -1752,5 +1809,30 @@ pub fn run() -> ExitCode {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_may_pass_is_tried_again_and_a_mistake_is_not() {
+        let tried = |passing: bool, works_at: u32| {
+            let mut tries = 0;
+            let found = patiently(5, Duration::ZERO, || {
+                tries += 1;
+                let why = Unread {
+                    passing,
+                    ..String::from("why").into()
+                };
+                if tries == works_at { Ok(()) } else { Err(why) }
+            });
+            (tries, found.is_ok())
+        };
+        assert_eq!(tried(true, 1), (1, true));
+        assert_eq!(tried(true, 3), (3, true));
+        assert_eq!(tried(true, 9), (5, false));
+        assert_eq!(tried(false, 3), (1, false));
     }
 }

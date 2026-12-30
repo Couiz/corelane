@@ -121,6 +121,11 @@ impl Board {
         self.status = status;
     }
 
+    /// Why corelane stopped need not be told: whoever wants to know sees it.
+    pub fn hush(&mut self) {
+        self.news = None;
+    }
+
     /// Asks for something else to be said. The latest takes the place of
     /// one that was not handed on yet.
     pub fn note(&mut self, text: String) {
@@ -792,6 +797,19 @@ mod tests {
 
     fn tell_note(text: &str) -> Step {
         Step::Tell(Notice::Note(text.to_owned()))
+    }
+
+    #[test]
+    fn a_reason_somebody_sees_is_not_told_but_the_next_one_is() {
+        let mut board = Board::new();
+        board.set(stopped());
+        board.hush();
+        assert_eq!(steps(&mut board), []);
+        // Nor when the icon is made anew.
+        board.unsent();
+        assert_eq!(steps(&mut board), []);
+        board.set(stopped());
+        assert_eq!(steps(&mut board), [tell_stopped("something went wrong")]);
     }
 
     #[test]

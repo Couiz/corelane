@@ -96,7 +96,7 @@ impl App {
         }
         self.send(match self.shared.status() {
             // What was wrong with it may be put right now.
-            Status::Stopped(_) => Errand::Start,
+            Status::Stopped(_) => Errand::Start(By::Save),
             Status::Starting | Status::Running | Status::Paused => Errand::Reload(By::Save),
         });
     }

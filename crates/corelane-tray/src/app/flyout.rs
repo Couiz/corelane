@@ -593,7 +593,9 @@ impl Flyout {
         let fonts = Rc::new(Fonts::new(dpi)?);
         corners(hwnd);
         self.input.set(self.input.get().fresh());
-        let scene = app.scene();
+        let mut scene = app.scene();
+        // The map does not count as open yet, but its first picture has it.
+        app.tell_logs(&mut scene, true);
         let mut display = self.lay_out(&scene, dpi, self.input.get(), &fonts, work);
         if keyboard {
             let focus = display.tab(None, false);
