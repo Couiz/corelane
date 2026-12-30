@@ -48,8 +48,15 @@ impl Follower {
     }
 }
 
-/// Tells each time the file was saved, until whoever wants to know is gone.
-fn run(path: &Path, [every, settle]: [Duration; 2], gone: &Receiver<()>, tell: impl Fn()) {
+/// Tells each time the file was saved, or when somebody asked to be told
+/// `again`, until whoever wants to know is gone.
+fn run(
+    path: &Path,
+    [every, settle]: [Duration; 2],
+    gone: &Receiver<()>,
+    again: impl Fn() -> bool,
+    tell: impl Fn(),
+) {
     let last = stamp(path);
     let mut follower = Follower { last };
     while gone.recv_timeout(every) == Err(RecvTimeoutError::Timeout) {
@@ -57,7 +64,7 @@ fn run(path: &Path, [every, settle]: [Duration; 2], gone: &Receiver<()>, tell: i
             thread::sleep(settle);
             stamp(path)
         };
-        if follower.look(stamp(path), settled) {
+        if follower.look(stamp(path), settled) || again() {
             tell();
         }
     }
@@ -72,7 +79,8 @@ pub(super) fn follow(shared: &Arc<Shared>) -> Option<Sender<()>> {
         // Without its folder there is no configuration, which whoever reads
         // it says.
         if let Ok(path) = config_file() {
-            run(&path, [EVERY, SETTLE], &gone, || {
+            let again = || owner.again.swap(false, Ordering::AcqRel);
+            run(&path, [EVERY, SETTLE], &gone, again, || {
                 owner.saved.store(true, Ordering::Release);
                 owner.wake();
             });
@@ -104,6 +112,8 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use corelane_test_support::TempDir;
 
     use super::*;
@@ -115,10 +125,12 @@ mod tests {
         fs::write(&path, "one").unwrap();
         let (stay, gone) = channel();
         let (tell, told) = channel();
-        let of = path.clone();
+        let again = Arc::new(AtomicBool::new(false));
+        let (of, asked) = (path.clone(), Arc::clone(&again));
         let thread = thread::spawn(move || {
             let times = [Duration::from_millis(5); 2];
-            run(&of, times, &gone, || tell.send(()).unwrap());
+            let again = || asked.swap(false, Ordering::AcqRel);
+            run(&of, times, &gone, again, || tell.send(()).unwrap());
         });
         let soon = Duration::from_millis(100);
         assert_eq!(told.recv_timeout(soon), Err(RecvTimeoutError::Timeout));
@@ -129,6 +141,9 @@ mod tests {
         let new = folder.path().join("new");
         fs::write(&new, "yet another").unwrap();
         fs::rename(&new, &path).unwrap();
+        assert_eq!(told.recv_timeout(late), Ok(()));
+        // Nobody could take it then.
+        again.store(true, Ordering::Release);
         assert_eq!(told.recv_timeout(late), Ok(()));
         drop(stay);
         thread.join().unwrap();

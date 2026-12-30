@@ -214,6 +214,8 @@ struct Shared {
     logs: Mutex<Logs>,
     /// Whether the configuration was saved and nobody has read it since.
     saved: AtomicBool,
+    /// Whether that could not be done just now, and is to be told once more.
+    again: AtomicBool,
     /// The window to wake when something changes; null before there is
     /// one, and after it stopped listening.
     window: AtomicPtr<core::ffi::c_void>,
@@ -1094,10 +1096,10 @@ impl App {
                 self.notify(text);
             }
             // This is about corelane not getting to it, not about the file.
-            // It is read when there is news the next time.
+            // Whoever follows the file tells of it again in a moment.
             By::Save => {
                 self.shared.say(text);
-                self.shared.saved.store(true, Ordering::Release);
+                self.shared.again.store(true, Ordering::Release);
             }
         }
     }
@@ -1708,6 +1710,7 @@ pub fn run() -> ExitCode {
         log: Mutex::new(Some(log)),
         logs: Mutex::default(),
         saved: AtomicBool::new(false),
+        again: AtomicBool::new(false),
         window: AtomicPtr::new(null_mut()),
         news: AtomicBool::new(false),
         data,
