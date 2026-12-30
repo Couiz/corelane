@@ -1591,7 +1591,7 @@ pub fn run() -> ExitCode {
     let app = Box::into_raw(Box::new(App {
         window,
         shared: Arc::clone(&shared),
-        flyout: flyout::Flyout::remembered(shared.data.path()),
+        flyout: flyout::Flyout::remembered(shared.data.path(), |what| shared.say(what)),
         skins: skins::Skins::remembered(shared.data.path()),
         spectrum: RefCell::default(),
         icon_size: Cell::new(16),

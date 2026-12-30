@@ -309,6 +309,18 @@ impl Watch {
         Some((front, first))
     }
 
+    /// Whether the program found last is the one with a file of this name,
+    /// without a folder. The name that is shown may be cut off.
+    pub(super) fn found(&self, file: &str) -> bool {
+        self.before.as_ref().is_some_and(|before| {
+            let own = match &before.image {
+                Image::Name(name) => name,
+                Image::Path(path) => path.rsplit(['\\', '/']).next().unwrap_or_default(),
+            };
+            own.eq_ignore_ascii_case(file)
+        })
+    }
+
     /// Forgets everything: nobody looks.
     pub(super) fn rest(&mut self) {
         if self.process.is_some() || !self.known.is_empty() {

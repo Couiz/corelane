@@ -29,6 +29,8 @@ pub struct Past {
     last: Option<Instant>,
     /// In percent, the upper bank and then the lower one, oldest first.
     loads: VecDeque<[u8; 2]>,
+    /// What came since the newest one, for the next.
+    open: [Load; 2],
 }
 
 impl Past {
@@ -36,28 +38,33 @@ impl Past {
     /// display.
     pub const MOST: usize = 76;
     /// Samples come sooner than after a second when something has changed.
-    /// Those in between are left out, or the minute would run faster.
+    /// Those in between go into the next column, or the minute would run
+    /// faster.
     const APART: Duration = Duration::from_millis(750);
     /// After this long without one, what is known is not the last minute.
     const GAP: Duration = Duration::from_secs(5);
 
-    /// Adds a reading, if it is due.
+    /// Adds a reading, and with it a column if that is due.
     pub fn take(&mut self, reading: &Reading) {
         let since = |last| reading.taken.saturating_duration_since(last);
-        match self.last.map(since) {
-            Some(since) if since < Self::APART => return,
-            Some(since) if since > Self::GAP => self.loads.clear(),
-            _ => {}
+        let since = self.last.map(since);
+        if since.is_some_and(|since| since > Self::GAP) {
+            self.loads.clear();
+            self.open = <[Load; 2]>::default();
         }
-        let mean = |cores: &[CoreReading]| {
-            let load = total(cores).unwrap_or_default();
-            u8::try_from(load.percent()).unwrap_or(100)
-        };
+        for (open, cores) in self.open.iter_mut().zip([&reading.upper, &reading.lower]) {
+            let both = total(cores).and_then(|load| open.combine(load));
+            *open = both.unwrap_or(*open);
+        }
+        if since.is_some_and(|since| since < Self::APART) {
+            return;
+        }
+        let open = std::mem::take(&mut self.open);
+        let percent = |load: Load| u8::try_from(load.percent()).unwrap_or(100);
         if self.loads.len() == Self::MOST {
             self.loads.pop_front();
         }
-        self.loads
-            .push_back([mean(&reading.upper), mean(&reading.lower)]);
+        self.loads.push_back(open.map(percent));
         self.last = Some(reading.taken);
     }
 
@@ -960,6 +967,25 @@ pub(crate) mod tests {
         // The computer was asleep.
         assert_eq!(take(300_000), 1);
         assert_eq!(past.loads().next(), Some([50, 0]));
+    }
+
+    #[test]
+    fn a_reading_that_comes_early_counts_in_the_next_column() {
+        let mut r = reading();
+        r.lower.clear();
+        let start = r.taken;
+        let mut past = Past::default();
+        for (after, busy) in [(0, 0), (250, 100), (500, 100), (750, 0), (1000, 0)] {
+            r.taken = start + Duration::from_millis(after);
+            let load = Load { busy, total: 100 };
+            r.upper.iter_mut().for_each(|core| core.load = load);
+            past.take(&r);
+        }
+        assert_eq!(past.loads().collect::<Vec<_>>(), [[0, 0], [67, 0]]);
+        // What was left over is not carried over a gap.
+        r.taken = start + Duration::from_mins(1);
+        past.take(&r);
+        assert_eq!(past.loads().collect::<Vec<_>>(), [[0, 0]]);
     }
 
     #[test]

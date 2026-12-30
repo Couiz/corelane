@@ -9,8 +9,7 @@ use std::time::{Duration, Instant};
 
 use corelane_core::engine::{Member, Roster};
 use corelane_core::meter::{
-    Busiest, Busy, CoreMap, CpuTimes, Front, Load, Reading, Sampler, Tick, file_name,
-    processor_times,
+    Busiest, Busy, CoreMap, CpuTimes, Front, Load, Reading, Sampler, Tick, processor_times,
 };
 use corelane_core::process::{ProcessError, ProcessKey, System};
 use corelane_core::topology;
@@ -415,6 +414,8 @@ fn measure(
 struct Programs {
     watch: Watch,
     busiest: Busiest,
+    /// Why the busiest one could not be looked for the last time.
+    problem: Option<ProcessError>,
 }
 
 impl Programs {
@@ -432,6 +433,7 @@ impl Programs {
         map: &CoreMap,
         roster: &Roster,
         others: bool,
+        say: impl Fn(&str),
     ) -> (Option<Front>, Option<Busy>, bool) {
         let front = if roster.games.is_empty() {
             self.watch.look(map)
@@ -441,17 +443,27 @@ impl Programs {
         };
         let (front, first) = front.map_or((None, false), |(front, first)| (Some(front), first));
         let taken = Instant::now();
-        let listed = if others { System.times().ok() } else { None };
+        let listed = match others.then(|| System.times()).transpose() {
+            Ok(listed) => listed,
+            Err(error) => {
+                if self.problem.replace(error) != Some(error) {
+                    say(&format!("could not find the busiest program: {error}"));
+                }
+                self.busiest.rest();
+                return (front, None, first);
+            }
+        };
         let Some(listed) = listed else {
             self.busiest.rest();
             return (front, None, first);
         };
+        self.problem = None;
         let cores = map.banks().flat_map(|bank| &bank.cores);
         let threads = cores.map(|core| core.processors.len()).sum();
         let games: BTreeSet<_> = roster.games.iter().map(|m| m.process).collect();
         let busy = self.busiest.look(taken, threads, &listed, |process| {
-            games.contains(&process.process)
-                || (front.as_ref()).is_some_and(|front| front.name == file_name(&process.name))
+            let titled = front.is_some() && self.watch.found(&process.name);
+            titled || games.contains(&process.process)
         });
         (front, busy, first || self.busiest.is_new())
     }
@@ -518,7 +530,9 @@ fn run(shared: &Shared) {
             (None, _) => Err(()),
         };
         let (front, busy, first) = match &map {
-            Some(map) if open && mode == Mode::Running => programs.look(map, &roster, others),
+            Some(map) if open && mode == Mode::Running => {
+                programs.look(map, &roster, others, |what| shared.say(what))
+            }
             _ => {
                 programs.rest();
                 (None, None, false)
@@ -795,15 +809,16 @@ mod tests {
             ..Roster::default()
         };
         let mut programs = Programs::default();
-        let (front, busy, again) = programs.look(&map, &roster, true);
+        let never = |what: &str| panic!("{what}");
+        let (front, busy, again) = programs.look(&map, &roster, true, never);
         assert!(front.is_none() && busy.is_none() && again);
         thread::sleep(Duration::from_millis(100));
-        let (_, busy, again) = programs.look(&map, &roster, true);
+        let (_, busy, again) = programs.look(&map, &roster, true, never);
         let load = busy.unwrap().load;
         assert!(load.busy <= load.total && !again, "{load:?}");
         // Nobody wants to know, and then somebody does again.
-        assert!(programs.look(&map, &roster, false).1.is_none());
-        assert!(programs.look(&map, &roster, true).2);
+        assert!(programs.look(&map, &roster, false, never).1.is_none());
+        assert!(programs.look(&map, &roster, true, never).2);
     }
 
     #[test]

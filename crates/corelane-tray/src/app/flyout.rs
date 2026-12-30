@@ -4,7 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::fs::{self, File};
-use std::io::Read as _;
+use std::io::{ErrorKind, Read as _};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
@@ -347,6 +347,13 @@ fn cursor() -> Option<POINT> {
     (ok != 0).then_some(point)
 }
 
+/// Where in the window a message of the mouse puts the pointer.
+fn pointer(lparam: LPARAM) -> (i32, i32) {
+    let [a, b, c, d, ..] = lparam.to_le_bytes();
+    let half = |bytes| i32::from(i16::from_le_bytes(bytes));
+    (half([a, b]), half([c, d]))
+}
+
 /// Has Windows leave the frame alone: it is drawn here, and is square.
 fn corners(hwnd: HWND) {
     let set = |attribute: i32, value: u32| {
@@ -447,12 +454,16 @@ struct Frame {
 
 impl Frame {
     /// Whether the pointer that holds the window has hardly moved since.
-    fn slipped(&self, (x, y): (i32, i32)) -> bool {
+    fn slipped(&self, grip: (i32, i32)) -> bool {
         let bounds = self.bounds.get();
+        cursor().is_none_or(|at| self.slight(grip, (at.x - bounds.x, at.y - bounds.y)))
+    }
+
+    /// Whether two points of the window are so close that a hand on the mouse
+    /// may not have meant to go from one to the other.
+    fn slight(&self, from: (i32, i32), to: (i32, i32)) -> bool {
         let most = scale(SLIP, self.dpi);
-        cursor().is_none_or(|at| {
-            (at.x - bounds.x - x).abs() <= most && (at.y - bounds.y - y).abs() <= most
-        })
+        (to.0 - from.0).abs() <= most && (to.1 - from.1).abs() <= most
     }
 }
 
@@ -501,13 +512,22 @@ pub(super) struct Flyout {
 
 impl Flyout {
     /// The core map with its displays as they were left the last time.
-    pub(super) fn remembered(data: &Path) -> Self {
+    pub(super) fn remembered(data: &Path, say: impl FnOnce(&str)) -> Self {
         let mut text = String::new();
         let read = File::open(data.join(TURNED)).and_then(|file| {
             // It is a few words. Whatever is longer is something else.
             file.take(256).read_to_string(&mut text)
         });
-        let turned = read.map_or_else(|_| Turned::default(), |_| Turned::of(&text));
+        let turned = match read {
+            Ok(_) => Turned::of(&text),
+            Err(error) => {
+                // Until the first click there is no such file.
+                if error.kind() != ErrorKind::NotFound {
+                    say(&format!("what the map showed could not be read: {error}"));
+                }
+                Turned::default()
+            }
+        };
         Self {
             input: Cell::new(Interaction {
                 turned,
@@ -1123,13 +1143,8 @@ impl App {
         }
         let frame = popup.current()?;
         let hwnd = popup.window.get();
-        let hit = || {
-            let [a, b, c, d, ..] = lparam.to_le_bytes();
-            frame.display.hit(
-                i16::from_le_bytes([a, b]).into(),
-                i16::from_le_bytes([c, d]).into(),
-            )
-        };
+        let at = pointer(lparam);
+        let hit = || frame.display.hit(at.0, at.1);
         let pressed = || {
             let action = hit()?;
             let status = self.shared.status();
@@ -1202,9 +1217,13 @@ impl App {
                 popup.hover(self, None);
             }
             WM_LBUTTONUP => {
+                // It may have gone far without a message on the way.
+                let grip = popup.grip.get();
+                let slight = grip.is_none_or(|grip| frame.slight(grip, at));
                 popup.release();
                 let before = popup.pressed.take();
-                if let Some(key) = before.filter(|key| pressed().as_ref() == Some(key)) {
+                let same = |key: &Pressed| slight && pressed().as_ref() == Some(key);
+                if let Some(key) = before.filter(same) {
                     self.activate(key.action, key.wanted);
                 }
             }

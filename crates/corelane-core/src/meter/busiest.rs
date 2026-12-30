@@ -1,15 +1,16 @@
 //! Which program takes the most, apart from the one the title is about.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::Load;
 use super::usage::file_name;
 use crate::process::{Listed, ProcessKey};
 
-/// How many looks back the time is counted from. With one a second, a
-/// program that works in short bursts does not come and go.
-const LOOKS: usize = 3;
+/// How far back the time is counted from, so that a program that works in
+/// short bursts does not come and go. Looks can come sooner than one a second,
+/// so it goes by the clock and not by their number.
+const SPAN: Duration = Duration::from_secs(3);
 
 /// The program that takes the most of the processor.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,7 +27,7 @@ struct Look {
     times: BTreeMap<ProcessKey, u64>,
 }
 
-/// Compares the times of all processes over the last few looks.
+/// Compares the times of all processes over the last few seconds.
 #[derive(Default)]
 pub struct Busiest(VecDeque<Look>);
 
@@ -43,6 +44,11 @@ impl Busiest {
         skip: impl Fn(&Listed) -> bool,
     ) -> Option<Busy> {
         let times = listed.iter().map(|p| (p.process, p.cpu_time)).collect();
+        // The first is the last one that is old enough, or the oldest.
+        let old = |look: &Look| taken.saturating_duration_since(look.taken) >= SPAN;
+        while self.0.get(1).is_some_and(old) {
+            self.0.pop_front();
+        }
         let busiest = self.0.front().and_then(|first| {
             let mut programs = BTreeMap::<&str, u64>::new();
             for process in listed.iter().filter(|process| !skip(process)) {
@@ -62,9 +68,6 @@ impl Busiest {
                 load: Load { busy, total },
             })
         });
-        if self.0.len() == LOOKS {
-            self.0.pop_front();
-        }
         self.0.push_back(Look { taken, times });
         busiest
     }
@@ -84,7 +87,6 @@ impl Busiest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn process(pid: u32, name: &str, cpu_time: u64) -> Listed {
         Listed {
@@ -126,20 +128,27 @@ mod tests {
     }
 
     #[test]
-    fn a_short_burst_is_spread_over_three_looks() {
+    fn a_short_burst_is_spread_over_three_seconds_however_many_looks() {
         let start = Instant::now();
         let mut busiest = Busiest::default();
-        let mut look = |second: u32, time| {
-            let taken = start + Duration::from_secs(second.into());
+        let mut look = |second: f64, time| {
+            let taken = start + Duration::from_secs_f64(second);
             let found = busiest.look(taken, 1, &[process(4, "a.exe", time)], |_| false);
             found.map(|busy| busy.load.percent())
         };
         let all = 9_000_000;
-        assert_eq!(look(0, 0), None);
-        assert_eq!(look(1, all), Some(90));
-        assert_eq!(look(2, all), Some(45));
-        assert_eq!(look(3, all), Some(30));
-        assert_eq!(look(4, all), Some(0));
+        assert_eq!(look(0.0, 0), None);
+        assert_eq!(look(1.0, all), Some(90));
+        assert_eq!(look(2.0, all), Some(45));
+        for between in [2.25, 2.5, 2.75] {
+            assert!(look(between, all).is_some_and(|percent| percent > 30));
+        }
+        assert_eq!(look(3.0, all), Some(30));
+        assert_eq!(look(4.0, all), Some(0));
+        // Nothing older counts after a time without looks.
+        assert_eq!(look(60.0, all + 28_000_000), Some(5));
+        assert_eq!(look(61.0, all + 28_000_000), Some(5));
+        assert_eq!(look(63.0, all + 28_000_000), Some(0));
     }
 
     #[test]

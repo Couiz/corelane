@@ -65,7 +65,7 @@ pub fn program_name(image: Option<&Image>) -> String {
 }
 
 /// What a program is called by the name of its file.
-pub fn file_name(file: &str) -> String {
+pub(super) fn file_name(file: &str) -> String {
     let base = file.rsplit_once('.');
     let base = base.filter(|(_, ext)| ext.eq_ignore_ascii_case("exe"));
     shown(base.map_or(file, |(base, _)| base))
