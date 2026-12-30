@@ -426,8 +426,10 @@ impl Watch {
     pub(super) fn rest(&mut self) {
         if self.process.is_some() || !self.known.is_empty() {
             *self = Self {
-                // What it is called does not change while nobody looks.
-                asked: self.asked.take(),
+                // One that has not answered yet still keeps others from
+                // being asked. An answer may be about an older version of the
+                // program by the time somebody looks again.
+                asked: self.asked.take().filter(|asked| asked.coming.is_some()),
                 ..Self::default()
             };
         }
@@ -511,12 +513,23 @@ mod tests {
             &watch.asked.as_ref().unwrap().rules,
             main.as_ref().unwrap()
         ));
+        // Not even when the map was closed and opened again.
+        watch.known.insert(4, None);
+        let before = watch.before.take();
+        watch.rest();
+        watch.before = before;
+        assert!(watch.asked.is_some());
         drop(tell);
         watch.about(|| open.clone());
         assert!(Arc::ptr_eq(
             &watch.asked.as_ref().unwrap().rules,
             open.as_ref().unwrap()
         ));
+        // An answer is not kept while nobody looks.
+        watch.asked.as_mut().unwrap().coming = None;
+        watch.known.insert(4, None);
+        watch.rest();
+        assert!(watch.asked.is_none());
     }
 
     #[test]
