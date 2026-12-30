@@ -41,11 +41,14 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
 
+use windows_sys::Wdk::System::SystemInformation::{
+    NtQuerySystemInformation, SystemProcessInformation,
+};
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER,
-    ERROR_NO_TOKEN, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, LUID, STILL_ACTIVE,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_NO_TOKEN, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, LUID,
+    STATUS_INFO_LENGTH_MISMATCH, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, ImpersonateSelf, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
@@ -63,10 +66,11 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, REALTIME_PRIORITY_CLASS, SetPriorityClass,
     SetProcessDefaultCpuSets, WaitForSingleObject,
 };
+use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
 
 use super::{
-    CpuSetIds, Image, Measured, PriorityClass, ProcessError, ProcessKey, Processes, Property,
-    Replaced, Value,
+    CpuSetIds, Image, Listed, Measured, PriorityClass, ProcessError, ProcessKey, Processes,
+    Property, Replaced, Value,
 };
 
 /// Longest path Windows hands out, in UTF-16 units.
@@ -173,6 +177,91 @@ impl System {
         // Many times what a desktop runs, and only a few pages.
         list_from(4096)
     }
+
+    /// Every process there is with its name and its CPU time, except the one
+    /// that stands for idle processors. No process is opened for it, so also
+    /// those that refuse to be looked at are here.
+    ///
+    /// It costs some milliseconds, many times what [`System::list`] does:
+    /// Windows writes down every thread as well.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProcessError`] when Windows will not list its processes.
+    pub fn times(self) -> Result<Vec<Listed>, ProcessError> {
+        // Room for a desktop with twice as much running as usual.
+        let mut buffer = vec![0_u64; 1 << 17];
+        loop {
+            let bytes = u32::try_from(size_of_val(buffer.as_slice()))
+                .map_err(|_| ProcessError::Unsupported)?;
+            let mut written = 0;
+            // SAFETY: `buffer` is aligned and valid for writes of the bytes
+            // it is said to have, and `written` for a write.
+            let status = unsafe {
+                NtQuerySystemInformation(
+                    SystemProcessInformation,
+                    buffer.as_mut_ptr().cast(),
+                    bytes,
+                    &raw mut written,
+                )
+            };
+            match status {
+                STATUS_INFO_LENGTH_MISMATCH => buffer.resize(buffer.len().saturating_mul(2), 0),
+                0.. => return Ok(entries(&buffer)),
+                status => return Err(ProcessError::Os(status.cast_unsigned())),
+            }
+        }
+    }
+}
+
+/// Reads the list Windows has written into `buffer`. Each entry says how far
+/// away the next one is. One that would lie outside ends the list.
+fn entries(buffer: &[u64]) -> Vec<Listed> {
+    const ENTRY: usize = size_of::<SYSTEM_PROCESS_INFORMATION>();
+    let bytes = size_of_val(buffer);
+    let start = buffer.as_ptr();
+    let mut listed = Vec::new();
+    let mut at = 0_usize;
+    while at.checked_add(ENTRY).is_some_and(|end| end <= bytes) {
+        // Windows starts each at a whole word.
+        let entry = start
+            .wrapping_add(at / 8)
+            .cast::<SYSTEM_PROCESS_INFORMATION>();
+        // SAFETY: the entry is aligned like the words of the buffer and lies
+        // inside it, and any bytes are a valid value of this plain structure.
+        let entry = unsafe { entry.read() };
+        let pid = u32::try_from(entry.UniqueProcessId.addr()).unwrap_or_default();
+        if pid != 0 {
+            // What the headers call reserved ends with when the process was
+            // created and its user and kernel time.
+            let (words, _) = entry.Reserved1.as_chunks::<8>();
+            let mut words = words.iter().skip(3).map(|word| u64::from_le_bytes(*word));
+            let mut word = || words.next().unwrap_or_default();
+            let (created, user, kernel) = (word(), word(), word());
+            // The name lies behind the entry, in the same buffer.
+            let from = entry.ImageName.Buffer.addr().wrapping_sub(start.addr());
+            let units = (0..usize::from(entry.ImageName.Length) / 2).map_while(|unit| {
+                let byte = from.checked_add(2 * unit)?;
+                let word = buffer.get(byte / 8)?.to_ne_bytes();
+                let (units, _) = word.as_chunks::<2>();
+                units
+                    .get(byte % 8 / 2)
+                    .map(|unit| u16::from_ne_bytes(*unit))
+            });
+            listed.push(Listed {
+                process: ProcessKey { pid, created },
+                name: char::decode_utf16(units)
+                    .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                    .collect(),
+                cpu_time: user.saturating_add(kernel),
+            });
+        }
+        match entry.NextEntryOffset as usize {
+            0 => break,
+            next => at = at.saturating_add(next),
+        }
+    }
+    listed
 }
 
 /// The id of every process, asked for with room for `room` of them at
@@ -1477,6 +1566,31 @@ mod tests {
         assert!(listed.contains(&target.key.pid), "{listed:?}");
         // Also when there was too little room for it at first.
         assert!(list_from(1).unwrap().contains(&target.key.pid));
+    }
+
+    #[test]
+    fn the_times_are_those_each_process_has() {
+        let target = Target::start();
+        let own = System.key(std::process::id()).unwrap();
+        let before = System.measure(own).unwrap().cpu_time;
+
+        let listed = System.times().unwrap();
+
+        let after = System.measure(own).unwrap().cpu_time;
+        let find = |key| listed.iter().find(|p| p.process == key).unwrap();
+        assert!((before..=after).contains(&find(own).cpu_time));
+        let file = std::env::current_exe().unwrap();
+        let file = file.file_name().unwrap().to_str().unwrap();
+        assert_eq!(find(own).name, file);
+        assert_eq!(find(target.key).name, file);
+        // The kernel's own process, which has a name here.
+        assert!(
+            listed
+                .iter()
+                .any(|p| p.process.pid == 4 && p.name == "System")
+        );
+        assert!(listed.iter().all(|p| p.process.pid != 0));
+        assert_eq!(entries(&[]), []);
     }
 
     #[test]

@@ -2,12 +2,13 @@
 //! each bank of cores and one for trouble, stacked and drawn from scratch.
 
 use super::pixel::{self, Face, Letter, Set};
-use super::{Action, Display, Pattern, Rect, Shape, Sign, Style, Target, Text};
+use super::{Action, Display, Part, Pattern, Rect, Shape, Sign, Style, Target, Text, Turned};
 use crate::model::Status;
 use crate::palette::{Colour, Palette};
-use crate::scene::{Bank, Mark, Owner, Repair, Scene};
+use crate::scene::{Bank, Mark, Owner, Past, Repair, Scene};
 use crate::spectrum::{Level, ROWS};
 use corelane_core::meter::{Finding, Load, Why};
+use std::time::Duration;
 
 /// Every title bar, for the test that looks for missing letters.
 #[cfg(test)]
@@ -31,8 +32,10 @@ const EXTRA_APPS: &str = "EXTRA APPS";
 const EXTRA_MAIN: &str = "EXTRA MAIN";
 const MAIN: &str = "main program";
 const FRONT: &str = "in focus";
+const APPS: &str = "background";
 const LOAD: &str = "LOAD";
 const HOURS: &str = "H";
+const CPU: &str = "CPU";
 const CORE: &str = "CORE";
 const CORES: &str = "CORES";
 const PERCENT: &str = "%";
@@ -193,6 +196,8 @@ pub struct Interaction {
     pub pinned: bool,
     /// Whether the banks are hidden.
     pub hide_cores: bool,
+    /// Which displays show their second thing.
+    pub turned: Turned,
     /// Whether the screen has no room for them.
     pub cramped: bool,
 }
@@ -205,6 +210,7 @@ impl Interaction {
         Self {
             pinned: self.pinned,
             hide_cores: self.hide_cores,
+            turned: self.turned,
             ..Self::default()
         }
     }
@@ -234,6 +240,8 @@ struct Builder<'a> {
     y: i32,
     /// The keys of the main window, which come after the repair in tab order.
     keys: Vec<Target>,
+    /// The displays that can be clicked, which come after those.
+    displays: Vec<Target>,
     /// Where the window being drawn starts, in shapes and in pixels.
     start: (usize, i32),
 }
@@ -307,6 +315,7 @@ pub fn layout(scene: &Scene, dpi: u32, input: Interaction, measure: &dyn Measure
         measure,
         y: 0,
         keys: Vec::new(),
+        displays: Vec::new(),
         start: (0, 0),
     };
     b.main(scene);
@@ -320,8 +329,9 @@ pub fn layout(scene: &Scene, dpi: u32, input: Interaction, measure: &dyn Measure
     }
     b.out.height = b.y;
     // Last in tab order: what the panel offers comes first.
-    let keys = std::mem::take(&mut b.keys);
-    b.out.targets.extend(keys);
+    for targets in [&mut b.keys, &mut b.displays] {
+        b.out.targets.append(targets);
+    }
     b.pin();
     b.close();
     b.out
@@ -712,7 +722,7 @@ impl Builder<'_> {
         self.screen(song, false);
         self.song(&scene.title, song);
         self.usage(scene, left, right);
-        self.kind(scene, left);
+        self.words(scene, left, right);
         self.y += self.px(self.room.main);
         self.controls(scene);
         // The other reasons for no verdict change nothing for anybody. They
@@ -869,8 +879,17 @@ impl Builder<'_> {
         self.y += rect.h;
     }
 
-    /// What corelane does, for how long the game has been running, and all
-    /// cores at once, where a player has the time and its analyser.
+    /// A part of the main window that shows something else when it is
+    /// clicked. It is no key to look at, only the pointer tells.
+    fn turns(&mut self, rect: Rect, part: Part) {
+        let action = Action::Turn(part);
+        self.ring(rect, action, self.theme.colours.selected);
+        self.displays.push(Target { rect, action });
+    }
+
+    /// What corelane does, the load of the processor or for how long the
+    /// program of the title has been running, and all cores at once, where a
+    /// player has the time and its analyser.
     fn clock(&mut self, scene: &Scene) {
         let screen = Rect::new(
             self.px(self.room.left),
@@ -879,9 +898,13 @@ impl Builder<'_> {
             self.px(self.room.main),
         );
         self.screen(screen, true);
-        self.overview(scene, screen);
+        if self.input.turned.chart {
+            self.minute(scene, screen);
+        } else {
+            self.overview(scene, screen);
+        }
         let lit = self.theme.colours.text;
-        let (width, height, pitch) = DIGIT;
+        let (_, height, _) = DIGIT;
         let top = self.y + self.px(self.room.clock);
         let center = top + self.px(height) / 2;
         let sign = match scene.status {
@@ -899,9 +922,62 @@ impl Builder<'_> {
             let at = Rect::new(screen.x + self.px(9), center - self.px(4), size, size);
             self.fill(at, lit);
         }
-        let Some(played) = scene.played else {
-            return;
+        // Where there is only one of the two, there is nothing to choose.
+        match (scene.load, scene.played) {
+            (_, Some(played)) if self.input.turned.digits => self.time(played, screen.x, top),
+            (Some(load), _) => self.percent(load, screen.x, top),
+            _ => {}
+        }
+        let high = top + self.px(height) + self.px(2) - screen.y;
+        let above = Rect::new(screen.x, screen.y, screen.w, high);
+        if scene.load.is_some() && scene.played.is_some() {
+            self.turns(above, Part::Digits);
+        }
+        if !scene.banks.is_empty() {
+            let below = Rect::new(screen.x, above.bottom(), screen.w, screen.h - high);
+            self.turns(below, Part::Chart);
+        }
+    }
+
+    /// The load of the whole processor, on the display that starts at `left`
+    /// with digits from `top` on.
+    fn percent(&mut self, load: Load, left: i32, top: i32) {
+        let lit = self.theme.colours.text;
+        let (width, height, pitch) = DIGIT;
+        // The digits do not grow with the letters, so these stay small.
+        let small = match self.set {
+            Set::Large => Set::Visitor,
+            set => set,
         };
+        let center = top + self.px(height) / 2;
+        let title = self.theme.colours.title;
+        let x = left + self.px(27);
+        self.write(CPU, (small, true), (x, center), title);
+        let percent = load.percent();
+        let mut x = left + self.px(47);
+        for unit in [100, 10, 1] {
+            let digit = percent / unit % 10;
+            if percent >= unit || unit == 1 {
+                let at = Rect::new(x, top, self.px(width), self.px(height));
+                self.digit(digit, at, self.px(1), lit);
+            } else {
+                // As many shapes as a digit has segments.
+                for _ in pixel::segments(digit) {
+                    self.nothing();
+                }
+            }
+            x += self.px(pitch);
+        }
+        // On the line the digits stand on, as units do.
+        let low = top + self.px(height) - pixel::HEIGHT * self.px(1) / 2;
+        let x = x - self.px(pitch - width) + self.px(2);
+        self.write(PERCENT, (small, true), (x, low), lit);
+    }
+
+    /// How long the program of the title has been running, in the same place.
+    fn time(&mut self, played: Duration, left: i32, top: i32) {
+        let lit = self.theme.colours.text;
+        let (width, height, pitch) = DIGIT;
         // Minutes and seconds, and from an hour on hours and minutes.
         // It stops at the last time it has room for.
         let seconds = played.as_secs().min(99 * 3600 + 59 * 60);
@@ -912,7 +988,7 @@ impl Builder<'_> {
             [seconds / 60, seconds % 60]
         };
         for (x, n) in [36, 66].into_iter().zip(pairs) {
-            let x = screen.x + self.px(x);
+            let x = left + self.px(x);
             let n = u32::try_from(n.min(99)).unwrap_or(99);
             for (i, digit) in (0..).zip([n / 10, n % 10]) {
                 let at = Rect::new(x + self.px(pitch) * i, top, self.px(width), self.px(height));
@@ -920,7 +996,7 @@ impl Builder<'_> {
             }
         }
         // The colon, or the letter that says these are hours.
-        let middle = screen.x + self.px(60);
+        let middle = left + self.px(60);
         if long {
             // The clock does not grow with the letters, so its own stays small.
             let set = match self.set {
@@ -928,8 +1004,8 @@ impl Builder<'_> {
                 set => set,
             };
             // In the middle between the digits on its left and right.
-            let from = screen.x + self.px(36) + self.px(pitch) + self.px(width);
-            let free = screen.x + self.px(66) - from - self.width_in(set, HOURS);
+            let from = left + self.px(36) + self.px(pitch) + self.px(width);
+            let free = left + self.px(66) - from - self.width_in(set, HOURS);
             // On the line the digits stand on, as units do.
             let low = top + self.px(height) - pixel::HEIGHT * self.px(1) / 2;
             let at = (from + (free + 1) / 2, low);
@@ -951,13 +1027,12 @@ impl Builder<'_> {
             return;
         };
         let one = self.px(1);
-        // Whole pixels, unless lettering is larger than the rest.
-        let low = screen.bottom() - self.px(5);
-        let digits = screen.y + self.px(self.room.clock) + self.px(DIGIT.1);
-        let height = (i32::from(ROWS) * one).min(low - digits - self.px(2));
-        let top = low - height;
-        let left = screen.x + self.px(11);
-        let room = screen.right() - self.px(5) - left;
+        let Rect {
+            x: left,
+            y: top,
+            w: room,
+            h: height,
+        } = self.chart(screen);
         // Three pixels and a gap, less if there are many, and a bar of
         // nothing between the banks.
         let pitch = (room / (count + 1)).clamp(1, 4 * one);
@@ -976,13 +1051,70 @@ impl Builder<'_> {
             }
             x += pitch;
         }
+        self.scale(Rect::new(left, top, room, height));
+    }
+
+    /// Where the bars or the lines of the first display are.
+    fn chart(&self, screen: Rect) -> Rect {
+        let one = self.px(1);
+        // Whole pixels, unless lettering is larger than the rest.
+        let low = screen.bottom() - self.px(5);
+        let digits = screen.y + self.px(self.room.clock) + self.px(DIGIT.1);
+        let height = (i32::from(ROWS) * one).min(low - digits - self.px(2));
+        let left = screen.x + self.px(11);
+        let room = screen.right() - self.px(5) - left;
+        Rect::new(left, low - height, room, height)
+    }
+
+    /// Dots on the left of a small chart and under it.
+    fn scale(&mut self, chart: Rect) {
+        let one = self.px(1);
         let [ink, other] = self.theme.colours.axis;
-        let x = left - 3 * one;
-        let low = low + one;
-        let up = Rect::new(x, top, one, low + one - top);
+        let x = chart.x - 3 * one;
+        let low = chart.bottom() + one;
+        let up = Rect::new(x, chart.y, one, low + one - chart.y);
         self.shape(up, ink, Pattern::Axis(other));
-        let along = Rect::new(x, low, left + room - x, one);
+        let along = Rect::new(x, low, chart.right() - x, one);
         self.shape(along, ink, Pattern::Axis(other));
+    }
+
+    /// The mean load of each bank over the last minute, a column for each
+    /// second and the newest on the right.
+    fn minute(&mut self, scene: &Scene, screen: Rect) {
+        if scene.banks.is_empty() {
+            return;
+        }
+        let one = self.px(1);
+        let chart = self.chart(screen);
+        let loads: Vec<_> = scene.past.loads().collect();
+        let first = Past::MOST - loads.len().min(Past::MOST);
+        // The upper one last, over the other.
+        for (at, bank) in scene.banks.iter().enumerate().rev() {
+            let ink = match at {
+                _ if bank.alert => self.theme.colours.alert,
+                0 => self.theme.colours.text,
+                _ => self.theme.colours.apps,
+            };
+            let mut before = None;
+            for column in 0..Past::MOST {
+                let load = column.checked_sub(first).and_then(|i| loads.get(i));
+                let load = load.and_then(|load| load.get(at));
+                // One colour for everything tells the lines apart by dots.
+                let hidden = at > 0 && self.plain() && column % 2 == 1;
+                let Some(load) = load.filter(|_| !hidden) else {
+                    self.nothing();
+                    continue;
+                };
+                let top = chart.bottom() - one - (chart.h - one) * i32::from(*load) / 100;
+                let last = before.replace(top).unwrap_or(top);
+                let (from, to) = (top.min(last), top.max(last));
+                let step = i32::try_from(column).unwrap_or_default();
+                let (x, end) = (self.px(step), self.px(step + 1));
+                let line = Rect::new(chart.x + x, from, end - x, to - from + one);
+                self.fill(line, ink);
+            }
+        }
+        self.scale(chart);
     }
 
     fn bar(&mut self, cell: Rect, level: Level, (rows, check): ([Colour; 16], i32), gap: i32) {
@@ -1213,7 +1345,75 @@ impl Builder<'_> {
         x - gap
     }
 
-    /// Where a player says mono and stereo: what the title is.
+    /// Where a player says mono and stereo: what the title is, or what takes
+    /// the most apart from that.
+    fn words(&mut self, scene: &Scene, left: i32, right: i32) {
+        // Without the cores nothing was looked at, and in a pause nothing is
+        // told of programs.
+        let known = matches!(scene.status, Status::Running) && scene.load.is_some();
+        if known && self.input.turned.words {
+            self.busiest(scene, left, right);
+        } else {
+            self.kind(scene, left);
+        }
+        if known {
+            let center = self.y + self.px(self.room.lamps);
+            // As far down as the display on the left goes, and as far up.
+            let half = self.y + self.px(self.room.main) - center;
+            let rect = Rect::new(left, center - half, right - left, 2 * half);
+            self.turns(rect, Part::Words);
+        }
+    }
+
+    /// The program in the background that takes the most, and how much of the
+    /// whole processor that is.
+    fn busiest(&mut self, scene: &Scene, left: i32, right: i32) {
+        let center = self.y + self.px(self.room.lamps);
+        let gap = self.px(5);
+        let busy = scene.busiest.as_ref();
+        let ink = match busy {
+            Some(_) => self.theme.colours.apps,
+            None => self.theme.colours.muted,
+        };
+        let x = self.caption(APPS, left + self.px(2), center, ink) + gap;
+        let Some(busy) = busy else {
+            return;
+        };
+        let ink = self.theme.colours.title;
+        let percent = busy.load.percent();
+        // Which one is first among those that do nothing means nothing.
+        let mut end = x;
+        if percent > 0 {
+            let room = right - self.caption_width(FULL) - gap - x;
+            end = self.name(&busy.name, Rect::new(x, center, room, 0), ink) + gap;
+        }
+        let part = format!("{percent}%");
+        self.caption(&part, end, center, ink);
+        // As many letters as the longest one has.
+        for _ in part.chars().count()..FULL.len() {
+            self.nothing();
+        }
+    }
+
+    /// The name of a program on the line where `room` starts, cut off where
+    /// that ends. Windows writes one that has other letters. Returns where it
+    /// ends.
+    fn name(&mut self, name: &str, room: Rect, ink: Colour) -> i32 {
+        if self.letters_width(name).is_none() {
+            let width = self.width(name, Style::Body).min(room.w);
+            let height = self.px(self.room.song);
+            let rect = Rect::new(room.x, room.y - height / 2, width, height);
+            self.text(name, rect, Style::Body, ink);
+            return rect.right();
+        }
+        let (mut name, mut shown) = (name.to_owned(), name.to_owned());
+        while self.letters_width(&shown).is_some_and(|w| w > room.w) && name.pop().is_some() {
+            shown = format!("{}…", name.trim_end());
+        }
+        self.letters(&shown, room.x, room.y, ink)
+    }
+
+    /// What the title is.
     fn kind(&mut self, scene: &Scene, left: i32) {
         let one = self.px(1);
         let center = self.y + self.px(self.room.lamps);
@@ -1580,7 +1780,7 @@ pub(super) mod tests {
         self, BenchView,
         tests::{frame, reading, take},
     };
-    use corelane_core::meter::Share;
+    use corelane_core::meter::{Busy, Share};
     use corelane_core::skin::BuiltIn;
     use std::time::Instant;
 
@@ -1762,7 +1962,7 @@ pub(super) mod tests {
             !display
                 .shapes
                 .iter()
-                .any(|s| s.pattern == Pattern::Solid && s.rect.h == 6)
+                .any(|s| s.pattern == Pattern::Solid && s.rect.h == 6 && s.rect.w > 1)
         );
         let wide = layout(&scene, 144, Interaction::default(), &Fixed(144));
         let block = |s: &&Shape| s.pattern == Pattern::Solid && s.rect.h == 9 && s.rect.w > 9;
@@ -1925,6 +2125,8 @@ pub(super) mod tests {
             Action::Pause,
             Action::Open,
             Action::Cores,
+            Action::Turn(Part::Chart),
+            Action::Turn(Part::Words),
             Action::Pin,
             Action::Close,
         ];
@@ -2066,8 +2268,10 @@ pub(super) mod tests {
             EXTRA_MAIN,
             MAIN,
             FRONT,
+            APPS,
             LOAD,
             HOURS,
+            CPU,
             CORE,
             CORES,
             ALERT,
@@ -2097,8 +2301,8 @@ pub(super) mod tests {
         let axis = |s: &&Shape| matches!(s.pattern, Pattern::Axis(_)) && s.rect.h > 30;
         let axis = shown.shapes.iter().find(axis).unwrap().rect;
         let percent = Pattern::Pixels(pixel::rows('%').unwrap());
-        // The first one is beside the share, the next beside the digits.
-        let sign = shown.shapes.iter().filter(|s| s.pattern == percent).nth(1);
+        // Those of the processor and of the title come before the bank's.
+        let sign = shown.shapes.iter().filter(|s| s.pattern == percent).nth(2);
         let sign = sign.unwrap().rect;
         // The figures of the scale are up to 12 wide and 3 away.
         assert!(
@@ -2217,12 +2421,210 @@ pub(super) mod tests {
         assert_eq!(panel(&scene), as_it_is);
     }
 
+    /// The map with these displays turned.
+    fn turned(parts: &[Part]) -> Interaction {
+        let mut input = Interaction::default();
+        for part in parts {
+            input.turned.turn(*part);
+        }
+        input
+    }
+
+    #[test]
+    fn a_display_can_be_turned_if_there_is_something_behind_it() {
+        let turns = |scene: &Scene, input| {
+            let shown = layout(scene, 96, input, &Fixed(96));
+            let part = |t: &Target| match t.action {
+                Action::Turn(part) => Some(part),
+                _ => None,
+            };
+            shown.targets.iter().filter_map(part).collect::<Vec<_>>()
+        };
+        let all = [Part::Digits, Part::Chart, Part::Words];
+        for input in [Interaction::default(), turned(&all)] {
+            let mut scene = frame(reading());
+            scene.played = Some(Duration::from_secs(60));
+            assert_eq!(turns(&scene, input), all);
+            assert_eq!(input.fresh().turned, input.turned);
+            // Without a program there is no time, and the load stays.
+            scene.played = None;
+            assert_eq!(turns(&scene, input), [Part::Chart, Part::Words]);
+            assert!(says(&layout(&scene, 96, input, &Fixed(96)), CPU));
+            let mut bench = BenchView::default();
+            take(&mut bench, reading());
+            let paused = scene::compose(&Status::Paused, &bench, Instant::now());
+            assert_eq!(turns(&paused, input), [Part::Chart]);
+            let starting = scene::compose(&Status::Starting, &bench, Instant::now());
+            assert_eq!(turns(&starting, input), []);
+        }
+        // They lie on their displays and beside each other.
+        for (skin, dpi) in [96, 120, 144, 192]
+            .into_iter()
+            .flat_map(|dpi| BuiltIn::ALL.map(|skin| (skin, dpi)))
+        {
+            let mut scene = look(skin, &frame(reading()));
+            scene.played = Some(Duration::from_secs(60));
+            let shown = super::layout(&scene, dpi, turned(&all), &Fixed(dpi));
+            for (i, a) in shown.targets.iter().enumerate() {
+                for b in &shown.targets[i + 1..] {
+                    assert!(!a.rect.meets(b.rect), "at {dpi}: {a:?} {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_load_of_the_processor_has_one_to_three_digits() {
+        let mut scene = frame(reading());
+        let mut show = |busy| {
+            scene.load = Some(Load { busy, total: 100 });
+            let display = panel(&scene);
+            let lit = theme().colours.text;
+            // Only the digits of the first display, which come first.
+            let on = |s: &&Shape| {
+                s.pattern == Pattern::Solid && s.rect.x > 40 && s.rect.x < 104 && s.rect.w > 0
+            };
+            let count = display.shapes.iter().filter(on).filter(|s| s.rect.y < 60);
+            let count = count.filter(|s| s.colour == lit).count();
+            (count, display.shapes.len())
+        };
+        let (one, all) = show(8);
+        assert_eq!(one, 7);
+        // Segments of 1 and 5, and of 1, 0 and 0.
+        assert_eq!(show(15), (2 + 5, all));
+        assert_eq!(show(100), (2 + 6 + 6, all));
+    }
+
+    #[test]
+    fn the_parts_of_the_first_display_keep_apart() {
+        for (large, dpi) in [false, true]
+            .into_iter()
+            .flat_map(|l| (96..=288).map(move |d| (l, d)))
+        {
+            let mut scene = look(BuiltIn::Corelane, &frame(reading()));
+            scene.large = large;
+            for busy in [100, 88, 0] {
+                scene.load = Some(Load { busy, total: 100 });
+                let shown = super::layout(&scene, dpi, Interaction::default(), &Fixed(dpi));
+                let end = scale(if large && large_fits(dpi) { 14 } else { 12 } + 92, dpi);
+                let below = shown.strip.y + scale(21, dpi);
+                let sign = |s: &Shape| s.pattern == Pattern::Pixels(Sign::Play.rows());
+                let from = shown.shapes.iter().position(sign).unwrap();
+                // The sign, three letters, three digits and the unit.
+                let parts: Vec<_> = shown.shapes[from..]
+                    .iter()
+                    .filter(|s| s.rect.w > 0 && s.rect.bottom() <= below && s.rect.right() < end)
+                    .filter(|s| !matches!(s.pattern, Pattern::Bar { .. } | Pattern::Axis(_)))
+                    // The lamp beside the sign.
+                    .filter(|s| s.rect.x >= shown.shapes[from].rect.x)
+                    .map(|s| s.rect)
+                    .collect();
+                assert!(parts.len() >= 5 + 6, "at {dpi}: {parts:?}");
+                for (i, a) in parts.iter().enumerate() {
+                    for b in &parts[i + 1..] {
+                        // Strokes of one digit meet at its corners.
+                        let near = (a.x - b.x).abs() < scale(9, dpi);
+                        let digit = near && a.w.min(a.h) == b.w.min(b.h) && a.w != a.h;
+                        assert!(digit || !a.meets(*b), "{busy} at {dpi}: {a:?} {b:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_last_minute_is_a_line_for_each_bank_and_stays_on_its_display() {
+        let start = Instant::now();
+        let mut scene = frame(reading());
+        let add = |seconds: std::ops::Range<u64>, scene: &mut Scene| {
+            for second in seconds {
+                let mut r = reading();
+                r.taken = start + Duration::from_secs(second);
+                for core in &mut r.upper {
+                    core.load.busy = second % 2 * core.load.total;
+                }
+                scene.past.take(&r);
+            }
+        };
+        let lines = |scene: &Scene, skin, dpi| {
+            let input = turned(&[Part::Chart]);
+            let shown = super::layout(&look(skin, scene), dpi, input, &Fixed(dpi));
+            let sign = |s: &Shape| matches!(s.pattern, Pattern::Axis(_));
+            let end = shown.shapes.iter().position(sign).unwrap();
+            let up = shown.shapes[end].rect;
+            let from = end - 2 * Past::MOST;
+            let lines: Vec<_> = shown.shapes[from..end].iter().map(|s| s.rect).collect();
+            for line in lines.iter().filter(|r| r.w > 0) {
+                assert!(line.y >= up.y && line.bottom() < up.bottom(), "{line:?}");
+                assert!(line.x > up.x && line.right() <= scale(106, dpi), "{line:?}");
+            }
+            (lines, shown.shapes.len())
+        };
+        add(0..3, &mut scene);
+        let (few, all) = lines(&scene, BuiltIn::Classic, 96);
+        let there = |lines: &[Rect]| lines.iter().filter(|r| r.w > 0).count();
+        assert_eq!(there(&few), 2 * 3);
+        // The newest is at the right end, and goes from the bottom to the top
+        // and back.
+        let [.., before, last] = few.as_slice() else {
+            panic!();
+        };
+        assert_eq!((last.x, last.h), (before.x + 1, before.h));
+        assert!(last.h > 10);
+        add(3..200, &mut scene);
+        for skin in BuiltIn::ALL {
+            for dpi in [96, 120, 144, 192, 288] {
+                let (full, _) = lines(&scene, skin, dpi);
+                assert_eq!(there(&full), 2 * Past::MOST);
+            }
+        }
+        // So that it can be painted anew without the rest.
+        assert_eq!(lines(&scene, BuiltIn::Classic, 96).1, all);
+    }
+
+    #[test]
+    fn the_busiest_program_is_named_unless_nothing_works() {
+        let input = turned(&[Part::Words]);
+        let show = |skin, name: &str, busy, dpi| {
+            let mut scene = look(skin, &frame(reading()));
+            scene.busiest = Some(Busy {
+                name: name.into(),
+                load: Load { busy, total: 100 },
+            });
+            super::layout(&scene, dpi, input, &Fixed(dpi))
+        };
+        let classic = BuiltIn::Classic;
+        let shown = show(classic, "BACKUP", 6, 96);
+        assert!(says(&shown, "BACKUP 6%"));
+        let idle = show(classic, "BACKUP", 0, 96);
+        assert!(!says(&idle, "BACKUP") && says(&idle, "0%"));
+        // One that is too long ends in dots, before the number.
+        for skin in BuiltIn::ALL {
+            for dpi in [96, 120, 144, 192] {
+                let long = "a name far too long for the display it is on";
+                let shown = show(skin, long, 100, dpi);
+                let dots = |set| pixel::letter((set, false), '…').unwrap().rows;
+                let dots = [Set::Classic, Set::Visitor, Set::Large].map(dots);
+                let end = |s: &&Shape| dots.iter().any(|dots| s.pattern == Pattern::Pixels(dots));
+                assert_eq!(shown.shapes.iter().filter(end).count(), 1, "at {dpi}");
+                // Nor does it run into the edge of the window.
+                let letters = shown.shapes.iter();
+                let letters = letters.filter(|s| matches!(s.pattern, Pattern::Pixels(_)));
+                let edge = shown.strip.right() + scale(1, dpi);
+                assert!(letters.map(|s| s.rect.right()).all(|end| end <= edge));
+            }
+        }
+        // One in other letters is left to Windows.
+        assert_eq!(show(classic, "Ведьмак", 6, 96).texts.len(), 1);
+    }
+
     #[test]
     fn the_clock_changes_from_minutes_to_hours() {
         let mut scene = frame(reading());
+        let input = turned(&[Part::Digits]);
         let mut show = |seconds| {
             scene.played = Some(std::time::Duration::from_secs(seconds));
-            let display = panel(&scene);
+            let display = layout(&scene, 96, input, &Fixed(96));
             let lit = theme().colours.text;
             // Only the digits of the clock, which are the first ones.
             let on = |s: &&Shape| {
@@ -2266,7 +2668,7 @@ pub(super) mod tests {
             scene.large = large;
             let mut show = |seconds| {
                 scene.played = Some(std::time::Duration::from_secs(seconds));
-                super::layout(&scene, dpi, Interaction::default(), &Fixed(dpi))
+                super::layout(&scene, dpi, turned(&[Part::Digits]), &Fixed(dpi))
             };
             // It is the only letter on the clock.
             let shown = show(3600);
@@ -2692,9 +3094,24 @@ pub(super) mod tests {
         }
         let scene = scene::compose(&Status::Running, &bench, Instant::now());
         let all = BuiltIn::ALL.map(|skin| [96, 120, 144, 192].map(|dpi| (skin, dpi)));
-        for (skin, dpi) in all.into_iter().flatten() {
+        let digits = turned(&[Part::Digits]).turned;
+        let every = turned(&[Part::Digits, Part::Chart, Part::Words]).turned;
+        let all = [Turned::default(), digits, every].map(|turned| {
+            let all = all.into_iter().flatten();
+            all.map(move |(skin, dpi)| (turned, skin, dpi))
+        });
+        for (turned, skin, dpi) in all.into_iter().flatten() {
             let mut scene = look(skin, &scene);
-            let mut show = |seconds, busy, hover, parked| {
+            let mut show = |seconds: u64, busy, hover, parked| {
+                let mut r = reading();
+                r.taken += Duration::from_secs(seconds % 7);
+                r.upper.iter_mut().for_each(|core| core.load.busy = 0);
+                scene.past.take(&r);
+                scene.load = Some(Load { busy, total: 100 });
+                scene.busiest = Some(Busy {
+                    name: "backup".into(),
+                    load: Load { busy, total: 100 },
+                });
                 scene.played = Some(std::time::Duration::from_secs(seconds));
                 scene.share = Some(Share { on: busy, of: 100 });
                 scene.usage.as_mut().unwrap().load = Some(Load { busy, total: 100 });
@@ -2707,6 +3124,7 @@ pub(super) mod tests {
                 }
                 let input = Interaction {
                     hover,
+                    turned,
                     ..Interaction::default()
                 };
                 super::layout(&scene, dpi, input, &Fixed(dpi))
@@ -2797,8 +3215,14 @@ pub(super) mod tests {
             let mut scene = look(skin, &scene);
             scene.large = large;
             scene.appearance.contrast = contrast;
-            let show =
-                |scene: &Scene| super::layout(scene, dpi, Interaction::default(), &Fixed(dpi));
+            let every = turned(&[Part::Digits, Part::Chart, Part::Words]);
+            // Both ways at the odd scales, so that none is left out.
+            let input = if dpi % 48 == 0 {
+                every
+            } else {
+                Interaction::default()
+            };
+            let show = |scene: &Scene| super::layout(scene, dpi, input, &Fixed(dpi));
             let without = show(&scene).height;
             let flaw = "Ember, line 12: there is no `windw` in [colors]; did you mean `window`?";
             scene.flaw = Some(format!("{flaw} (and 3 more)"));
@@ -2821,7 +3245,8 @@ pub(super) mod tests {
                 matches!(s.pattern, Pattern::Bar { .. })
                     && s.rect.y < shown.strip.y + scale(40, dpi)
             };
-            assert_eq!(shown.shapes.iter().filter(small).count(), 16);
+            let bars = if input.turned.chart { 0 } else { 16 };
+            assert_eq!(shown.shapes.iter().filter(small).count(), bars);
             assert!(shown.shapes.iter().filter(small).all(|s| s.rect.y > digits));
             // Lettering never runs into other lettering.
             let captions: Vec<_> = shown
@@ -2851,7 +3276,7 @@ mod unchanged {
     use crate::palette::Contrast;
     use crate::scene::{
         self, BenchView, Fix,
-        tests::{contention, front, reading, take},
+        tests::{busy, contention, front, reading, take},
     };
     use corelane_core::meter::{Assignment, Bounds, Cores, Home, Reading};
     use corelane_core::skin::BuiltIn;
@@ -2882,6 +3307,7 @@ mod unchanged {
             scene
         };
         let still = Interaction::default();
+        let turned = Turned::of("time minute background");
         let of = |r| {
             let mut bench = BenchView::default();
             take(&mut bench, r);
@@ -2952,6 +3378,11 @@ mod unchanged {
         out.push(("paused", show(&Status::Paused, &bench), still));
         let stopped = Status::Stopped("Problem".into());
         out.push(("stopped", show(&stopped, &bench), still));
+        let mut scene = of(reading());
+        scene.busiest = Some(busy());
+        out.push(("turned", scene.clone(), Interaction { turned, ..still }));
+        scene.busiest = None;
+        out.push(("not known yet", scene, Interaction { turned, ..still }));
         let mut scene = show(&Status::Running, &bench);
         scene.appearance.contrast = Some(Contrast {
             canvas: 0x10_10_10,

@@ -783,7 +783,8 @@ impl App {
             } else {
                 meter::Bars::Still
             };
-            if bench.follow(bars) {
+            let asked = bench.seek(self.flyout.names_busiest());
+            if bench.follow(bars) || asked {
                 self.shared.bench_wake.notify_one();
             }
             (bench.view.clone(), bars == meter::Bars::Moving)
@@ -1590,7 +1591,7 @@ pub fn run() -> ExitCode {
     let app = Box::into_raw(Box::new(App {
         window,
         shared: Arc::clone(&shared),
-        flyout: flyout::Flyout::default(),
+        flyout: flyout::Flyout::remembered(shared.data.path()),
         skins: skins::Skins::remembered(shared.data.path()),
         spectrum: RefCell::default(),
         icon_size: Cell::new(16),

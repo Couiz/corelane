@@ -57,17 +57,23 @@ pub struct Front {
 
 /// What a program is called: its file without the folder and `.exe`.
 pub fn program_name(image: Option<&Image>) -> String {
-    let raw = match image {
-        Some(Image::Name(name)) => name.as_ref(),
-        Some(Image::Path(path)) => {
-            let file = path.rsplit(['\\', '/']).next().unwrap_or_default();
-            file.rsplit_once('.')
-                .filter(|(_, ext)| ext.eq_ignore_ascii_case("exe"))
-                .map_or(file, |(base, _)| base)
-        }
-        None => "Unknown",
-    };
-    let plain = text::plain(raw);
+    match image {
+        Some(Image::Name(name)) => shown(name),
+        Some(Image::Path(path)) => file_name(path.rsplit(['\\', '/']).next().unwrap_or_default()),
+        None => shown("Unknown"),
+    }
+}
+
+/// What a program is called by the name of its file.
+pub fn file_name(file: &str) -> String {
+    let base = file.rsplit_once('.');
+    let base = base.filter(|(_, ext)| ext.eq_ignore_ascii_case("exe"));
+    shown(base.map_or(file, |(base, _)| base))
+}
+
+/// A name without what cannot be shown, and not too long.
+fn shown(name: &str) -> String {
+    let plain = text::plain(name);
     if plain.chars().count() > 40 {
         plain.chars().take(39).chain(['…']).collect()
     } else {

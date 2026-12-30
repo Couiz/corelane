@@ -3,6 +3,9 @@
 //! bitmap, so a call back into the window cannot free a bitmap in use.
 
 use std::cell::{Cell, RefCell};
+use std::fs::{self, File};
+use std::io::Read as _;
+use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -44,7 +47,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::core::w;
 
 use super::{App, ICON};
-use crate::flyout::{self, Action, Display, Interaction, Measure, Rect, Style, Toggle, scale};
+use crate::flyout::{
+    self, Action, Display, Interaction, Measure, Part, Rect, Style, Toggle, Turned, scale,
+};
 use crate::model::{self, Status};
 use crate::scene::{Repair, Scene};
 use crate::wide::wide;
@@ -65,6 +70,12 @@ const SCROLL_EVERY: Duration = Duration::from_millis(200);
 const RAISE_EVERY: Duration = Duration::from_millis(250);
 /// How near an edge of the screen has to be to pull the window to it.
 const REACH: i32 = 10;
+/// How far the pointer may slip on a display that can be clicked before it
+/// pulls the window instead.
+const SLIP: i32 = 4;
+/// Name of the file in the data directory with the displays that show their
+/// second thing. Nobody without administrator rights can write there.
+const TURNED: &str = "displays";
 
 fn bytes<T>() -> u32 {
     u32::try_from(size_of::<T>()).unwrap_or_default()
@@ -434,6 +445,17 @@ struct Frame {
     repair: Option<Repair>,
 }
 
+impl Frame {
+    /// Whether the pointer that holds the window has hardly moved since.
+    fn slipped(&self, (x, y): (i32, i32)) -> bool {
+        let bounds = self.bounds.get();
+        let most = scale(SLIP, self.dpi);
+        cursor().is_none_or(|at| {
+            (at.x - bounds.x - x).abs() <= most && (at.y - bounds.y - y).abs() <= most
+        })
+    }
+}
+
 /// A key that was pressed and not let go yet. Only that very key does
 /// something then: the map may have changed under the pointer.
 #[derive(Clone, Debug, PartialEq)]
@@ -478,6 +500,28 @@ pub(super) struct Flyout {
 }
 
 impl Flyout {
+    /// The core map with its displays as they were left the last time.
+    pub(super) fn remembered(data: &Path) -> Self {
+        let mut text = String::new();
+        let read = File::open(data.join(TURNED)).and_then(|file| {
+            // It is a few words. Whatever is longer is something else.
+            file.take(256).read_to_string(&mut text)
+        });
+        let turned = read.map_or_else(|_| Turned::default(), |_| Turned::of(&text));
+        Self {
+            input: Cell::new(Interaction {
+                turned,
+                ..Interaction::default()
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the map says which program in the background takes the most.
+    pub(super) fn names_busiest(&self) -> bool {
+        self.input.get().turned.words
+    }
+
     pub(super) fn is_open(&self) -> bool {
         self.current().is_some()
     }
@@ -988,6 +1032,19 @@ impl App {
         popup.refresh(&self.scene());
     }
 
+    /// Has a display show its other thing, and remembers it.
+    fn turn(&self, part: Part) {
+        let mut input = self.flyout.input.get();
+        input.turned.turn(part);
+        self.flyout.input.set(input);
+        let file = self.shared.data.path().join(TURNED);
+        if let Err(error) = fs::write(file, input.turned.text()) {
+            self.shared
+                .say(&format!("what the map shows could not be kept: {error}"));
+        }
+        self.flyout.refresh(&self.scene());
+    }
+
     fn repair(&self, button: &Repair) {
         let remote = self.remote.try_borrow().ok().and_then(|r| r.clone());
         let now = Instant::now();
@@ -1021,6 +1078,7 @@ impl App {
                 }
             }
             Action::Pin => self.pin(&frame),
+            Action::Turn(part) => self.turn(part),
             Action::Cores => {
                 let mut input = self.flyout.input.get();
                 input.hide_cores = !input.hide_cores;
@@ -1109,7 +1167,9 @@ impl App {
             WM_LBUTTONDOWN if self.watch_front() => {}
             WM_LBUTTONDOWN => {
                 let on = pressed();
-                if on.is_none() {
+                // A display can be clicked, and the window pulled by it.
+                let loose = |key: &Pressed| matches!(key.action, Action::Turn(_));
+                if on.as_ref().is_none_or(loose) {
                     popup.grab(&frame);
                 }
                 popup.pressed.replace(on);
@@ -1117,10 +1177,13 @@ impl App {
             WM_CAPTURECHANGED => popup.grip.set(None),
             WM_MOUSEMOVE if popup.grip.get().is_some() => {
                 // Let go where a window in the background does not hear it.
+                let grip = popup.grip.get()?;
                 if wparam & MK_LBUTTON == 0 {
                     popup.release();
-                } else {
-                    popup.pull(&frame, popup.grip.get()?);
+                    popup.pressed.replace(None);
+                } else if popup.pressed.borrow().is_none() || !frame.slipped(grip) {
+                    popup.pressed.replace(None);
+                    popup.pull(&frame, grip);
                 }
             }
             WM_MOUSEMOVE => {
@@ -1138,8 +1201,8 @@ impl App {
                 popup.pressed.replace(None);
                 popup.hover(self, None);
             }
-            WM_LBUTTONUP if popup.release() => {}
             WM_LBUTTONUP => {
+                popup.release();
                 let before = popup.pressed.take();
                 if let Some(key) = before.filter(|key| pressed().as_ref() == Some(key)) {
                     self.activate(key.action, key.wanted);

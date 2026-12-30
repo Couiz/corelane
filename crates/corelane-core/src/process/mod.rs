@@ -233,6 +233,18 @@ pub struct Measured {
     pub affinity: Option<u64>,
 }
 
+/// A process as Windows lists all of them at once, without any being opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    /// Which process it is.
+    pub process: ProcessKey,
+    /// The file it runs, without the folder, such as `game.exe`, or the name
+    /// of a process that has none.
+    pub name: String,
+    /// Kernel and user time together, in 100 ns units.
+    pub cpu_time: u64,
+}
+
 /// Why a process could not be read or changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessError {

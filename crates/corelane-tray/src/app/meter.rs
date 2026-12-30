@@ -1,14 +1,17 @@
 //! One thread reads the counters. It never keeps a process handle or
 //! holds the lock while it talks to Windows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ptr::null_mut;
 use std::sync::{Arc, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use corelane_core::engine::{Member, Roster};
-use corelane_core::meter::{CoreMap, CpuTimes, Load, Reading, Sampler, Tick, processor_times};
+use corelane_core::meter::{
+    Busiest, Busy, CoreMap, CpuTimes, Front, Load, Reading, Sampler, Tick, file_name,
+    processor_times,
+};
 use corelane_core::process::{ProcessError, ProcessKey, System};
 use corelane_core::topology;
 use windows_sys::Win32::Graphics::Gdi::{
@@ -122,6 +125,9 @@ pub(super) struct Bench {
     /// The core map was opened, and nobody has looked for the program in
     /// front since.
     unseen: bool,
+    /// Whether the core map says which other program takes the most. Windows
+    /// writes down every thread to tell, so it is not asked for nothing.
+    others: bool,
 }
 
 impl Bench {
@@ -169,11 +175,21 @@ impl Bench {
         // What is in front now may not be when it is opened again, and the
         // first picture is drawn before that is known.
         self.view.front = None;
+        self.view.busiest = None;
         if bars == Bars::Moving {
             self.unseen = true;
             self.poke = true;
         }
         true
+    }
+
+    /// Follows whether the busiest of the other programs is to be found.
+    /// Returns whether there is to be another sample soon.
+    pub(super) fn seek(&mut self, others: bool) -> bool {
+        let before = std::mem::replace(&mut self.others, others);
+        let new = others && !before;
+        self.poke |= new;
+        new
     }
 
     /// Takes a new roster. The engine lets go of every process when it
@@ -256,6 +272,7 @@ impl Bench {
         match found {
             Ok(Some(reading)) => {
                 self.view.monitor.take(&reading);
+                self.view.past.take(&reading);
                 self.view.reading = Some(reading);
             }
             Ok(None) => {}
@@ -393,6 +410,53 @@ fn measure(
     }))
 }
 
+/// What is told of single programs, only while the core map is open.
+#[derive(Default)]
+struct Programs {
+    watch: Watch,
+    busiest: Busiest,
+}
+
+impl Programs {
+    /// Forgets everything: nobody looks.
+    fn rest(&mut self) {
+        self.watch.rest();
+        self.busiest.rest();
+    }
+
+    /// The program in front, if no main program runs, and if asked for the
+    /// busiest one of the others: neither that nor a main one with its
+    /// children. Also whether the next look can say more than this one.
+    fn look(
+        &mut self,
+        map: &CoreMap,
+        roster: &Roster,
+        others: bool,
+    ) -> (Option<Front>, Option<Busy>, bool) {
+        let front = if roster.games.is_empty() {
+            self.watch.look(map)
+        } else {
+            self.watch.rest();
+            None
+        };
+        let (front, first) = front.map_or((None, false), |(front, first)| (Some(front), first));
+        let taken = Instant::now();
+        let listed = if others { System.times().ok() } else { None };
+        let Some(listed) = listed else {
+            self.busiest.rest();
+            return (front, None, first);
+        };
+        let cores = map.banks().flat_map(|bank| &bank.cores);
+        let threads = cores.map(|core| core.processors.len()).sum();
+        let games: BTreeSet<_> = roster.games.iter().map(|m| m.process).collect();
+        let busy = self.busiest.look(taken, threads, &listed, |process| {
+            games.contains(&process.process)
+                || (front.as_ref()).is_some_and(|front| front.name == file_name(&process.name))
+        });
+        (front, busy, first || self.busiest.is_new())
+    }
+}
+
 fn run(shared: &Shared) {
     let mut sampler = None;
     let mut last = None;
@@ -400,7 +464,7 @@ fn run(shared: &Shared) {
     let mut map = None;
     let mut glance: Option<Glance> = None;
     let mut beat = None;
-    let mut watch = Watch::default();
+    let mut programs = Programs::default();
     loop {
         let (mut bench, sample) = shared.wait(last, beat);
         if bench.mode == Mode::Stop {
@@ -419,8 +483,9 @@ fn run(shared: &Shared) {
         let mode = bench.mode;
         let mut gone = bench.kept();
         let open = bench.bars == Bars::Moving;
+        let others = bench.others;
         if std::mem::take(&mut bench.unseen) {
-            watch.rest();
+            programs.rest();
         }
         let roster = if mode == Mode::Running {
             bench.roster.clone()
@@ -452,13 +517,11 @@ fn run(shared: &Shared) {
             }
             (None, _) => Err(()),
         };
-        let front = match &map {
-            Some(map) if open && mode == Mode::Running && roster.games.is_empty() => {
-                watch.look(map)
-            }
+        let (front, busy, first) = match &map {
+            Some(map) if open && mode == Mode::Running => programs.look(map, &roster, others),
             _ => {
-                watch.rest();
-                None
+                programs.rest();
+                (None, None, false)
             }
         };
         let finished = Instant::now();
@@ -469,14 +532,14 @@ fn run(shared: &Shared) {
         bench.roster.games.retain(|m| !gone.contains(&m.process));
         if bench.keeps(mode) {
             changed |= bench.settle(found);
-            // How much it uses takes a second look, which need not wait.
-            let first = front.as_ref().is_some_and(|(_, first)| *first);
+            // How much they use takes a second look, which need not wait.
             bench.poke |= first;
             // Closed in the meantime, or opened again: the next look finds it.
             let current = bench.bars == Bars::Moving && !bench.unseen;
-            let front = front.map(|(front, _)| front).filter(|_| current);
-            changed |= bench.view.front != front;
+            let (front, busy) = (front.filter(|_| current), busy.filter(|_| current));
+            changed |= bench.view.front != front || bench.view.busiest != busy;
             bench.view.front = front;
+            bench.view.busiest = busy;
         }
         drop(bench);
         if let Some(why) = failure {
@@ -713,5 +776,44 @@ mod tests {
     #[test]
     fn the_taskbar_theme_can_be_read() {
         let _ = Appearance::probe();
+    }
+
+    #[test]
+    fn the_busiest_program_is_known_from_the_second_look_on() {
+        let Some(map) = CoreMap::of(&topology::detect().unwrap()) else {
+            return;
+        };
+        let own = Member {
+            process: System.key(std::process::id()).unwrap(),
+            image: None,
+            sequence: None,
+            root: None,
+            target: None,
+        };
+        let roster = Roster {
+            games: vec![own],
+            ..Roster::default()
+        };
+        let mut programs = Programs::default();
+        let (front, busy, again) = programs.look(&map, &roster, true);
+        assert!(front.is_none() && busy.is_none() && again);
+        thread::sleep(Duration::from_millis(100));
+        let (_, busy, again) = programs.look(&map, &roster, true);
+        let load = busy.unwrap().load;
+        assert!(load.busy <= load.total && !again, "{load:?}");
+        // Nobody wants to know, and then somebody does again.
+        assert!(programs.look(&map, &roster, false).1.is_none());
+        assert!(programs.look(&map, &roster, true).2);
+    }
+
+    #[test]
+    fn the_other_programs_are_looked_at_soon_after_somebody_asks() {
+        let mut bench = Bench::default();
+        assert!(!bench.seek(false) && !bench.poke);
+        assert!(bench.seek(true) && bench.poke);
+        bench.poke = false;
+        assert!(!bench.seek(true) && !bench.poke);
+        assert!(!bench.seek(false) && !bench.poke);
+        assert!(bench.seek(true));
     }
 }

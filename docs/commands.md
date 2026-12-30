@@ -109,7 +109,7 @@ Changes that are still on record, because a corelane was ended without the chanc
 
 Left-click the icon to open the core map. It is laid out like a classic music player, as a stack of small windows. What it looks like is up to its [skin](#skins):
 
-- **CORELANE** shows the running [main program](configuration.md#main), such as a game, where a player has the song, and how long it has been running where it has the time: minutes and seconds, and hours and minutes with an H between them from an hour on. The small bars under the time are all cores at once. During a pause it says **Paused** and nothing about a main program, and the bars go on showing the load of the cores. A name too long for its display goes round. The number below is what the program takes of the threads Windows runs it on, and on the display beside it are their numbers, as in Task Manager and in [`cores`](configuration.md#cpu-numbers): **46% of threads 0-15**. A long list becomes their count. **main program** lights while one is running.
+- **CORELANE** shows the running [main program](configuration.md#main), such as a game, where a player has the song, and the load of the whole processor where it has the time. The small bars under that are all cores at once. Three of its displays [show something else](#what-the-displays-show) when you click them. During a pause it says **Paused** and nothing about a main program, and the bars go on showing the load of the cores. A name too long for its display goes round. The number below is what the program takes of the threads Windows runs it on, and on the display beside it are their numbers, as in Task Manager and in [`cores`](configuration.md#cpu-numbers): **46% of threads 0-15**. A long list becomes their count. **main program** lights while one is running.
 
   Without a main program, the title is the program you are working with, and **in focus** lights. It is counted with every process of the same file, such as all tabs of a browser. corelane does nothing to it. It is only looked at while the map is open. Windows does not count which program ran on which thread, so the number is for all of the threads together, and they are the ones its CPU Sets and its hard affinity allow, not proof of where it ran.
 - **V-CACHE CORES** and **FREQ CORES**, which are the groups `cache` and `freq` of the configuration, or **P CORES** and **E CORES** on a hybrid processor, show the mean load of the group in the last second as a number, and the load of each core as a bar. The number under a bar is the number of that core, counted from 0 over the whole processor. Task Manager and the configuration count logical processors instead, so where every core has two of them, core 3 is CPUs 6 and 7 there.
@@ -133,9 +133,21 @@ An alert with nothing to press, such as parked cores, only turns the bars orange
 
 Use Tab or Shift+Tab to move, Enter or Space to select, and Escape or the cross in the corner to close.
 
+### What the displays show
+
+As in the player, a click on a display changes what it shows, and another click changes it back. Each goes by itself, and the map comes back the way you left it, also after a restart.
+
+| Click | It shows | Or |
+|---|---|---|
+| The digits | The load of the whole processor | How long the program in the title has been running: minutes and seconds, and hours and minutes with an H between them from an hour on |
+| The small chart | The load of each core now | The last minute: a line for each group of cores, a second for each pixel, the newest on the right. The second group has the colour of **BACKGROUND** |
+| **main program** or **in focus** | What the title is | **background**: which other program takes the most, over the last three seconds, and how much of the whole processor that is |
+
+The program named under **background** is neither the one in the title nor, while a main program runs, a child of a main one. All processes of the same file name count together. corelane only looks for it while the map is open and says it.
+
 ### Keep the core map on the screen
 
-The core map closes when you click something else. Press the pin beside the cross and it stays, above all other windows and above a game. Pull it by any part without a key to where you want it. It goes to an edge of the screen that is near. The icon and the cross still hide it, and it comes back pinned in the same place until corelane is started again. Turn **CORES** off to keep only the small window at the top, and **ALERT** while there is one.
+The core map closes when you click something else. Press the pin beside the cross and it stays, above all other windows and above a game. Pull it by any part without a key to where you want it, the displays included. It goes to an edge of the screen that is near. The icon and the cross still hide it, and it comes back pinned in the same place until corelane is started again. Turn **CORES** off to keep only the small window at the top, and **ALERT** while there is one.
 
 While a game with a `main = true` rule is in front, clicks go through the map to the game, so press its keys before you play or after you switch away. A game in exclusive full-screen mode draws over every other window. If the map is not there, choose borderless or windowed mode in the game.
 
