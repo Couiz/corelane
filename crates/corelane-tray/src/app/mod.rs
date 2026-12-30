@@ -47,7 +47,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
-use corelane_core::config::{self, Config, Hotkey, Hotkeys, Modifiers, ReadError};
+use corelane_core::config::{self, Beside, Config, Hotkey, Hotkeys, Modifiers, ReadError};
 use corelane_core::datadir::DataDir;
 use corelane_core::engine;
 use corelane_core::logfile::{self, LogFile};
@@ -353,20 +353,26 @@ impl Unread {
 ///
 /// For a file that was just saved, `left` is how many times it can be tried
 /// once more. It has to be the same for a moment after it was read, or what
-/// was read may be the half of it. An empty one is a configuration too, with
-/// which corelane lets go of everything, and as a rule one whose editor is not
-/// done: it is only taken the last time.
+/// was read may be the half of it. Its editor may also not be done while
+/// somebody has it open to write it, or while there is no rule in it, with
+/// which corelane would let go of everything. It is only taken like that the
+/// last time.
 ///
 /// This reads a file from the person's folders, and takes as long as that
 /// takes: it is not for the window's thread.
 fn load(version: &saved::Version, left: Option<u32>) -> Result<Config, Unread> {
     let path = config_file().inspect_err(|_| version.is(None))?;
     let now = || config::stamp(&path).ok();
-    // Before it is read: one that is saved meanwhile is news.
-    let before = now();
-    version.is(before);
-    let text = match config::read_own(&path) {
-        Ok(text) => text,
+    // Also if it cannot be read: it is not told of again until it changes.
+    version.is(now());
+    let last = left.is_none_or(|left| left == 0);
+    let beside = if last {
+        Beside::Writers
+    } else {
+        Beside::Readers
+    };
+    let (text, stamp) = match config::read_own_stamped(&path, beside) {
+        Ok(found) => found,
         Err(ReadError::NotFound) => {
             return Err(Unread {
                 whole: format!(
@@ -386,20 +392,23 @@ fn load(version: &saved::Version, left: Option<u32>) -> Result<Config, Unread> {
             });
         }
     };
-    if let Some(left) = left {
+    version.is(Some(stamp));
+    if left.is_some() {
         thread::sleep(saved::SETTLE);
-        if now() != before {
+        if now() != Some(stamp) {
             return Err(Unread::passing("the file is still being written"));
         }
-        if left > 0 && text.trim().is_empty() {
-            return Err(Unread::passing("the file is empty"));
-        }
     }
-    Config::parse(&text).map_err(|problems| Unread {
+    let config = Config::parse(&text).map_err(|problems| Unread {
         whole: text::problems(&path.display().to_string(), &problems),
         brief: text::first_problem(&problems),
         passing: false,
-    })
+    })?;
+    let bare = config.rules().is_empty() && config.background().is_none();
+    if bare && !last {
+        return Err(Unread::passing("the file has no rule"));
+    }
+    Ok(config)
 }
 
 /// The same for whoever asked for it in this way. A file that was just saved
@@ -524,13 +533,21 @@ fn recover(shared: &Shared) {
     let topology = topology::detect().ok();
     let mut unsaid = false;
     let recovered = run::recover(|report| {
-        match &topology {
-            Some(topology) => {
-                if let Some(line) = text::report(&report, topology) {
-                    shared.say(&line);
-                }
+        if let Some(topology) = &topology {
+            if let Some(line) = text::report(&report, topology) {
+                shared.say(&line);
             }
-            None => unsaid = true,
+        } else {
+            unsaid = true;
+            // This much can be said without knowing the cores.
+            if let run::Report::Notice(engine::Notice::Recovered(release)) = &report
+                && let Err(error) = &release.outcome
+            {
+                shared.say(&format!(
+                    "a setting of process {} could not be put back: {error}",
+                    release.process.pid
+                ));
+            }
         }
         remain(&report, shared);
     });
@@ -1360,6 +1377,11 @@ impl App {
             self.away(for_skins).set(false);
             let why = format!("could not start a thread: {error}");
             if start {
+                // Nobody has read the configuration, so it is still news.
+                // Whoever follows it tells of it, once.
+                if !matches!(by, By::Save) {
+                    self.shared.version.is(None);
+                }
                 self.not_started(why.clone(), &why, by);
             } else {
                 self.complain(by, &format!("{why}."));

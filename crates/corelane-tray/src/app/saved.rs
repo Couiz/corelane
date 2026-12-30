@@ -91,29 +91,29 @@ fn run(
 ) {
     let mut silent = 0;
     while gone.recv_timeout(every) == Err(RecvTimeoutError::Timeout) {
-        let mut news = again();
-        match look() {
-            Ok(now) => {
-                silent = 0;
-                if let Some(stamp) = now
-                    && version.is_old_to(stamp)
-                {
-                    // Not one that is still being written.
-                    thread::sleep(settle);
-                    if look() == Ok(now) {
-                        version.is(now);
-                        news = true;
-                    }
-                }
+        let asked = again();
+        let saved = look().and_then(|now| {
+            if !now.is_some_and(|stamp| version.is_old_to(stamp)) {
+                return Ok(false);
             }
+            // Not one that is still being written.
+            thread::sleep(settle);
+            let same = look()? == now;
+            if same {
+                version.is(now);
+            }
+            Ok(same)
+        });
+        match &saved {
+            Ok(_) => silent = 0,
             Err(why) => {
                 silent += 1;
                 if silent == SILENT {
-                    tell(News::Trouble(why));
+                    tell(News::Trouble(why.clone()));
                 }
             }
         }
-        if news {
+        if asked || saved == Ok(true) {
             tell(News::Saved);
         }
     }

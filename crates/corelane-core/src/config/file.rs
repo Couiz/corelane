@@ -88,7 +88,7 @@ pub fn read(path: &Path) -> Result<String, ReadError> {
 ///
 /// As for [`read`].
 pub fn read_up_to(path: &Path, most: usize) -> Result<String, ReadError> {
-    read_from(path, false, most)
+    read_from(path, false, most, Beside::Writers).map(|(text, _)| text)
 }
 
 /// Reads the configuration of the account this process runs as, from the
@@ -124,7 +124,29 @@ pub fn read_own(path: &Path) -> Result<String, ReadError> {
 ///
 /// As for [`read_own`].
 pub fn read_own_up_to(path: &Path, most: usize) -> Result<String, ReadError> {
-    read_from(path, true, most)
+    read_from(path, true, most, Beside::Writers).map(|(text, _)| text)
+}
+
+/// Reads the configuration of the account as [`read_own`] does, and says
+/// which version of the file that was.
+///
+/// # Errors
+///
+/// As for [`read_own`], and [`ReadError::Io`] when somebody has the file open
+/// to write it and that was to be left out.
+pub fn read_own_stamped(path: &Path, beside: Beside) -> Result<(String, Stamp), ReadError> {
+    read_from(path, true, MAX_CONFIG_BYTES, beside)
+}
+
+/// Who may have a file open while it is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Beside {
+    /// Anybody, also somebody who is writing it.
+    Writers,
+    /// Nobody who may write it: what is there may be the half of it. Nor can
+    /// it be opened for that while it is read, which takes no time worth the
+    /// name.
+    Readers,
 }
 
 /// What tells one version of a file from another without reading it: when it
@@ -146,19 +168,29 @@ pub struct Stamp {
 /// Returns a [`ReadError`] when there is no such file, when what is there is
 /// not an ordinary file, or when Windows will not say.
 pub fn stamp(path: &Path) -> Result<Stamp, ReadError> {
-    let about = open_ordinary(path, For::Asking)?.metadata();
-    let about = about.map_err(ReadError::Io)?;
+    stamp_of(&open_ordinary(path, For::Asking)?).map_err(ReadError::Io)
+}
+
+fn stamp_of(file: &File) -> io::Result<Stamp> {
+    let about = file.metadata()?;
     Ok(Stamp {
-        written: about.modified().map_err(ReadError::Io)?,
+        written: about.modified()?,
         size: about.len(),
     })
 }
 
-fn read_from(path: &Path, own: bool, most: usize) -> Result<String, ReadError> {
-    let file = open_ordinary(path, For::Reading)?;
+fn read_from(
+    path: &Path,
+    own: bool,
+    most: usize,
+    beside: Beside,
+) -> Result<(String, Stamp), ReadError> {
+    let file = open_ordinary(path, For::Reading(beside))?;
     if own && !readable_without_elevation(&file).map_err(ReadError::Io)? {
         return Err(ReadError::Protected);
     }
+    // Before a byte is read: one that is written meanwhile is another one.
+    let stamp = stamp_of(&file).map_err(ReadError::Io)?;
     let limit = u64::try_from(most).unwrap_or(u64::MAX);
     let mut bytes = Vec::new();
     file.take(limit.saturating_add(1))
@@ -167,13 +199,14 @@ fn read_from(path: &Path, own: bool, most: usize) -> Result<String, ReadError> {
     if bytes.len() > most {
         return Err(ReadError::TooLarge(most));
     }
-    String::from_utf8(bytes).map_err(|_| ReadError::NotText)
+    let text = String::from_utf8(bytes).map_err(|_| ReadError::NotText)?;
+    Ok((text, stamp))
 }
 
 /// What a file is opened for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum For {
-    Reading,
+    Reading(Beside),
     /// To ask when it was written and how large it is.
     Asking,
 }
@@ -262,11 +295,16 @@ fn names_missing_drive(path: &Path) -> bool {
 fn open(path: &Path, what_for: For) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt as _;
 
-    use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, SECURITY_IDENTIFICATION};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, SECURITY_IDENTIFICATION,
+    };
 
     let mut options = File::options();
     match what_for {
-        For::Reading => options.read(true),
+        For::Reading(Beside::Writers) => options.read(true),
+        For::Reading(Beside::Readers) => options
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE),
         For::Asking => options.access_mode(FILE_READ_ATTRIBUTES),
     };
     options
@@ -539,6 +577,14 @@ mod tests {
         assert_eq!(stamp(&file).unwrap().size, 3);
         assert!(matches!(read_own(&file), Err(ReadError::Io(_))));
         drop(alone);
+        // Somebody who lets others read meanwhile is not done either.
+        let writer = File::options().append(true).open(&file).unwrap();
+        assert_eq!(read_own(&file).unwrap(), "one");
+        let read = |beside| read_own_stamped(&file, beside);
+        assert!(matches!(read(Beside::Readers), Err(ReadError::Io(_))));
+        drop(writer);
+        let found = read(Beside::Readers).unwrap();
+        assert_eq!(found, ("one".to_owned(), stamp(&file).unwrap()));
         assert!(matches!(stamp(Path::new("NUL")), Err(ReadError::NotAFile)));
     }
 
