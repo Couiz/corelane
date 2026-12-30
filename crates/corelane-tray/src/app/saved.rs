@@ -64,7 +64,8 @@ fn run(
             thread::sleep(settle);
             stamp(path)
         };
-        if follower.look(stamp(path), settled) || again() {
+        let asked = again();
+        if follower.look(stamp(path), settled) || asked {
             tell();
         }
     }
