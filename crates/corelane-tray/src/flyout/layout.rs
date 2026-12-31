@@ -760,8 +760,9 @@ impl Builder<'_> {
         let x = screen.x + self.px(self.room.song_from);
         let room = screen.w - self.px(2 * self.room.song_from - 1);
         let ink = self.theme.colours.text;
-        let written = [name, beside.unwrap_or_default()].map(|text| self.letters_width(text));
-        if written.contains(&None) {
+        let wide = self.letters_width(name);
+        let written = beside.is_none_or(|file| self.letters_width(file).is_some());
+        let Some(wide) = wide.filter(|_| written) else {
             // Windows cuts off the end of what is too long, and that is not
             // to be the file.
             let title = match beside {
@@ -771,12 +772,14 @@ impl Builder<'_> {
             let rect = Rect::new(x, screen.y, room, screen.h);
             self.text(&title, rect, Style::Body, ink);
             return;
-        }
+        };
         let one = self.px(1);
-        // The file is what somebody turned to this for: the name makes room.
+        // The file is what somebody turned to this for: the name makes room,
+        // up to two thirds of it.
+        let most = (2 * room / 3).max(room - wide - one);
         let beside = beside.map(|file| {
             let before = self.letters_width(BESIDE).unwrap_or_default() + one;
-            [BESIDE, &self.shorten(file, 2 * room / 3 - before)].concat()
+            [BESIDE, &self.shorten(file, most - before)].concat()
         });
         let width = beside.as_ref().and_then(|text| self.letters_width(text));
         let name = self.shorten(name, room - width.map_or(0, |width| width + one));
@@ -2314,6 +2317,14 @@ pub(super) mod tests {
     #[test]
     fn a_long_name_makes_room_for_the_file_beside_it() {
         let mut scene = frame(reading());
+        // A long file is only cut off if there is no room for it.
+        (scene.song, scene.file) = ("Foo".into(), Some("a-file-of-medium-length.exe".into()));
+        let shown = layout(&scene, 96, called(Called::Both), &Fixed(96));
+        assert_eq!(
+            shown.song.len(),
+            3 + 1 + "a-file-of-medium-length.exe".len()
+        );
+        assert!(shown.song.last().unwrap().rect.right() > shown.strip.x + 2 * shown.strip.w / 3);
         for look in BuiltIn::ALL.map(|skin| *skin.look()) {
             scene.look = look;
             for (name, file) in [

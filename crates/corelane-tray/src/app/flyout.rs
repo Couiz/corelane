@@ -1093,8 +1093,11 @@ impl App {
         if self.over.get() {
             return;
         }
-        // A pinned map takes the keyboard for the menu and no longer.
-        if self.flyout.pinned() && front != hwnd {
+        // A pinned map takes the keyboard for the menu and no longer. A click
+        // elsewhere has given it to another window already.
+        // SAFETY: no arguments.
+        let still = unsafe { GetForegroundWindow() } == hwnd;
+        if self.flyout.pinned() && still && front != hwnd {
             // SAFETY: this takes any window, also one that is gone by now.
             unsafe { SetForegroundWindow(front) };
         }
