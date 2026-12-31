@@ -22,7 +22,10 @@ pub(super) const TITLES: [&str; 8] = [
     "E CORES",
     "ALL CORES",
 ];
+#[cfg(not(all(feature = "demo", not(test))))]
 const NAME: &str = "CORELANE";
+#[cfg(all(feature = "demo", not(test)))]
+const NAME: &str = "CORELANE DEMO";
 const ALERT: &str = "ALERT";
 const LOGS: &str = "LOGS";
 /// What that window says when there is nothing to tell.

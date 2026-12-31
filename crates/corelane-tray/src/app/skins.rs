@@ -24,12 +24,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use corelane_core::config;
-use corelane_core::paths;
 use corelane_core::skin::files::{self, Choice};
 use corelane_core::skin::{BuiltIn, Letters, Look, MAX_PROBLEMS};
 use corelane_core::text;
 
-use super::{App, By, Kind, MOST_LINES, Shared, open, unelevated};
+use super::outside::{paths, unelevated};
+use super::{App, By, Kind, MOST_LINES, Shared, open};
 use crate::model;
 
 /// Name of the file in the data directory.

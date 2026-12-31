@@ -9,6 +9,7 @@
 //! from an ordinary terminal.
 
 use std::env;
+use std::fs;
 use std::path::PathBuf;
 
 fn main() {
@@ -35,4 +36,23 @@ fn main() {
     // from a folder that holds the programs of corelane and nothing more,
     // and a library missing there must not be taken from the search path.
     println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+
+    // The demo looks like the program on every screen, and does nothing that
+    // takes administrator rights.
+    if env::var_os("CARGO_FEATURE_DEMO").is_some() {
+        let text = fs::read_to_string(&manifest).expect("the manifest should be there");
+        let plain = text.replace("requireAdministrator", "asInvoker");
+        assert_ne!(
+            plain, text,
+            "the demo must not ask for administrator rights"
+        );
+        let manifest = PathBuf::from(target("OUT_DIR")).join("demo.manifest");
+        fs::write(&manifest, plain).expect("the manifest should be written");
+        println!("cargo:rustc-link-arg-examples=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg-examples=/MANIFESTINPUT:{}",
+            manifest.display()
+        );
+        println!("cargo:rustc-link-arg-examples=/MANIFESTUAC:NO");
+    }
 }

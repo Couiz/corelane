@@ -270,6 +270,8 @@ pub(super) fn title_width(c: char) -> f64 {
         'G' | 'O' | 'Q' | 'N' | 'H' => 6.2,
         'M' => 7.6,
         'R' => 6.,
+        #[cfg(feature = "demo")]
+        'D' => 6.2,
         'S' => 5.4,
         '-' => 3.,
         _ => 2.4,
@@ -306,6 +308,10 @@ pub(super) fn title(c: char, x: f64, y: f64) -> bool {
             off <= half && (off > half - 1.9 || (3.5..4.6).contains(&y))
         }
         'C' => ring(0., 6.) && !(x > w / 2. && (2.1..3.9).contains(&y)),
+        #[cfg(feature = "demo")]
+        'D' if x < w / 2. => x < STEM || y < BAR || y > 6. - BAR,
+        #[cfg(feature = "demo")]
+        'D' => ring(0., 6.),
         'E' => x < STEM || y < BAR || y > 6. - BAR || ((y - 3.).abs() < BAR / 2. && x < w - 0.4),
         'F' => x < STEM || y < BAR || ((y - 3.).abs() < BAR / 2. && x < w - 0.4),
         'G' => {

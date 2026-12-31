@@ -29,11 +29,18 @@
 //! therefore kept where the window's thread finds it by itself, and a
 //! message only wakes it: see [`Shared::wake`].
 
+#[cfg(feature = "demo")]
+#[cfg_attr(test, allow(dead_code, unused_imports))]
+mod demo;
 mod flyout;
+#[cfg_attr(feature = "demo", allow(dead_code))]
 mod front;
 mod meter;
+#[cfg(not(all(feature = "demo", not(test))))]
+mod outside;
 mod saved;
 mod skins;
+#[cfg_attr(feature = "demo", allow(dead_code))]
 mod unelevated;
 
 use std::cell::{Cell, RefCell};
@@ -49,14 +56,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use corelane_core::config::{self, Beside, Config, Hotkey, Hotkeys, Modifiers, ReadError, Stamp};
-use corelane_core::datadir::DataDir;
 use corelane_core::engine;
 use corelane_core::logfile::{self, LogFile};
 use corelane_core::output::Lines;
-use corelane_core::run::{self, Inbox, Recovered, Remote, RunError, Served};
 use corelane_core::skin::files::Choice;
-use corelane_core::topology::{self, Topology};
-use corelane_core::{paths, text};
+use corelane_core::text;
+use corelane_core::topology::Topology;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -80,6 +85,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_NULL, WM_QUERYENDSESSION, WM_TIMER, WNDCLASSEXW,
 };
 
+#[cfg(all(feature = "demo", not(test)))]
+use self::demo as outside;
+use self::outside::run::{self, Inbox, Recovered, Remote, RunError, Served};
+use self::outside::{DataDir, install, paths, topology, unelevated as desktop};
+use crate::BRAND;
 use crate::logs::Logs;
 use crate::model::{
     self, Action, Board, Chosen, Entry, Notice, Parting, Press, Registrar, Status, Step, Throttle,
@@ -91,7 +101,7 @@ use crate::{icon, scene};
 /// Name of the window's class. Another program with administrator rights
 /// can find the window by it and close it, which is how this one is asked
 /// to leave: `corelane install` and `corelane uninstall` do.
-const CLASS: &str = corelane_core::install::TRAY_WINDOW_CLASS;
+const CLASS: &str = install::TRAY_WINDOW_CLASS;
 
 /// What the notification area sends when something is done to the icon.
 /// Windows lets it through from programs without administrator rights,
@@ -655,7 +665,7 @@ fn edit() -> Option<(Kind, String)> {
 /// Opens a file or a folder of the person's with a program of theirs, or says
 /// that it could not be opened and where it is.
 fn open(what: &str, path: &Path) -> Result<(), String> {
-    unelevated::open(path).map_err(|error| {
+    desktop::open(path).map_err(|error| {
         format!(
             "{what} could not be opened: {error}.\n\nIt is {}",
             path.display()
@@ -1177,10 +1187,10 @@ impl App {
                 Step::Withdraw => {}
                 Step::Tell(news) => {
                     let (title, text) = match news {
-                        Notice::Stopped(why) => ("corelane is not running", why),
-                        Notice::Note(text) => ("corelane", text),
+                        Notice::Stopped(why) => (format!("{BRAND} is not running"), why),
+                        Notice::Note(text) => (BRAND.to_owned(), text),
                     };
-                    notice.szInfoTitle = field(title);
+                    notice.szInfoTitle = field(&title);
                     notice.szInfo = field(text);
                     notice.dwInfoFlags = NIIF_WARNING;
                 }
@@ -1754,7 +1764,7 @@ fn window() -> Option<HWND> {
     if unsafe { RegisterClassExW(&raw const registration) } == 0 {
         return None;
     }
-    let title = wide(corelane_core::install::TRAY_WINDOW_TITLE);
+    let title = wide(install::TRAY_WINDOW_TITLE);
     // SAFETY: the class was just registered, and both texts end with a
     // zero and outlive the call.
     let window = unsafe {
@@ -1810,10 +1820,20 @@ fn open_log() -> Result<(Arc<DataDir>, Lines), NoStart> {
 /// area.
 fn another_is_there() -> bool {
     let class = wide(CLASS);
-    let title = wide(corelane_core::install::TRAY_WINDOW_TITLE);
+    let title = wide(install::TRAY_WINDOW_TITLE);
     // SAFETY: both texts end with a zero and outlive the call.
     let window = unsafe { FindWindowW(class.as_ptr(), title.as_ptr()) };
     !window.is_null()
+}
+
+/// Hands on a message that was just read to the window it is for.
+fn dispatch(message: &MSG) {
+    #[cfg(feature = "demo")]
+    if demo::panel::takes(message) {
+        return;
+    }
+    // SAFETY: the message is valid for the call.
+    unsafe { DispatchMessageW(message) };
 }
 
 /// Runs corelane in the notification area until the person leaves it or
@@ -1912,14 +1932,15 @@ pub fn run() -> ExitCode {
         app.skins.read_first(&app.shared);
         app.saves.replace(saved::follow(&app.shared));
         app.send(Errand::Start(By::Menu));
+        #[cfg(feature = "demo")]
+        demo::panel::open(app);
     }
 
     let mut message = MSG::default();
     // Zero is the request to leave, and less than zero an error.
     // SAFETY: `message` is valid for a write.
     while unsafe { GetMessageW(&raw mut message, null_mut(), 0, 0) } > 0 {
-        // SAFETY: the message is the one that was just read.
-        unsafe { DispatchMessageW(&raw const message) };
+        dispatch(&message);
         // Whatever the message was, what another thread left is taken
         // now, also when the message that was to say so could not be
         // posted.

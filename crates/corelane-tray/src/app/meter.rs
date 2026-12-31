@@ -9,11 +9,8 @@ use std::time::{Duration, Instant};
 
 use corelane_core::config::Config;
 use corelane_core::engine::{Member, Roster};
-use corelane_core::meter::{
-    Busiest, Busy, CoreMap, CpuTimes, Front, Load, Reading, Sampler, Tick, processor_times,
-};
-use corelane_core::process::{ProcessError, ProcessKey, System};
-use corelane_core::topology;
+use corelane_core::meter::{Busiest, Busy, CoreMap, CpuTimes, Front, Load, Reading, Sampler, Tick};
+use corelane_core::process::{ProcessError, ProcessKey};
 use windows_sys::Win32::Graphics::Gdi::{
     COLOR_HIGHLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor, SYS_COLOR_INDEX,
 };
@@ -23,7 +20,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemPar
 use windows_sys::core::w;
 
 use super::Shared;
-use super::front::Watch;
+use super::outside::front::Watch;
+use super::outside::{System, processor_times, topology};
 use crate::model::Status;
 use crate::palette::{Appearance, Colour, Contrast};
 use crate::scene::{BenchView, Pulse};

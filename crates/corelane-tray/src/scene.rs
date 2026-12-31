@@ -1,5 +1,6 @@
 //! One view of the latest sample for the icon, its tip and the core map.
 
+use crate::BRAND;
 use crate::flyout::Turned;
 use crate::model::{self, Status};
 use crate::palette::Appearance;
@@ -557,7 +558,9 @@ impl Scene {
         let name = if self.front { &self.song } else { &self.title };
         let (name, file) = turned.title(name, self.file.as_deref());
         let more = self.verdict.as_deref().or(self.subtitle.as_deref());
-        let parts = [Some(name), file, more];
+        // Beside the window of an installed corelane it says which one it is.
+        let brand = cfg!(all(feature = "demo", not(test))).then_some(BRAND);
+        let parts = [brand, Some(name), file, more];
         parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
     }
 
@@ -734,7 +737,7 @@ pub fn tooltip(scene: &Scene) -> String {
     }
     // It is about what corelane does. The program in front is on the map.
     let title = if scene.front { NO_MAIN } else { &scene.title };
-    let mut tip = format!("corelane: {title}");
+    let mut tip = format!("{BRAND}: {title}");
     if let Some(text) = &scene.verdict {
         tip.push_str(" · ");
         tip.push_str(text);

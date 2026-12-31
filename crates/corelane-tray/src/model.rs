@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use corelane_core::config::{Hotkey, Hotkeys};
 use corelane_core::skin::files::{self, Choice};
 
+use crate::BRAND;
 use crate::flyout::{Part, Turned, View};
 
 /// What corelane is doing, as far as its icon tells.
@@ -581,7 +582,7 @@ pub enum Entry {
 /// corelane's name with its version, as the menu and the messages show it.
 #[must_use]
 pub fn name() -> String {
-    format!("corelane {}", env!("CARGO_PKG_VERSION"))
+    format!("{BRAND} {}", env!("CARGO_PKG_VERSION"))
 }
 
 /// The word for a status.
@@ -665,8 +666,8 @@ pub fn menu(status: &Status, skins: &[Choice], worn: &Choice, large: Option<bool
 #[must_use]
 pub fn tooltip(status: &Status) -> String {
     match status {
-        Status::Paused => "corelane: paused, nothing is placed".to_owned(),
-        status => format!("corelane: {}", word(status)),
+        Status::Paused => format!("{BRAND}: paused, nothing is placed"),
+        status => format!("{BRAND}: {}", word(status)),
     }
 }
 

@@ -70,6 +70,27 @@ cargo deny --locked check
 
 [cargo-deny]: https://embarkstudios.github.io/cargo-deny/
 
+## The demo
+
+What the tray shows depends on the processor and on what runs. The demo is the
+tray with a made-up computer: other processors, alerts, long names, entries in
+LOGS and so on, chosen in a window beside the core map.
+
+```console
+cargo run -p corelane-tray --example corelane-demo --features demo
+```
+
+The windows, the menus and the meter are those of the tray. Only what it asks
+Windows and has Windows do is replaced, in `src/app/demo`. So the demo places
+nothing, needs no administrator rights, runs beside an installed corelane and
+keeps its files in `corelane-demo-data` beside the program. The feature is off
+in every other build. Check a change to it with:
+
+```console
+cargo clippy -p corelane-tray --all-targets --features demo --locked -- -D warnings
+cargo test -p corelane-tray --features demo --locked
+```
+
 ## Contributing your processor's layout
 
 Core groups are tested against real processor layouts, and the project can
