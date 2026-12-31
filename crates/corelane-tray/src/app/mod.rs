@@ -37,7 +37,8 @@ mod skins;
 mod unelevated;
 
 use std::cell::{Cell, RefCell};
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::ptr::{null, null_mut};
@@ -313,6 +314,21 @@ impl Shared {
     }
 }
 
+/// Reads the few words that were kept in this file. Whatever is longer is
+/// something else.
+fn kept(file: &Path) -> io::Result<String> {
+    let mut text = String::new();
+    File::open(file)?.take(256).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// Where a message puts the pointer, or something else on the screen.
+fn pointer(places: LPARAM) -> (i32, i32) {
+    let [a, b, c, d, ..] = places.to_le_bytes();
+    let half = |bytes| i32::from(i16::from_le_bytes(bytes));
+    (half([a, b]), half([c, d]))
+}
+
 /// Where the person's configuration is, or why that cannot be told.
 fn config_file() -> Result<PathBuf, String> {
     paths::config_file().map_err(text::no_settings_folder)
@@ -429,15 +445,13 @@ fn patiently<T>(
     apart: Duration,
     mut load: impl FnMut(u32) -> Result<T, Unread>,
 ) -> Result<T, Unread> {
-    let mut found = load(tries - 1);
-    for left in (0..tries - 1).rev() {
-        if !found.as_ref().is_err_and(|why| why.passing) {
-            break;
+    for left in (1..tries).rev() {
+        match load(left) {
+            Err(why) if why.passing => thread::sleep(apart),
+            found => return found,
         }
-        thread::sleep(apart);
-        found = load(left);
     }
-    found
+    load(0)
 }
 
 /// What a thread is sent away to do, so that the window's thread does not
@@ -790,14 +804,13 @@ fn popup(entries: &[Entry], keys: &Hotkeys) -> Option<HMENU> {
                 number(Chosen::Action(*action)),
                 model::label(*action, keys),
             ),
-            Entry::Skin { at, name, worn } => {
+            Entry::Choice {
+                chosen,
+                label,
+                worn,
+            } => {
                 let mark = if *worn { MF_CHECKED } else { 0 };
-                (MF_STRING | mark, number(Chosen::Skin(*at)), name.clone())
-            }
-            Entry::View { view, label, worn } => {
-                let mark = if *worn { MF_CHECKED } else { 0 };
-                let id = number(Chosen::View(*view));
-                (MF_STRING | mark, id, label.clone())
+                (MF_STRING | mark, number(*chosen), label.clone())
             }
             Entry::LargeLetters(large) => {
                 let mark = match large {
@@ -1382,7 +1395,7 @@ impl App {
                 if !matches!(by, By::Save) {
                     self.shared.version.is(None);
                 }
-                self.not_started(why.clone(), &why, by);
+                self.not_started(why.into(), by);
             } else {
                 self.complain(by, &format!("{why}."));
             }
@@ -1398,7 +1411,7 @@ impl App {
                     self.bind(*config.hotkeys());
                     self.serve(config, topology);
                 }
-                Back::Start(Err(why), by) => self.not_started(why.whole, &why.brief, by),
+                Back::Start(Err(why), by) => self.not_started(why, by),
                 Back::Reload(Ok(config), by) => {
                     let hotkeys = *config.hotkeys();
                     let rules = Arc::new(config.clone());
@@ -1409,12 +1422,9 @@ impl App {
                         self.shared.bench().rules = Some(rules);
                     }
                 }
-                Back::Reload(Err(why), by) => {
-                    let Unread {
-                        whole: why, brief, ..
-                    } = why;
+                Back::Reload(Err(Unread { whole, brief, .. }), by) => {
                     self.shared
-                        .say(&format!("the configuration was not read again: {why}"));
+                        .say(&format!("the configuration was not read again: {whole}"));
                     let brief = format!("configuration not read: {brief}");
                     self.shared.record(&brief, true);
                     let lines = match by {
@@ -1424,7 +1434,7 @@ impl App {
                     let text = format!(
                         "The configuration was not read again, and the one in use stays in \
                          use.\n\n{}",
-                        model::brief(&why, lines)
+                        model::brief(&whole, lines)
                     );
                     match by {
                         By::Menu | By::Key => self.complain(by, &text),
@@ -1446,10 +1456,11 @@ impl App {
         }
     }
 
-    fn not_started(&self, why: String, brief: &str, by: By) {
-        self.shared.say(&format!("not started: {why}"));
+    fn not_started(&self, why: Unread, by: By) {
+        let Unread { whole, brief, .. } = why;
+        self.shared.say(&format!("not started: {whole}"));
         self.shared.record(&format!("not started: {brief}"), true);
-        self.shared.set(Status::Stopped(why));
+        self.shared.set(Status::Stopped(whole));
         if matches!(by, By::Save) && self.flyout.is_open() {
             // Whoever is at work on the file has the reason on the map.
             self.shared.board().hush();
@@ -1486,7 +1497,7 @@ impl App {
             }
             Err(error) => {
                 let why = format!("could not start a thread: {error}");
-                self.not_started(why.clone(), &why, By::Menu);
+                self.not_started(why.into(), By::Menu);
             }
         }
     }
@@ -1583,9 +1594,7 @@ impl App {
                 let [low, high, ..] = lparam.to_le_bytes();
                 let event = u32::from(u16::from_le_bytes([low, high]));
                 if matches!(event, WM_CONTEXTMENU | NIN_SELECT) || event == NIN_SELECT | NINF_KEY {
-                    let [x0, x1, y0, y1, ..] = wparam.to_le_bytes();
-                    let x = i32::from(i16::from_le_bytes([x0, x1]));
-                    let y = i32::from(i16::from_le_bytes([y0, y1]));
+                    let (x, y) = pointer(wparam.cast_signed());
                     if event == WM_CONTEXTMENU {
                         self.menu(x, y);
                     } else {

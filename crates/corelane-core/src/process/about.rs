@@ -12,6 +12,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
+use crate::machine::wide;
 use crate::text;
 
 /// More than any program has to say about itself, in bytes.
@@ -21,10 +22,6 @@ const LONGEST: usize = 60;
 /// Where to look in a file that does not say which languages it has: English
 /// in Unicode and in the code page of western Windows.
 const USUAL: [[u16; 2]; 2] = [[0x0409, 0x04b0], [0x0409, 0x04e4]];
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
-}
 
 /// Whether a path is on a drive of this computer. Anything else may keep
 /// whoever reads it waiting.
@@ -115,10 +112,7 @@ impl Block {
 /// A description as one line that is not too long, unless there is none.
 fn tidy(raw: &str) -> Option<String> {
     let words: Vec<_> = raw.split_whitespace().collect();
-    let plain = text::plain(&words.join(" "));
-    if plain.chars().count() > LONGEST {
-        return Some(plain.chars().take(LONGEST - 1).chain(['…']).collect());
-    }
+    let plain = text::short(&words.join(" "), LONGEST);
     (!plain.is_empty()).then_some(plain)
 }
 

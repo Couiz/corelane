@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use corelane_core::config::{Hotkey, Hotkeys};
 use corelane_core::skin::files::{self, Choice};
 
-use crate::flyout::{Called, Part, Turned, View};
+use crate::flyout::{Part, Turned, View};
 
 /// What corelane is doing, as far as its icon tells.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -538,13 +538,16 @@ impl Chosen {
     /// What a menu item's number stands for.
     #[must_use]
     pub fn from_id(id: u32) -> Option<Self> {
-        let mut views = (Self::VIEWS..).zip(View::ALL);
-        if let Some((_, view)) = views.find(|(number, _)| *number == id) {
-            return Some(Self::View(view));
-        }
-        match id.checked_sub(Self::SKINS) {
-            Some(at) => usize::try_from(at).ok().map(Self::Skin),
-            None => Action::from_id(id).map(Self::Action),
+        let from = |first| {
+            id.checked_sub(first)
+                .and_then(|at| usize::try_from(at).ok())
+        };
+        if let Some(at) = from(Self::SKINS) {
+            Some(Self::Skin(at))
+        } else if let Some(at) = from(Self::VIEWS) {
+            View::ALL.get(at).copied().map(Self::View)
+        } else {
+            Action::from_id(id).map(Self::Action)
         }
     }
 }
@@ -558,23 +561,14 @@ pub enum Entry {
     Separator,
     /// Something to choose.
     Item(Action),
-    /// A skin to choose.
-    Skin {
-        /// Its place among all of them.
-        at: usize,
-        /// What it is called. Every `&` is doubled: a single one would
+    /// One of several, such as a skin, with a mark at the one in use.
+    Choice {
+        /// What it stands for.
+        chosen: Chosen,
+        /// What it says. Every `&` in a name is doubled: a single one would
         /// underline the letter after it.
-        name: String,
-        /// Whether it is the one in use.
-        worn: bool,
-    },
-    /// Something a part of the core map can show.
-    View {
-        /// What that is.
-        view: View,
-        /// What it says. For the title the text itself is at the right edge.
         label: String,
-        /// Whether it is the one shown.
+        /// Whether it is the one in use.
         worn: bool,
     },
     /// Whether the letters are the larger ones, or nothing if the skin in use
@@ -602,7 +596,7 @@ fn word(status: &Status) -> &'static str {
 
 /// The menu of a part of the core map: everything it can show. That of the
 /// title is for a program of this name and with this file, and has both in
-/// full, also where the title has no room for them.
+/// full at the right edge, also where the title has no room for them.
 #[must_use]
 pub fn views(part: Part, turned: Turned, name: &str, file: &str) -> Vec<Entry> {
     let entry = |view| {
@@ -613,12 +607,12 @@ pub fn views(part: Part, turned: Turned, name: &str, file: &str) -> Vec<Entry> {
             View::Minute => "Last &minute".to_owned(),
             View::Kind => "What the &title is".to_owned(),
             View::Busiest => "&Busiest in the background".to_owned(),
-            View::Title(Called::Name) => format!("&Name\t{}", name.replace('&', "&&")),
-            View::Title(Called::File) => format!("&Process\t{}", file.replace('&', "&&")),
-            View::Title(Called::Both) => "&Both".to_owned(),
+            View::Name => format!("&Name\t{}", name.replace('&', "&&")),
+            View::File => format!("&Process\t{}", file.replace('&', "&&")),
+            View::Both => "&Both".to_owned(),
         };
-        Entry::View {
-            view,
+        Entry::Choice {
+            chosen: Chosen::View(view),
             label,
             worn: turned.shows(view),
         }
@@ -634,9 +628,9 @@ pub fn views(part: Part, turned: Turned, name: &str, file: &str) -> Vec<Entry> {
 pub fn menu(status: &Status, skins: &[Choice], worn: &Choice, large: Option<bool>) -> Vec<Entry> {
     let mut wardrobe: Vec<_> = (0..)
         .zip(skins)
-        .map(|(at, skin)| Entry::Skin {
-            at,
-            name: skin.name().replace('&', "&&"),
+        .map(|(at, skin)| Entry::Choice {
+            chosen: Chosen::Skin(at),
+            label: skin.name().replace('&', "&&"),
             worn: files::same(skin.id(), worn.id()),
         })
         .collect();
@@ -1409,13 +1403,13 @@ mod tests {
     #[test]
     fn the_menu_of_a_display_has_all_it_can_show() {
         let mut turned = Turned::default();
-        turned.show(View::Title(Called::File));
+        turned.show(View::File);
         turned.show(View::Minute);
         let shown = |part| -> Vec<_> {
             views(part, turned, "Salt & Pepper", "salt.exe")
                 .into_iter()
                 .map(|entry| match entry {
-                    Entry::View { label, worn, .. } => (label, worn),
+                    Entry::Choice { label, worn, .. } => (label, worn),
                     other => panic!("{other:?}"),
                 })
                 .collect()
@@ -1548,9 +1542,9 @@ mod tests {
                 Entry::More(_, inner) => Some(inner),
                 _ => None,
             });
-            let skin = |at, name: &str, worn| Entry::Skin {
-                at,
-                name: name.into(),
+            let skin = |at, name: &str, worn| Entry::Choice {
+                chosen: Chosen::Skin(at),
+                label: name.into(),
                 worn,
             };
             assert_eq!(

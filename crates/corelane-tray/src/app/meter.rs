@@ -446,8 +446,12 @@ impl Programs {
             None
         };
         let (front, first) = front.map_or((None, false), |(front, first)| (Some(front), first));
+        if !others {
+            self.busiest.rest();
+            return (front, None, first);
+        }
         let taken = Instant::now();
-        let listed = match others.then(|| System.times()).transpose() {
+        let listed = match System.times() {
             Ok(listed) => listed,
             Err(error) => {
                 if self.problem.replace(error) != Some(error) {
@@ -456,10 +460,6 @@ impl Programs {
                 self.busiest.rest();
                 return (front, None, first);
             }
-        };
-        let Some(listed) = listed else {
-            self.busiest.rest();
-            return (front, None, first);
         };
         self.problem = None;
         let cores = map.banks().flat_map(|bank| &bank.cores);

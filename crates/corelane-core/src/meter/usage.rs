@@ -86,12 +86,7 @@ pub(super) fn file_name(file: &str) -> String {
 
 /// A name without what cannot be shown, and not too long.
 fn shown(name: &str) -> String {
-    let plain = text::plain(name);
-    if plain.chars().count() > 40 {
-        plain.chars().take(39).chain(['…']).collect()
-    } else {
-        plain
-    }
+    text::short(name, 40)
 }
 
 impl CoreMap {

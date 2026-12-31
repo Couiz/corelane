@@ -3,8 +3,8 @@
 //! bitmap, so a call back into the window cannot free a bitmap in use.
 
 use std::cell::{Cell, RefCell};
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read as _};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
@@ -46,9 +46,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::w;
 
-use super::{App, ICON};
+use super::{App, ICON, pointer};
 use crate::flyout::{
-    self, Action, Display, Interaction, Measure, Part, Rect, Style, Toggle, Turned, scale,
+    self, Action, Display, Interaction, Measure, Part, Rect, Style, Toggle, Turned, View, scale,
 };
 use crate::model::{self, Status};
 use crate::scene::{Repair, Scene};
@@ -345,13 +345,6 @@ fn cursor() -> Option<POINT> {
     (ok != 0).then_some(point)
 }
 
-/// Where a message of the mouse puts the pointer.
-fn pointer(lparam: LPARAM) -> (i32, i32) {
-    let [a, b, c, d, ..] = lparam.to_le_bytes();
-    let half = |bytes| i32::from(i16::from_le_bytes(bytes));
-    (half([a, b]), half([c, d]))
-}
-
 /// Has Windows leave the frame alone: it is drawn here, and is square.
 fn corners(hwnd: HWND) {
     let set = |attribute: i32, value: u32| {
@@ -509,13 +502,8 @@ pub(super) struct Flyout {
 impl Flyout {
     /// The core map with its displays as they were left the last time.
     pub(super) fn remembered(data: &Path, say: impl FnOnce(&str)) -> Self {
-        let mut text = String::new();
-        let read = File::open(data.join(TURNED)).and_then(|file| {
-            // It is a few words. Whatever is longer is something else.
-            file.take(256).read_to_string(&mut text)
-        });
-        let turned = match read {
-            Ok(_) => Turned::of(&text),
+        let turned = match super::kept(&data.join(TURNED)) {
+            Ok(text) => Turned::of(&text),
             Err(error) => {
                 // Until the first click there is no such file.
                 if error.kind() != ErrorKind::NotFound {
@@ -535,7 +523,7 @@ impl Flyout {
 
     /// Whether the map says which program in the background takes the most.
     pub(super) fn names_busiest(&self) -> bool {
-        self.input.get().turned.words
+        self.input.get().turned.shows(View::Busiest)
     }
 
     /// Whether the map has the window LOGS.
@@ -550,6 +538,14 @@ impl Flyout {
     /// Whether the window lies over a game, which hides the taskbar.
     pub(super) fn is_over_game(&self) -> bool {
         self.over_game.get()
+    }
+
+    /// Changes what the window keeps, and returns it as it is then.
+    fn change(&self, change: impl FnOnce(&mut Interaction)) -> Interaction {
+        let mut input = self.input.get();
+        change(&mut input);
+        self.input.set(input);
+        input
     }
 
     fn pinned(&self) -> bool {
@@ -1048,9 +1044,7 @@ impl App {
 
     /// Has the displays show something else, and remembers it.
     fn turn(&self, turn: impl FnOnce(&mut Turned)) {
-        let mut input = self.flyout.input.get();
-        turn(&mut input.turned);
-        self.flyout.input.set(input);
+        let input = self.flyout.change(|input| turn(&mut input.turned));
         let file = self.shared.data.path().join(TURNED);
         if let Err(error) = fs::write(file, input.turned.text()) {
             self.shared
@@ -1081,24 +1075,24 @@ impl App {
 
     /// Opens a menu with what a display can show, at a place on the screen.
     fn choose_view(&self, part: Part, x: i32, y: i32) {
-        if self.busy.replace(true) {
+        if self.busy.get() {
             return;
         }
         let scene = self.scene();
-        let hwnd = self.flyout.window.get();
-        // SAFETY: no arguments.
-        let front = unsafe { GetForegroundWindow() };
         // The program may have gone since the map was drawn, and with it the
         // two names of the title.
         let file = scene.file.as_deref();
-        let chosen = if part == Part::Title && file.is_none() {
-            None
-        } else {
-            let turned = self.flyout.input.get().turned;
-            let entries = model::views(part, turned, &scene.song, file.unwrap_or_default());
-            // The map owns it, or it would close when the menu opens.
-            super::choose(hwnd, &entries, &self.bound.get(), x, y)
-        };
+        if part == Part::Title && file.is_none() {
+            return;
+        }
+        let turned = self.flyout.input.get().turned;
+        let entries = model::views(part, turned, &scene.song, file.unwrap_or_default());
+        let hwnd = self.flyout.window.get();
+        // SAFETY: no arguments.
+        let front = unsafe { GetForegroundWindow() };
+        self.busy.set(true);
+        // The map owns it, or it would close when the menu opens.
+        let chosen = super::choose(hwnd, &entries, &self.bound.get(), x, y);
         self.busy.set(false);
         if self.over.get() {
             return;
@@ -1151,15 +1145,12 @@ impl App {
             Action::Pin => self.pin(&frame),
             Action::Turn(part) => self.turn(|turned| turned.turn(part)),
             Action::Cores => {
-                let mut input = self.flyout.input.get();
-                input.hide_cores = !input.hide_cores;
-                self.flyout.input.set(input);
+                self.flyout
+                    .change(|input| input.hide_cores = !input.hide_cores);
                 self.flyout.refresh(&self.scene());
             }
             Action::Logs => {
-                let mut input = self.flyout.input.get();
-                input.logs = !input.logs;
-                self.flyout.input.set(input);
+                self.flyout.change(|input| input.logs = !input.logs);
                 self.flyout.refresh(&self.scene());
             }
             Action::Fix => {

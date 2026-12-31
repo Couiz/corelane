@@ -75,7 +75,7 @@ impl Past {
 }
 
 /// The load of these cores together.
-fn total<'a>(cores: impl IntoIterator<Item = &'a CoreReading>) -> Option<Load> {
+pub(crate) fn total<'a>(cores: impl IntoIterator<Item = &'a CoreReading>) -> Option<Load> {
     let mut cores = cores.into_iter();
     cores.try_fold(Load::default(), |sum, core| sum.combine(core.load))
 }

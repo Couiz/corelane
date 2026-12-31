@@ -5,6 +5,7 @@
 //! compared with the version that was read last, whoever asked for that. The
 //! window's thread then has it read as if somebody had asked.
 
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -63,7 +64,11 @@ impl Version {
 type Look = Result<Option<Stamp>, String>;
 
 fn look() -> Look {
-    match config::stamp(&config_file()?) {
+    at(&config_file()?)
+}
+
+fn at(path: &Path) -> Look {
+    match config::stamp(path) {
         Ok(stamp) => Ok(Some(stamp)),
         Err(ReadError::NotFound) => Ok(None),
         Err(error) => Err(error.to_string()),
@@ -171,20 +176,11 @@ impl App {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::Path;
     use std::sync::atomic::AtomicBool;
 
     use corelane_test_support::TempDir;
 
     use super::*;
-
-    fn at(path: &Path) -> Look {
-        match config::stamp(path) {
-            Ok(stamp) => Ok(Some(stamp)),
-            Err(ReadError::NotFound) => Ok(None),
-            Err(error) => Err(error.to_string()),
-        }
-    }
 
     /// Follows something while a test runs, which is given what is told.
     fn following(

@@ -154,6 +154,18 @@ pub fn plain(text: &str) -> String {
         .collect()
 }
 
+/// As [`plain`], with at most so many characters. What is cut off leaves an
+/// ellipsis.
+pub(crate) fn short(text: &str, most: usize) -> String {
+    let plain = plain(text);
+    if plain.chars().count() > most {
+        let start = plain.chars().take(most.saturating_sub(1));
+        start.chain(['…']).collect()
+    } else {
+        plain
+    }
+}
+
 /// As [`plain`], for a text of several lines: the line feeds that end its
 /// lines stay. Whatever is put into such a text from outside corelane and
 /// must not begin a line of its own goes through [`plain`] first.

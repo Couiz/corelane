@@ -14,8 +14,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
-use std::fs::{self, File};
-use std::io::{self, Read as _};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -167,12 +167,8 @@ impl Skins {
     }
 
     fn kept_in(data: &Path, folder: Folder) -> Self {
-        let mut text = String::new();
-        let read = File::open(data.join(CHOICE)).and_then(|file| {
-            // It is a name. Whatever is longer is something else.
-            file.take(256).read_to_string(&mut text)
-        });
-        let choice = read.ok().and_then(|_| Choice::from_id(text.trim()));
+        let kept = super::kept(&data.join(CHOICE)).ok();
+        let choice = kept.and_then(|text| Choice::from_id(text.trim()));
         let choice = choice.unwrap_or_default();
         let look = match choice {
             Choice::BuiltIn(skin) => skin,
@@ -659,9 +655,9 @@ impl App {
                 Left::Remember => self.remember_skin(),
                 Left::Refuse(why) => {
                     let why = why.join("\n");
-                    let first = why.lines().next().unwrap_or_default();
+                    // Only its first line goes there.
                     self.shared
-                        .record(&format!("the skin cannot be used: {first}"), true);
+                        .record(&format!("the skin cannot be used: {why}"), true);
                     self.shared
                         .say(&format!("the skin that was chosen cannot be used:\n{why}"));
                     let why = model::brief(&why, MOST_LINES);
@@ -1033,7 +1029,11 @@ mod tests {
         let folder = TempDir::new("skin-locked");
         put(&folder, "Ember", "base = \"classic\"");
         let path = files::path(folder.path(), "Ember");
-        let alone = File::options().read(true).share_mode(0).open(path).unwrap();
+        let alone = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap();
         let (stay, gone) = channel();
         let (found, looks) = channel();
         let reader = kept(&folder).reader;

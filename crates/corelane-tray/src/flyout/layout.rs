@@ -2,12 +2,10 @@
 //! each bank of cores and one for trouble, stacked and drawn from scratch.
 
 use super::pixel::{self, Face, Letter, Set};
-use super::{
-    Action, Called, Display, Part, Pattern, Rect, Shape, Sign, Style, Target, Text, Turned,
-};
+use super::{Action, Display, Part, Pattern, Rect, Shape, Sign, Style, Target, Text, Turned, View};
 use crate::model::Status;
 use crate::palette::{Colour, Palette};
-use crate::scene::{Bank, Mark, Owner, Past, Repair, Scene};
+use crate::scene::{Bank, Mark, Owner, Past, Repair, Scene, total};
 use crate::spectrum::{Level, ROWS};
 use corelane_core::meter::{Finding, Load, Why};
 use std::time::Duration;
@@ -765,10 +763,11 @@ impl Builder<'_> {
     /// other letters.
     fn song(&mut self, name: &str, file: Option<&str>, screen: Rect) {
         self.out.strip = screen;
-        let (name, beside) = match (self.input.turned.title, file) {
-            (_, None) | (Called::Name, _) => (name, None),
-            (Called::File, Some(file)) => (file, None),
-            (Called::Both, file) => (name, file),
+        let turned = self.input.turned;
+        let (name, beside) = match file {
+            Some(file) if turned.shows(View::File) => (file, None),
+            Some(file) if turned.shows(View::Both) => (name, Some(file)),
+            _ => (name, None),
         };
         let x = screen.x + self.px(self.room.song_from);
         let room = screen.w - self.px(2 * self.room.song_from - 1);
@@ -932,7 +931,7 @@ impl Builder<'_> {
             self.px(self.room.main),
         );
         self.screen(screen, true);
-        if self.input.turned.chart {
+        if self.input.turned.shows(View::Minute) {
             self.minute(scene, screen);
         } else {
             self.overview(scene, screen);
@@ -958,7 +957,9 @@ impl Builder<'_> {
         }
         // Where there is only one of the two, there is nothing to choose.
         match (scene.load, scene.played) {
-            (_, Some(played)) if self.input.turned.digits => self.time(played, screen.x, top),
+            (_, Some(played)) if self.input.turned.shows(View::Time) => {
+                self.time(played, screen.x, top);
+            }
             (Some(load), _) => self.percent(load, screen.x, top),
             _ => {}
         }
@@ -973,16 +974,29 @@ impl Builder<'_> {
         }
     }
 
+    /// The letters beside the digits. Those do not grow with the letters, so
+    /// these stay small.
+    fn small(&self) -> Set {
+        match self.set {
+            Set::Large => Set::Visitor,
+            set => set,
+        }
+    }
+
+    /// Stands in for a digit that is not shown: as many shapes as it has
+    /// segments.
+    fn no_digit(&mut self, digit: u32) {
+        for _ in pixel::segments(digit) {
+            self.nothing();
+        }
+    }
+
     /// The load of the whole processor, on the display that starts at `left`
     /// with digits from `top` on.
     fn percent(&mut self, load: Load, left: i32, top: i32) {
         let lit = self.theme.colours.text;
         let (width, height, pitch) = DIGIT;
-        // The digits do not grow with the letters, so these stay small.
-        let small = match self.set {
-            Set::Large => Set::Visitor,
-            set => set,
-        };
+        let small = self.small();
         let center = top + self.px(height) / 2;
         let title = self.theme.colours.title;
         let x = left + self.px(27);
@@ -995,10 +1009,7 @@ impl Builder<'_> {
                 let at = Rect::new(x, top, self.px(width), self.px(height));
                 self.digit(digit, at, self.px(1), lit);
             } else {
-                // As many shapes as a digit has segments.
-                for _ in pixel::segments(digit) {
-                    self.nothing();
-                }
+                self.no_digit(digit);
             }
             x += self.px(pitch);
         }
@@ -1032,11 +1043,7 @@ impl Builder<'_> {
         // The colon, or the letter that says these are hours.
         let middle = left + self.px(60);
         if long {
-            // The clock does not grow with the letters, so its own stays small.
-            let set = match self.set {
-                Set::Large => Set::Visitor,
-                set => set,
-            };
+            let set = self.small();
             // In the middle between the digits on its left and right.
             let from = left + self.px(36) + self.px(pitch) + self.px(width);
             let free = left + self.px(66) - from - self.width_in(set, HOURS);
@@ -1061,31 +1068,26 @@ impl Builder<'_> {
             return;
         };
         let one = self.px(1);
-        let Rect {
-            x: left,
-            y: top,
-            w: room,
-            h: height,
-        } = self.chart(screen);
+        let chart = self.chart(screen);
         // Three pixels and a gap, less if there are many, and a bar of
         // nothing between the banks.
-        let pitch = (room / (count + 1)).clamp(1, 4 * one);
+        let pitch = (chart.w / (count + 1)).clamp(1, 4 * one);
         let gap = if pitch > one { one } else { 0 };
-        let mut x = left;
+        let mut x = chart.x;
         for bank in &scene.banks {
             let (rows, check) = self.inks(bank);
             for (core, &level) in bank.cores.iter().zip(&bank.levels) {
                 if core.parked {
                     self.nothing();
                 } else {
-                    let cell = Rect::new(x, top, pitch - gap, height);
+                    let cell = Rect::new(x, chart.y, pitch - gap, chart.h);
                     self.bar(cell, level, (rows, check.min(one)), 0);
                 }
                 x += pitch;
             }
             x += pitch;
         }
-        self.scale(Rect::new(left, top, room, height));
+        self.scale(chart);
     }
 
     /// Where the bars or the lines of the first display are.
@@ -1334,11 +1336,7 @@ impl Builder<'_> {
         let part = load.map_or_else(String::new, |load| format!("{}%", load.percent()));
         let bright = self.theme.colours.text;
         let x = field.right() - end - self.caption_width(&part);
-        self.caption(&part, x, center, bright);
-        // As many letters as the longest one has.
-        for _ in part.chars().count()..FULL.len() {
-            self.nothing();
-        }
+        self.share(&part, x, center, bright);
         let x = field.right() + after;
         let cpus = scene.usage.map(|usage| usage.cpus);
         let list = cpus.map_or_else(String::new, |cpus| cpus.to_string());
@@ -1388,10 +1386,7 @@ impl Builder<'_> {
                 self.digit(digit, at, thick, colour);
                 x += width + gap;
             } else {
-                // As many shapes as a digit has segments.
-                for _ in pixel::segments(digit) {
-                    self.nothing();
-                }
+                self.no_digit(digit);
             }
         }
         x - gap
@@ -1403,7 +1398,7 @@ impl Builder<'_> {
         // Without the cores nothing was looked at, and in a pause nothing is
         // told of programs.
         let known = matches!(scene.status, Status::Running) && scene.load.is_some();
-        if known && self.input.turned.words {
+        if known && self.input.turned.shows(View::Busiest) {
             self.busiest(scene, left, right);
         } else {
             self.kind(scene, left);
@@ -1440,8 +1435,12 @@ impl Builder<'_> {
             end = self.name(&busy.name, Rect::new(x, center, room, 0), ink) + gap;
         }
         let part = format!("{percent}%");
-        self.caption(&part, end, center, ink);
-        // As many letters as the longest one has.
+        self.share(&part, end, center, ink);
+    }
+
+    /// A share of the processor, with as many letters as the longest has.
+    fn share(&mut self, part: &str, x: i32, center: i32, ink: Colour) {
+        self.caption(part, x, center, ink);
         for _ in part.chars().count()..FULL.len() {
             self.nothing();
         }
@@ -1584,14 +1583,10 @@ impl Builder<'_> {
 
     /// The mean load of the bank in the last second.
     fn load(&mut self, bank: &Bank) {
-        let sum = bank
-            .cores
-            .iter()
-            .try_fold(Load::default(), |sum, core| sum.combine(core.load));
         let x = self.px(self.room.inner);
         let top = self.y + self.px(4);
         let ink = self.theme.colours.text;
-        if let Some(load) = sum {
+        if let Some(load) = total(&bank.cores) {
             let end = self.number(load.percent(), x, top, ink);
             let (_, height, _) = DIGIT;
             let base = top + self.px(2 * height) - pixel::HEIGHT * self.px(1) / 2;
@@ -2349,14 +2344,10 @@ pub(super) mod tests {
         assert!(other.texts.iter().any(|t| t.value == "Ведьмак"));
     }
 
-    fn called(called: Called) -> Interaction {
-        Interaction {
-            turned: Turned {
-                title: called,
-                ..Turned::default()
-            },
-            ..Interaction::default()
-        }
+    fn showing(view: View) -> Interaction {
+        let mut input = Interaction::default();
+        input.turned.show(view);
+        input
     }
 
     /// Something for the window LOGS.
@@ -2418,24 +2409,24 @@ pub(super) mod tests {
     fn the_title_is_the_name_the_file_or_both() {
         let mut scene = frame(reading());
         scene.song = "A Browser".into();
-        let show = |scene: &Scene, way, dpi| layout(scene, dpi, called(way), &Fixed(dpi));
+        let show = |scene: &Scene, way, dpi| layout(scene, dpi, showing(way), &Fixed(dpi));
         let has = |d: &Display| {
             let title = Action::Turn(Part::Title);
             d.targets.iter().any(|t| t.action == title)
         };
         // With nothing but a file there is nothing to choose.
-        let alone = show(&scene, Called::Both, 96);
+        let alone = show(&scene, View::Both, 96);
         assert!(!has(&alone));
         scene.file = Some("browser.exe".into());
-        let name = show(&scene, Called::Name, 96);
+        let name = show(&scene, View::Name, 96);
         assert!(has(&name));
         assert_eq!(name.song, alone.song);
-        let file = show(&scene, Called::File, 96);
+        let file = show(&scene, View::File, 96);
         let bright = theme().colours.text;
         assert_eq!(file.song.len(), "browser.exe".len());
         assert!(file.song.iter().all(|s| s.colour == bright));
         // The file is less bright beside the name.
-        let both = show(&scene, Called::Both, 96);
+        let both = show(&scene, View::Both, 96);
         let (first, beside) = both.song.split_at(name.song.len());
         assert_eq!(first, name.song);
         // The dot in between and every letter of the file.
@@ -2448,12 +2439,12 @@ pub(super) mod tests {
             ..scene.clone()
         };
         let rects = |d: &Display| d.song.iter().map(|s| s.rect).collect::<Vec<_>>();
-        assert_eq!(rects(&show(&one, Called::Name, 96)), rects(&both));
+        assert_eq!(rects(&show(&one, View::Name, 96)), rects(&both));
         // A click turns it without another picture of the window.
         assert_eq!(both.damage(&name), Some(vec![both.strip]));
         // Windows cuts off the end, and that is not to be the file.
         scene.song = "Ведьмак".into();
-        let other = show(&scene, Called::Both, 96);
+        let other = show(&scene, View::Both, 96);
         let title = "browser.exe · Ведьмак";
         assert!(other.texts.iter().any(|t| t.value == title));
     }
@@ -2463,7 +2454,7 @@ pub(super) mod tests {
         let mut scene = frame(reading());
         // A long file is only cut off if there is no room for it.
         (scene.song, scene.file) = ("Foo".into(), Some("a-file-of-medium-length.exe".into()));
-        let shown = layout(&scene, 96, called(Called::Both), &Fixed(96));
+        let shown = layout(&scene, 96, showing(View::Both), &Fixed(96));
         assert_eq!(
             shown.song.len(),
             3 + 1 + "a-file-of-medium-length.exe".len()
@@ -2482,7 +2473,7 @@ pub(super) mod tests {
                 scene.song = name.into();
                 scene.file = Some(file.into());
                 for dpi in [96, 120, 144, 192] {
-                    let shown = layout(&scene, dpi, called(Called::Both), &Fixed(dpi));
+                    let shown = layout(&scene, dpi, showing(View::Both), &Fixed(dpi));
                     let inside = |s: &Shape| s.rect.within(shown.strip) == s.rect;
                     assert!(shown.song.iter().all(inside), "{name} {file} {dpi}");
                     let dim = shown.song.last().unwrap().colour;
@@ -3492,7 +3483,11 @@ pub(super) mod tests {
                 matches!(s.pattern, Pattern::Bar { .. })
                     && s.rect.y < shown.strip.y + scale(40, dpi)
             };
-            let bars = if input.turned.chart { 0 } else { 16 };
+            let bars = if input.turned.shows(View::Minute) {
+                0
+            } else {
+                16
+            };
             assert_eq!(shown.shapes.iter().filter(small).count(), bars);
             assert!(shown.shapes.iter().filter(small).all(|s| s.rect.y > digits));
             // Lettering never runs into other lettering.
