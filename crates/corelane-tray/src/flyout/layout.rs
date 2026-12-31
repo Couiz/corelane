@@ -1279,8 +1279,8 @@ impl Builder<'_> {
         };
         let right = self.right();
         let left = right - self.switch_width(CORES);
-        let gap = self.px(self.room.above_keys);
-        self.switch(LOGS, left - gap, (Action::Logs, true), logs);
+        // Side by side, as a player has the keys of its other windows.
+        self.switch(LOGS, left, (Action::Logs, true), logs);
         self.switch(CORES, right, (Action::Cores, shown && !cramped), cores);
         self.y += height;
     }
@@ -2385,6 +2385,9 @@ pub(super) mod tests {
         let [lit, dark] = theme.colours.lamp;
         let closed = show(&scene, false);
         assert_eq!(lamp(&closed), dark);
+        let key = |action| closed.targets.iter().find(|t| t.action == action);
+        let [logs, cores] = [Action::Logs, Action::Cores].map(|action| key(action).unwrap().rect);
+        assert_eq!((logs.right(), logs.y, logs.h), (cores.x, cores.y, cores.h));
         scene.unseen = true;
         assert_eq!(lamp(&show(&scene, false)), theme.colours.alert);
         scene.unseen = false;
