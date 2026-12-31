@@ -21,7 +21,7 @@ corelane-test-support = { path = "crates/corelane-test-support", version = "0.1.
 # Only the parser: corelane walks the parsed document itself, so it needs no
 # serialisation framework.
 toml = { version = "1.2.1", default-features = false, features = ["parse"] }
-windows-sys = "0.61.2"
+windows-sys = "0.101.0"
 
 [workspace.lints.rust]
 missing_docs = "warn"
