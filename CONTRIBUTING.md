@@ -88,7 +88,7 @@ in every other build. Check a change to it with:
 
 ```console
 cargo clippy --workspace --all-targets --features corelane-tray/demo --locked -- -D warnings
-cargo test --workspace --features corelane-tray/demo --locked -- demo:: titles
+cargo test --workspace --features corelane-tray/demo --locked
 ```
 
 ## Contributing your processor's layout

@@ -69,9 +69,8 @@ jobs:
       - name: Clippy, demo
         run: cargo clippy --workspace --all-targets --features corelane-tray/demo --locked -- -D warnings
 
-      # Only what the feature adds or changes; the rest ran above.
       - name: Test, demo
-        run: cargo test --workspace --features corelane-tray/demo --locked -- demo:: titles
+        run: cargo test --workspace --features corelane-tray/demo --locked
 
       - name: Documentation
         run: cargo doc --workspace --no-deps --locked

@@ -495,6 +495,10 @@ fn start_anew(app: &App) {
     if let Some(remote) = app.remote.take() {
         let _ = remote.stop_and_wait(Duration::from_secs(2));
     }
+    // The last thing it does is to say that it stopped.
+    if let Some(thread) = app.serving.take() {
+        let _ = thread.join();
+    }
     // That it was stopped for this is nothing to tell.
     app.shared.board().hush();
     app.send(Errand::Start(By::Menu));
