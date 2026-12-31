@@ -162,6 +162,52 @@ impl Called {
     }
 }
 
+/// One of the things a part of the main window can show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    /// The digits: the load of the processor.
+    Load,
+    /// The digits: how long the program of the title has been running.
+    Time,
+    /// The small chart: the cores now.
+    Now,
+    /// The small chart: the last minute.
+    Minute,
+    /// The words: what the title is.
+    Kind,
+    /// The words: which program in the background takes the most.
+    Busiest,
+    /// The title, called like this.
+    Title(Called),
+}
+
+impl View {
+    /// All of them, those of a part in the order in which a click goes
+    /// through them.
+    pub const ALL: [Self; 9] = [
+        Self::Load,
+        Self::Time,
+        Self::Now,
+        Self::Minute,
+        Self::Kind,
+        Self::Busiest,
+        Self::Title(Called::Name),
+        Self::Title(Called::File),
+        Self::Title(Called::Both),
+    ];
+
+    /// The part that can show it.
+    #[must_use]
+    pub fn part(self) -> Part {
+        match self {
+            Self::Load | Self::Time => Part::Digits,
+            Self::Now | Self::Minute => Part::Chart,
+            Self::Kind | Self::Busiest => Part::Words,
+            Self::Title(_) => Part::Title,
+        }
+    }
+}
+
 /// What the parts of the main window show, when that is not the first of what
 /// they have.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -200,6 +246,24 @@ impl Turned {
             Some(turned) => *turned = !*turned,
             None => self.title = self.title.next(),
         }
+    }
+
+    /// Has the part of this view show it.
+    pub fn show(&mut self, view: View) {
+        match view {
+            View::Load | View::Time => self.digits = view == View::Time,
+            View::Now | View::Minute => self.chart = view == View::Minute,
+            View::Kind | View::Busiest => self.words = view == View::Busiest,
+            View::Title(called) => self.title = called,
+        }
+    }
+
+    /// Whether the part of this view shows it.
+    #[must_use]
+    pub fn shows(self, view: View) -> bool {
+        let mut then = self;
+        then.show(view);
+        then == self
     }
 
     /// Reads what [`Turned::text`] wrote. Words it does not know are nothing.
@@ -331,5 +395,23 @@ mod tests {
             assert_eq!(Turned::of(&turned.text()), turned);
         }
         assert_eq!(Turned::of("something else"), Turned::default());
+    }
+
+    #[test]
+    fn a_click_goes_through_the_views_of_its_part_in_their_order() {
+        for part in [Part::Digits, Part::Chart, Part::Words, Part::Title] {
+            let mut turned = Turned::default();
+            let views = View::ALL.into_iter().filter(|view| view.part() == part);
+            for view in views.clone() {
+                // One of them at a time, and nothing else has changed.
+                let shown: Vec<_> = views.clone().filter(|view| turned.shows(*view)).collect();
+                assert_eq!(shown, [view]);
+                let mut chosen = Turned::default();
+                chosen.show(view);
+                assert_eq!(chosen, turned);
+                turned.turn(part);
+            }
+            assert_eq!(turned, Turned::default());
+        }
     }
 }

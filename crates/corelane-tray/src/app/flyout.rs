@@ -1052,30 +1052,28 @@ impl App {
         self.flyout.refresh(&self.scene());
     }
 
-    /// Opens the menu of what the pointer is on or the keyboard would choose,
-    /// if that has one.
+    /// Opens the menu of the display that the pointer is on or that has the
+    /// keyboard. Anything else has none.
     fn map_menu(&self, frame: &Frame, lparam: LPARAM) {
-        let title = Action::Turn(Part::Title);
-        let mut targets = frame.display.targets.iter();
-        let Some(target) = targets.find(|target| target.action == title) else {
-            return;
-        };
-        let (bounds, area) = (frame.bounds.get(), target.rect);
+        let bounds = frame.bounds.get();
         // This place stands for the key, which has none.
         if lparam == -1 {
-            if self.flyout.input.get().focus == Some(title) {
-                self.choose_title(bounds.x + area.x, bounds.y + area.bottom());
+            let focus = self.flyout.input.get().focus;
+            let mut targets = frame.display.targets.iter();
+            let target = targets.find(|target| Some(target.action) == focus);
+            if let Some((Action::Turn(part), area)) = target.map(|on| (on.action, on.rect)) {
+                self.choose_view(part, bounds.x + area.x, bounds.y + area.bottom());
             }
             return;
         }
         let (x, y) = pointer(lparam);
-        if area.contains(x - bounds.x, y - bounds.y) {
-            self.choose_title(x, y);
+        if let Some(Action::Turn(part)) = frame.display.hit(x - bounds.x, y - bounds.y) {
+            self.choose_view(part, x, y);
         }
     }
 
-    /// Opens a menu with what the title can show, at a place on the screen.
-    fn choose_title(&self, x: i32, y: i32) {
+    /// Opens a menu with what a display can show, at a place on the screen.
+    fn choose_view(&self, part: Part, x: i32, y: i32) {
         if self.busy.replace(true) {
             return;
         }
@@ -1083,12 +1081,17 @@ impl App {
         let hwnd = self.flyout.window.get();
         // SAFETY: no arguments.
         let front = unsafe { GetForegroundWindow() };
-        let chosen = scene.file.as_ref().and_then(|file| {
-            let worn = self.flyout.input.get().turned.title;
-            let entries = model::titles(&scene.song, file, worn);
+        // The program may have gone since the map was drawn, and with it the
+        // two names of the title.
+        let file = scene.file.as_deref();
+        let chosen = if part == Part::Title && file.is_none() {
+            None
+        } else {
+            let turned = self.flyout.input.get().turned;
+            let entries = model::views(part, turned, &scene.song, file.unwrap_or_default());
             // The map owns it, or it would close when the menu opens.
             super::choose(hwnd, &entries, &self.bound.get(), x, y)
-        });
+        };
         self.busy.set(false);
         if self.over.get() {
             return;
@@ -1101,8 +1104,8 @@ impl App {
             // SAFETY: this takes any window, also one that is gone by now.
             unsafe { SetForegroundWindow(front) };
         }
-        if let Some(model::Chosen::Called(called)) = chosen {
-            self.turn(|turned| turned.title = called);
+        if let Some(model::Chosen::View(view)) = chosen {
+            self.turn(|turned| turned.show(view));
         }
     }
 

@@ -135,11 +135,11 @@ Use Tab or Shift+Tab to move, Enter or Space to select, and Escape or the cross 
 
 ### What the displays show
 
-As in the player, a click on a display changes what it shows, and the next click changes it back or goes on to the next. Each goes by itself, and the map comes back the way you left it, also after a restart.
+As in the player, a click on a display changes what it shows, and the next click changes it back or goes on to the next. Each goes by itself, and the map comes back the way you left it, also after a restart. Right-click a display to choose from a menu of all it can show.
 
 | Click | It shows | Or |
 |---|---|---|
-| The title | The name of the program | The name of its process, such as **Code.exe**, and with one more click both. Right-click it to choose from a menu, which has both in full. A program that is only known by its file, such as a main program, has nothing to choose |
+| The title | The name of the program | The name of its process, such as **Code.exe**, and with one more click both. Its menu has both in full. A program that is only known by its file, such as a main program, has nothing to choose |
 | The digits | The load of the whole processor | How long the program in the title has been running: minutes and seconds, and hours and minutes with an H between them from an hour on |
 | The small chart | The load of each core now | The last minute: a line for each group of cores, a second for each pixel, the newest on the right. The second group has the colour of **BACKGROUND** |
 | **main program** or **in focus** | What the title is | **background**: which other program takes the most, over the last three seconds, and how much of the whole processor that is |
