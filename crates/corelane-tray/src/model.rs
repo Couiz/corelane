@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use corelane_core::config::{Hotkey, Hotkeys};
 use corelane_core::skin::files::{self, Choice};
 
+use crate::flyout::Called;
+
 /// What corelane is doing, as far as its icon tells.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -503,17 +505,25 @@ pub enum Chosen {
     Action(Action),
     /// The skin at this place among those the menu was made with.
     Skin(usize),
+    /// What the title of the core map shows.
+    Called(Called),
 }
 
 impl Chosen {
     /// The number of the first skin. The actions have smaller ones.
     const SKINS: u32 = 100;
+    /// The number of the first way to call a program, above the actions.
+    const CALLED: u32 = 90;
 
     /// The number the menu item has. Never zero, like that of an action.
     #[must_use]
     pub fn id(self) -> u32 {
         match self {
             Self::Action(action) => action.id(),
+            Self::Called(called) => (Self::CALLED..)
+                .zip(Called::ALL)
+                .find(|(_, way)| *way == called)
+                .map_or(0, |(id, _)| id),
             Self::Skin(at) => u32::try_from(at)
                 .unwrap_or(u32::MAX)
                 .saturating_add(Self::SKINS),
@@ -523,6 +533,10 @@ impl Chosen {
     /// What a menu item's number stands for.
     #[must_use]
     pub fn from_id(id: u32) -> Option<Self> {
+        let mut ways = (Self::CALLED..).zip(Called::ALL);
+        if let Some((_, called)) = ways.find(|(way, _)| *way == id) {
+            return Some(Self::Called(called));
+        }
         match id.checked_sub(Self::SKINS) {
             Some(at) => usize::try_from(at).ok().map(Self::Skin),
             None => Action::from_id(id).map(Self::Action),
@@ -549,6 +563,15 @@ pub enum Entry {
         /// Whether it is the one in use.
         worn: bool,
     },
+    /// Something the title of the core map can show.
+    Called {
+        /// What that is.
+        way: Called,
+        /// What it says, with the text itself at the right edge.
+        label: String,
+        /// Whether it is the one shown.
+        worn: bool,
+    },
     /// Whether the letters are the larger ones, or nothing if the skin in use
     /// has letters of one size only.
     LargeLetters(Option<bool>),
@@ -570,6 +593,25 @@ fn word(status: &Status) -> &'static str {
         Status::Paused => "paused",
         Status::Stopped(_) => "not running",
     }
+}
+
+/// The menu of the title of the core map, for a program of this name and with
+/// this file. It has both in full, also where the title has no room for them.
+#[must_use]
+pub fn titles(name: &str, file: &str, worn: Called) -> Vec<Entry> {
+    let entry = |way| {
+        let label = match way {
+            Called::Name => format!("&Name\t{}", name.replace('&', "&&")),
+            Called::File => format!("&Process\t{}", file.replace('&', "&&")),
+            Called::Both => "&Both".to_owned(),
+        };
+        Entry::Called {
+            way,
+            label,
+            worn: way == worn,
+        }
+    };
+    Called::ALL.map(entry).into()
 }
 
 /// The menu for a status, top to bottom, with these skins to choose from,
@@ -1339,6 +1381,23 @@ mod tests {
     }
 
     #[test]
+    fn the_menu_of_the_title_has_both_names_in_full() {
+        let shown: Vec<_> = titles("Salt & Pepper", "salt.exe", Called::File)
+            .into_iter()
+            .map(|entry| match entry {
+                Entry::Called { way, label, worn } => (way, label, worn),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let expected = [
+            (Called::Name, "&Name\tSalt && Pepper".to_owned(), false),
+            (Called::File, "&Process\tsalt.exe".to_owned(), true),
+            (Called::Both, "&Both".to_owned(), false),
+        ];
+        assert_eq!(shown, expected);
+    }
+
+    #[test]
     fn every_action_has_a_number_of_its_own() {
         for (index, action) in Action::ALL.into_iter().enumerate() {
             assert_eq!(usize::try_from(action.id()).unwrap(), index + 1);
@@ -1350,6 +1409,13 @@ mod tests {
             let chosen = Chosen::Skin(at);
             assert_eq!(Chosen::from_id(chosen.id()), Some(chosen));
         }
+        let ids = Called::ALL.map(|called| {
+            let chosen = Chosen::Called(called);
+            assert_eq!(Chosen::from_id(chosen.id()), Some(chosen));
+            chosen.id()
+        });
+        assert_eq!(ids, [90, 91, 92]);
+        assert_eq!(Chosen::from_id(93), None);
         assert_eq!(Chosen::from_id(0), None);
         assert_eq!(Action::from_id(0), None);
         assert_eq!(Action::from_id(12), None);

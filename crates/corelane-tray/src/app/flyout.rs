@@ -40,9 +40,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor,
     SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_sys::core::w;
 
@@ -64,8 +64,6 @@ const MOTION: usize = 1;
 /// It comes round twice a frame, in milliseconds. Windows is not exact
 /// enough to be asked for every frame just once.
 const MOTION_EVERY: u32 = 16;
-/// How long a long title stays before it moves on by a letter.
-const SCROLL_EVERY: Duration = Duration::from_millis(200);
 /// How often a pinned core map is put above the game in front.
 const RAISE_EVERY: Duration = Duration::from_millis(250);
 /// How near an edge of the screen has to be to pull the window to it.
@@ -347,7 +345,7 @@ fn cursor() -> Option<POINT> {
     (ok != 0).then_some(point)
 }
 
-/// Where in the window a message of the mouse puts the pointer.
+/// Where a message of the mouse puts the pointer.
 fn pointer(lparam: LPARAM) -> (i32, i32) {
     let [a, b, c, d, ..] = lparam.to_le_bytes();
     let half = |bytes| i32::from(i16::from_le_bytes(bytes));
@@ -495,8 +493,6 @@ pub(super) struct Flyout {
     window: Cell<HWND>,
     toggle: Cell<Toggle>,
     input: Cell<Interaction>,
-    /// When the core map was opened, from which a long title moves.
-    opened: Cell<Option<Instant>>,
     /// Where the window was put by hand. Otherwise it is at the icon.
     spot: Cell<Option<Rect>>,
     /// From the corner of the window to the pointer that pulls it.
@@ -592,7 +588,6 @@ impl Flyout {
         let fonts = Rc::new(Fonts::new(dpi)?);
         corners(hwnd);
         self.input.set(self.input.get().fresh());
-        self.opened.set(Some(Instant::now()));
         let scene = app.scene();
         let mut display = self.lay_out(&scene, dpi, self.input.get(), &fonts, work);
         if keyboard {
@@ -782,10 +777,6 @@ impl Flyout {
         };
         let dpi = old.dpi;
         let mut input = self.input.get();
-        input.scroll = self.opened.get().map_or(0, |at| {
-            let steps = at.elapsed().as_millis() / SCROLL_EVERY.as_millis();
-            usize::try_from(steps).unwrap_or_default()
-        });
         let display = self.lay_out(scene, dpi, input, &old.fonts, old.work);
         input.focus = input
             .focus
@@ -1048,10 +1039,10 @@ impl App {
         popup.refresh(&self.scene());
     }
 
-    /// Has a display show its other thing, and remembers it.
-    fn turn(&self, part: Part) {
+    /// Has the displays show something else, and remembers it.
+    fn turn(&self, turn: impl FnOnce(&mut Turned)) {
         let mut input = self.flyout.input.get();
-        input.turned.turn(part);
+        turn(&mut input.turned);
         self.flyout.input.set(input);
         let file = self.shared.data.path().join(TURNED);
         if let Err(error) = fs::write(file, input.turned.text()) {
@@ -1059,6 +1050,57 @@ impl App {
                 .say(&format!("what the map shows could not be kept: {error}"));
         }
         self.flyout.refresh(&self.scene());
+    }
+
+    /// Opens the menu of what the pointer is on or the keyboard would choose,
+    /// if that has one.
+    fn map_menu(&self, frame: &Frame, lparam: LPARAM) {
+        let title = Action::Turn(Part::Title);
+        let mut targets = frame.display.targets.iter();
+        let Some(target) = targets.find(|target| target.action == title) else {
+            return;
+        };
+        let (bounds, area) = (frame.bounds.get(), target.rect);
+        // This place stands for the key, which has none.
+        if lparam == -1 {
+            if self.flyout.input.get().focus == Some(title) {
+                self.choose_title(bounds.x + area.x, bounds.y + area.bottom());
+            }
+            return;
+        }
+        let (x, y) = pointer(lparam);
+        if area.contains(x - bounds.x, y - bounds.y) {
+            self.choose_title(x, y);
+        }
+    }
+
+    /// Opens a menu with what the title can show, at a place on the screen.
+    fn choose_title(&self, x: i32, y: i32) {
+        if self.busy.replace(true) {
+            return;
+        }
+        let scene = self.scene();
+        let hwnd = self.flyout.window.get();
+        // SAFETY: no arguments.
+        let front = unsafe { GetForegroundWindow() };
+        let chosen = scene.file.as_ref().and_then(|file| {
+            let worn = self.flyout.input.get().turned.title;
+            let entries = model::titles(&scene.song, file, worn);
+            // The map owns it, or it would close when the menu opens.
+            super::choose(hwnd, &entries, &self.bound.get(), x, y)
+        });
+        self.busy.set(false);
+        if self.over.get() {
+            return;
+        }
+        // A pinned map takes the keyboard for the menu and no longer.
+        if self.flyout.pinned() && front != hwnd {
+            // SAFETY: this takes any window, also one that is gone by now.
+            unsafe { SetForegroundWindow(front) };
+        }
+        if let Some(model::Chosen::Called(called)) = chosen {
+            self.turn(|turned| turned.title = called);
+        }
     }
 
     fn repair(&self, button: &Repair) {
@@ -1094,7 +1136,7 @@ impl App {
                 }
             }
             Action::Pin => self.pin(&frame),
-            Action::Turn(part) => self.turn(part),
+            Action::Turn(part) => self.turn(|turned| turned.turn(part)),
             Action::Cores => {
                 let mut input = self.flyout.input.get();
                 input.hide_cores = !input.hide_cores;
@@ -1228,6 +1270,8 @@ impl App {
                     self.activate(key.action, key.wanted);
                 }
             }
+            // The other mouse button, or the key for a menu.
+            WM_CONTEXTMENU => self.map_menu(&frame, lparam),
             WM_SETCURSOR => {
                 let mut point = cursor()?;
                 // SAFETY: the point is writable and belongs to this screen.

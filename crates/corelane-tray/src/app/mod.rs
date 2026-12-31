@@ -627,6 +627,11 @@ fn popup(entries: &[Entry], keys: &Hotkeys) -> Option<HMENU> {
                 let mark = if *worn { MF_CHECKED } else { 0 };
                 (MF_STRING | mark, number(Chosen::Skin(*at)), name.clone())
             }
+            Entry::Called { way, label, worn } => {
+                let mark = if *worn { MF_CHECKED } else { 0 };
+                let id = number(Chosen::Called(*way));
+                (MF_STRING | mark, id, label.clone())
+            }
             Entry::LargeLetters(large) => {
                 let mark = match large {
                     None => MF_GRAYED,
@@ -1005,7 +1010,7 @@ impl App {
                     self.wear(skin);
                 }
             }
-            None => {}
+            Some(Chosen::Called(_)) | None => {}
         }
     }
 

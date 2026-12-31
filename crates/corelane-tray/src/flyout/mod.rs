@@ -110,7 +110,8 @@ pub enum Action {
     Close,
 }
 
-/// A part of the main window that can show one of two things.
+/// A part of the main window that can show something else. All but the title
+/// have two things to show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
     /// The digits: the load of the processor, or how long the program of the
@@ -121,9 +122,48 @@ pub enum Part {
     /// The words under the title: what the title is, or which program in the
     /// background takes the most.
     Words,
+    /// The title: see [`Called`].
+    Title,
 }
 
-/// Which parts of the main window show the second of their two things.
+/// What the title calls a program that has a name beside that of its file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Called {
+    /// What the program calls itself.
+    #[default]
+    Name,
+    /// The file of its process.
+    File,
+    /// Both of them.
+    Both,
+}
+
+impl Called {
+    /// Every way, in the order in which a click goes through them.
+    pub const ALL: [Self; 3] = [Self::Name, Self::File, Self::Both];
+
+    /// The one after this one.
+    #[must_use]
+    pub fn next(self) -> Self {
+        match self {
+            Self::Name => Self::File,
+            Self::File => Self::Both,
+            Self::Both => Self::Name,
+        }
+    }
+
+    /// The word for the file it is kept in. The first way has none.
+    fn word(self) -> Option<&'static str> {
+        match self {
+            Self::Name => None,
+            Self::File => Some("file"),
+            Self::Both => Some("both"),
+        }
+    }
+}
+
+/// What the parts of the main window show, when that is not the first of what
+/// they have.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Turned {
     /// See [`Part::Digits`].
@@ -132,6 +172,8 @@ pub struct Turned {
     pub chart: bool,
     /// See [`Part::Words`].
     pub words: bool,
+    /// See [`Part::Title`].
+    pub title: Called,
 }
 
 impl Turned {
@@ -142,34 +184,46 @@ impl Turned {
         (Part::Words, "background"),
     ];
 
-    fn part(&mut self, part: Part) -> &mut bool {
+    /// The parts with two things to show.
+    fn part(&mut self, part: Part) -> Option<&mut bool> {
         match part {
-            Part::Digits => &mut self.digits,
-            Part::Chart => &mut self.chart,
-            Part::Words => &mut self.words,
+            Part::Digits => Some(&mut self.digits),
+            Part::Chart => Some(&mut self.chart),
+            Part::Words => Some(&mut self.words),
+            Part::Title => None,
         }
     }
 
-    /// Has a part show the other thing.
+    /// Has a part show the next thing.
     pub fn turn(&mut self, part: Part) {
-        let turned = self.part(part);
-        *turned = !*turned;
+        match self.part(part) {
+            Some(turned) => *turned = !*turned,
+            None => self.title = self.title.next(),
+        }
     }
 
     /// Reads what [`Turned::text`] wrote. Words it does not know are nothing.
     pub fn of(text: &str) -> Self {
+        let has = |name| text.split_whitespace().any(|word| word == name);
         let mut turned = Self::default();
         for (part, name) in Self::NAMES {
-            *turned.part(part) = text.split_whitespace().any(|word| word == name);
+            if let Some(turned) = turned.part(part) {
+                *turned = has(name);
+            }
         }
+        let called = Called::ALL.into_iter();
+        let mut called = called.filter(|called| called.word().is_some_and(has));
+        turned.title = called.next().unwrap_or_default();
         turned
     }
 
-    /// A line for each part that shows its second thing.
+    /// A line for each part that does not show its first thing.
     pub fn text(mut self) -> String {
+        let title = self.title.word();
         let names = Self::NAMES.into_iter();
-        let names = names.filter(|(part, _)| *self.part(*part));
-        names.flat_map(|(_, name)| [name, "\n"]).collect()
+        let names = names.filter(|(part, _)| self.part(*part).is_some_and(|turned| *turned));
+        let names = names.map(|(_, name)| name).chain(title);
+        names.flat_map(|name| [name, "\n"]).collect()
     }
 }
 
@@ -271,6 +325,11 @@ mod tests {
             assert_eq!(Turned::of(&turned.text()), turned);
         }
         assert_eq!(turned.text(), "time\nbackground\n");
+        for word in ["file\n", "both\n", ""] {
+            turned.turn(Part::Title);
+            assert_eq!(turned.text(), format!("time\nbackground\n{word}"));
+            assert_eq!(Turned::of(&turned.text()), turned);
+        }
         assert_eq!(Turned::of("something else"), Turned::default());
     }
 }
