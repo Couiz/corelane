@@ -230,6 +230,16 @@ impl Turned {
         *self.part(view.part()) == view
     }
 
+    /// What the title says of a program with this name and this file, and what
+    /// comes beside that. Without a file there is nothing but the name.
+    pub fn title<'a>(self, name: &'a str, file: Option<&'a str>) -> (&'a str, Option<&'a str>) {
+        match file {
+            Some(file) if self.shows(View::File) => (file, None),
+            Some(file) if self.shows(View::Both) => (name, Some(file)),
+            _ => (name, None),
+        }
+    }
+
     /// Has a part show the next thing, and after the last the first.
     pub fn turn(&mut self, part: Part) {
         let views = View::ALL.into_iter().filter(|view| view.part() == part);

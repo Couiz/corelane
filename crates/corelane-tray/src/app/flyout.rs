@@ -616,7 +616,7 @@ impl Flyout {
                 work,
                 bounds: Cell::new(bounds),
                 dpi,
-                summary: scene.summary(),
+                summary: scene.summary(self.input.get().turned),
                 repair: scene.repair.clone(),
             },
             Some(show),
@@ -677,7 +677,7 @@ impl Flyout {
                 work: old.work,
                 bounds: Cell::new(bounds),
                 dpi,
-                summary: scene.summary(),
+                summary: scene.summary(self.input.get().turned),
                 repair: scene.repair.clone(),
             },
             None,
@@ -788,7 +788,7 @@ impl Flyout {
             .hover
             .filter(|a| display.targets.iter().any(|t| t.action == *a));
         self.input.set(input);
-        let summary = scene.summary();
+        let summary = scene.summary(input.turned);
         if let Some(parts) = display.damage(&old.display)
             && summary == old.summary
             && scene.repair == old.repair
@@ -1056,6 +1056,11 @@ impl App {
     /// Opens the menu of the display that the pointer is on or that has the
     /// keyboard. Anything else has none.
     fn map_menu(&self, frame: &Frame, lparam: LPARAM) {
+        let popup = &self.flyout;
+        // The other button is down, and may be pulling the window.
+        if popup.grip.get().is_some() || popup.pressed.borrow().is_some() {
+            return;
+        }
         let bounds = frame.bounds.get();
         // This place stands for the key, which has none.
         if lparam == -1 {
@@ -1103,7 +1108,12 @@ impl App {
         let still = unsafe { GetForegroundWindow() } == hwnd;
         if self.flyout.pinned() && still && front != hwnd {
             // SAFETY: this takes any window, also one that is gone by now.
-            unsafe { SetForegroundWindow(front) };
+            let gone = unsafe { SetForegroundWindow(front) } == 0;
+            // Then the next one has its turn, as after any window that closes.
+            if gone && let Some((next, _)) = super::front::uppermost() {
+                // SAFETY: as above.
+                unsafe { SetForegroundWindow(next) };
+            }
         }
         if let Some(model::Chosen::View(view)) = chosen {
             self.turn(|turned| turned.show(view));
@@ -1227,7 +1237,7 @@ impl App {
             WM_KEYDOWN if self.map_key(u16::try_from(wparam).ok()?, &frame.display) => {}
             // The game came to the front since the last look, and the click
             // was meant for it.
-            WM_LBUTTONDOWN if self.watch_front() => {}
+            WM_LBUTTONDOWN | WM_CONTEXTMENU if self.watch_front() => {}
             WM_LBUTTONDOWN => {
                 let on = pressed();
                 // A display can be clicked, and the window pulled by it.

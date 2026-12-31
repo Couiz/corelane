@@ -1,5 +1,6 @@
 //! One view of the latest sample for the icon, its tip and the core map.
 
+use crate::flyout::Turned;
 use crate::model::{self, Status};
 use crate::palette::Appearance;
 use crate::spectrum::{Level, Spectrum};
@@ -550,15 +551,12 @@ pub(crate) fn since_1601(now: SystemTime) -> Option<Duration> {
 }
 
 impl Scene {
-    /// Accessible window title.
-    pub fn summary(&self) -> String {
-        self.verdict
-            .as_ref()
-            .or(self.subtitle.as_ref())
-            .map_or_else(
-                || self.title.clone(),
-                |text| format!("{} · {text}", self.title),
-            )
+    /// Accessible window title, with the program called as the map does.
+    pub fn summary(&self, turned: Turned) -> String {
+        let (name, file) = turned.title(&self.title, self.file.as_deref());
+        let more = self.verdict.as_deref().or(self.subtitle.as_deref());
+        let parts = [Some(name), file, more];
+        parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
     }
 
     /// Works out how long the game has been running.
@@ -745,7 +743,7 @@ pub fn tooltip(scene: &Scene) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::flyout::{self, Interaction, Measure, Pattern, Style};
+    use crate::flyout::{self, Interaction, Measure, Pattern, Style, View};
     use crate::icon::{self, Bars, Picture, Rows, Stripe};
     use crate::wide::field;
     use corelane_core::meter::{Bounds, Cores, Load};
@@ -829,7 +827,7 @@ pub(crate) mod tests {
             (Status::Running, "Running", Picture::Lanes),
         ] {
             let scene = compose(&status, &bench, now);
-            assert_eq!(scene.summary(), title);
+            assert_eq!(scene.summary(Turned::default()), title);
             assert_eq!(icon::picture(&scene), picture);
             if status == Status::Running {
                 assert_eq!(tooltip(&scene), "corelane: Running");
@@ -844,7 +842,7 @@ pub(crate) mod tests {
         let mut r = reading();
         let scene = frame(r.clone());
         assert_eq!(
-            scene.summary(),
+            scene.summary(Turned::default()),
             "Game · At least 90% of its CPU time on V-Cache cores"
         );
         assert_eq!(scene.banks.last().unwrap().name, "Freq cores");
@@ -874,7 +872,7 @@ pub(crate) mod tests {
         r.split = None;
         r.game.as_mut().unwrap().home = Home::Both;
         let scene = frame(r.clone());
-        assert_eq!(scene.summary(), "Game +1");
+        assert_eq!(scene.summary(Turned::default()), "Game +1");
         assert_eq!(scene.banks.first().unwrap().name, "All cores");
         assert!(matches!(
             icon::picture(&scene),
@@ -885,7 +883,7 @@ pub(crate) mod tests {
         ));
         r.game = None;
         let scene = frame(r);
-        assert_eq!(scene.summary(), "No main program");
+        assert_eq!(scene.summary(Turned::default()), "No main program");
         assert!(matches!(
             icon::picture(&scene),
             Picture::Bars(Bars { stripe: None, .. })
@@ -897,14 +895,20 @@ pub(crate) mod tests {
         let mut r = reading();
         r.game.as_mut().unwrap().app_sets = Assignment::Unknown;
         let scene = frame(r.clone());
-        assert_eq!(scene.summary(), "Game · App assignments unknown");
+        assert_eq!(
+            scene.summary(Turned::default()),
+            "Game · App assignments unknown"
+        );
         assert_eq!(scene.banks.last().unwrap().marks.len(), 0);
         assert_eq!(scene.banks.first().unwrap().marks.len(), 1);
         r.game.as_mut().unwrap().game_sets = Assignment::Unrestricted;
-        assert_eq!(frame(r.clone()).summary(), "Game · Not held to its cores");
+        assert_eq!(
+            frame(r.clone()).summary(Turned::default()),
+            "Game · Not held to its cores"
+        );
         r.game.as_mut().unwrap().g = None;
         let scene = frame(r);
-        assert_eq!(scene.summary(), "Game · Placement unclear");
+        assert_eq!(scene.summary(Turned::default()), "Game · Placement unclear");
         assert!(matches!(
             icon::picture(&scene),
             Picture::Bars(Bars {
@@ -1075,7 +1079,14 @@ pub(crate) mod tests {
             ..bench.clone()
         };
         let named = show(&named, Status::Running);
-        assert_eq!(named.summary(), "A Browser");
+        assert_eq!(named.summary(Turned::default()), "A Browser");
+        let called = |view| {
+            let mut turned = Turned::default();
+            turned.show(view);
+            named.summary(turned)
+        };
+        assert_eq!(called(View::File), "browser.exe");
+        assert_eq!(called(View::Both), "A Browser · browser.exe");
         assert_eq!(named.song, "A Browser");
         assert_eq!(named.file.as_deref(), Some("browser.exe"));
         assert_eq!(scene.usage, front().usage);
@@ -1102,7 +1113,7 @@ pub(crate) mod tests {
         take(&mut bench, r);
         bench.pause();
         let mut scene = compose(&Status::Paused, &bench, Instant::now());
-        assert_eq!(scene.summary(), "Paused");
+        assert_eq!(scene.summary(Turned::default()), "Paused");
         assert!(!scene.playing && scene.share.is_none());
         assert_eq!(scene.finding, Finding::None);
         assert!(scene.repair.is_none() && scene.verdict.is_none());
@@ -1210,7 +1221,7 @@ pub(crate) mod tests {
     fn a_program_on_the_lower_group_is_checked_the_same_way() {
         let scene = frame(on_lower(reading()));
         assert_eq!(
-            scene.summary(),
+            scene.summary(Turned::default()),
             "Editor · At least 90% of its CPU time on freq cores"
         );
         let owners = |scene: &Scene| -> Vec<Vec<(Owner, bool)>> {
@@ -1260,7 +1271,7 @@ pub(crate) mod tests {
         // Parked cores are none of its trouble either.
         r.lower.first_mut().unwrap().parked = true;
         let scene = frame(r.clone());
-        assert_eq!(scene.summary(), "Game");
+        assert_eq!(scene.summary(Turned::default()), "Game");
         assert_eq!(scene.finding, Finding::None);
         assert_eq!(scene.share, Some(Share { on: 100, of: 400 }));
         assert!(scene.banks.iter().all(|b| !b.alert));

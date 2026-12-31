@@ -119,11 +119,11 @@ fn titled(window: HWND) -> bool {
     unsafe { GetWindowTextLengthW(window) > 0 }
 }
 
-/// The process of the uppermost window of a program. The click that opened
+/// The uppermost window of a program, and its process. The click that opened
 /// the core map has put the taskbar in front, and then the map. Windows that
 /// stay above all others say little about what somebody works with, so they
 /// count only if there is nothing else.
-fn uppermost() -> Option<u32> {
+pub(super) fn uppermost() -> Option<(HWND, u32)> {
     let mut above = None;
     // SAFETY: null stands for the desktop.
     let mut window = unsafe { GetTopWindow(null_mut()) };
@@ -146,9 +146,9 @@ fn uppermost() -> Option<u32> {
             && titled(window)
         {
             if !has(WS_EX_TOPMOST) {
-                return Some(process);
+                return Some((window, process));
             }
-            above = above.or(Some(process));
+            above = above.or(Some((window, process)));
         }
         // SAFETY: as above.
         window = unsafe { GetWindow(window, GW_HWNDNEXT) };
@@ -328,7 +328,8 @@ impl Watch {
     fn follow(&mut self, map: &CoreMap, front: Option<u32>) -> Option<(Front, bool)> {
         // If it is gone, the next look finds another.
         let last = self.process.take().filter(|_| front.is_none());
-        let id = front.or(last.map(|key| key.pid)).or_else(uppermost)?;
+        let id = front.or(last.map(|key| key.pid));
+        let id = id.or_else(|| Some(uppermost()?.1))?;
         let found = self.read(map, id)?;
         let process = ProcessKey {
             pid: id,
@@ -676,7 +677,8 @@ mod tests {
 
     #[test]
     fn neither_this_program_nor_the_desktop_is_in_front() {
-        for process in [in_front(), uppermost()].into_iter().flatten() {
+        let above = uppermost().map(|(_, process)| process);
+        for process in [in_front(), above].into_iter().flatten() {
             assert_ne!(process, std::process::id());
         }
         assert_eq!(program_of(null_mut()), None);

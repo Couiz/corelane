@@ -763,12 +763,7 @@ impl Builder<'_> {
     /// other letters.
     fn song(&mut self, name: &str, file: Option<&str>, screen: Rect) {
         self.out.strip = screen;
-        let turned = self.input.turned;
-        let (name, beside) = match file {
-            Some(file) if turned.shows(View::File) => (file, None),
-            Some(file) if turned.shows(View::Both) => (name, Some(file)),
-            _ => (name, None),
-        };
+        let (name, beside) = self.input.turned.title(name, file);
         let x = screen.x + self.px(self.room.song_from);
         let room = screen.w - self.px(2 * self.room.song_from - 1);
         let ink = self.theme.colours.text;
@@ -928,7 +923,9 @@ impl Builder<'_> {
     /// clicked. It is no key to look at, only the pointer tells.
     fn turns(&mut self, rect: Rect, part: Part) {
         let action = Action::Turn(part);
-        self.ring(rect, action, self.theme.colours.selected);
+        // The letters of the title may be as high as its display.
+        let by = if part == Part::Title { self.px(1) } else { 0 };
+        self.ring(inset(rect, -by), action, self.theme.colours.selected);
         self.displays.push(Target { rect, action });
     }
 
@@ -2462,6 +2459,35 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn the_ring_of_the_keyboard_goes_around_the_letters_of_the_title() {
+        let mut scene = frame(reading());
+        // One letter goes below the others, and one above them.
+        (scene.song, scene.file) = ("Ó_".into(), Some("a.exe".into()));
+        for skin in BuiltIn::ALL {
+            for dpi in [96, 120, 144, 192] {
+                let input = Interaction {
+                    focus: Some(Action::Turn(Part::Title)),
+                    ..Interaction::default()
+                };
+                let shown = super::layout(&look(skin, &scene), dpi, input, &Fixed(dpi));
+                let mut rings = shown.shapes.iter().filter_map(|s| match s.pattern {
+                    Pattern::Outline { width, .. } if s.rect.meets(shown.strip) => {
+                        Some(inset(s.rect, width))
+                    }
+                    _ => None,
+                });
+                let within = rings.next().unwrap();
+                assert_eq!(rings.next(), None);
+                // The classic letters have no accents, and Windows writes.
+                assert_eq!(shown.song.is_empty(), skin == BuiltIn::Classic);
+                for letter in &shown.song {
+                    assert_eq!(letter.rect.within(within), letter.rect, "{skin:?} {dpi}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_long_name_makes_room_for_the_file_beside_it() {
         let mut scene = frame(reading());
         // A long file is only cut off if there is no room for it.
@@ -2472,8 +2498,14 @@ pub(super) mod tests {
             3 + 1 + "a-file-of-medium-length.exe".len()
         );
         assert!(shown.song.last().unwrap().rect.right() > shown.strip.x + 2 * shown.strip.w / 3);
-        for look in BuiltIn::ALL.map(|skin| *skin.look()) {
-            scene.look = look;
+        // The classic letters have one size.
+        for (skin, large) in [
+            (BuiltIn::Classic, true),
+            (BuiltIn::Corelane, true),
+            (BuiltIn::Corelane, false),
+        ] {
+            let mut scene = look(skin, &scene);
+            scene.large = large;
             for (name, file) in [
                 ("Warhammer 40,000: Space Marine 2 Edition", "marine.exe"),
                 ("A Browser", "a-rather-long-name-of-a-browser.exe"),
@@ -2485,7 +2517,7 @@ pub(super) mod tests {
                 scene.song = name.into();
                 scene.file = Some(file.into());
                 for dpi in [96, 120, 144, 192] {
-                    let shown = layout(&scene, dpi, showing(View::Both), &Fixed(dpi));
+                    let shown = super::layout(&scene, dpi, showing(View::Both), &Fixed(dpi));
                     let inside = |s: &Shape| s.rect.within(shown.strip) == s.rect;
                     assert!(shown.song.iter().all(inside), "{name} {file} {dpi}");
                     let dim = shown.song.last().unwrap().colour;
