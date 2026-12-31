@@ -32,11 +32,13 @@
 mod flyout;
 mod front;
 mod meter;
+mod saved;
 mod skins;
 mod unelevated;
 
 use std::cell::{Cell, RefCell};
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::ptr::{null, null_mut};
@@ -46,8 +48,9 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
-use corelane_core::config::{self, Config, Hotkey, Hotkeys, Modifiers, ReadError};
+use corelane_core::config::{self, Beside, Config, Hotkey, Hotkeys, Modifiers, ReadError, Stamp};
 use corelane_core::datadir::DataDir;
+use corelane_core::engine;
 use corelane_core::logfile::{self, LogFile};
 use corelane_core::output::Lines;
 use corelane_core::run::{self, Inbox, Recovered, Remote, RunError, Served};
@@ -77,6 +80,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_NULL, WM_QUERYENDSESSION, WM_TIMER, WNDCLASSEXW,
 };
 
+use crate::logs::Logs;
 use crate::model::{
     self, Action, Board, Chosen, Entry, Notice, Parting, Press, Registrar, Status, Step, Throttle,
 };
@@ -145,6 +149,8 @@ enum By {
     /// With a hotkey: whoever asked is looking at something else, most
     /// likely a game, and a message put in front of it would be in the way.
     Key,
+    /// By saving the configuration: whoever did is looking at an editor.
+    Save,
 }
 
 /// What kind of news a message is.
@@ -206,6 +212,14 @@ struct Shared {
     bench_wake: Condvar,
     /// The log, until the last line was said.
     log: Mutex<Option<Lines>>,
+    /// What the window LOGS of the core map tells.
+    logs: Mutex<Logs>,
+    /// Which version of the configuration was read last.
+    version: saved::Version,
+    /// Whether the configuration was saved and nobody has read it since.
+    saved: AtomicBool,
+    /// Whether that could not be done just now, and is to be told once more.
+    again: AtomicBool,
     /// The window to wake when something changes; null before there is
     /// one, and after it stopped listening.
     window: AtomicPtr<core::ffi::c_void>,
@@ -268,6 +282,22 @@ impl Shared {
         }
     }
 
+    fn logs(&self) -> std::sync::MutexGuard<'_, Logs> {
+        self.logs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Has the window LOGS tell something, and not the log.
+    fn record(&self, what: &str, trouble: bool) {
+        self.logs().add(logfile::stamp(), what, trouble);
+        self.wake();
+    }
+
+    /// Adds what went wrong to the log, and has the window LOGS tell it.
+    fn trouble(&self, what: &str) {
+        self.say(what);
+        self.record(what, true);
+    }
+
     /// Waits for the log to be written, but not for long. Nothing can be
     /// said after this. What is not written by then is written all the
     /// same, if the program lives long enough: the thread that writes
@@ -284,29 +314,192 @@ impl Shared {
     }
 }
 
+/// Reads the few words that were kept in this file. Whatever is longer is
+/// something else.
+fn kept(file: &Path) -> io::Result<String> {
+    let mut text = String::new();
+    File::open(file)?.take(256).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// Where a message puts the pointer, or something else on the screen.
+fn pointer(places: LPARAM) -> (i32, i32) {
+    let [a, b, c, d, ..] = places.to_le_bytes();
+    let half = |bytes| i32::from(i16::from_le_bytes(bytes));
+    (half([a, b]), half([c, d]))
+}
+
 /// Where the person's configuration is, or why that cannot be told.
 fn config_file() -> Result<PathBuf, String> {
     paths::config_file().map_err(text::no_settings_folder)
 }
 
+/// Why there is nothing to serve with.
+struct Unread {
+    /// All there is to say.
+    whole: String,
+    /// The same on one line, without the path of the file.
+    brief: String,
+    /// Whether this may pass with nobody doing anything: an editor has the
+    /// file to itself for a moment, or a server is away.
+    passing: bool,
+}
+
+impl From<String> for Unread {
+    fn from(why: String) -> Self {
+        Self {
+            brief: why.clone(),
+            whole: why,
+            passing: false,
+        }
+    }
+}
+
+impl Unread {
+    /// Something that passes when whoever writes the file is done.
+    fn passing(why: &str) -> Self {
+        Self {
+            passing: true,
+            ..why.to_owned().into()
+        }
+    }
+}
+
+/// When a configuration is taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Take {
+    /// As it is: somebody asked for it.
+    Now,
+    /// Once whoever saved it is done.
+    Done,
+    /// This version as it is, after it was waited for long enough. Another
+    /// one is waited for like the first.
+    Late(Option<Stamp>),
+}
+
 /// Reads the person's configuration, or says why it cannot be used.
+///
+/// A file that was just saved has to be the same for a moment after it was
+/// read, or what was read may be the half of it. Its editor may also not be
+/// done while somebody has it open to write it, or while there is no rule in
+/// it, with which corelane would let go of everything. It is only taken like
+/// that when it stays like that: see [`Take`].
 ///
 /// This reads a file from the person's folders, and takes as long as that
 /// takes: it is not for the window's thread.
-fn load() -> Result<Config, String> {
-    let path = config_file()?;
-    let text = match config::read_own(&path) {
-        Ok(text) => text,
-        Err(ReadError::NotFound) => {
-            return Err(format!(
-                "there is no configuration yet. Run `corelane init` in a terminal that is not \
-                 elevated, then choose Start from this menu. It will be {}",
-                path.display()
-            ));
-        }
-        Err(error) => return Err(text::unreadable(&path, &error)),
+fn load(version: &saved::Version, take: Take) -> Result<Config, Unread> {
+    let path = config_file().inspect_err(|_| version.is(None))?;
+    load_from(&path, version, take)
+}
+
+fn load_from(path: &Path, version: &saved::Version, take: Take) -> Result<Config, Unread> {
+    let now = config::stamp(path).ok();
+    // Also if it cannot be read: it is not told of again until it changes.
+    version.is(now);
+    let writing = || Unread::passing("the file is still being written");
+    let any = |stamp| take == Take::Now || take == Take::Late(stamp);
+    let beside = if any(now) {
+        Beside::Writers
+    } else {
+        Beside::Readers
     };
-    Config::parse(&text).map_err(|problems| text::problems(&path.display().to_string(), &problems))
+    let found = config::read_own_stamped(path, beside);
+    let (text, stamp) = found.map_err(|error| unread(path, &error, take))?;
+    version.is(Some(stamp));
+    let last = any(Some(stamp));
+    if beside == Beside::Writers && !last {
+        // It is another one since the look before.
+        return Err(writing());
+    }
+    if take != Take::Now {
+        thread::sleep(saved::SETTLE);
+        match config::stamp(path) {
+            Ok(now) if now == stamp => {}
+            Ok(_) => return Err(writing()),
+            Err(error) => {
+                // Once it is there again it is news, also if it is the same.
+                version.is(None);
+                return Err(unread(path, &error, take));
+            }
+        }
+    }
+    let config = Config::parse(&text).map_err(|problems| Unread {
+        whole: text::problems(&path.display().to_string(), &problems),
+        brief: text::first_problem(&problems),
+        passing: false,
+    })?;
+    let bare = config.rules().is_empty() && config.background().is_none();
+    if bare && !last {
+        return Err(Unread::passing("the file has no rule"));
+    }
+    Ok(config)
+}
+
+/// Why a configuration could not be read.
+fn unread(path: &Path, error: &ReadError, take: Take) -> Unread {
+    if matches!(error, ReadError::NotFound) {
+        return Unread {
+            whole: format!(
+                "there is no configuration yet. Run `corelane init` in a terminal that is not \
+                 elevated. It will be {}",
+                path.display()
+            ),
+            brief: "there is no configuration yet".to_owned(),
+            passing: take != Take::Now,
+        };
+    }
+    Unread {
+        whole: text::unreadable(path, error),
+        brief: error.to_string(),
+        passing: matches!(error, ReadError::Io(_)),
+    }
+}
+
+/// The same for whoever asked for it in this way. A file that was just saved
+/// is tried a few times: nobody would ask for it again.
+fn load_for(by: By, version: &saved::Version) -> Result<Config, Unread> {
+    if matches!(by, By::Save) {
+        let load = |take| load(version, take);
+        patiently(Duration::from_secs(1), version, load)
+    } else {
+        load(version, Take::Now)
+    }
+}
+
+/// How often one version of a file is tried.
+const TRIES: u32 = 5;
+/// How often a file is tried that is another one again and again.
+const MOST_TRIES: u32 = 30;
+
+/// Tries a file that was just saved, with this long in between, unless it
+/// works or what is wrong will not pass by itself. `version` is the one tried
+/// last: another one has as many tries as the first. If one has not had all of
+/// them when it is enough, it is forgotten, so that it is still news.
+fn patiently<T>(
+    apart: Duration,
+    version: &saved::Version,
+    mut load: impl FnMut(Take) -> Result<T, Unread>,
+) -> Result<T, Unread> {
+    let (mut left, mut tried, mut seen) = (MOST_TRIES, 0, None);
+    loop {
+        left -= 1;
+        let last = tried + 1 == TRIES;
+        let found = load(if last { Take::Late(seen) } else { Take::Done });
+        if !found.as_ref().is_err_and(|why| why.passing) {
+            return found;
+        }
+        let now = version.stamp();
+        if last && now == seen {
+            return found;
+        }
+        if left == 0 {
+            version.is(None);
+            return found;
+        }
+        tried = if now == seen { tried + 1 } else { 1 };
+        seen = now;
+        thread::sleep(apart);
+    }
 }
 
 /// What a thread is sent away to do, so that the window's thread does not
@@ -314,7 +507,7 @@ fn load() -> Result<Config, String> {
 #[derive(Clone)]
 enum Errand {
     /// Read the configuration and the processor, to start serving.
-    Start,
+    Start(By),
     /// Read the configuration, to hand it to whoever serves.
     Reload(By),
     /// Open the configuration in the person's editor.
@@ -331,8 +524,8 @@ enum Errand {
 
 /// What came of an errand.
 enum Back {
-    Start(Result<(Config, Topology), String>),
-    Reload(Result<Config, String>, By),
+    Start(Result<(Config, Topology), Unread>, By),
+    Reload(Result<Config, Unread>, By),
     /// Something was opened.
     Opened {
         /// The skin that was made for it, if one was, and how many times one
@@ -355,8 +548,8 @@ impl Errand {
 
     fn run(self, shared: &Shared) -> Back {
         match self {
-            Self::Start => {
-                let found = load().and_then(|config| {
+            Self::Start(by) => {
+                let found = load_for(by, &shared.version).and_then(|config| {
                     let topology = topology::detect().map_err(|error| {
                         format!("could not read the processor topology: {error}")
                     })?;
@@ -368,9 +561,9 @@ impl Errand {
                     // changed.
                     recover(shared);
                 }
-                Back::Start(found)
+                Back::Start(found, by)
             }
-            Self::Reload(by) => Back::Reload(load(), by),
+            Self::Reload(by) => Back::Reload(load_for(by, &shared.version), by),
             Self::Edit => Back::Opened {
                 made: None,
                 told: edit(),
@@ -401,13 +594,24 @@ fn recover(shared: &Shared) {
     // same, and no more is said than that the record was gone through.
     let topology = topology::detect().ok();
     let mut unsaid = false;
-    let recovered = run::recover(|report| match &topology {
-        Some(topology) => {
+    let recovered = run::recover(|report| {
+        if let Some(topology) = &topology {
             if let Some(line) = text::report(&report, topology) {
                 shared.say(&line);
             }
+        } else {
+            unsaid = true;
+            // This much can be said without knowing the cores.
+            if let run::Report::Notice(engine::Notice::Recovered(release)) = &report
+                && let Err(error) = &release.outcome
+            {
+                shared.say(&format!(
+                    "a setting of process {} could not be put back: {error}",
+                    release.process.pid
+                ));
+            }
         }
-        None => unsaid = true,
+        remain(&report, shared);
     });
     if unsaid {
         shared.say(
@@ -418,8 +622,8 @@ fn recover(shared: &Shared) {
     match recovered {
         // Another corelane has the record, and looks after it.
         Ok(Recovered::Done { left: 0 } | Recovered::InUse) => {}
-        Ok(Recovered::Done { left }) => shared.say(&left_on_record(left)),
-        Err(error) => shared.say(&format!(
+        Ok(Recovered::Done { left }) => shared.trouble(&left_on_record(left)),
+        Err(error) => shared.trouble(&format!(
             "error: what an earlier corelane may have left changed could not be seen to: {error}"
         )),
     }
@@ -459,6 +663,27 @@ fn open(what: &str, path: &Path) -> Result<(), String> {
     })
 }
 
+/// Has the window LOGS tell of settings that stay changed: those of an earlier
+/// run nobody knows any more, and those that a program would not have back.
+/// Which program that is stands in the log.
+fn remain(report: &run::Report, shared: &Shared) {
+    match report {
+        run::Report::DamagedJournal(_) => shared.record(
+            "the record of an earlier run could not be read; `corelane doctor` says more",
+            true,
+        ),
+        run::Report::Notice(
+            engine::Notice::Recovered(release) | engine::Notice::Released { release, .. },
+        ) if release.outcome.is_err() => {
+            shared.record(
+                "settings of a program could not be put back; the log says which",
+                true,
+            );
+        }
+        _ => {}
+    }
+}
+
 /// Serves until told to stop or until it cannot go on, and leaves the
 /// status saying which. What went wrong, and how much could not be put
 /// back, is said in the log and returned.
@@ -470,6 +695,7 @@ fn serve(config: Config, topology: &Topology, inbox: &Inbox, shared: &Shared) ->
         if let Some(status) = model::after(&report) {
             shared.set(status);
         }
+        remain(&report, shared);
         match report {
             run::Report::Roster(roster) => {
                 shared.bench().enrol(roster);
@@ -486,14 +712,17 @@ fn serve(config: Config, topology: &Topology, inbox: &Inbox, shared: &Shared) ->
                 shared.bench_wake.notify_one();
                 shared.wake();
                 if let Some(why) = failure {
-                    shared.say(&format!("Not confirmed: {why}"));
+                    shared.trouble(&format!("Not confirmed: {why}"));
                 }
             }
+            run::Report::Ready { .. } => shared.record("corelane is running", false),
+            run::Report::Reloaded => shared.record("the configuration was read again", false),
             _ => {}
         }
     });
     for error in &served.errors {
         shared.say(&format!("error: {error}"));
+        shared.record(&error.to_string(), true);
     }
     let why = match served.errors.first() {
         None => {
@@ -503,7 +732,7 @@ fn serve(config: Config, topology: &Topology, inbox: &Inbox, shared: &Shared) ->
         Some(error) => error.to_string(),
     };
     if served.left > 0 {
-        shared.say(&left_on_record(served.left));
+        shared.trouble(&left_on_record(served.left));
     }
     shared.set(Status::Stopped(why));
     served
@@ -623,14 +852,13 @@ fn popup(entries: &[Entry], keys: &Hotkeys) -> Option<HMENU> {
                 number(Chosen::Action(*action)),
                 model::label(*action, keys),
             ),
-            Entry::Skin { at, name, worn } => {
+            Entry::Choice {
+                chosen,
+                label,
+                worn,
+            } => {
                 let mark = if *worn { MF_CHECKED } else { 0 };
-                (MF_STRING | mark, number(Chosen::Skin(*at)), name.clone())
-            }
-            Entry::View { view, label, worn } => {
-                let mark = if *worn { MF_CHECKED } else { 0 };
-                let id = number(Chosen::View(*view));
-                (MF_STRING | mark, id, label.clone())
+                (MF_STRING | mark, number(*chosen), label.clone())
             }
             Entry::LargeLetters(large) => {
                 let mark = match large {
@@ -724,6 +952,8 @@ struct App {
     away: Cell<bool>,
     /// The same for errands about skins, which go by themselves.
     away_for_skins: Cell<bool>,
+    /// Keeps the thread that follows the configuration.
+    saves: RefCell<Option<Sender<()>>>,
     /// The hotkeys Windows has given this window. They are had while
     /// corelane serves and given back when it has stopped.
     bound: Cell<Hotkeys>,
@@ -799,6 +1029,7 @@ impl App {
         scene.look = self.skins.look();
         scene.large = self.skins.large();
         scene.flaw = self.skins.flaw();
+        self.tell_logs(&mut scene, open);
         self.watch_skin();
         scene.time(SystemTime::now());
         let mut spectrum = self.spectrum.borrow_mut();
@@ -810,6 +1041,22 @@ impl App {
             spectrum.rest();
         }
         scene
+    }
+
+    /// Puts what the window LOGS tells on the map, if that is open and has
+    /// the window.
+    fn tell_logs(&self, scene: &mut scene::Scene, open: bool) {
+        let mut logs = self.shared.logs();
+        if open && self.flyout.shows_logs() {
+            logs.see();
+            let now = logfile::stamp();
+            let told = |entry: &crate::logs::Entry| {
+                let when = entry.when(&now).to_owned();
+                (when, entry.text.clone(), entry.trouble)
+            };
+            scene.logs = logs.entries().map(told).collect();
+        }
+        scene.unseen = logs.unseen();
     }
 
     /// Draws the next frame of the moving bars, if its time has come.
@@ -983,6 +1230,12 @@ impl App {
                 self.shared.say(text);
                 self.notify(text);
             }
+            // This is about corelane not getting to it, not about the file.
+            // Whoever follows the file tells of it again in a moment.
+            By::Save => {
+                self.shared.say(text);
+                self.shared.again.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -1035,7 +1288,11 @@ impl App {
             Action::Resume => {
                 self.ask(by, Remote::resume);
             }
-            Action::Start => self.send(Errand::Start),
+            // Not by what the menu was opened with: a saved configuration may
+            // have started it since. Whoever serves then is not to be waited
+            // for, because nobody has told it to stop.
+            Action::Start if !matches!(self.shared.status(), Status::Stopped(_)) => {}
+            Action::Start => self.send(Errand::Start(By::Menu)),
             Action::Reload => {
                 self.send(Errand::Reload(by));
                 self.reload_skin(by);
@@ -1081,6 +1338,7 @@ impl App {
         }
         self.back();
         self.skins_back();
+        self.read_saved();
         self.changed();
     }
 
@@ -1132,7 +1390,7 @@ impl App {
         let (bound, refused) = model::rebind(&asked, &mut Windows(self.window));
         self.bound.set(bound);
         for hotkey in refused {
-            self.shared.say(&format!(
+            self.shared.trouble(&format!(
                 "the hotkey {hotkey} could not be had; another program may have it"
             ));
         }
@@ -1150,7 +1408,7 @@ impl App {
     /// [`App::back`], and the window's thread is woken to take it.
     fn send(&self, errand: Errand) {
         let by = match errand {
-            Errand::Reload(by) => by,
+            Errand::Start(by) | Errand::Reload(by) => by,
             _ => By::Menu,
         };
         let for_skins = errand.is_for_skins();
@@ -1163,7 +1421,7 @@ impl App {
         }
         // Only now that the errand is under way: a start that was turned
         // down must leave the status as it was.
-        let start = matches!(errand, Errand::Start);
+        let start = matches!(errand, Errand::Start(_));
         if start {
             self.shared.set(Status::Starting);
         }
@@ -1180,7 +1438,12 @@ impl App {
             self.away(for_skins).set(false);
             let why = format!("could not start a thread: {error}");
             if start {
-                self.not_started(why);
+                // Nobody has read the configuration, so it is still news.
+                // Whoever follows it tells of it, once.
+                if !matches!(by, By::Save) {
+                    self.shared.version.is(None);
+                }
+                self.not_started(why.into(), by);
             } else {
                 self.complain(by, &format!("{why}."));
             }
@@ -1192,11 +1455,11 @@ impl App {
         while let Ok((for_skins, found)) = self.errands.1.try_recv() {
             self.away(for_skins).set(false);
             match found {
-                Back::Start(Ok((config, topology))) => {
+                Back::Start(Ok((config, topology)), _) => {
                     self.bind(*config.hotkeys());
                     self.serve(config, topology);
                 }
-                Back::Start(Err(why)) => self.not_started(why),
+                Back::Start(Err(why), by) => self.not_started(why, by),
                 Back::Reload(Ok(config), by) => {
                     let hotkeys = *config.hotkeys();
                     let rules = Arc::new(config.clone());
@@ -1207,21 +1470,26 @@ impl App {
                         self.shared.bench().rules = Some(rules);
                     }
                 }
-                Back::Reload(Err(why), by) => {
+                Back::Reload(Err(Unread { whole, brief, .. }), by) => {
                     self.shared
-                        .say(&format!("the configuration was not read again: {why}"));
+                        .say(&format!("the configuration was not read again: {whole}"));
+                    let brief = format!("configuration not read: {brief}");
+                    self.shared.record(&brief, true);
                     let lines = match by {
                         By::Menu => MOST_LINES,
-                        By::Key => 2,
+                        By::Key | By::Save => 2,
                     };
-                    self.complain(
-                        by,
-                        &format!(
-                            "The configuration was not read again, and the one in use stays in \
-                             use.\n\n{}",
-                            model::brief(&why, lines)
-                        ),
+                    let text = format!(
+                        "The configuration was not read again, and the one in use stays in \
+                         use.\n\n{}",
+                        model::brief(&whole, lines)
                     );
+                    match by {
+                        By::Menu | By::Key => self.complain(by, &text),
+                        // The open map tells it with the lamp of its key LOGS.
+                        By::Save if self.flyout.is_open() => {}
+                        By::Save => self.notify(&text),
+                    }
                 }
                 Back::Opened { made, told } => {
                     // Unless another one was chosen while it was made.
@@ -1236,9 +1504,15 @@ impl App {
         }
     }
 
-    fn not_started(&self, why: String) {
-        self.shared.say(&format!("not started: {why}"));
-        self.shared.set(Status::Stopped(why));
+    fn not_started(&self, why: Unread, by: By) {
+        let Unread { whole, brief, .. } = why;
+        self.shared.say(&format!("not started: {whole}"));
+        self.shared.record(&format!("not started: {brief}"), true);
+        self.shared.set(Status::Stopped(whole));
+        if matches!(by, By::Save) && self.flyout.is_open() {
+            // Whoever is at work on the file has the reason on the map.
+            self.shared.board().hush();
+        }
     }
 
     /// Starts the thread that serves.
@@ -1269,7 +1543,10 @@ impl App {
                 *self.remote.borrow_mut() = Some(remote);
                 *self.serving.borrow_mut() = Some(thread);
             }
-            Err(error) => self.not_started(format!("could not start a thread: {error}")),
+            Err(error) => {
+                let why = format!("could not start a thread: {error}");
+                self.not_started(why.into(), By::Menu);
+            }
         }
     }
 
@@ -1303,6 +1580,7 @@ impl App {
             return;
         }
         self.flyout.destroy();
+        self.saves.replace(None);
         self.shared.bench().mode = meter::Mode::Stop;
         self.shared.bench_wake.notify_one();
         let remote = self.remote.borrow_mut().take();
@@ -1364,9 +1642,7 @@ impl App {
                 let [low, high, ..] = lparam.to_le_bytes();
                 let event = u32::from(u16::from_le_bytes([low, high]));
                 if matches!(event, WM_CONTEXTMENU | NIN_SELECT) || event == NIN_SELECT | NINF_KEY {
-                    let [x0, x1, y0, y1, ..] = wparam.to_le_bytes();
-                    let x = i32::from(i16::from_le_bytes([x0, x1]));
-                    let y = i32::from(i16::from_le_bytes([y0, y1]));
+                    let (x, y) = pointer(wparam.cast_signed());
                     if event == WM_CONTEXTMENU {
                         self.menu(x, y);
                     } else {
@@ -1572,6 +1848,10 @@ pub fn run() -> ExitCode {
         bench: Mutex::default(),
         bench_wake: Condvar::new(),
         log: Mutex::new(Some(log)),
+        logs: Mutex::default(),
+        version: saved::Version::default(),
+        saved: AtomicBool::new(false),
+        again: AtomicBool::new(false),
         window: AtomicPtr::new(null_mut()),
         news: AtomicBool::new(false),
         data,
@@ -1599,7 +1879,7 @@ pub fn run() -> ExitCode {
     let app = Box::into_raw(Box::new(App {
         window,
         shared: Arc::clone(&shared),
-        flyout: flyout::Flyout::remembered(shared.data.path(), |what| shared.say(what)),
+        flyout: flyout::Flyout::remembered(shared.data.path(), |what| shared.trouble(what)),
         skins: skins::Skins::remembered(shared.data.path()),
         spectrum: RefCell::default(),
         icon_size: Cell::new(16),
@@ -1611,6 +1891,7 @@ pub fn run() -> ExitCode {
         errands: channel(),
         away: Cell::new(false),
         away_for_skins: Cell::new(false),
+        saves: RefCell::new(None),
         bound: Cell::new(Hotkeys::default()),
         placed: Cell::new(false),
         remakes: Cell::new(Throttle::new(REMAKE_APART)),
@@ -1629,7 +1910,8 @@ pub fn run() -> ExitCode {
         let app = unsafe { &*app };
         app.show();
         app.skins.read_first(&app.shared);
-        app.send(Errand::Start);
+        app.saves.replace(saved::follow(&app.shared));
+        app.send(Errand::Start(By::Menu));
     }
 
     let mut message = MSG::default();
@@ -1671,5 +1953,109 @@ pub fn run() -> ExitCode {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The version of a file with this size.
+    fn stamp(size: u64) -> Stamp {
+        Stamp {
+            written: SystemTime::UNIX_EPOCH,
+            size,
+        }
+    }
+
+    /// Tries a file that fails like this until it `works_at` some try, and
+    /// has these versions, the last one from then on. Returns how it was to
+    /// be taken each time, and whether it was.
+    fn tried(passing: bool, works_at: usize, versions: &[u64]) -> (Vec<Take>, bool) {
+        let (takes, works, _) = tried_last(passing, works_at, versions);
+        (takes, works)
+    }
+
+    /// The same with the version that counts as read afterwards.
+    fn tried_last(
+        passing: bool,
+        works_at: usize,
+        versions: &[u64],
+    ) -> (Vec<Take>, bool, Option<Stamp>) {
+        let mut takes = Vec::new();
+        let version = saved::Version::default();
+        let found = patiently(Duration::ZERO, &version, |take| {
+            version.is(Some(stamp(versions[takes.len().min(versions.len() - 1)])));
+            takes.push(take);
+            let why = Unread {
+                passing,
+                ..String::from("why").into()
+            };
+            if takes.len() == works_at {
+                Ok(())
+            } else {
+                Err(why)
+            }
+        });
+        let works = found.is_ok();
+        (takes, works, version.stamp())
+    }
+
+    #[test]
+    fn what_may_pass_is_tried_again_and_a_mistake_is_not() {
+        let all = |works_at| {
+            let (takes, works) = tried(true, works_at, &[1]);
+            (takes.len(), works)
+        };
+        assert_eq!(all(1), (1, true));
+        assert_eq!(all(3), (3, true));
+        assert_eq!(all(9), (5, false));
+        assert_eq!(tried(false, 3, &[1]).0, [Take::Done]);
+        // Only the last time it is taken as it is.
+        let (takes, _) = tried(true, 9, &[1]);
+        assert_eq!(takes[..4], [Take::Done; 4]);
+        assert_eq!(takes[4], Take::Late(Some(stamp(1))));
+    }
+
+    #[test]
+    fn another_version_has_as_many_tries_as_the_first() {
+        // It changed right before it would have been taken as it is.
+        let (takes, _) = tried(true, 99, &[1, 1, 1, 1, 2]);
+        assert_eq!(takes.len(), 9);
+        assert_eq!(takes[4], Take::Late(Some(stamp(1))));
+        assert_eq!(takes[5..8], [Take::Done; 3]);
+        assert_eq!(takes[8], Take::Late(Some(stamp(2))));
+        // One that never stops does not keep others waiting for ever.
+        let versions: Vec<_> = (0..99).collect();
+        let (takes, works) = tried(true, 99, &versions);
+        assert_eq!(takes.len(), 30);
+        assert!(!works && takes.iter().all(|take| *take == Take::Done));
+        // The last one has not had its tries, and is not done with. One that
+        // had them all is.
+        let versions: Vec<_> = (0..29).collect();
+        assert_eq!(tried_last(true, 99, &versions).2, None);
+        assert_eq!(tried_last(true, 99, &[1]).2, Some(stamp(1)));
+    }
+
+    #[test]
+    fn a_saved_file_without_a_rule_is_only_taken_if_it_stays_like_that() {
+        let folder = corelane_test_support::TempDir::new("load");
+        let path = folder.path().join("config.toml");
+        std::fs::write(&path, "schema = 1").unwrap();
+        let version = saved::Version::default();
+        let load = |take| load_from(&path, &version, take).map_err(|why| why.passing);
+        assert!(load(Take::Done).unwrap_err());
+        let first = version.stamp();
+        assert!(first.is_some());
+        assert!(load(Take::Late(first)).is_ok());
+        assert!(load(Take::Now).is_ok());
+        // Another one by the time the first would have been taken.
+        std::fs::write(&path, "schema = 1 ").unwrap();
+        assert!(load(Take::Late(first)).unwrap_err());
+        assert_ne!(version.stamp(), first);
+        std::fs::remove_file(&path).unwrap();
+        assert!(load(Take::Done).unwrap_err());
+        assert!(!load(Take::Now).unwrap_err());
+        assert_eq!(version.stamp(), None);
     }
 }

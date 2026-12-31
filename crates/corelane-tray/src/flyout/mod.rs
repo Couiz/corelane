@@ -104,62 +104,25 @@ pub enum Action {
     Pin,
     /// Show or hide the banks.
     Cores,
+    /// Show or hide what went wrong.
+    Logs,
     /// Have a part of the main window show something else.
     Turn(Part),
     /// Shut the core map.
     Close,
 }
 
-/// A part of the main window that can show something else. All but the title
-/// have two things to show.
+/// A part of the main window that can show something else.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
-    /// The digits: the load of the processor, or how long the program of the
-    /// title has been running.
+    /// The digits.
     Digits,
-    /// The small chart: the cores now, or the last minute.
+    /// The small chart.
     Chart,
-    /// The words under the title: what the title is, or which program in the
-    /// background takes the most.
+    /// The words under the title.
     Words,
-    /// The title: see [`Called`].
+    /// The title.
     Title,
-}
-
-/// What the title calls a program that has a name beside that of its file.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Called {
-    /// What the program calls itself.
-    #[default]
-    Name,
-    /// The file of its process.
-    File,
-    /// Both of them.
-    Both,
-}
-
-impl Called {
-    /// Every way, in the order in which a click goes through them.
-    pub const ALL: [Self; 3] = [Self::Name, Self::File, Self::Both];
-
-    /// The one after this one.
-    #[must_use]
-    pub fn next(self) -> Self {
-        match self {
-            Self::Name => Self::File,
-            Self::File => Self::Both,
-            Self::Both => Self::Name,
-        }
-    }
-
-    /// The word for the file it is kept in. The first way has none.
-    fn word(self) -> Option<&'static str> {
-        match self {
-            Self::Name => None,
-            Self::File => Some("file"),
-            Self::Both => Some("both"),
-        }
-    }
 }
 
 /// One of the things a part of the main window can show.
@@ -177,8 +140,13 @@ pub enum View {
     Kind,
     /// The words: which program in the background takes the most.
     Busiest,
-    /// The title, called like this.
-    Title(Called),
+    /// The title: what the program calls itself. One that is only known by
+    /// its file is called by that.
+    Name,
+    /// The title: the file of its process.
+    File,
+    /// The title: both of them.
+    Both,
 }
 
 impl View {
@@ -191,9 +159,9 @@ impl View {
         Self::Minute,
         Self::Kind,
         Self::Busiest,
-        Self::Title(Called::Name),
-        Self::Title(Called::File),
-        Self::Title(Called::Both),
+        Self::Name,
+        Self::File,
+        Self::Both,
     ];
 
     /// The part that can show it.
@@ -203,91 +171,102 @@ impl View {
             Self::Load | Self::Time => Part::Digits,
             Self::Now | Self::Minute => Part::Chart,
             Self::Kind | Self::Busiest => Part::Words,
-            Self::Title(_) => Part::Title,
+            Self::Name | Self::File | Self::Both => Part::Title,
+        }
+    }
+
+    /// The word for the file it is kept in. What a part shows at first has
+    /// none.
+    fn word(self) -> Option<&'static str> {
+        match self {
+            Self::Load | Self::Now | Self::Kind | Self::Name => None,
+            Self::Time => Some("time"),
+            Self::Minute => Some("minute"),
+            Self::Busiest => Some("background"),
+            Self::File => Some("file"),
+            Self::Both => Some("both"),
         }
     }
 }
 
-/// What the parts of the main window show, when that is not the first of what
-/// they have.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// What the parts of the main window show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Turned {
-    /// See [`Part::Digits`].
-    pub digits: bool,
-    /// See [`Part::Chart`].
-    pub chart: bool,
-    /// See [`Part::Words`].
-    pub words: bool,
-    /// See [`Part::Title`].
-    pub title: Called,
+    digits: View,
+    chart: View,
+    words: View,
+    title: View,
+}
+
+impl Default for Turned {
+    fn default() -> Self {
+        Self {
+            digits: View::Load,
+            chart: View::Now,
+            words: View::Kind,
+            title: View::Name,
+        }
+    }
 }
 
 impl Turned {
-    /// The names of the second things, for the file they are kept in.
-    const NAMES: [(Part, &'static str); 3] = [
-        (Part::Digits, "time"),
-        (Part::Chart, "minute"),
-        (Part::Words, "background"),
-    ];
-
-    /// The parts with two things to show.
-    fn part(&mut self, part: Part) -> Option<&mut bool> {
+    fn part(&mut self, part: Part) -> &mut View {
         match part {
-            Part::Digits => Some(&mut self.digits),
-            Part::Chart => Some(&mut self.chart),
-            Part::Words => Some(&mut self.words),
-            Part::Title => None,
-        }
-    }
-
-    /// Has a part show the next thing.
-    pub fn turn(&mut self, part: Part) {
-        match self.part(part) {
-            Some(turned) => *turned = !*turned,
-            None => self.title = self.title.next(),
+            Part::Digits => &mut self.digits,
+            Part::Chart => &mut self.chart,
+            Part::Words => &mut self.words,
+            Part::Title => &mut self.title,
         }
     }
 
     /// Has the part of this view show it.
     pub fn show(&mut self, view: View) {
-        match view {
-            View::Load | View::Time => self.digits = view == View::Time,
-            View::Now | View::Minute => self.chart = view == View::Minute,
-            View::Kind | View::Busiest => self.words = view == View::Busiest,
-            View::Title(called) => self.title = called,
-        }
+        *self.part(view.part()) = view;
     }
 
     /// Whether the part of this view shows it.
     #[must_use]
-    pub fn shows(self, view: View) -> bool {
-        let mut then = self;
-        then.show(view);
-        then == self
+    pub fn shows(mut self, view: View) -> bool {
+        *self.part(view.part()) == view
+    }
+
+    /// What the title says of a program with this name and this file, and what
+    /// comes beside that. Without a file there is nothing but the name.
+    pub fn title<'a>(self, name: &'a str, file: Option<&'a str>) -> (&'a str, Option<&'a str>) {
+        match file {
+            Some(file) if self.shows(View::File) => (file, None),
+            Some(file) if self.shows(View::Both) => (name, Some(file)),
+            _ => (name, None),
+        }
+    }
+
+    /// Has a part show the next thing, and after the last the first.
+    pub fn turn(&mut self, part: Part) {
+        let views = View::ALL.into_iter().filter(|view| view.part() == part);
+        let mut after = views.cycle().skip_while(|view| !self.shows(*view));
+        if let Some(next) = after.nth(1) {
+            self.show(next);
+        }
     }
 
     /// Reads what [`Turned::text`] wrote. Words it does not know are nothing.
     pub fn of(text: &str) -> Self {
         let has = |name| text.split_whitespace().any(|word| word == name);
         let mut turned = Self::default();
-        for (part, name) in Self::NAMES {
-            if let Some(turned) = turned.part(part) {
-                *turned = has(name);
+        // Backwards: of two for the same part, the first one counts.
+        for view in View::ALL.into_iter().rev() {
+            if view.word().is_some_and(has) {
+                turned.show(view);
             }
         }
-        let called = Called::ALL.into_iter();
-        let mut called = called.filter(|called| called.word().is_some_and(has));
-        turned.title = called.next().unwrap_or_default();
         turned
     }
 
     /// A line for each part that does not show its first thing.
-    pub fn text(mut self) -> String {
-        let title = self.title.word();
-        let names = Self::NAMES.into_iter();
-        let names = names.filter(|(part, _)| self.part(*part).is_some_and(|turned| *turned));
-        let names = names.map(|(_, name)| name).chain(title);
-        names.flat_map(|name| [name, "\n"]).collect()
+    pub fn text(self) -> String {
+        let shown = View::ALL.into_iter().filter(|view| self.shows(*view));
+        let words = shown.filter_map(View::word);
+        words.flat_map(|word| [word, "\n"]).collect()
     }
 }
 
@@ -348,9 +327,14 @@ impl Display {
         }
         parts.retain(|r| r.w > 0 && r.h > 0);
         let written = self.texts.iter().any(|text| {
-            // A line may be taller than its box.
+            // A single line may be taller than its box. Of several lines,
+            // Windows cuts off what is outside.
             let Rect { x, y, w, h } = text.rect;
-            let around = Rect::new(x, y - h, w, 3 * h);
+            let around = if text.wrap {
+                text.rect
+            } else {
+                Rect::new(x, y - h, w, 3 * h)
+            };
             parts.iter().any(|part| part.meets(around))
         });
         (!written).then_some(parts)
@@ -395,6 +379,32 @@ mod tests {
             assert_eq!(Turned::of(&turned.text()), turned);
         }
         assert_eq!(Turned::of("something else"), Turned::default());
+        assert!(Turned::of("both file").shows(View::File));
+    }
+
+    #[test]
+    fn what_moves_beside_a_text_of_several_lines_does_not_need_the_whole_window() {
+        let picture = |y, wrap| Display {
+            shapes: vec![Shape {
+                rect: Rect::new(0, y, 10, 4),
+                radius: 0,
+                colour: Colour::default(),
+                pattern: Pattern::Solid,
+                dpi: 96,
+            }],
+            texts: vec![Text {
+                value: "words".into(),
+                rect: Rect::new(0, 20, 10, 30),
+                style: Style::Body,
+                colour: Colour::default(),
+                wrap,
+            }],
+            ..Display::default()
+        };
+        assert!(picture(4, true).damage(&picture(5, true)).is_some());
+        // A single line may stand out of its box.
+        assert_eq!(picture(4, false).damage(&picture(5, false)), None);
+        assert_eq!(picture(24, true).damage(&picture(25, true)), None);
     }
 
     #[test]

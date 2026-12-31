@@ -446,8 +446,12 @@ impl Programs {
             None
         };
         let (front, first) = front.map_or((None, false), |(front, first)| (Some(front), first));
+        if !others {
+            self.busiest.rest();
+            return (front, None, first);
+        }
         let taken = Instant::now();
-        let listed = match others.then(|| System.times()).transpose() {
+        let listed = match System.times() {
             Ok(listed) => listed,
             Err(error) => {
                 if self.problem.replace(error) != Some(error) {
@@ -456,10 +460,6 @@ impl Programs {
                 self.busiest.rest();
                 return (front, None, first);
             }
-        };
-        let Some(listed) = listed else {
-            self.busiest.rest();
-            return (front, None, first);
         };
         self.problem = None;
         let cores = map.banks().flat_map(|bank| &bank.cores);
@@ -521,7 +521,7 @@ fn run(shared: &Shared) {
                 Err(why) => {
                     s.forget();
                     if problem.as_ref() != Some(&why) {
-                        shared.say(&format!("could not measure core load: {why}"));
+                        shared.trouble(&format!("could not measure core load: {why}"));
                         problem = Some(why);
                     }
                     Err(())
@@ -536,7 +536,7 @@ fn run(shared: &Shared) {
         let (front, busy, first) = match &map {
             Some(map) if open && mode == Mode::Running => {
                 let rules = || shared.bench().rules.clone();
-                programs.look(map, &roster, others, rules, |what| shared.say(what))
+                programs.look(map, &roster, others, rules, |what| shared.trouble(what))
             }
             _ => {
                 programs.rest();
@@ -562,7 +562,7 @@ fn run(shared: &Shared) {
         }
         drop(bench);
         if let Some(why) = failure {
-            shared.say(&format!("Not confirmed: {why}"));
+            shared.trouble(&format!("Not confirmed: {why}"));
         }
         if changed || failure.is_some() {
             shared.wake();
@@ -578,7 +578,7 @@ pub(super) fn start(shared: &Arc<Shared>) -> Option<JoinHandle<()>> {
     {
         Ok(thread) => Some(thread),
         Err(error) => {
-            shared.say(&format!("could not start the core meter: {error}"));
+            shared.trouble(&format!("could not start the core meter: {error}"));
             None
         }
     }

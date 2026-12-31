@@ -121,7 +121,8 @@ The keys do the same as the menu of the icon:
 |---|---|
 | ▶ | Resumes after a pause, or starts again after corelane stopped. It is held down while corelane is running. |
 | ⏸ | Pauses: every program gets back the cores it had before corelane changed them. It is held down during a pause, and then resumes. |
-| ⏏ | Opens the configuration in an editor. After saving, choose **Reload configuration** from the [menu](#the-menu). |
+| ⏏ | Opens the configuration in an editor. corelane reads it [when you save it](#the-menu). |
+| **LOGS** | Shows and hides [what went wrong](#logs). The lamp is lit while it shows, and orange when something went wrong that you have not seen there. |
 | **CORES** | Shows and hides the windows of the cores, until corelane is started again. The lamp is lit while they show. |
 | The pin beside the cross | [Keeps the map on the screen](#keep-the-core-map-on-the-screen), or lets it close again. It is lit while the map is pinned. |
 
@@ -132,6 +133,12 @@ When an alert and the **Extra** marks agree, the window **ALERT** opens under th
 An alert with nothing to press, such as parked cores, only turns the bars orange. Rest the pointer on the icon to read what it is. An alert that is over leaves nothing behind.
 
 Use Tab or Shift+Tab to move, Enter or Space to select, and Escape or the cross in the corner to close.
+
+### Logs
+
+**LOGS** opens a window at the bottom of the map with the time and the reason of what went wrong since corelane was started: a configuration that was not read, with the line of the first problem, a start that failed, a hotkey that another program has, a skin that cannot be used, a repair that was not confirmed. It also says when corelane began to run and when the configuration was read again, so after saving it you see that it took. The newest is at the top, and there is room for a few. Something from another day has the day in front.
+
+Everything else corelane did, such as which program it placed where, is only in the [log](how-it-works.md#the-log).
 
 ### What the displays show
 
@@ -159,7 +166,7 @@ Windows has to put the map and the game together into one picture, which can cos
 Right-click the icon for the menu. Its first line shows the version and the state.
 
 - **Pause** and **Resume** get corelane out of the way for a while without closing it.
-- **Reload configuration** reads the file again. A file with a problem is not taken: the configuration in use stays in use, and the problems are shown.
+- **Reload configuration** reads the file again. You need it only to have the skin read too, or if the folder of the configuration did not answer: corelane notices within a few seconds when you save the file, and reads it by itself, also when it is not running because of that file. A file with a problem is not taken: the configuration in use stays in use. After saving, [**LOGS**](#logs) says what is wrong, and a notification if the core map is closed. After choosing this, a message does.
 - **Edit configuration** opens the file in your editor, [without corelane's administrator rights](how-it-works.md#why-it-needs-administrator-rights).
 - **Skin** changes [what the icon and the core map look like](#skins).
 - **Show recent activity** shows the last lines of the log, and how to [read all of it](how-it-works.md#the-log).

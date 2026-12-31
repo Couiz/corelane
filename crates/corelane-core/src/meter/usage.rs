@@ -48,7 +48,7 @@ pub struct Usage {
 pub struct Front {
     /// Its name.
     pub name: String,
-    /// Its file, without the folder.
+    /// Its file, without the folder and in full.
     pub file: String,
     /// What it calls itself, if it does.
     pub about: Option<String>,
@@ -69,10 +69,10 @@ pub fn program_name(image: Option<&Image>) -> String {
 }
 
 /// The file of a program without the folder, such as `game.exe`, or the name
-/// of a process that has none.
+/// of a process that has none. The former is in full, however long it is.
 pub fn program_file(image: Option<&Image>) -> String {
     match image {
-        Some(Image::Path(path)) => shown(path.rsplit(['\\', '/']).next().unwrap_or_default()),
+        Some(Image::Path(path)) => text::plain(path.rsplit(['\\', '/']).next().unwrap_or_default()),
         image => program_name(image),
     }
 }
@@ -85,13 +85,8 @@ pub(super) fn file_name(file: &str) -> String {
 }
 
 /// A name without what cannot be shown, and not too long.
-fn shown(name: &str) -> String {
-    let plain = text::plain(name);
-    if plain.chars().count() > 40 {
-        plain.chars().take(39).chain(['…']).collect()
-    } else {
-        plain
-    }
+pub(super) fn shown(name: &str) -> String {
+    text::short(name, 40)
 }
 
 impl CoreMap {

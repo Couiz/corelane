@@ -154,6 +154,18 @@ pub fn plain(text: &str) -> String {
         .collect()
 }
 
+/// As [`plain`], with at most so many characters. What is cut off leaves an
+/// ellipsis.
+pub(crate) fn short(text: &str, most: usize) -> String {
+    let plain = plain(text);
+    if plain.chars().count() > most {
+        let start = plain.chars().take(most.saturating_sub(1));
+        start.chain(['…']).collect()
+    } else {
+        plain
+    }
+}
+
 /// As [`plain`], for a text of several lines: the line feeds that end its
 /// lines stay. Whatever is put into such a text from outside corelane and
 /// must not begin a line of its own goes through [`plain`] first.
@@ -399,6 +411,16 @@ pub fn problems(name: &str, errors: &[ConfigError]) -> String {
         }
     );
     out
+}
+
+/// The first problem of a file on one line, and how many more there are.
+#[must_use]
+pub fn first_problem(errors: &[ConfigError]) -> String {
+    let first = errors.first().map(ToString::to_string).unwrap_or_default();
+    match total(errors).saturating_sub(1) {
+        0 => first,
+        more => format!("{first} (and {more} more)"),
+    }
 }
 
 /// How many problems a file has, counting the ones that were left out of the
@@ -953,6 +975,10 @@ mod tests {
         assert_eq!(listed.lines().count(), 102);
         assert!(listed.contains("my.toml: line 101, column 1: 150 more problems are not listed\n"));
         assert!(listed.ends_with("250 problems found; nothing in this file would be applied\n"));
+        let first = first_problem(&errors);
+        assert!(first.starts_with("line 1, column 1: "), "{first}");
+        assert!(first.ends_with(" (and 249 more)"), "{first}");
+        assert_eq!(first_problem(&errors[..1]), errors[0].to_string());
     }
 
     /// Reads a configuration file, giving up once it is larger than any

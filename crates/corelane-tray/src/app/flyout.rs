@@ -3,8 +3,8 @@
 //! bitmap, so a call back into the window cannot free a bitmap in use.
 
 use std::cell::{Cell, RefCell};
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read as _};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
@@ -35,20 +35,21 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_USERDATA,
-    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW,
-    IDC_HAND, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_HIDE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetCursorPos, GetForegroundWindow, GetShellWindow, GetWindowLongPtrW, GetWindowRect,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
+    RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_sys::core::w;
 
-use super::{App, ICON};
+use super::{App, ICON, pointer};
 use crate::flyout::{
-    self, Action, Display, Interaction, Measure, Part, Rect, Style, Toggle, Turned, scale,
+    self, Action, Display, Interaction, Measure, Part, Rect, Style, Toggle, Turned, View, scale,
 };
 use crate::model::{self, Status};
 use crate::scene::{Repair, Scene};
@@ -345,13 +346,6 @@ fn cursor() -> Option<POINT> {
     (ok != 0).then_some(point)
 }
 
-/// Where a message of the mouse puts the pointer.
-fn pointer(lparam: LPARAM) -> (i32, i32) {
-    let [a, b, c, d, ..] = lparam.to_le_bytes();
-    let half = |bytes| i32::from(i16::from_le_bytes(bytes));
-    (half([a, b]), half([c, d]))
-}
-
 /// Has Windows leave the frame alone: it is drawn here, and is square.
 fn corners(hwnd: HWND) {
     let set = |attribute: i32, value: u32| {
@@ -509,13 +503,8 @@ pub(super) struct Flyout {
 impl Flyout {
     /// The core map with its displays as they were left the last time.
     pub(super) fn remembered(data: &Path, say: impl FnOnce(&str)) -> Self {
-        let mut text = String::new();
-        let read = File::open(data.join(TURNED)).and_then(|file| {
-            // It is a few words. Whatever is longer is something else.
-            file.take(256).read_to_string(&mut text)
-        });
-        let turned = match read {
-            Ok(_) => Turned::of(&text),
+        let turned = match super::kept(&data.join(TURNED)) {
+            Ok(text) => Turned::of(&text),
             Err(error) => {
                 // Until the first click there is no such file.
                 if error.kind() != ErrorKind::NotFound {
@@ -535,7 +524,12 @@ impl Flyout {
 
     /// Whether the map says which program in the background takes the most.
     pub(super) fn names_busiest(&self) -> bool {
-        self.input.get().turned.words
+        self.input.get().turned.shows(View::Busiest)
+    }
+
+    /// Whether the map has the window LOGS.
+    pub(super) fn shows_logs(&self) -> bool {
+        self.input.get().logs
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -545,6 +539,14 @@ impl Flyout {
     /// Whether the window lies over a game, which hides the taskbar.
     pub(super) fn is_over_game(&self) -> bool {
         self.over_game.get()
+    }
+
+    /// Changes what the window keeps, and returns it as it is then.
+    fn change(&self, change: impl FnOnce(&mut Interaction)) -> Interaction {
+        let mut input = self.input.get();
+        change(&mut input);
+        self.input.set(input);
+        input
     }
 
     fn pinned(&self) -> bool {
@@ -588,7 +590,9 @@ impl Flyout {
         let fonts = Rc::new(Fonts::new(dpi)?);
         corners(hwnd);
         self.input.set(self.input.get().fresh());
-        let scene = app.scene();
+        let mut scene = app.scene();
+        // The map does not count as open yet, but its first picture has it.
+        app.tell_logs(&mut scene, true);
         let mut display = self.lay_out(&scene, dpi, self.input.get(), &fonts, work);
         if keyboard {
             let focus = display.tab(None, false);
@@ -613,7 +617,7 @@ impl Flyout {
                 work,
                 bounds: Cell::new(bounds),
                 dpi,
-                summary: scene.summary(),
+                summary: scene.summary(self.input.get().turned),
                 repair: scene.repair.clone(),
             },
             Some(show),
@@ -674,7 +678,7 @@ impl Flyout {
                 work: old.work,
                 bounds: Cell::new(bounds),
                 dpi,
-                summary: scene.summary(),
+                summary: scene.summary(self.input.get().turned),
                 repair: scene.repair.clone(),
             },
             None,
@@ -785,7 +789,7 @@ impl Flyout {
             .hover
             .filter(|a| display.targets.iter().any(|t| t.action == *a));
         self.input.set(input);
-        let summary = scene.summary();
+        let summary = scene.summary(input.turned);
         if let Some(parts) = display.damage(&old.display)
             && summary == old.summary
             && scene.repair == old.repair
@@ -959,7 +963,7 @@ impl App {
             if self.flyout.current().is_some() {
                 self.hide_map(false);
             } else if self.flyout.open(self, x, y, keyboard).is_none() {
-                self.shared.say("could not open the core map");
+                self.shared.trouble("could not open the core map");
             }
         }
     }
@@ -1041,13 +1045,11 @@ impl App {
 
     /// Has the displays show something else, and remembers it.
     fn turn(&self, turn: impl FnOnce(&mut Turned)) {
-        let mut input = self.flyout.input.get();
-        turn(&mut input.turned);
-        self.flyout.input.set(input);
+        let input = self.flyout.change(|input| turn(&mut input.turned));
         let file = self.shared.data.path().join(TURNED);
         if let Err(error) = fs::write(file, input.turned.text()) {
             self.shared
-                .say(&format!("what the map shows could not be kept: {error}"));
+                .trouble(&format!("what the map shows could not be kept: {error}"));
         }
         self.flyout.refresh(&self.scene());
     }
@@ -1055,6 +1057,11 @@ impl App {
     /// Opens the menu of the display that the pointer is on or that has the
     /// keyboard. Anything else has none.
     fn map_menu(&self, frame: &Frame, lparam: LPARAM) {
+        let popup = &self.flyout;
+        // The other button is down, and may be pulling the window.
+        if popup.grip.get().is_some() || popup.pressed.borrow().is_some() {
+            return;
+        }
         let bounds = frame.bounds.get();
         // This place stands for the key, which has none.
         if lparam == -1 {
@@ -1074,24 +1081,24 @@ impl App {
 
     /// Opens a menu with what a display can show, at a place on the screen.
     fn choose_view(&self, part: Part, x: i32, y: i32) {
-        if self.busy.replace(true) {
+        if self.busy.get() {
             return;
         }
         let scene = self.scene();
-        let hwnd = self.flyout.window.get();
-        // SAFETY: no arguments.
-        let front = unsafe { GetForegroundWindow() };
         // The program may have gone since the map was drawn, and with it the
         // two names of the title.
         let file = scene.file.as_deref();
-        let chosen = if part == Part::Title && file.is_none() {
-            None
-        } else {
-            let turned = self.flyout.input.get().turned;
-            let entries = model::views(part, turned, &scene.song, file.unwrap_or_default());
-            // The map owns it, or it would close when the menu opens.
-            super::choose(hwnd, &entries, &self.bound.get(), x, y)
-        };
+        if part == Part::Title && file.is_none() {
+            return;
+        }
+        let turned = self.flyout.input.get().turned;
+        let entries = model::views(part, turned, &scene.song, file.unwrap_or_default());
+        let hwnd = self.flyout.window.get();
+        // SAFETY: no arguments.
+        let front = unsafe { GetForegroundWindow() };
+        self.busy.set(true);
+        // The map owns it, or it would close when the menu opens.
+        let chosen = super::choose(hwnd, &entries, &self.bound.get(), x, y);
         self.busy.set(false);
         if self.over.get() {
             return;
@@ -1102,7 +1109,16 @@ impl App {
         let still = unsafe { GetForegroundWindow() } == hwnd;
         if self.flyout.pinned() && still && front != hwnd {
             // SAFETY: this takes any window, also one that is gone by now.
-            unsafe { SetForegroundWindow(front) };
+            let gone = unsafe { SetForegroundWindow(front) } == 0;
+            // Then the next one has its turn, as after any window that closes,
+            // and without one the desktop.
+            if gone {
+                let next = super::front::uppermost().map(|(window, _)| window);
+                // SAFETY: no arguments.
+                let next = next.unwrap_or_else(|| unsafe { GetShellWindow() });
+                // SAFETY: as above.
+                unsafe { SetForegroundWindow(next) };
+            }
         }
         if let Some(model::Chosen::View(view)) = chosen {
             self.turn(|turned| turned.show(view));
@@ -1120,7 +1136,7 @@ impl App {
         };
         if ready && !remote.is_some_and(|r| r.reassert(button.offenders.clone())) {
             let why = self.shared.bench().view.refused();
-            self.shared.say(&format!("Not confirmed: {why}"));
+            self.shared.trouble(&format!("Not confirmed: {why}"));
         }
         self.show();
     }
@@ -1144,9 +1160,12 @@ impl App {
             Action::Pin => self.pin(&frame),
             Action::Turn(part) => self.turn(|turned| turned.turn(part)),
             Action::Cores => {
-                let mut input = self.flyout.input.get();
-                input.hide_cores = !input.hide_cores;
-                self.flyout.input.set(input);
+                self.flyout
+                    .change(|input| input.hide_cores = !input.hide_cores);
+                self.flyout.refresh(&self.scene());
+            }
+            Action::Logs => {
+                self.flyout.change(|input| input.logs = !input.logs);
                 self.flyout.refresh(&self.scene());
             }
             Action::Fix => {
@@ -1223,7 +1242,7 @@ impl App {
             WM_KEYDOWN if self.map_key(u16::try_from(wparam).ok()?, &frame.display) => {}
             // The game came to the front since the last look, and the click
             // was meant for it.
-            WM_LBUTTONDOWN if self.watch_front() => {}
+            WM_LBUTTONDOWN | WM_CONTEXTMENU if self.watch_front() => {}
             WM_LBUTTONDOWN => {
                 let on = pressed();
                 // A display can be clicked, and the window pulled by it.

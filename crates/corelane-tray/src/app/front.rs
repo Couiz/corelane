@@ -119,11 +119,11 @@ fn titled(window: HWND) -> bool {
     unsafe { GetWindowTextLengthW(window) > 0 }
 }
 
-/// The process of the uppermost window of a program. The click that opened
+/// The uppermost window of a program, and its process. The click that opened
 /// the core map has put the taskbar in front, and then the map. Windows that
 /// stay above all others say little about what somebody works with, so they
 /// count only if there is nothing else.
-fn uppermost() -> Option<u32> {
+pub(super) fn uppermost() -> Option<(HWND, u32)> {
     let mut above = None;
     // SAFETY: null stands for the desktop.
     let mut window = unsafe { GetTopWindow(null_mut()) };
@@ -146,9 +146,9 @@ fn uppermost() -> Option<u32> {
             && titled(window)
         {
             if !has(WS_EX_TOPMOST) {
-                return Some(process);
+                return Some((window, process));
             }
-            above = above.or(Some(process));
+            above = above.or(Some((window, process)));
         }
         // SAFETY: as above.
         window = unsafe { GetWindow(window, GW_HWNDNEXT) };
@@ -232,6 +232,9 @@ struct Asked {
     answer: Option<String>,
     /// While there is no answer yet.
     coming: Option<Receiver<Option<String>>>,
+    /// Nobody has looked since. The answer may be about an older version of
+    /// the program by the time somebody does again.
+    old: bool,
 }
 
 impl Asked {
@@ -241,6 +244,7 @@ impl Asked {
             rules,
             answer: None,
             coming: None,
+            old: false,
         };
         if let Some(path) = open_to_us(&asked.rules, &asked.image) {
             let path = path.to_owned();
@@ -311,7 +315,9 @@ impl Watch {
         let waits = self.asked.as_mut().is_some_and(Asked::waits);
         // None is opened before the rules are known.
         let rules = rules()?;
-        let stands = |asked: &Asked| asked.image == *image && Arc::ptr_eq(&asked.rules, &rules);
+        let stands = |asked: &Asked| {
+            !asked.old && asked.image == *image && Arc::ptr_eq(&asked.rules, &rules)
+        };
         if !waits && !self.asked.as_ref().is_some_and(stands) {
             self.asked = Some(Asked::new(image.clone(), Arc::clone(&rules)));
         }
@@ -322,7 +328,8 @@ impl Watch {
     fn follow(&mut self, map: &CoreMap, front: Option<u32>) -> Option<(Front, bool)> {
         // If it is gone, the next look finds another.
         let last = self.process.take().filter(|_| front.is_none());
-        let id = front.or(last.map(|key| key.pid)).or_else(uppermost)?;
+        let id = front.or(last.map(|key| key.pid));
+        let id = id.or_else(|| Some(uppermost()?.1))?;
         let found = self.read(map, id)?;
         let process = ProcessKey {
             pid: id,
@@ -425,11 +432,11 @@ impl Watch {
     /// Forgets everything: nobody looks.
     pub(super) fn rest(&mut self) {
         if self.process.is_some() || !self.known.is_empty() {
+            // One that has not answered yet still keeps others from being
+            // asked, and no more.
+            let asked = self.asked.take().filter(|asked| asked.coming.is_some());
             *self = Self {
-                // One that has not answered yet still keeps others from
-                // being asked. An answer may be about an older version of the
-                // program by the time somebody looks again.
-                asked: self.asked.take().filter(|asked| asked.coming.is_some()),
+                asked: asked.map(|asked| Asked { old: true, ..asked }),
                 ..Self::default()
             };
         }
@@ -519,7 +526,11 @@ mod tests {
         watch.rest();
         watch.before = before;
         assert!(watch.asked.is_some());
-        drop(tell);
+        // What it says then is about a program that may have changed since.
+        tell.send(Some("an older version".into())).unwrap();
+        let said = watch.about(|| main.clone());
+        assert_eq!(said, None);
+        assert!(!watch.asked.as_ref().unwrap().old);
         watch.about(|| open.clone());
         assert!(Arc::ptr_eq(
             &watch.asked.as_ref().unwrap().rules,
@@ -666,7 +677,8 @@ mod tests {
 
     #[test]
     fn neither_this_program_nor_the_desktop_is_in_front() {
-        for process in [in_front(), uppermost()].into_iter().flatten() {
+        let above = uppermost().map(|(_, process)| process);
+        for process in [in_front(), above].into_iter().flatten() {
             assert_ne!(process, std::process::id());
         }
         assert_eq!(program_of(null_mut()), None);

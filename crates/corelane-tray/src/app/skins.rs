@@ -14,15 +14,16 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
-use std::fs::{self, File};
-use std::io::{self, Read as _};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
+use corelane_core::config;
 use corelane_core::paths;
 use corelane_core::skin::files::{self, Choice};
 use corelane_core::skin::{BuiltIn, Letters, Look, MAX_PROBLEMS};
@@ -166,12 +167,8 @@ impl Skins {
     }
 
     fn kept_in(data: &Path, folder: Folder) -> Self {
-        let mut text = String::new();
-        let read = File::open(data.join(CHOICE)).and_then(|file| {
-            // It is a name. Whatever is longer is something else.
-            file.take(256).read_to_string(&mut text)
-        });
-        let choice = read.ok().and_then(|_| Choice::from_id(text.trim()));
+        let kept = super::kept(&data.join(CHOICE)).ok();
+        let choice = kept.and_then(|text| Choice::from_id(text.trim()));
         let choice = choice.unwrap_or_default();
         let look = match choice {
             Choice::BuiltIn(skin) => skin,
@@ -456,12 +453,6 @@ impl Skins {
     }
 }
 
-/// What tells whether a file changed: when it was written, and its size.
-fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
-    let about = fs::metadata(path).ok()?;
-    Some((about.modified().ok()?, about.len()))
-}
-
 /// The look a text stands for, or what is wrong with it or kept it from being
 /// read.
 fn parsed(name: &str, text: Result<String, String>) -> Result<Look, Vec<String>> {
@@ -506,7 +497,7 @@ fn changes(
         // Looked at before the file is read: if it changes in between, that
         // is found the next time.
         let folder = (reader.folder)().ok();
-        let now = folder.and_then(|folder| stamp(&files::path(&folder, name)));
+        let now = folder.and_then(|folder| config::stamp(&files::path(&folder, name)).ok());
         // That may have taken long enough for nobody to want it any more.
         if gone.try_recv() == Err(TryRecvError::Disconnected) {
             return;
@@ -623,7 +614,7 @@ impl App {
     /// Changes between the larger and the smaller letters.
     pub(super) fn resize_letters(&self) {
         if let Err(error) = self.skins.resize(self.shared.data.path()) {
-            self.shared.say(&format!(
+            self.shared.trouble(&format!(
                 "the size of the letters could not be kept: {error}"
             ));
         }
@@ -652,7 +643,7 @@ impl App {
     fn remember_skin(&self) {
         if let Err(error) = self.skins.remember(self.shared.data.path()) {
             self.shared
-                .say(&format!("the choice of a skin could not be kept: {error}"));
+                .trouble(&format!("the choice of a skin could not be kept: {error}"));
         }
     }
 
@@ -664,6 +655,9 @@ impl App {
                 Left::Remember => self.remember_skin(),
                 Left::Refuse(why) => {
                     let why = why.join("\n");
+                    // Only its first line goes there.
+                    self.shared
+                        .record(&format!("the skin cannot be used: {why}"), true);
                     self.shared
                         .say(&format!("the skin that was chosen cannot be used:\n{why}"));
                     let why = model::brief(&why, MOST_LINES);
@@ -672,7 +666,9 @@ impl App {
                     );
                     self.tell(Kind::Warning, &text);
                 }
-                Left::Log(flaw) => self.shared.say(&format!("the skin cannot be used: {flaw}")),
+                Left::Log(flaw) => self
+                    .shared
+                    .trouble(&format!("the skin cannot be used: {flaw}")),
             }
         }
     }
@@ -1033,7 +1029,11 @@ mod tests {
         let folder = TempDir::new("skin-locked");
         put(&folder, "Ember", "base = \"classic\"");
         let path = files::path(folder.path(), "Ember");
-        let alone = File::options().read(true).share_mode(0).open(path).unwrap();
+        let alone = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap();
         let (stay, gone) = channel();
         let (found, looks) = channel();
         let reader = kept(&folder).reader;

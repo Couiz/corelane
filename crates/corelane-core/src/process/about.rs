@@ -12,19 +12,17 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
+use crate::machine::wide;
 use crate::text;
 
 /// More than any program has to say about itself, in bytes.
 const MOST: u32 = 1 << 20;
-/// The longest description that is kept whole, in characters.
-const LONGEST: usize = 60;
+/// The longest description that is kept whole, in characters. A menu has room
+/// for it.
+const LONGEST: usize = 160;
 /// Where to look in a file that does not say which languages it has: English
 /// in Unicode and in the code page of western Windows.
 const USUAL: [[u16; 2]; 2] = [[0x0409, 0x04b0], [0x0409, 0x04e4]];
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
-}
 
 /// Whether a path is on a drive of this computer. Anything else may keep
 /// whoever reads it waiting.
@@ -115,10 +113,7 @@ impl Block {
 /// A description as one line that is not too long, unless there is none.
 fn tidy(raw: &str) -> Option<String> {
     let words: Vec<_> = raw.split_whitespace().collect();
-    let plain = text::plain(&words.join(" "));
-    if plain.chars().count() > LONGEST {
-        return Some(plain.chars().take(LONGEST - 1).chain(['…']).collect());
-    }
+    let plain = text::short(&words.join(" "), LONGEST);
     (!plain.is_empty()).then_some(plain)
 }
 
@@ -167,7 +162,7 @@ mod tests {
         assert_eq!(tidy("  Some\r\n\tprogram "), Some("Some program".into()));
         assert_eq!(tidy(" \n"), None);
         assert_eq!(tidy("a\u{202e}b"), Some("a\u{fffd}b".into()));
-        let long = tidy(&"é".repeat(61)).unwrap();
-        assert_eq!((long.chars().count(), long.ends_with('…')), (60, true));
+        let long = tidy(&"é".repeat(LONGEST + 1)).unwrap();
+        assert_eq!((long.chars().count(), long.ends_with('…')), (LONGEST, true));
     }
 }
