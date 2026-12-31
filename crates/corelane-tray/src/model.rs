@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use corelane_core::config::{Hotkey, Hotkeys};
 use corelane_core::skin::files::{self, Choice};
 
+use crate::flyout::{Called, Part, Turned, View};
+
 /// What corelane is doing, as far as its icon tells.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -503,17 +505,25 @@ pub enum Chosen {
     Action(Action),
     /// The skin at this place among those the menu was made with.
     Skin(usize),
+    /// What a part of the core map shows.
+    View(View),
 }
 
 impl Chosen {
     /// The number of the first skin. The actions have smaller ones.
     const SKINS: u32 = 100;
+    /// The number of the first view of the core map, above the actions.
+    const VIEWS: u32 = 90;
 
     /// The number the menu item has. Never zero, like that of an action.
     #[must_use]
     pub fn id(self) -> u32 {
         match self {
             Self::Action(action) => action.id(),
+            Self::View(view) => (Self::VIEWS..)
+                .zip(View::ALL)
+                .find(|(_, other)| *other == view)
+                .map_or(0, |(id, _)| id),
             Self::Skin(at) => u32::try_from(at)
                 .unwrap_or(u32::MAX)
                 .saturating_add(Self::SKINS),
@@ -523,6 +533,10 @@ impl Chosen {
     /// What a menu item's number stands for.
     #[must_use]
     pub fn from_id(id: u32) -> Option<Self> {
+        let mut views = (Self::VIEWS..).zip(View::ALL);
+        if let Some((_, view)) = views.find(|(number, _)| *number == id) {
+            return Some(Self::View(view));
+        }
         match id.checked_sub(Self::SKINS) {
             Some(at) => usize::try_from(at).ok().map(Self::Skin),
             None => Action::from_id(id).map(Self::Action),
@@ -549,6 +563,15 @@ pub enum Entry {
         /// Whether it is the one in use.
         worn: bool,
     },
+    /// Something a part of the core map can show.
+    View {
+        /// What that is.
+        view: View,
+        /// What it says. For the title the text itself is at the right edge.
+        label: String,
+        /// Whether it is the one shown.
+        worn: bool,
+    },
     /// Whether the letters are the larger ones, or nothing if the skin in use
     /// has letters of one size only.
     LargeLetters(Option<bool>),
@@ -570,6 +593,33 @@ fn word(status: &Status) -> &'static str {
         Status::Paused => "paused",
         Status::Stopped(_) => "not running",
     }
+}
+
+/// The menu of a part of the core map: everything it can show. That of the
+/// title is for a program of this name and with this file, and has both in
+/// full, also where the title has no room for them.
+#[must_use]
+pub fn views(part: Part, turned: Turned, name: &str, file: &str) -> Vec<Entry> {
+    let entry = |view| {
+        let label = match view {
+            View::Load => "Processor &load".to_owned(),
+            View::Time => "&Running time".to_owned(),
+            View::Now => "Cores &now".to_owned(),
+            View::Minute => "Last &minute".to_owned(),
+            View::Kind => "What the &title is".to_owned(),
+            View::Busiest => "&Busiest in the background".to_owned(),
+            View::Title(Called::Name) => format!("&Name\t{}", name.replace('&', "&&")),
+            View::Title(Called::File) => format!("&Process\t{}", file.replace('&', "&&")),
+            View::Title(Called::Both) => "&Both".to_owned(),
+        };
+        Entry::View {
+            view,
+            label,
+            worn: turned.shows(view),
+        }
+    };
+    let all = View::ALL.into_iter();
+    all.filter(|view| view.part() == part).map(entry).collect()
 }
 
 /// The menu for a status, top to bottom, with these skins to choose from,
@@ -1339,6 +1389,51 @@ mod tests {
     }
 
     #[test]
+    fn the_menu_of_a_display_has_all_it_can_show() {
+        let mut turned = Turned::default();
+        turned.show(View::Title(Called::File));
+        turned.show(View::Minute);
+        let shown = |part| -> Vec<_> {
+            views(part, turned, "Salt & Pepper", "salt.exe")
+                .into_iter()
+                .map(|entry| match entry {
+                    Entry::View { label, worn, .. } => (label, worn),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        let expected = |all: &[(&str, bool)]| -> Vec<_> {
+            let all = all.iter();
+            all.map(|(label, worn)| ((*label).to_owned(), *worn))
+                .collect()
+        };
+        assert_eq!(
+            shown(Part::Digits),
+            expected(&[("Processor &load", true), ("&Running time", false)])
+        );
+        assert_eq!(
+            shown(Part::Chart),
+            expected(&[("Cores &now", false), ("Last &minute", true)])
+        );
+        assert_eq!(
+            shown(Part::Words),
+            expected(&[
+                ("What the &title is", true),
+                ("&Busiest in the background", false)
+            ])
+        );
+        // Both names in full.
+        assert_eq!(
+            shown(Part::Title),
+            expected(&[
+                ("&Name\tSalt && Pepper", false),
+                ("&Process\tsalt.exe", true),
+                ("&Both", false)
+            ])
+        );
+    }
+
+    #[test]
     fn every_action_has_a_number_of_its_own() {
         for (index, action) in Action::ALL.into_iter().enumerate() {
             assert_eq!(usize::try_from(action.id()).unwrap(), index + 1);
@@ -1350,6 +1445,13 @@ mod tests {
             let chosen = Chosen::Skin(at);
             assert_eq!(Chosen::from_id(chosen.id()), Some(chosen));
         }
+        let ids = View::ALL.map(|view| {
+            let chosen = Chosen::View(view);
+            assert_eq!(Chosen::from_id(chosen.id()), Some(chosen));
+            chosen.id()
+        });
+        assert_eq!(ids, [90, 91, 92, 93, 94, 95, 96, 97, 98]);
+        assert_eq!(Chosen::from_id(99), None);
         assert_eq!(Chosen::from_id(0), None);
         assert_eq!(Action::from_id(0), None);
         assert_eq!(Action::from_id(12), None);

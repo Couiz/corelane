@@ -154,6 +154,7 @@ pub(super) fn interval(a: u64, b: u64, g: Option<u64>) -> Reading {
             aside: Home::Lower,
             root: None,
             name: "game".into(),
+            file: "game.exe".into(),
             more: 0,
             since: 0,
             g,

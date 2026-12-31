@@ -7,6 +7,7 @@ use std::sync::{Arc, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use corelane_core::config::Config;
 use corelane_core::engine::{Member, Roster};
 use corelane_core::meter::{
     Busiest, Busy, CoreMap, CpuTimes, Front, Load, Reading, Sampler, Tick, processor_times,
@@ -106,6 +107,8 @@ pub(super) enum Bars {
 pub(super) struct Bench {
     pub(super) view: BenchView,
     pub(super) roster: Roster,
+    /// The configuration in use.
+    pub(super) rules: Option<Arc<Config>>,
     /// The roster that came in during a pause, for when it is over.
     held: Option<Roster>,
     pub(super) map: Option<CoreMap>,
@@ -433,10 +436,11 @@ impl Programs {
         map: &CoreMap,
         roster: &Roster,
         others: bool,
+        rules: impl Fn() -> Option<Arc<Config>>,
         say: impl Fn(&str),
     ) -> (Option<Front>, Option<Busy>, bool) {
         let front = if roster.games.is_empty() {
-            self.watch.look(map)
+            self.watch.look(map, rules)
         } else {
             self.watch.rest();
             None
@@ -531,7 +535,8 @@ fn run(shared: &Shared) {
         };
         let (front, busy, first) = match &map {
             Some(map) if open && mode == Mode::Running => {
-                programs.look(map, &roster, others, |what| shared.say(what))
+                let rules = || shared.bench().rules.clone();
+                programs.look(map, &roster, others, rules, |what| shared.say(what))
             }
             _ => {
                 programs.rest();
@@ -810,15 +815,20 @@ mod tests {
         };
         let mut programs = Programs::default();
         let never = |what: &str| panic!("{what}");
-        let (front, busy, again) = programs.look(&map, &roster, true, never);
+        let (front, busy, again) = programs.look(&map, &roster, true, || None, never);
         assert!(front.is_none() && busy.is_none() && again);
         thread::sleep(Duration::from_millis(100));
-        let (_, busy, again) = programs.look(&map, &roster, true, never);
+        let (_, busy, again) = programs.look(&map, &roster, true, || None, never);
         let load = busy.unwrap().load;
         assert!(load.busy <= load.total && !again, "{load:?}");
         // Nobody wants to know, and then somebody does again.
-        assert!(programs.look(&map, &roster, false, never).1.is_none());
-        assert!(programs.look(&map, &roster, true, never).2);
+        assert!(
+            programs
+                .look(&map, &roster, false, || None, never)
+                .1
+                .is_none()
+        );
+        assert!(programs.look(&map, &roster, true, || None, never).2);
     }
 
     #[test]

@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use super::{Bank, Bounds, Core, CoreMap, Cores, CpuTimes, Home, Load, Split, Usage, program_name};
+use super::{Bank, Bounds, Core, CoreMap, Cores, CpuTimes, Home, Load, Split, Usage};
+use super::{program_file, program_name};
 use crate::engine::{Member, Roster};
 use crate::process::{CpuSetIds, Image, Measured, ProcessError, ProcessKey};
 use crate::topology::CpuSetId;
@@ -97,6 +98,8 @@ pub struct GameReading {
     pub root: Option<Image>,
     /// Its name.
     pub name: String,
+    /// Its file, without the folder.
+    pub file: String,
     /// Other distinct games.
     pub more: usize,
     /// When the oldest game was started, in the 100-nanosecond ticks since
@@ -124,10 +127,19 @@ pub struct GameReading {
 impl GameReading {
     /// The title for all games running together.
     pub fn title(&self) -> String {
+        self.counted(&self.name)
+    }
+
+    /// The same with the file in place of the name.
+    pub fn files(&self) -> String {
+        self.counted(&self.file)
+    }
+
+    fn counted(&self, name: &str) -> String {
         if self.more == 0 {
-            self.name.clone()
+            name.to_owned()
         } else {
-            format!("{} +{}", self.name, self.more)
+            format!("{name} +{}", self.more)
         }
     }
 }
@@ -441,6 +453,7 @@ impl Sampler {
             aside: sides.map_or(Home::Lower, |sides| sides.aside),
             root: root.cloned(),
             name: program_name(root),
+            file: program_file(root),
             more,
             since,
             g,
@@ -1067,6 +1080,8 @@ mod tests {
         let (first_root, second_root) = (first.root.clone(), second.root.clone());
         assert_eq!(program_name(first_root.as_ref()), "first");
         assert_eq!(program_name(second_root.as_ref()), "helper.exe");
+        assert_eq!(program_file(first_root.as_ref()), "first.EXE");
+        assert_eq!(program_file(second_root.as_ref()), "helper.exe");
         let mut group = vec![second.clone(), first.clone(), first];
         assert_eq!(games(&group), Some((first_root.as_ref(), 1, 10)));
         second.sequence = Some(1);

@@ -3,10 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ptr::null_mut;
-use std::time::SystemTime;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::thread;
+use std::time::{Duration, SystemTime};
 
-use corelane_core::meter::{CoreMap, CpuTimes, Front, processor_times, program_name};
-use corelane_core::process::{Details, Image, ProcessError, ProcessKey, System};
+use corelane_core::config::Config;
+use corelane_core::meter::{CoreMap, CpuTimes, Front, processor_times, program_file, program_name};
+use corelane_core::process::{Details, Image, ProcessError, ProcessKey, System, description};
 use corelane_core::topology::Cpus;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -211,13 +215,108 @@ pub(super) struct Watch {
     /// Counts the looks.
     round: u32,
     before: Option<Before>,
+    asked: Option<Asked>,
+}
+
+/// How long to wait for what a program calls itself. As a rule it is there at
+/// once, and the title need not change a moment after it is shown.
+const PROMPT: Duration = Duration::from_millis(50);
+
+/// What a program was asked for: what it calls itself. Its file is read once,
+/// not with every look, and by a thread of its own: a disk that has to start
+/// first would keep the bars still, and corelane from leaving.
+struct Asked {
+    image: Image,
+    /// The rules that let it be asked.
+    rules: Arc<Config>,
+    answer: Option<String>,
+    /// While there is no answer yet.
+    coming: Option<Receiver<Option<String>>>,
+}
+
+impl Asked {
+    fn new(image: Image, rules: Arc<Config>) -> Self {
+        let mut asked = Self {
+            image,
+            rules,
+            answer: None,
+            coming: None,
+        };
+        if let Some(path) = open_to_us(&asked.rules, &asked.image) {
+            let path = path.to_owned();
+            let (tell, told) = channel();
+            let thread = thread::Builder::new().name("corelane-about".to_owned());
+            // Without a thread it is shown by its file.
+            let started = thread.spawn(move || {
+                // Nobody may want to know any more.
+                let _ = tell.send(description(&path));
+            });
+            if started.is_ok() {
+                match told.recv_timeout(PROMPT) {
+                    Ok(answer) => asked.answer = answer,
+                    Err(_) => asked.coming = Some(told),
+                }
+            }
+        }
+        asked
+    }
+
+    /// Takes the answer if it has come. Returns whether it is still to come.
+    fn waits(&mut self) -> bool {
+        match self.coming.as_ref().map(Receiver::try_recv) {
+            None => return false,
+            Some(Err(TryRecvError::Empty)) => return true,
+            Some(Ok(answer)) => self.answer = answer,
+            Some(Err(TryRecvError::Disconnected)) => {}
+        }
+        self.coming = None;
+        false
+    }
+}
+
+/// The file a program may be asked for what it calls itself. There is none
+/// for one that has a main rule: corelane leaves those alone, and does not
+/// open their files for a nicer name either. The engine tells of a main
+/// program a moment after it was started, when its window may be in front
+/// already, so this goes by the rules.
+fn open_to_us<'a>(rules: &Config, image: &'a Image) -> Option<&'a str> {
+    let rule = rules.rule_for(image);
+    match image {
+        Image::Path(path) if !rule.is_some_and(|rule| rule.main) => Some(path),
+        _ => None,
+    }
 }
 
 impl Watch {
     /// The program in front now, and whether this is the first look at it,
     /// which cannot say how much it uses.
-    pub(super) fn look(&mut self, map: &CoreMap) -> Option<(Front, bool)> {
-        self.follow(map, in_front())
+    ///
+    /// `rules` gives those in use, which say what a main program is. They are
+    /// taken at the last moment before a file is opened: the configuration may
+    /// have been read again since the look began.
+    pub(super) fn look(
+        &mut self,
+        map: &CoreMap,
+        rules: impl Fn() -> Option<Arc<Config>>,
+    ) -> Option<(Front, bool)> {
+        let (mut front, first) = self.follow(map, in_front())?;
+        front.about = self.about(rules);
+        Some((front, first))
+    }
+
+    /// What the program found last calls itself, if it may be asked.
+    fn about(&mut self, rules: impl Fn() -> Option<Arc<Config>>) -> Option<String> {
+        let image = &self.before.as_ref()?.image;
+        // One at a time, or a disk that does not answer would gather them.
+        let waits = self.asked.as_mut().is_some_and(Asked::waits);
+        // None is opened before the rules are known.
+        let rules = rules()?;
+        let stands = |asked: &Asked| asked.image == *image && Arc::ptr_eq(&asked.rules, &rules);
+        if !waits && !self.asked.as_ref().is_some_and(stands) {
+            self.asked = Some(Asked::new(image.clone(), Arc::clone(&rules)));
+        }
+        let asked = self.asked.as_ref().filter(|asked| stands(asked));
+        asked.and_then(|asked| asked.answer.clone())
     }
 
     fn follow(&mut self, map: &CoreMap, front: Option<u32>) -> Option<(Front, bool)> {
@@ -296,6 +395,8 @@ impl Watch {
         });
         let front = Front {
             name: program_name(Some(&image)),
+            file: program_file(Some(&image)),
+            about: None,
             since: key.created,
             usage,
         };
@@ -324,7 +425,13 @@ impl Watch {
     /// Forgets everything: nobody looks.
     pub(super) fn rest(&mut self) {
         if self.process.is_some() || !self.known.is_empty() {
-            *self = Self::default();
+            *self = Self {
+                // One that has not answered yet still keeps others from
+                // being asked. An answer may be about an older version of the
+                // program by the time somebody looks again.
+                asked: self.asked.take().filter(|asked| asked.coming.is_some()),
+                ..Self::default()
+            };
         }
     }
 }
@@ -336,6 +443,94 @@ mod tests {
     use corelane_core::topology;
 
     use super::*;
+
+    #[test]
+    fn the_file_of_a_main_program_is_left_alone() {
+        let rules = Config::parse(
+            r#"
+            schema = 1
+
+            [[rule]]
+            name = "launcher.exe"
+            cores = "all"
+
+            [[rule]]
+            path = "C:/Games/**"
+            cores = "all"
+            main = true
+            "#,
+        );
+        let rules = rules.unwrap();
+        let asked = |path: &str| {
+            let image = Image::Path(path.into());
+            open_to_us(&rules, &image).is_some()
+        };
+        assert!(!asked(r"C:\Games\one\game.exe"));
+        assert!(asked(r"C:\Tools\editor.exe"));
+        // The first rule that matches decides, as it does for placing.
+        assert!(asked(r"C:\Games\one\launcher.exe"));
+        let bare = Image::Name("vmmemWSL".into());
+        assert_eq!(open_to_us(&rules, &bare), None);
+    }
+
+    #[test]
+    fn a_program_is_asked_again_when_the_rules_have_changed() {
+        let folder = std::env::var("SystemRoot").unwrap();
+        let mut watch = Watch {
+            before: Some(Before {
+                image: Image::Path(format!(r"{folder}\System32\cmd.exe").into()),
+                taken: 0,
+                processors: Vec::new(),
+                times: BTreeMap::new(),
+                cpus: None,
+            }),
+            ..Watch::default()
+        };
+        // Nothing is opened before the rules are known.
+        assert_eq!(watch.about(|| None), None);
+        assert!(watch.asked.is_none());
+        let rules = |main| {
+            let text =
+                format!("schema = 1\n[[rule]]\nname = \"cmd.exe\"\ncores = \"all\"\nmain = {main}");
+            Some(Arc::new(Config::parse(&text).unwrap()))
+        };
+        let open = rules(false);
+        let end = Instant::now() + Duration::from_secs(10);
+        while watch.about(|| open.clone()).is_none() {
+            assert!(Instant::now() < end);
+            thread::sleep(Duration::from_millis(5));
+        }
+        // It is a main program from now on, and no word of its file is kept.
+        let main = rules(true);
+        assert_eq!(watch.about(|| main.clone()), None);
+        let asked = watch.asked.as_ref().unwrap();
+        assert!(asked.answer.is_none() && asked.coming.is_none());
+        // One that keeps silent keeps the next one from being asked.
+        let (tell, told) = channel();
+        watch.asked.as_mut().unwrap().coming = Some(told);
+        assert_eq!(watch.about(|| open.clone()), None);
+        assert!(Arc::ptr_eq(
+            &watch.asked.as_ref().unwrap().rules,
+            main.as_ref().unwrap()
+        ));
+        // Not even when the map was closed and opened again.
+        watch.known.insert(4, None);
+        let before = watch.before.take();
+        watch.rest();
+        watch.before = before;
+        assert!(watch.asked.is_some());
+        drop(tell);
+        watch.about(|| open.clone());
+        assert!(Arc::ptr_eq(
+            &watch.asked.as_ref().unwrap().rules,
+            open.as_ref().unwrap()
+        ));
+        // An answer is not kept while nobody looks.
+        watch.asked.as_mut().unwrap().coming = None;
+        watch.known.insert(4, None);
+        watch.rest();
+        assert!(watch.asked.is_none());
+    }
 
     #[test]
     fn a_program_is_measured_from_the_second_look_on() {
@@ -498,7 +693,7 @@ mod tests {
         let mut watch = Watch::default();
         for round in 0..6 {
             let start = Instant::now();
-            let found = watch.look(&map);
+            let found = watch.look(&map, || None);
             println!("look {round}: {:?} {found:?}", start.elapsed());
             std::thread::sleep(Duration::from_millis(500));
         }
