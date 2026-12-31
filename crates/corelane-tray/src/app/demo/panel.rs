@@ -10,7 +10,8 @@ use corelane_core::skin::BuiltIn;
 use corelane_core::skin::files::Choice;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    COLOR_BTNFACE, CreateFontIndirectW, DeleteObject, HBRUSH, HFONT,
+    COLOR_BTNFACE, CreateFontIndirectW, DeleteObject, GetMonitorInfoW, HBRUSH, HFONT,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{
@@ -20,13 +21,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, GetWindowRect, IDC_ARROW,
     IsDialogMessageW, LB_ADDSTRING, LB_GETCURSEL, LB_GETITEMHEIGHT, LB_SETCURSEL, LBN_SELCHANGE,
-    LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LoadCursorW, MSG, NONCLIENTMETRICSW, PostMessageW,
-    RegisterClassExW, SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, SystemParametersInfoW, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_SETFONT, WM_TIMER, WNDCLASSEXW,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    LBN_SETFOCUS, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LoadCursorW, MSG, NONCLIENTMETRICSW,
+    PostMessageW, RegisterClassExW, SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, SystemParametersInfoW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_SETFOCUS, WM_SETFONT,
+    WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_DLGMODALFRAME,
+    WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows_sys::core::w;
 
@@ -104,6 +105,8 @@ struct Panel {
     lists: RefCell<Vec<(HWND, HWND)>>,
     note: Cell<HWND>,
     font: Cell<HFONT>,
+    /// The list that has the keyboard while the window is in front.
+    focus: Cell<HWND>,
     /// Whether something was chosen that needs corelane to start anew.
     anew: Cell<bool>,
     /// Whether the last minute is still to be made up.
@@ -119,6 +122,7 @@ thread_local! {
         lists: RefCell::default(),
         note: Cell::new(null_mut()),
         font: Cell::new(null_mut()),
+        focus: Cell::new(null_mut()),
         anew: Cell::new(false),
         young: Cell::new(true),
         told: Cell::new(Told::Nothing),
@@ -272,6 +276,28 @@ pub(in crate::app) fn takes(message: &MSG) -> bool {
     !window.is_null() && unsafe { IsDialogMessageW(window, message) } != 0
 }
 
+/// How many lines a list with so many entries shows, if there is room for
+/// this many lines of the `all` there are above each other.
+fn lines(entries: i32, all: i32, room: i32) -> i32 {
+    if room >= all {
+        return entries;
+    }
+    (entries * room / all.max(1)).clamp(2.min(entries), entries)
+}
+
+/// How high the work area of the screen is that has the window.
+fn room(window: HWND) -> Option<i32> {
+    // SAFETY: the call takes no pointers to memory.
+    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: bytes::<MONITORINFO>(),
+        ..Default::default()
+    };
+    // SAFETY: the structure is writable and has its size.
+    let known = unsafe { GetMonitorInfoW(monitor, &raw mut info) } != 0;
+    known.then(|| info.rcWork.bottom - info.rcWork.top)
+}
+
 /// Puts everything in its place, for the density of the screen.
 fn arrange() {
     let window = window();
@@ -316,6 +342,15 @@ fn arrange() {
     let (edge, gap, wide) = (px(12), px(8), px(290));
     let mut bottom = edge;
     let mut line = px(15);
+    let mut frame = RECT::default();
+    // SAFETY: the rectangle is writable.
+    unsafe { AdjustWindowRectExForDpi(&raw mut frame, STYLE, 0, EX_STYLE, dpi) };
+    // What there is in the left column, and the room for it.
+    let left = List::ALL.into_iter().filter(|which| *which != List::State);
+    let counts = left.map(|which| i32::try_from(which.entries().len()).unwrap_or_default());
+    let (column, all) = counts.fold((0, 0), |(lists, all), count| (lists + 1, all + count));
+    let around = column * (px(18) + px(4) + gap) + 2 * edge + frame.bottom - frame.top;
+    let most = room(window).unwrap_or(i32::MAX);
     let right = edge + wide + edge;
     for (which, (label, list)) in List::ALL.into_iter().zip(lists) {
         let (x, y) = match which {
@@ -327,7 +362,8 @@ fn arrange() {
         place(list, x, y + px(18), wide, 0);
         line = i32::try_from(send(list, LB_GETITEMHEIGHT, 0, 0)).unwrap_or(line);
         let count = i32::try_from(which.entries().len()).unwrap_or_default();
-        let height = count * line + px(4);
+        let shown = lines(count, all, (most - around) / line.max(1));
+        let height = shown * line + px(4);
         place(list, x, y + px(18), wide, height);
         let end = y + px(18) + height + gap;
         if which == List::State {
@@ -403,8 +439,13 @@ fn say() {
         }
         State::Intruder | State::Astray => "The key in ALERT works.",
         State::Intruders => "The key in ALERT places one of the three. The others refuse.",
-        State::NoConfig | State::BadConfig => {
-            "Play tries again. The key for the configuration opens one that belongs to the demo."
+        State::NoConfig => {
+            "This is what somebody sees who has not made a configuration yet. There is nothing to \
+             put right here: what `corelane init` makes is for corelane, and not for the demo."
+        }
+        State::BadConfig => {
+            "The key for the configuration opens one that belongs to the demo. Put it right and \
+             save it, and the demo starts by itself."
         }
         _ => {
             "Displays, their menus with the right button, CORES, LOGS, the pin, pulling and the \
@@ -479,12 +520,14 @@ fn tell(app: &App, told: Told) {
 fn choose(app: &App, which: List, at: usize) {
     match which {
         List::Processor | List::State => {
-            {
-                let mut world = world();
-                if which == List::Processor {
-                    world.choose(Some(at), None);
-                } else {
-                    world.choose(None, Some(at));
+            if which == List::Processor {
+                world().choose(Some(at), None);
+            } else {
+                world().choose(None, Some(at));
+                // Not with another processor: somebody may have put it right.
+                let state = world().state();
+                if state == State::BadConfig {
+                    paths::spoil();
                 }
             }
             PANEL.with(|panel| panel.anew.set(true));
@@ -512,9 +555,6 @@ fn start_anew(app: &App) {
     // is back there is another look.
     if app.away(false).get() || !PANEL.with(|panel| panel.anew.replace(false)) {
         return;
-    }
-    if world().state() == State::BadConfig {
-        paths::spoil();
     }
     if let Some(remote) = app.remote.take() {
         let _ = remote.stop_and_wait(Duration::from_secs(2));
@@ -573,6 +613,19 @@ unsafe extern "system" fn procedure(
             }
             0
         }
+        // Windows gives the keyboard to the window when it comes back to the
+        // front, and not to the list that had it.
+        (WM_COMMAND, Some(_)) if wparam >> 16 == LBN_SETFOCUS as usize => {
+            let list = std::ptr::with_exposed_provenance_mut(lparam.cast_unsigned());
+            PANEL.with(|panel| panel.focus.set(list));
+            0
+        }
+        (WM_SETFOCUS, Some(_)) => {
+            let list = PANEL.with(|panel| panel.focus.get());
+            // SAFETY: the list belongs to this thread, or is null.
+            unsafe { SetFocus(list) };
+            0
+        }
         (WM_TIMER, Some(app)) => {
             look(app);
             0
@@ -602,5 +655,23 @@ unsafe extern "system" fn procedure(
         }
         // SAFETY: the arguments are those Windows gave.
         _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_are_shortened_until_they_have_room() {
+        let counts = [13, 7, 5, 3];
+        let all = counts.iter().sum();
+        assert_eq!(counts.map(|count| lines(count, all, all)), counts);
+        assert_eq!(counts.map(|count| lines(count, all, 99)), counts);
+        for room in 10..all {
+            let shown: i32 = counts.iter().map(|count| lines(*count, all, room)).sum();
+            assert!(shown <= room, "{shown} of {room}");
+        }
+        assert_eq!(counts.map(|count| lines(count, all, -5)), [2; 4]);
     }
 }
