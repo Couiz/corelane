@@ -242,7 +242,7 @@ pub(super) mod front {
 pub(super) mod unelevated {
     use std::ffi::OsStr;
     use std::fs;
-    use std::io;
+    use std::io::{self, Write as _};
     use std::path::Path;
     use std::process::Command;
 
@@ -277,7 +277,10 @@ pub(super) mod unelevated {
         if let ["skin", "new", name, "--from", from] = words.as_slice() {
             let from = Choice::from_id(from).unwrap_or_default();
             let text = files::copy_of(&folder, &from).map_err(Refused)?;
-            fs::write(files::path(&folder, name), text).map_err(told)?;
+            // Never in the place of one that is there.
+            let file = fs::File::create_new(files::path(&folder, name));
+            file.and_then(|mut file| file.write_all(text.as_bytes()))
+                .map_err(told)?;
         }
         Ok(true)
     }
