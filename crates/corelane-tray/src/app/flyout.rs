@@ -3,6 +3,9 @@
 //! bitmap, so a call back into the window cannot free a bitmap in use.
 
 use std::cell::{Cell, RefCell};
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read as _};
+use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -44,7 +47,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::core::w;
 
 use super::{App, ICON};
-use crate::flyout::{self, Action, Display, Interaction, Measure, Rect, Style, Toggle, scale};
+use crate::flyout::{
+    self, Action, Display, Interaction, Measure, Part, Rect, Style, Toggle, Turned, scale,
+};
 use crate::model::{self, Status};
 use crate::scene::{Repair, Scene};
 use crate::wide::wide;
@@ -65,6 +70,12 @@ const SCROLL_EVERY: Duration = Duration::from_millis(200);
 const RAISE_EVERY: Duration = Duration::from_millis(250);
 /// How near an edge of the screen has to be to pull the window to it.
 const REACH: i32 = 10;
+/// How far the pointer may slip on a display that can be clicked before it
+/// pulls the window instead.
+const SLIP: i32 = 4;
+/// Name of the file in the data directory with the displays that show their
+/// second thing. Nobody without administrator rights can write there.
+const TURNED: &str = "displays";
 
 fn bytes<T>() -> u32 {
     u32::try_from(size_of::<T>()).unwrap_or_default()
@@ -336,6 +347,13 @@ fn cursor() -> Option<POINT> {
     (ok != 0).then_some(point)
 }
 
+/// Where in the window a message of the mouse puts the pointer.
+fn pointer(lparam: LPARAM) -> (i32, i32) {
+    let [a, b, c, d, ..] = lparam.to_le_bytes();
+    let half = |bytes| i32::from(i16::from_le_bytes(bytes));
+    (half([a, b]), half([c, d]))
+}
+
 /// Has Windows leave the frame alone: it is drawn here, and is square.
 fn corners(hwnd: HWND) {
     let set = |attribute: i32, value: u32| {
@@ -434,6 +452,21 @@ struct Frame {
     repair: Option<Repair>,
 }
 
+impl Frame {
+    /// Whether the pointer that holds the window has hardly moved since.
+    fn slipped(&self, grip: (i32, i32)) -> bool {
+        let bounds = self.bounds.get();
+        cursor().is_none_or(|at| self.slight(grip, (at.x - bounds.x, at.y - bounds.y)))
+    }
+
+    /// Whether two points of the window are so close that a hand on the mouse
+    /// may not have meant to go from one to the other.
+    fn slight(&self, from: (i32, i32), to: (i32, i32)) -> bool {
+        let most = scale(SLIP, self.dpi);
+        (to.0 - from.0).abs() <= most && (to.1 - from.1).abs() <= most
+    }
+}
+
 /// A key that was pressed and not let go yet. Only that very key does
 /// something then: the map may have changed under the pointer.
 #[derive(Clone, Debug, PartialEq)]
@@ -478,6 +511,37 @@ pub(super) struct Flyout {
 }
 
 impl Flyout {
+    /// The core map with its displays as they were left the last time.
+    pub(super) fn remembered(data: &Path, say: impl FnOnce(&str)) -> Self {
+        let mut text = String::new();
+        let read = File::open(data.join(TURNED)).and_then(|file| {
+            // It is a few words. Whatever is longer is something else.
+            file.take(256).read_to_string(&mut text)
+        });
+        let turned = match read {
+            Ok(_) => Turned::of(&text),
+            Err(error) => {
+                // Until the first click there is no such file.
+                if error.kind() != ErrorKind::NotFound {
+                    say(&format!("what the map showed could not be read: {error}"));
+                }
+                Turned::default()
+            }
+        };
+        Self {
+            input: Cell::new(Interaction {
+                turned,
+                ..Interaction::default()
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the map says which program in the background takes the most.
+    pub(super) fn names_busiest(&self) -> bool {
+        self.input.get().turned.words
+    }
+
     pub(super) fn is_open(&self) -> bool {
         self.current().is_some()
     }
@@ -623,14 +687,10 @@ impl Flyout {
     }
 
     /// Takes hold of the window at the pointer.
-    fn grab(&self, frame: &Frame) {
-        if let Some(at) = cursor() {
-            let bounds = frame.bounds.get();
-            let grip = (at.x - bounds.x, at.y - bounds.y);
-            self.grip.set(Some(grip));
-            // SAFETY: the popup is this thread's own.
-            unsafe { SetCapture(self.window.get()) };
-        }
+    fn grab(&self, at: (i32, i32)) {
+        self.grip.set(Some(at));
+        // SAFETY: the popup is this thread's own.
+        unsafe { SetCapture(self.window.get()) };
     }
 
     /// Moves the window along with the pointer that holds it.
@@ -988,6 +1048,19 @@ impl App {
         popup.refresh(&self.scene());
     }
 
+    /// Has a display show its other thing, and remembers it.
+    fn turn(&self, part: Part) {
+        let mut input = self.flyout.input.get();
+        input.turned.turn(part);
+        self.flyout.input.set(input);
+        let file = self.shared.data.path().join(TURNED);
+        if let Err(error) = fs::write(file, input.turned.text()) {
+            self.shared
+                .say(&format!("what the map shows could not be kept: {error}"));
+        }
+        self.flyout.refresh(&self.scene());
+    }
+
     fn repair(&self, button: &Repair) {
         let remote = self.remote.try_borrow().ok().and_then(|r| r.clone());
         let now = Instant::now();
@@ -1021,6 +1094,7 @@ impl App {
                 }
             }
             Action::Pin => self.pin(&frame),
+            Action::Turn(part) => self.turn(part),
             Action::Cores => {
                 let mut input = self.flyout.input.get();
                 input.hide_cores = !input.hide_cores;
@@ -1065,13 +1139,8 @@ impl App {
         }
         let frame = popup.current()?;
         let hwnd = popup.window.get();
-        let hit = || {
-            let [a, b, c, d, ..] = lparam.to_le_bytes();
-            frame.display.hit(
-                i16::from_le_bytes([a, b]).into(),
-                i16::from_le_bytes([c, d]).into(),
-            )
-        };
+        let at = pointer(lparam);
+        let hit = || frame.display.hit(at.0, at.1);
         let pressed = || {
             let action = hit()?;
             let status = self.shared.status();
@@ -1109,18 +1178,27 @@ impl App {
             WM_LBUTTONDOWN if self.watch_front() => {}
             WM_LBUTTONDOWN => {
                 let on = pressed();
-                if on.is_none() {
-                    popup.grab(&frame);
+                // A display can be clicked, and the window pulled by it.
+                let loose = |key: &Pressed| matches!(key.action, Action::Turn(_));
+                if on.as_ref().is_none_or(loose) {
+                    popup.grab(at);
                 }
                 popup.pressed.replace(on);
             }
-            WM_CAPTURECHANGED => popup.grip.set(None),
+            // Another window has the mouse now, and hears it let go.
+            WM_CAPTURECHANGED => {
+                popup.grip.set(None);
+                popup.pressed.replace(None);
+            }
             WM_MOUSEMOVE if popup.grip.get().is_some() => {
                 // Let go where a window in the background does not hear it.
+                let grip = popup.grip.get()?;
                 if wparam & MK_LBUTTON == 0 {
                     popup.release();
-                } else {
-                    popup.pull(&frame, popup.grip.get()?);
+                    popup.pressed.replace(None);
+                } else if popup.pressed.borrow().is_none() || !frame.slipped(grip) {
+                    popup.pressed.replace(None);
+                    popup.pull(&frame, grip);
                 }
             }
             WM_MOUSEMOVE => {
@@ -1138,10 +1216,15 @@ impl App {
                 popup.pressed.replace(None);
                 popup.hover(self, None);
             }
-            WM_LBUTTONUP if popup.release() => {}
             WM_LBUTTONUP => {
+                // It may have gone far without a message on the way.
+                let grip = popup.grip.get();
+                let slight = grip.is_none_or(|grip| frame.slight(grip, at));
+                // Before the mouse is let go of, which forgets it.
                 let before = popup.pressed.take();
-                if let Some(key) = before.filter(|key| pressed().as_ref() == Some(key)) {
+                popup.release();
+                let same = |key: &Pressed| slight && pressed().as_ref() == Some(key);
+                if let Some(key) = before.filter(same) {
                     self.activate(key.action, key.wanted);
                 }
             }

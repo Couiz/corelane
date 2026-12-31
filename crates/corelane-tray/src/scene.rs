@@ -5,11 +5,12 @@ use crate::palette::Appearance;
 use crate::spectrum::{Level, Spectrum};
 use corelane_core::engine::{Reasserted, Reassertion};
 use corelane_core::meter::{
-    Alert, Assignment, CoreReading, Finding, Front, GameReading, Home, Load, Monitor, Reading,
-    Share, Split, Usage, Why,
+    Alert, Assignment, Busy, CoreReading, Finding, Front, GameReading, Home, Load, Monitor,
+    Reading, Share, Split, Usage, Why,
 };
 use corelane_core::process::ProcessKey;
 use corelane_core::skin::{BuiltIn, Look};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant, SystemTime};
 
 /// A quick look at the cores for the moving bars, between two readings.
@@ -21,6 +22,64 @@ pub struct Pulse {
     pub loads: Vec<Vec<Load>>,
 }
 
+/// The load of the banks over the last minute or so.
+#[derive(Clone, Debug, Default)]
+pub struct Past {
+    /// When the newest one was taken.
+    last: Option<Instant>,
+    /// In percent, the upper bank and then the lower one, oldest first.
+    loads: VecDeque<[u8; 2]>,
+    /// What came since the newest one, for the next.
+    open: [Load; 2],
+}
+
+impl Past {
+    /// How many there are at most: one a second, and a column each on the
+    /// display.
+    pub const MOST: usize = 76;
+    /// Samples come sooner than after a second when something has changed.
+    /// Those in between go into the next column, or the minute would run
+    /// faster.
+    const APART: Duration = Duration::from_millis(750);
+    /// After this long without one, what is known is not the last minute.
+    const GAP: Duration = Duration::from_secs(5);
+
+    /// Adds a reading, and with it a column if that is due.
+    pub fn take(&mut self, reading: &Reading) {
+        let since = |last| reading.taken.saturating_duration_since(last);
+        let since = self.last.map(since);
+        if since.is_some_and(|since| since > Self::GAP) {
+            self.loads.clear();
+            self.open = <[Load; 2]>::default();
+        }
+        for (open, cores) in self.open.iter_mut().zip([&reading.upper, &reading.lower]) {
+            let both = total(cores).and_then(|load| open.combine(load));
+            *open = both.unwrap_or(*open);
+        }
+        if since.is_some_and(|since| since < Self::APART) {
+            return;
+        }
+        let open = std::mem::take(&mut self.open);
+        let percent = |load: Load| u8::try_from(load.percent()).unwrap_or(100);
+        if self.loads.len() == Self::MOST {
+            self.loads.pop_front();
+        }
+        self.loads.push_back(open.map(percent));
+        self.last = Some(reading.taken);
+    }
+
+    /// The loads there are, oldest first.
+    pub fn loads(&self) -> impl ExactSizeIterator<Item = [u8; 2]> {
+        self.loads.iter().copied()
+    }
+}
+
+/// The load of these cores together.
+fn total<'a>(cores: impl IntoIterator<Item = &'a CoreReading>) -> Option<Load> {
+    let mut cores = cores.into_iter();
+    cores.try_fold(Load::default(), |sum, core| sum.combine(core.load))
+}
+
 /// Meter state copied while holding the lock.
 #[derive(Clone, Debug, Default)]
 pub struct BenchView {
@@ -30,6 +89,11 @@ pub struct BenchView {
     pub pulse: Option<Pulse>,
     /// The program in front, only while the core map is open.
     pub front: Option<Front>,
+    /// What takes the most apart from the program of the title, only while
+    /// the core map says so.
+    pub busiest: Option<Busy>,
+    /// The loads of the last minute.
+    pub past: Past,
     /// Debounced verdict.
     pub monitor: Monitor,
     /// Taskbar and system colours.
@@ -291,6 +355,8 @@ impl BenchView {
     pub fn rest(&mut self) {
         self.reading = None;
         self.front = None;
+        self.busiest = None;
+        self.past = Past::default();
         self.pulse = None;
         self.monitor.fixed();
     }
@@ -372,6 +438,12 @@ pub struct Scene {
     pub since: u64,
     /// How long it has been running, once [`Scene::time`] was told.
     pub played: Option<Duration>,
+    /// The program that takes the most apart from that one.
+    pub busiest: Option<Busy>,
+    /// The mean load of the whole processor.
+    pub load: Option<Load>,
+    /// The loads of the last minute.
+    pub past: Past,
     /// What part of the stripe to fill.
     pub share: Option<Share>,
     /// Upper then lower, or all.
@@ -566,6 +638,9 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
         usage: None,
         since: 0,
         played: None,
+        busiest: None,
+        load: None,
+        past: Past::default(),
         share: None,
         banks: Vec::new(),
     };
@@ -602,7 +677,10 @@ pub fn compose(status: &Status, bench: &BenchView, now: Instant) -> Scene {
             scene.front = true;
         }
     }
+    scene.load = total(reading.upper.iter().chain(&reading.lower));
+    scene.past = bench.past.clone();
     if running {
+        scene.busiest.clone_from(&bench.busiest);
         scene.failure = bench.failure(scene.repair.as_ref());
     }
     for (i, (name, cores)) in [(upper, &reading.upper), (lower, &reading.lower)]
@@ -835,6 +913,79 @@ pub(crate) mod tests {
         r.game = None;
         take(&mut bench, r);
         assert_eq!(tooltip(&show(&bench)), "corelane: No main program");
+    }
+
+    pub(crate) fn busy() -> Busy {
+        Busy {
+            name: "backup".into(),
+            load: Load {
+                busy: 6,
+                total: 100,
+            },
+        }
+    }
+
+    #[test]
+    fn the_whole_processor_and_the_busiest_program_are_shown() {
+        let mut r = reading();
+        r.upper.iter_mut().for_each(|core| core.load.busy = 0);
+        let mut bench = BenchView {
+            busiest: Some(busy()),
+            ..BenchView::default()
+        };
+        take(&mut bench, r);
+        let show = |status| compose(&status, &bench, Instant::now());
+        let scene = show(Status::Running);
+        assert_eq!(scene.load.map(Load::percent), Some(25));
+        assert_eq!(scene.busiest, Some(busy()));
+        // Nothing about programs during a pause.
+        let scene = show(Status::Paused);
+        assert_eq!(scene.load.map(Load::percent), Some(25));
+        assert_eq!(scene.busiest, None);
+        assert_eq!(show(Status::Starting).load, None);
+    }
+
+    #[test]
+    fn the_last_minute_has_one_reading_a_second() {
+        let mut r = reading();
+        r.lower.iter_mut().for_each(|core| core.load.busy = 0);
+        let start = r.taken;
+        let mut past = Past::default();
+        let mut take = |after| {
+            r.taken = start + Duration::from_millis(after);
+            past.take(&r);
+            past.loads().len()
+        };
+        assert_eq!(take(0), 1);
+        // One that was asked for early.
+        assert_eq!(take(250), 1);
+        assert_eq!(take(1000), 2);
+        for second in 2..200 {
+            take(second * 1000);
+        }
+        assert_eq!(take(200_000), Past::MOST);
+        // The computer was asleep.
+        assert_eq!(take(300_000), 1);
+        assert_eq!(past.loads().next(), Some([50, 0]));
+    }
+
+    #[test]
+    fn a_reading_that_comes_early_counts_in_the_next_column() {
+        let mut r = reading();
+        r.lower.clear();
+        let start = r.taken;
+        let mut past = Past::default();
+        for (after, busy) in [(0, 0), (250, 100), (500, 100), (750, 0), (1000, 0)] {
+            r.taken = start + Duration::from_millis(after);
+            let load = Load { busy, total: 100 };
+            r.upper.iter_mut().for_each(|core| core.load = load);
+            past.take(&r);
+        }
+        assert_eq!(past.loads().collect::<Vec<_>>(), [[0, 0], [67, 0]]);
+        // What was left over is not carried over a gap.
+        r.taken = start + Duration::from_mins(1);
+        past.take(&r);
+        assert_eq!(past.loads().collect::<Vec<_>>(), [[0, 0]]);
     }
 
     #[test]
