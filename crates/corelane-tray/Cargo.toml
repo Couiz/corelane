@@ -21,6 +21,18 @@ path = "src/main.rs"
 # does is in the library, which carries no manifest, and is tested there.
 test = false
 
+# The program with a made-up computer, to look at what the core map shows in
+# situations the computer at hand is never in: see CONTRIBUTING.md.
+[[example]]
+name = "corelane-demo"
+path = "examples/demo.rs"
+required-features = ["demo"]
+
+[features]
+# Puts a made-up computer in the place of the real one. Never on in what is
+# released.
+demo = []
+
 [dependencies]
 corelane-core.workspace = true
 

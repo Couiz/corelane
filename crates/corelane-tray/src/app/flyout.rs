@@ -989,7 +989,7 @@ impl App {
 
     fn game_in_front(&self) -> bool {
         // SAFETY: no arguments.
-        let front = super::front::owner(unsafe { GetForegroundWindow() });
+        let front = super::outside::front::owner(unsafe { GetForegroundWindow() });
         let bench = self.shared.bench();
         let mut games = bench.roster.games.iter();
         games.any(|game| Some(game.process.pid) == front)
@@ -1113,7 +1113,7 @@ impl App {
             // Then the next one has its turn, as after any window that closes,
             // and without one the desktop.
             if gone {
-                let next = super::front::uppermost().map(|(window, _)| window);
+                let next = super::outside::front::uppermost().map(|(window, _)| window);
                 // SAFETY: no arguments.
                 let next = next.unwrap_or_else(|| unsafe { GetShellWindow() });
                 // SAFETY: as above.
@@ -1122,6 +1122,27 @@ impl App {
         }
         if let Some(model::Chosen::View(view)) = chosen {
             self.turn(|turned| turned.show(view));
+        }
+    }
+
+    /// Has the map open and pinned, so that it stays while something else is
+    /// clicked, with the window LOGS or without if that matters.
+    #[cfg(feature = "demo")]
+    pub(super) fn keep_map_open(&self, logs: Option<bool>) {
+        let popup = &self.flyout;
+        popup.change(|input| input.logs = logs.unwrap_or(input.logs));
+        if popup.current().is_some() {
+            popup.refresh(&self.scene());
+            return;
+        }
+        if popup.window(self).is_none() {
+            return;
+        }
+        popup.change(|input| input.pinned = true);
+        popup.style(WS_EX_NOACTIVATE, true);
+        if popup.open(self, 0, 0, false).is_some() {
+            let bounds = popup.current().map(|frame| frame.bounds.get());
+            popup.spot.set(bounds);
         }
     }
 

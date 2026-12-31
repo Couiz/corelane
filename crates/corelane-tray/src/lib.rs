@@ -9,6 +9,12 @@
 //! icon is drawn in [`icon`]; both are plain functions. The part that
 //! talks to Windows is behind [`run`].
 
+/// What the program calls itself.
+#[cfg(not(all(feature = "demo", not(test))))]
+const BRAND: &str = "corelane";
+#[cfg(all(feature = "demo", not(test)))]
+const BRAND: &str = "corelane demo";
+
 #[cfg(windows)]
 mod app;
 pub mod flyout;
