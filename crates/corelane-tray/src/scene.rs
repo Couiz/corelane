@@ -553,7 +553,9 @@ pub(crate) fn since_1601(now: SystemTime) -> Option<Duration> {
 impl Scene {
     /// Accessible window title, with the program called as the map does.
     pub fn summary(&self, turned: Turned) -> String {
-        let (name, file) = turned.title(&self.title, self.file.as_deref());
+        // The file of a program in front is not cut off there.
+        let name = if self.front { &self.song } else { &self.title };
+        let (name, file) = turned.title(name, self.file.as_deref());
         let more = self.verdict.as_deref().or(self.subtitle.as_deref());
         let parts = [Some(name), file, more];
         parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
@@ -1069,6 +1071,7 @@ pub(crate) mod tests {
         assert!(!scene.playing && scene.front);
         assert_eq!(scene.title, "browser");
         assert_eq!((scene.song.as_str(), &scene.file), ("browser.exe", &None));
+        assert_eq!(scene.summary(Turned::default()), "browser.exe");
         // Once it says what it is, that comes first.
         let named = Front {
             about: Some("A Browser".into()),

@@ -460,7 +460,7 @@ fn unread(path: &Path, error: &ReadError, take: Take) -> Unread {
 fn load_for(by: By, version: &saved::Version) -> Result<Config, Unread> {
     if matches!(by, By::Save) {
         let load = |take| load(version, take);
-        patiently(Duration::from_secs(1), || version.stamp(), load)
+        patiently(Duration::from_secs(1), version, load)
     } else {
         load(version, Take::Now)
     }
@@ -473,10 +473,11 @@ const MOST_TRIES: u32 = 30;
 
 /// Tries a file that was just saved, with this long in between, unless it
 /// works or what is wrong will not pass by itself. `version` is the one tried
-/// last: another one has as many tries as the first.
+/// last: another one has as many tries as the first. If one has not had all of
+/// them when it is enough, it is forgotten, so that it is still news.
 fn patiently<T>(
     apart: Duration,
-    version: impl Fn() -> Option<Stamp>,
+    version: &saved::Version,
     mut load: impl FnMut(Take) -> Result<T, Unread>,
 ) -> Result<T, Unread> {
     let (mut left, mut tried, mut seen) = (MOST_TRIES, 0, None);
@@ -487,8 +488,12 @@ fn patiently<T>(
         if !found.as_ref().is_err_and(|why| why.passing) {
             return found;
         }
-        let now = version();
-        if left == 0 || last && now == seen {
+        let now = version.stamp();
+        if last && now == seen {
+            return found;
+        }
+        if left == 0 {
+            version.is(None);
             return found;
         }
         tried = if now == seen { tried + 1 } else { 1 };
@@ -1967,25 +1972,33 @@ mod tests {
     /// has these versions, the last one from then on. Returns how it was to
     /// be taken each time, and whether it was.
     fn tried(passing: bool, works_at: usize, versions: &[u64]) -> (Vec<Take>, bool) {
-        let takes = RefCell::new(Vec::new());
-        let version = || {
-            let at = takes.borrow().len().min(versions.len());
-            Some(stamp(versions[at - 1]))
-        };
-        let found = patiently(Duration::ZERO, version, |take| {
-            takes.borrow_mut().push(take);
+        let (takes, works, _) = tried_last(passing, works_at, versions);
+        (takes, works)
+    }
+
+    /// The same with the version that counts as read afterwards.
+    fn tried_last(
+        passing: bool,
+        works_at: usize,
+        versions: &[u64],
+    ) -> (Vec<Take>, bool, Option<Stamp>) {
+        let mut takes = Vec::new();
+        let version = saved::Version::default();
+        let found = patiently(Duration::ZERO, &version, |take| {
+            version.is(Some(stamp(versions[takes.len().min(versions.len() - 1)])));
+            takes.push(take);
             let why = Unread {
                 passing,
                 ..String::from("why").into()
             };
-            if takes.borrow().len() == works_at {
+            if takes.len() == works_at {
                 Ok(())
             } else {
                 Err(why)
             }
         });
         let works = found.is_ok();
-        (takes.into_inner(), works)
+        (takes, works, version.stamp())
     }
 
     #[test]
@@ -2017,6 +2030,11 @@ mod tests {
         let (takes, works) = tried(true, 99, &versions);
         assert_eq!(takes.len(), 30);
         assert!(!works && takes.iter().all(|take| *take == Take::Done));
+        // The last one has not had its tries, and is not done with. One that
+        // had them all is.
+        let versions: Vec<_> = (0..29).collect();
+        assert_eq!(tried_last(true, 99, &versions).2, None);
+        assert_eq!(tried_last(true, 99, &[1]).2, Some(stamp(1)));
     }
 
     #[test]
