@@ -50,6 +50,14 @@ impl Version {
         *self.last() = Last::Read(version);
     }
 
+    /// The version read last, if there was one.
+    pub(super) fn stamp(&self) -> Option<Stamp> {
+        match *self.last() {
+            Last::Unread => None,
+            Last::Read(last) => last,
+        }
+    }
+
     /// Whether this is another version than that. A file that is gone is no
     /// news: some editors put a new file in the place of the old one.
     fn is_old_to(&self, now: Stamp) -> bool {

@@ -232,6 +232,9 @@ struct Asked {
     answer: Option<String>,
     /// While there is no answer yet.
     coming: Option<Receiver<Option<String>>>,
+    /// Nobody has looked since. The answer may be about an older version of
+    /// the program by the time somebody does again.
+    old: bool,
 }
 
 impl Asked {
@@ -241,6 +244,7 @@ impl Asked {
             rules,
             answer: None,
             coming: None,
+            old: false,
         };
         if let Some(path) = open_to_us(&asked.rules, &asked.image) {
             let path = path.to_owned();
@@ -311,7 +315,9 @@ impl Watch {
         let waits = self.asked.as_mut().is_some_and(Asked::waits);
         // None is opened before the rules are known.
         let rules = rules()?;
-        let stands = |asked: &Asked| asked.image == *image && Arc::ptr_eq(&asked.rules, &rules);
+        let stands = |asked: &Asked| {
+            !asked.old && asked.image == *image && Arc::ptr_eq(&asked.rules, &rules)
+        };
         if !waits && !self.asked.as_ref().is_some_and(stands) {
             self.asked = Some(Asked::new(image.clone(), Arc::clone(&rules)));
         }
@@ -425,11 +431,11 @@ impl Watch {
     /// Forgets everything: nobody looks.
     pub(super) fn rest(&mut self) {
         if self.process.is_some() || !self.known.is_empty() {
+            // One that has not answered yet still keeps others from being
+            // asked, and no more.
+            let asked = self.asked.take().filter(|asked| asked.coming.is_some());
             *self = Self {
-                // One that has not answered yet still keeps others from
-                // being asked. An answer may be about an older version of the
-                // program by the time somebody looks again.
-                asked: self.asked.take().filter(|asked| asked.coming.is_some()),
+                asked: asked.map(|asked| Asked { old: true, ..asked }),
                 ..Self::default()
             };
         }
@@ -519,7 +525,11 @@ mod tests {
         watch.rest();
         watch.before = before;
         assert!(watch.asked.is_some());
-        drop(tell);
+        // What it says then is about a program that may have changed since.
+        tell.send(Some("an older version".into())).unwrap();
+        let said = watch.about(|| main.clone());
+        assert_eq!(said, None);
+        assert!(!watch.asked.as_ref().unwrap().old);
         watch.about(|| open.clone());
         assert!(Arc::ptr_eq(
             &watch.asked.as_ref().unwrap().rules,

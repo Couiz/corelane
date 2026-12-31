@@ -48,7 +48,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
-use corelane_core::config::{self, Beside, Config, Hotkey, Hotkeys, Modifiers, ReadError};
+use corelane_core::config::{self, Beside, Config, Hotkey, Hotkeys, Modifiers, ReadError, Stamp};
 use corelane_core::datadir::DataDir;
 use corelane_core::engine;
 use corelane_core::logfile::{self, LogFile};
@@ -365,54 +365,62 @@ impl Unread {
     }
 }
 
+/// When a configuration is taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Take {
+    /// As it is: somebody asked for it.
+    Now,
+    /// Once whoever saved it is done.
+    Done,
+    /// This version as it is, after it was waited for long enough. Another
+    /// one is waited for like the first.
+    Late(Option<Stamp>),
+}
+
 /// Reads the person's configuration, or says why it cannot be used.
 ///
-/// For a file that was just saved, `left` is how many times it can be tried
-/// once more. It has to be the same for a moment after it was read, or what
-/// was read may be the half of it. Its editor may also not be done while
-/// somebody has it open to write it, or while there is no rule in it, with
-/// which corelane would let go of everything. It is only taken like that the
-/// last time.
+/// A file that was just saved has to be the same for a moment after it was
+/// read, or what was read may be the half of it. Its editor may also not be
+/// done while somebody has it open to write it, or while there is no rule in
+/// it, with which corelane would let go of everything. It is only taken like
+/// that when it stays like that: see [`Take`].
 ///
 /// This reads a file from the person's folders, and takes as long as that
 /// takes: it is not for the window's thread.
-fn load(version: &saved::Version, left: Option<u32>) -> Result<Config, Unread> {
+fn load(version: &saved::Version, take: Take) -> Result<Config, Unread> {
     let path = config_file().inspect_err(|_| version.is(None))?;
-    let now = || config::stamp(&path).ok();
+    load_from(&path, version, take)
+}
+
+fn load_from(path: &Path, version: &saved::Version, take: Take) -> Result<Config, Unread> {
+    let now = config::stamp(path).ok();
     // Also if it cannot be read: it is not told of again until it changes.
-    version.is(now());
-    let last = left.is_none_or(|left| left == 0);
-    let beside = if last {
+    version.is(now);
+    let writing = || Unread::passing("the file is still being written");
+    let any = |stamp| take == Take::Now || take == Take::Late(stamp);
+    let beside = if any(now) {
         Beside::Writers
     } else {
         Beside::Readers
     };
-    let (text, stamp) = match config::read_own_stamped(&path, beside) {
-        Ok(found) => found,
-        Err(ReadError::NotFound) => {
-            return Err(Unread {
-                whole: format!(
-                    "there is no configuration yet. Run `corelane init` in a terminal that is \
-                     not elevated. It will be {}",
-                    path.display()
-                ),
-                brief: "there is no configuration yet".to_owned(),
-                passing: left.is_some(),
-            });
-        }
-        Err(error) => {
-            return Err(Unread {
-                whole: text::unreadable(&path, &error),
-                brief: error.to_string(),
-                passing: matches!(error, ReadError::Io(_)),
-            });
-        }
-    };
+    let found = config::read_own_stamped(path, beside);
+    let (text, stamp) = found.map_err(|error| unread(path, &error, take))?;
     version.is(Some(stamp));
-    if left.is_some() {
+    let last = any(Some(stamp));
+    if beside == Beside::Writers && !last {
+        // It is another one since the look before.
+        return Err(writing());
+    }
+    if take != Take::Now {
         thread::sleep(saved::SETTLE);
-        if now() != Some(stamp) {
-            return Err(Unread::passing("the file is still being written"));
+        match config::stamp(path) {
+            Ok(now) if now == stamp => {}
+            Ok(_) => return Err(writing()),
+            Err(error) => {
+                // Once it is there again it is news, also if it is the same.
+                version.is(None);
+                return Err(unread(path, &error, take));
+            }
         }
     }
     let config = Config::parse(&text).map_err(|problems| Unread {
@@ -427,31 +435,66 @@ fn load(version: &saved::Version, left: Option<u32>) -> Result<Config, Unread> {
     Ok(config)
 }
 
+/// Why a configuration could not be read.
+fn unread(path: &Path, error: &ReadError, take: Take) -> Unread {
+    if matches!(error, ReadError::NotFound) {
+        return Unread {
+            whole: format!(
+                "there is no configuration yet. Run `corelane init` in a terminal that is not \
+                 elevated. It will be {}",
+                path.display()
+            ),
+            brief: "there is no configuration yet".to_owned(),
+            passing: take != Take::Now,
+        };
+    }
+    Unread {
+        whole: text::unreadable(path, error),
+        brief: error.to_string(),
+        passing: matches!(error, ReadError::Io(_)),
+    }
+}
+
 /// The same for whoever asked for it in this way. A file that was just saved
 /// is tried a few times: nobody would ask for it again.
 fn load_for(by: By, version: &saved::Version) -> Result<Config, Unread> {
     if matches!(by, By::Save) {
-        patiently(5, Duration::from_secs(1), |left| load(version, Some(left)))
+        let load = |take| load(version, take);
+        patiently(Duration::from_secs(1), || version.stamp(), load)
     } else {
-        load(version, None)
+        load(version, Take::Now)
     }
 }
 
-/// Tries up to so many times, with this long in between, unless it works or
-/// what is wrong will not pass by itself. Each time it is told how many are
-/// left.
+/// How often one version of a file is tried.
+const TRIES: u32 = 5;
+/// How often a file is tried that is another one again and again.
+const MOST_TRIES: u32 = 30;
+
+/// Tries a file that was just saved, with this long in between, unless it
+/// works or what is wrong will not pass by itself. `version` is the one tried
+/// last: another one has as many tries as the first.
 fn patiently<T>(
-    tries: u32,
     apart: Duration,
-    mut load: impl FnMut(u32) -> Result<T, Unread>,
+    version: impl Fn() -> Option<Stamp>,
+    mut load: impl FnMut(Take) -> Result<T, Unread>,
 ) -> Result<T, Unread> {
-    for left in (1..tries).rev() {
-        match load(left) {
-            Err(why) if why.passing => thread::sleep(apart),
-            found => return found,
+    let (mut left, mut tried, mut seen) = (MOST_TRIES, 0, None);
+    loop {
+        left -= 1;
+        let last = tried + 1 == TRIES;
+        let found = load(if last { Take::Late(seen) } else { Take::Done });
+        if !found.as_ref().is_err_and(|why| why.passing) {
+            return found;
         }
+        let now = version();
+        if left == 0 || last && now == seen {
+            return found;
+        }
+        tried = if now == seen { tried + 1 } else { 1 };
+        seen = now;
+        thread::sleep(apart);
     }
-    load(0)
 }
 
 /// What a thread is sent away to do, so that the window's thread does not
@@ -1912,24 +1955,89 @@ pub fn run() -> ExitCode {
 mod tests {
     use super::*;
 
+    /// The version of a file with this size.
+    fn stamp(size: u64) -> Stamp {
+        Stamp {
+            written: SystemTime::UNIX_EPOCH,
+            size,
+        }
+    }
+
+    /// Tries a file that fails like this until it `works_at` some try, and
+    /// has these versions, the last one from then on. Returns how it was to
+    /// be taken each time, and whether it was.
+    fn tried(passing: bool, works_at: usize, versions: &[u64]) -> (Vec<Take>, bool) {
+        let takes = RefCell::new(Vec::new());
+        let version = || {
+            let at = takes.borrow().len().min(versions.len());
+            Some(stamp(versions[at - 1]))
+        };
+        let found = patiently(Duration::ZERO, version, |take| {
+            takes.borrow_mut().push(take);
+            let why = Unread {
+                passing,
+                ..String::from("why").into()
+            };
+            if takes.borrow().len() == works_at {
+                Ok(())
+            } else {
+                Err(why)
+            }
+        });
+        let works = found.is_ok();
+        (takes.into_inner(), works)
+    }
+
     #[test]
     fn what_may_pass_is_tried_again_and_a_mistake_is_not() {
-        let tried = |passing: bool, works_at: u32| {
-            let mut tries = 0;
-            let found = patiently(5, Duration::ZERO, |left| {
-                tries += 1;
-                assert_eq!(left, 5 - tries);
-                let why = Unread {
-                    passing,
-                    ..String::from("why").into()
-                };
-                if tries == works_at { Ok(()) } else { Err(why) }
-            });
-            (tries, found.is_ok())
+        let all = |works_at| {
+            let (takes, works) = tried(true, works_at, &[1]);
+            (takes.len(), works)
         };
-        assert_eq!(tried(true, 1), (1, true));
-        assert_eq!(tried(true, 3), (3, true));
-        assert_eq!(tried(true, 9), (5, false));
-        assert_eq!(tried(false, 3), (1, false));
+        assert_eq!(all(1), (1, true));
+        assert_eq!(all(3), (3, true));
+        assert_eq!(all(9), (5, false));
+        assert_eq!(tried(false, 3, &[1]).0, [Take::Done]);
+        // Only the last time it is taken as it is.
+        let (takes, _) = tried(true, 9, &[1]);
+        assert_eq!(takes[..4], [Take::Done; 4]);
+        assert_eq!(takes[4], Take::Late(Some(stamp(1))));
+    }
+
+    #[test]
+    fn another_version_has_as_many_tries_as_the_first() {
+        // It changed right before it would have been taken as it is.
+        let (takes, _) = tried(true, 99, &[1, 1, 1, 1, 2]);
+        assert_eq!(takes.len(), 9);
+        assert_eq!(takes[4], Take::Late(Some(stamp(1))));
+        assert_eq!(takes[5..8], [Take::Done; 3]);
+        assert_eq!(takes[8], Take::Late(Some(stamp(2))));
+        // One that never stops does not keep others waiting for ever.
+        let versions: Vec<_> = (0..99).collect();
+        let (takes, works) = tried(true, 99, &versions);
+        assert_eq!(takes.len(), 30);
+        assert!(!works && takes.iter().all(|take| *take == Take::Done));
+    }
+
+    #[test]
+    fn a_saved_file_without_a_rule_is_only_taken_if_it_stays_like_that() {
+        let folder = corelane_test_support::TempDir::new("load");
+        let path = folder.path().join("config.toml");
+        std::fs::write(&path, "schema = 1").unwrap();
+        let version = saved::Version::default();
+        let load = |take| load_from(&path, &version, take).map_err(|why| why.passing);
+        assert!(load(Take::Done).unwrap_err());
+        let first = version.stamp();
+        assert!(first.is_some());
+        assert!(load(Take::Late(first)).is_ok());
+        assert!(load(Take::Now).is_ok());
+        // Another one by the time the first would have been taken.
+        std::fs::write(&path, "schema = 1 ").unwrap();
+        assert!(load(Take::Late(first)).unwrap_err());
+        assert_ne!(version.stamp(), first);
+        std::fs::remove_file(&path).unwrap();
+        assert!(load(Take::Done).unwrap_err());
+        assert!(!load(Take::Now).unwrap_err());
+        assert_eq!(version.stamp(), None);
     }
 }

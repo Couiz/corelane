@@ -17,8 +17,9 @@ use crate::text;
 
 /// More than any program has to say about itself, in bytes.
 const MOST: u32 = 1 << 20;
-/// The longest description that is kept whole, in characters.
-const LONGEST: usize = 60;
+/// The longest description that is kept whole, in characters. A menu has room
+/// for it.
+const LONGEST: usize = 160;
 /// Where to look in a file that does not say which languages it has: English
 /// in Unicode and in the code page of western Windows.
 const USUAL: [[u16; 2]; 2] = [[0x0409, 0x04b0], [0x0409, 0x04e4]];
@@ -161,7 +162,7 @@ mod tests {
         assert_eq!(tidy("  Some\r\n\tprogram "), Some("Some program".into()));
         assert_eq!(tidy(" \n"), None);
         assert_eq!(tidy("a\u{202e}b"), Some("a\u{fffd}b".into()));
-        let long = tidy(&"é".repeat(61)).unwrap();
-        assert_eq!((long.chars().count(), long.ends_with('…')), (60, true));
+        let long = tidy(&"é".repeat(LONGEST + 1)).unwrap();
+        assert_eq!((long.chars().count(), long.ends_with('…')), (LONGEST, true));
     }
 }

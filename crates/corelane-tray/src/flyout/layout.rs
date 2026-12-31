@@ -808,11 +808,23 @@ impl Builder<'_> {
     /// A text in the lettering of the skin, with its end cut off if there is
     /// not enough room.
     fn shorten(&self, text: &str, room: i32) -> String {
-        let (mut left, mut shown) = (text.to_owned(), text.to_owned());
-        while self.letters_width(&shown).is_some_and(|w| w > room) && left.pop().is_some() {
-            shown = format!("{}…", left.trim_end());
+        if self.letters_width(text).is_none_or(|wide| wide <= room) {
+            return text.to_owned();
         }
-        shown
+        let width = |text: &str| self.letters_width(text).unwrap_or_default();
+        let room = room - width("…");
+        let (mut wide, mut end) = (0, 0);
+        for (at, c) in text.char_indices() {
+            wide += width(c.encode_utf8(&mut [0; 4])) + self.px(1);
+            if wide > room {
+                break;
+            }
+            // There is no space before the dots.
+            if !c.is_whitespace() {
+                end = at + c.len_utf8();
+            }
+        }
+        format!("{}…", text.get(..end).unwrap_or_default())
     }
 
     /// Breaks a text into lines of lettering. There are none if a letter is

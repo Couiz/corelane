@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
+use super::usage::shown;
 use super::{Bank, Bounds, Core, CoreMap, Cores, CpuTimes, Home, Load, Split, Usage};
 use super::{program_file, program_name};
 use crate::engine::{Member, Roster};
@@ -453,7 +454,7 @@ impl Sampler {
             aside: sides.map_or(Home::Lower, |sides| sides.aside),
             root: root.cloned(),
             name: program_name(root),
-            file: program_file(root),
+            file: shown(&program_file(root)),
             more,
             since,
             g,
@@ -1090,5 +1091,8 @@ mod tests {
         let long = program_name(Some(&Image::Path("é".repeat(41).into())));
         assert_eq!(long.chars().count(), 40);
         assert!(long.ends_with('…'));
+        // The menu of the title has a file in full.
+        let file = program_file(Some(&Image::Path("é".repeat(255).into())));
+        assert_eq!(file, "é".repeat(255));
     }
 }
