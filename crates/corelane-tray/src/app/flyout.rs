@@ -47,7 +47,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::w;
 
-use super::{App, ICON, pointer};
+use super::{App, ICON, bytes, pointer};
 use crate::flyout::{
     self, Action, Display, Interaction, Measure, Part, Rect, Style, Toggle, Turned, View, scale,
 };
@@ -76,11 +76,7 @@ const SLIP: i32 = 4;
 /// second thing. Nobody without administrator rights can write there.
 const TURNED: &str = "displays";
 
-fn bytes<T>() -> u32 {
-    u32::try_from(size_of::<T>()).unwrap_or_default()
-}
-
-fn rect(r: RECT) -> Rect {
+pub(super) fn rect(r: RECT) -> Rect {
     Rect::new(
         r.left,
         r.top,
@@ -326,7 +322,7 @@ fn icon_rect(main: HWND) -> Option<Rect> {
 }
 
 /// The work area and the whole of the monitor that is nearest.
-fn monitor(anchor: Rect) -> Option<(Rect, Rect)> {
+pub(super) fn monitor(anchor: Rect) -> Option<(Rect, Rect)> {
     let area = native(anchor);
     // SAFETY: area is a screen rectangle valid for the call.
     let monitor = unsafe { MonitorFromRect(&raw const area, MONITOR_DEFAULTTONEAREST) };
@@ -989,7 +985,7 @@ impl App {
 
     fn game_in_front(&self) -> bool {
         // SAFETY: no arguments.
-        let front = super::outside::front::owner(unsafe { GetForegroundWindow() });
+        let front = super::outside::desktop::owner(unsafe { GetForegroundWindow() });
         let bench = self.shared.bench();
         let mut games = bench.roster.games.iter();
         games.any(|game| Some(game.process.pid) == front)
@@ -1113,7 +1109,7 @@ impl App {
             // Then the next one has its turn, as after any window that closes,
             // and without one the desktop.
             if gone {
-                let next = super::outside::front::uppermost().map(|(window, _)| window);
+                let next = super::outside::desktop::uppermost().map(|(window, _)| window);
                 // SAFETY: no arguments.
                 let next = next.unwrap_or_else(|| unsafe { GetShellWindow() });
                 // SAFETY: as above.

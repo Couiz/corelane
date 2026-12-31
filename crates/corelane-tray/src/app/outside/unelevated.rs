@@ -154,7 +154,7 @@ fn exit_code(process: &OwnedHandle, patience: u32) -> Result<u32, OpenError> {
 fn shell_id() -> Result<u32, OpenError> {
     // SAFETY: the call takes no arguments.
     let window = unsafe { GetShellWindow() };
-    super::front::owner(window).ok_or(OpenError::NoShell)
+    super::desktop::owner(window).ok_or(OpenError::NoShell)
 }
 
 /// The process of the desktop shell, with the right to start processes

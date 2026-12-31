@@ -12,8 +12,10 @@ use std::time::Duration;
 
 /// Every title bar, for the test that looks for missing letters.
 #[cfg(test)]
-pub(super) const TITLES: [&str; 8] = [
+pub(super) const TITLES: &[&str] = &[
     NAME,
+    #[cfg(feature = "demo")]
+    "CORELANE DEMO",
     ALERT,
     LOGS,
     "V-CACHE CORES",
@@ -22,10 +24,11 @@ pub(super) const TITLES: [&str; 8] = [
     "E CORES",
     "ALL CORES",
 ];
-#[cfg(not(all(feature = "demo", not(test))))]
-const NAME: &str = "CORELANE";
-#[cfg(all(feature = "demo", not(test)))]
-const NAME: &str = "CORELANE DEMO";
+const NAME: &str = if crate::DEMO {
+    "CORELANE DEMO"
+} else {
+    "CORELANE"
+};
 const ALERT: &str = "ALERT";
 const LOGS: &str = "LOGS";
 /// What that window says when there is nothing to tell.

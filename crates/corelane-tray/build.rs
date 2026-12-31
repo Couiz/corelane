@@ -10,7 +10,7 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -23,14 +23,17 @@ fn main() {
         return;
     }
     let manifest = PathBuf::from(target("CARGO_MANIFEST_DIR")).join("corelane-tray.manifest");
-    println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
-    println!(
-        "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
-        manifest.display()
-    );
-    // The file says which rights are asked for; the linker must not add an
-    // answer of its own.
-    println!("cargo:rustc-link-arg-bins=/MANIFESTUAC:NO");
+    let embed = |kind: &str, manifest: &Path| {
+        println!("cargo:rustc-link-arg-{kind}=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg-{kind}=/MANIFESTINPUT:{}",
+            manifest.display()
+        );
+        // The file says which rights are asked for; the linker must not add
+        // an answer of its own.
+        println!("cargo:rustc-link-arg-{kind}=/MANIFESTUAC:NO");
+    };
+    embed("bins", &manifest);
     // What the program is linked against is looked for in the Windows
     // system folder and nowhere else: it runs with administrator rights
     // from a folder that holds the programs of corelane and nothing more,
@@ -48,11 +51,6 @@ fn main() {
         );
         let manifest = PathBuf::from(target("OUT_DIR")).join("demo.manifest");
         fs::write(&manifest, plain).expect("the manifest should be written");
-        println!("cargo:rustc-link-arg-examples=/MANIFEST:EMBED");
-        println!(
-            "cargo:rustc-link-arg-examples=/MANIFESTINPUT:{}",
-            manifest.display()
-        );
-        println!("cargo:rustc-link-arg-examples=/MANIFESTUAC:NO");
+        embed("examples", &manifest);
     }
 }

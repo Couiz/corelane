@@ -9,11 +9,10 @@
 //! icon is drawn in [`icon`]; both are plain functions. The part that
 //! talks to Windows is behind [`run`].
 
+/// Whether this is the demo. Tests are always about the program.
+const DEMO: bool = cfg!(all(feature = "demo", not(test)));
 /// What the program calls itself.
-#[cfg(not(all(feature = "demo", not(test))))]
-const BRAND: &str = "corelane";
-#[cfg(all(feature = "demo", not(test)))]
-const BRAND: &str = "corelane demo";
+const BRAND: &str = if DEMO { "corelane demo" } else { "corelane" };
 
 #[cfg(windows)]
 mod app;

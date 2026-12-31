@@ -17,13 +17,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use corelane_core::apply::ApplyError;
 use corelane_core::engine::{Member, Reasserted, Reassertion, Roster};
-use corelane_core::meter::{
-    Core, CoreMap, CoreReading, CpuTimes, Front, Load, Reading, program_file, program_name,
+use corelane_core::meter::{Core, CoreMap, CoreReading, CpuTimes, Load, Reading};
+use corelane_core::process::{
+    CpuSetIds, Details, Image, Listed, Measured, ProcessError, ProcessKey,
 };
-use corelane_core::process::{CpuSetIds, Image, Listed, Measured, ProcessError, ProcessKey};
 use corelane_core::topology::{CpuSetId, Topology};
 
-use super::situations::{PROCESSORS, STATES, State, WORK, Work};
+use super::situations::{PROCESSORS, Processor, State, Work};
 use crate::scene::{Past, since_1601};
 
 /// The units Windows counts in, in a second.
@@ -50,8 +50,8 @@ struct Program {
     about: Option<&'static str>,
     /// The cores the configuration says, if it says any.
     target: Option<Vec<usize>>,
-    /// The cores it may use, or nothing if it may use all.
-    allowed: Option<Vec<usize>>,
+    /// The cores it may use, none if it may use all.
+    allowed: Vec<usize>,
     weights: Weights,
     /// Whether it lets anybody look at it.
     answers: bool,
@@ -74,7 +74,6 @@ struct Moment {
 }
 
 pub(super) struct World {
-    processor: usize,
     state: State,
     work: Work,
     topology: Topology,
@@ -167,7 +166,6 @@ impl World {
     fn new() -> Self {
         let now = Instant::now();
         let mut world = Self {
-            processor: 0,
             state: State::Main,
             work: Work::Changing,
             topology: PROCESSORS[0].topology(),
@@ -202,25 +200,21 @@ impl World {
         !self.cores.is_empty()
     }
 
-    /// Changes to another processor or situation, by their places on the
-    /// lists.
-    pub(super) fn choose(&mut self, processor: Option<usize>, state: Option<usize>) {
+    pub(super) fn set_processor(&mut self, processor: &Processor) {
         self.advance();
-        if let Some(at) = processor.filter(|at| *at < PROCESSORS.len()) {
-            self.processor = at;
-            self.topology = PROCESSORS[at].topology();
-        }
-        if let Some((state, _)) = state.and_then(|at| STATES.get(at)) {
-            self.state = *state;
-        }
+        self.topology = processor.topology();
         self.build();
     }
 
-    pub(super) fn load(&mut self, at: usize) {
+    pub(super) fn set_state(&mut self, state: State) {
         self.advance();
-        if let Some((work, _)) = WORK.get(at) {
-            self.work = *work;
-        }
+        self.state = state;
+        self.build();
+    }
+
+    pub(super) fn set_work(&mut self, work: Work) {
+        self.advance();
+        self.work = work;
     }
 
     fn key(&mut self, age: Duration) -> ProcessKey {
@@ -252,7 +246,7 @@ impl World {
             process,
             file,
             about: None,
-            allowed: cores.clone(),
+            allowed: cores.clone().unwrap_or_default(),
             target: cores,
             weights,
             answers: true,
@@ -260,6 +254,17 @@ impl World {
         });
         let last = self.programs.len() - 1;
         &mut self.programs[last]
+    }
+
+    /// Adds programs nobody has given cores, with this much of the processor
+    /// each.
+    fn add_anywhere(&mut self, programs: [(&'static str, f64); 2]) {
+        let count = self.cores.len();
+        let all: Vec<_> = (0..count).collect();
+        for (file, part) in programs {
+            let weights = sparse(count, &all, part * count as f64);
+            self.add(Role::Background, file, None, weights);
+        }
     }
 
     /// Puts together the cores and the programs of the situation.
@@ -290,11 +295,7 @@ impl World {
 
     fn build_nothing(&mut self) {
         let count = self.cores.len();
-        let all: Vec<_> = (0..count).collect();
-        let weights = sparse(count, &all, 0.12 * count as f64);
-        self.add(Role::Background, "backup.exe", None, weights);
-        let weights = sparse(count, &all, 0.05 * count as f64);
-        self.add(Role::Background, "browser.exe", None, weights);
+        self.add_anywhere([("backup.exe", 0.12), ("browser.exe", 0.05)]);
         if self.state == State::NothingParked {
             let from = self.upper.unwrap_or(count / 2);
             self.parked = (from + 1..count).collect();
@@ -321,10 +322,7 @@ impl World {
         };
         let weights = uneven(count, held.as_ref().unwrap_or(&all), 0.7);
         self.add(Role::Front, file, held, weights).about = about;
-        let weights = sparse(count, &all, 0.06 * count as f64);
-        self.add(Role::Background, "browser.exe", None, weights);
-        let weights = sparse(count, &all, 0.03 * count as f64);
-        self.add(Role::Background, "music.exe", None, weights);
+        self.add_anywhere([("browser.exe", 0.06), ("music.exe", 0.03)]);
     }
 
     fn build_main(&mut self) {
@@ -332,16 +330,14 @@ impl World {
         let count = self.cores.len();
         let all: Vec<_> = (0..count).collect();
         // Where the main program belongs, and the rest.
-        let (home, aside) = match (self.upper, state) {
-            (Some(upper), State::MainOnParts) => {
-                let some = |at: &usize| *at < upper / 2 || (upper..count - 2).contains(at);
-                all.iter().partition(|at| some(at))
-            }
-            (None, State::MainOnParts) => all.iter().partition(|at| **at < 2 * count / 3),
-            (Some(upper), State::MainOnLower) => all.iter().partition(|at| **at >= upper),
-            (Some(upper), _) => all.iter().partition(|at| **at < upper),
-            (None, _) => (all.clone(), Vec::new()),
+        let belongs = |at: usize| match (self.upper, state) {
+            (Some(upper), State::MainOnParts) => at < upper / 2 || (upper..count - 2).contains(&at),
+            (None, State::MainOnParts) => at < 2 * count / 3,
+            (Some(upper), State::MainOnLower) => at >= upper,
+            (Some(upper), _) => at < upper,
+            (None, _) => true,
         };
+        let (home, aside): (Vec<_>, Vec<_>) = all.iter().partition(|at| belongs(**at));
         let held = !aside.is_empty();
         let crowded = held && matches!(state, State::Intruder | State::Intruders);
         let file = match state {
@@ -360,12 +356,12 @@ impl World {
                 let there = uneven(count, &aside, 0.55);
                 let both = main.weights.iter().zip(there);
                 main.weights = both.map(|(here, there)| here + there).collect();
-                main.allowed = Some(all.clone());
+                main.allowed.clone_from(&all);
             }
             State::MainNotHeld => {
                 // It has a rule, and does without.
                 main.target = Some(home.clone());
-                main.allowed = None;
+                main.allowed.clear();
             }
             State::TwoMain => {
                 let weights = sparse(count, &home, 0.2 * sum);
@@ -397,7 +393,7 @@ impl World {
             for file in others {
                 let weights = uneven(count, &home, 0.4 / others.len() as f64);
                 let other = self.add(Role::Background, file, aside_target.clone(), weights);
-                other.allowed = Some(all.clone());
+                other.allowed.clone_from(&all);
             }
         }
         if state == State::OthersParked {
@@ -452,10 +448,8 @@ impl World {
                 2 => (1.3 * load).min(MOST),
                 _ => load,
             };
-            let mut part = first;
-            for index in &core.processors {
+            for (index, part) in core.processors.iter().zip([first, 2. * load - first]) {
                 self.busy[usize::from(*index) % 64] += part * passed * TICKS;
-                part = 2. * load - first;
             }
         }
         for (program, taken) in self.programs.iter_mut().zip(moment.programs) {
@@ -490,17 +484,35 @@ impl World {
         CpuSetIds::new(ids.map(|id| id.0))
     }
 
-    /// The process with this number.
-    pub(super) fn process(&self, pid: u32) -> Option<ProcessKey> {
-        let mut processes = self.programs.iter().map(|program| program.process);
-        processes.find(|process| process.pid == pid)
+    pub(super) fn pids(&self) -> Vec<u32> {
+        let programs = self.programs.iter();
+        programs.map(|program| program.process.pid).collect()
+    }
+
+    /// What Windows would say of the process with this number.
+    pub(super) fn details(&self, pid: u32) -> Option<Details> {
+        let mut programs = self.programs.iter();
+        let program = programs.find(|program| program.process.pid == pid)?;
+        Some(Details {
+            process: program.process,
+            sequence: None,
+            parent: None,
+            image: Some(program.image()),
+            session: None,
+        })
+    }
+
+    /// What the program in this file calls itself.
+    pub(super) fn about(&self, path: &str) -> Option<String> {
+        let mut programs = self.programs.iter();
+        let program = programs.find(|program| path.ends_with(program.file))?;
+        program.about.map(ToOwned::to_owned)
     }
 
     fn read(&self, program: &Program) -> Measured {
-        let allowed = program.allowed.as_deref().unwrap_or_default();
         Measured {
             cpu_time: program.spent as u64,
-            cpu_sets: self.sets(allowed),
+            cpu_sets: self.sets(&program.allowed),
             affinity: Some(u64::MAX),
         }
     }
@@ -526,20 +538,11 @@ impl World {
         programs.collect()
     }
 
-    /// The program in front, without how much it uses, and what Windows would
-    /// say of its process.
-    pub(super) fn front(&self) -> Option<(ProcessKey, Front, Measured)> {
+    /// The process of the program in front.
+    pub(super) fn front(&self) -> Option<u32> {
         let mut programs = self.programs.iter();
         let program = programs.find(|program| program.role == Role::Front)?;
-        let image = program.image();
-        let front = Front {
-            name: program_name(Some(&image)),
-            file: program_file(Some(&image)),
-            about: program.about.map(ToOwned::to_owned),
-            since: program.process.created,
-            usage: None,
-        };
-        Some((program.process, front, self.read(program)))
+        Some(program.process.pid)
     }
 
     /// Who the engine would have counted and placed.
@@ -585,7 +588,7 @@ impl World {
             } else {
                 sparse(count, &target, 0.004 * count as f64)
             };
-            program.allowed = Some(target);
+            program.allowed = target;
             Reassertion::Verified
         };
         let answers = processes.iter().map(|process| Reasserted {
@@ -634,15 +637,15 @@ mod tests {
 
     use corelane_core::meter::{Alert, Finding, Monitor, Sampler, Tick, Why};
 
-    use super::super::situations::Processor;
+    use super::super::situations::STATES;
     use super::*;
 
     /// What the meter of the app finds in a situation with so much to do.
-    fn found(processor: usize, state: State, work: usize) -> (Finding, Option<Reading>) {
+    fn found(processor: &Processor, state: State, work: Work) -> (Finding, Option<Reading>) {
         let mut world = World::new();
-        let at = STATES.iter().position(|(other, _)| *other == state);
-        world.choose(Some(processor), at);
-        world.load(work);
+        world.set_processor(processor);
+        world.set_state(state);
+        world.set_work(work);
         watched(&mut world)
     }
 
@@ -683,7 +686,7 @@ mod tests {
             let measured = CoreMap::of(&processor.topology()).is_some();
             assert_eq!(measured, at + 1 < PROCESSORS.len(), "{}", processor.label);
             for (state, label) in STATES {
-                let (_, reading) = found(at, *state, 0);
+                let (_, reading) = found(processor, *state, Work::Changing);
                 assert_eq!(reading.is_some(), measured, "{} {label}", processor.label);
             }
         }
@@ -691,7 +694,7 @@ mod tests {
 
     #[test]
     fn the_meter_finds_what_the_situation_says() {
-        for (processor, Processor { label, .. }) in PROCESSORS.iter().enumerate().take(6) {
+        for processor in &PROCESSORS[..6] {
             for (state, finding) in [
                 (State::Main, Finding::Kept),
                 (State::MainOnLower, Finding::Kept),
@@ -705,9 +708,9 @@ mod tests {
                 (State::Nothing, Finding::None),
             ] {
                 // Not while there is hardly any, or while every core is full.
-                for work in [0, 2, 3] {
+                for work in [Work::Changing, Work::Little, Work::Much] {
                     let found = found(processor, state, work).0;
-                    assert_eq!(found, finding, "{label} {state:?} {:?}", WORK[work].0);
+                    assert_eq!(found, finding, "{} {state:?} {work:?}", processor.label);
                 }
             }
         }
@@ -717,8 +720,7 @@ mod tests {
     fn placing_again_ends_the_alert_unless_it_is_refused() {
         for (state, left) in [(State::Intruder, 0), (State::Intruders, 2)] {
             let mut world = World::new();
-            let at = STATES.iter().position(|(other, _)| *other == state);
-            world.choose(None, at);
+            world.set_state(state);
             let apps = world.roster().apps.into_iter();
             let wrong: Vec<_> = apps
                 .filter(|app| {

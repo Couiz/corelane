@@ -87,8 +87,8 @@ keeps its files in `corelane-demo-data` beside the program. The feature is off
 in every other build. Check a change to it with:
 
 ```console
-cargo clippy -p corelane-tray --all-targets --features demo --locked -- -D warnings
-cargo test -p corelane-tray --features demo --locked
+cargo clippy --workspace --all-targets --features corelane-tray/demo --locked -- -D warnings
+cargo test --workspace --features corelane-tray/demo --locked -- demo:: titles
 ```
 
 ## Contributing your processor's layout
