@@ -20,7 +20,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemPar
 use windows_sys::core::w;
 
 use super::Shared;
-use super::outside::front::Watch;
+use super::front::Watch;
 use super::outside::{System, processor_times, topology};
 use crate::model::Status;
 use crate::palette::{Appearance, Colour, Contrast};

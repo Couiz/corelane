@@ -1,7 +1,7 @@
 //! The window to choose what the demo shows. It stays open beside the core
 //! map, and closing it ends the demo.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::ptr::null_mut;
 use std::time::{Duration, Instant};
 
@@ -10,8 +10,7 @@ use corelane_core::skin::BuiltIn;
 use corelane_core::skin::files::Choice;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    COLOR_BTNFACE, CreateFontIndirectW, DeleteObject, GetMonitorInfoW, HBRUSH, HFONT,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    COLOR_BTNFACE, CreateFontIndirectW, DeleteObject, HBRUSH, HFONT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{
@@ -22,21 +21,23 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, GetWindowRect, IDC_ARROW,
     IsDialogMessageW, LB_ADDSTRING, LB_GETCURSEL, LB_GETITEMHEIGHT, LB_SETCURSEL, LBN_SELCHANGE,
     LBN_SETFOCUS, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LoadCursorW, MSG, NONCLIENTMETRICSW,
-    PostMessageW, RegisterClassExW, SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, SystemParametersInfoW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_SETFOCUS, WM_SETFONT,
-    WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_DLGMODALFRAME,
-    WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    PostMessageW, RegisterClassExW, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
+    WM_COMMAND, WM_DPICHANGED, WM_SETFOCUS, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows_sys::core::w;
 
-use super::super::{App, By, Errand};
+use super::super::flyout::{monitor, rect};
+use super::super::{App, By, Errand, bytes};
 use super::paths;
 use super::situations::{ENTRIES, LONG_ENTRIES, PROCESSORS, STATES, State, TOLD, Told, WORK};
 use super::world::world;
-use crate::flyout::scale;
+use crate::flyout::{Rect, scale};
 use crate::logs::Logs;
+use crate::scene::Past;
 use crate::wide::wide;
 
 const STYLE: WINDOW_STYLE = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
@@ -49,13 +50,13 @@ const FIRST: usize = 100;
 /// How often the window looks what is left to do, in milliseconds.
 const LOOK_EVERY: u32 = 100;
 /// How far apart entries come while they keep coming.
-const COMING: Duration = Duration::from_secs(4);
+const COMES_EVERY: Duration = Duration::from_secs(4);
 /// The looks to choose from: a skin, and whether its letters are the larger
 /// ones if it has two sizes.
-const LOOKS: [(BuiltIn, bool, &str); 3] = [
-    (BuiltIn::Corelane, true, "corelane, large letters"),
-    (BuiltIn::Corelane, false, "corelane, small letters"),
-    (BuiltIn::Classic, true, "Classic"),
+const LOOKS: [(BuiltIn, Option<bool>, &str); 3] = [
+    (BuiltIn::Corelane, Some(true), "corelane, large letters"),
+    (BuiltIn::Corelane, Some(false), "corelane, small letters"),
+    (BuiltIn::Classic, None, "Classic"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,7 +69,9 @@ enum List {
 }
 
 impl List {
-    /// Those of the left column from top to bottom, and the one on the right.
+    /// Those of the left column from top to bottom.
+    const LEFT: [Self; 4] = [Self::Processor, Self::Told, Self::Work, Self::Look];
+    /// The same and the one on the right, each at the place of its number.
     const ALL: [Self; 5] = [
         Self::Processor,
         Self::Told,
@@ -98,49 +101,24 @@ impl List {
     }
 }
 
-/// What the window keeps. There is one, on the thread of the icon.
-struct Panel {
-    window: Cell<HWND>,
-    /// The words above each list, and the list.
-    lists: RefCell<Vec<(HWND, HWND)>>,
-    note: Cell<HWND>,
-    font: Cell<HFONT>,
-    /// The list that has the keyboard while the window is in front.
-    focus: Cell<HWND>,
-    /// Whether something was chosen that needs corelane to start anew.
-    anew: Cell<bool>,
-    /// Whether the last minute is still to be made up.
-    young: Cell<bool>,
-    told: Cell<Told>,
-    /// When the last entry came, and which one.
-    came: Cell<(Instant, usize)>,
-}
-
+// What the window keeps. There is one, on the thread of the icon.
 thread_local! {
-    static PANEL: Panel = Panel {
-        window: Cell::new(null_mut()),
-        lists: RefCell::default(),
-        note: Cell::new(null_mut()),
-        font: Cell::new(null_mut()),
-        focus: Cell::new(null_mut()),
-        anew: Cell::new(false),
-        young: Cell::new(true),
-        told: Cell::new(Told::Nothing),
-        came: Cell::new((Instant::now(), 0)),
-    };
+    static WINDOW: Cell<HWND> = const { Cell::new(null_mut()) };
+    /// The words above each list, and the list.
+    static LISTS: Cell<[(HWND, HWND); 5]> = const { Cell::new([(null_mut(), null_mut()); 5]) };
+    static NOTE: Cell<HWND> = const { Cell::new(null_mut()) };
+    static FONT: Cell<HFONT> = const { Cell::new(null_mut()) };
+    /// The list that has the keyboard while the window is in front.
+    static FOCUS: Cell<HWND> = const { Cell::new(null_mut()) };
+    /// Whether something was chosen that needs corelane to start anew.
+    static ANEW: Cell<bool> = const { Cell::new(false) };
+    /// While entries keep coming to LOGS: when the last one came, and which
+    /// one is next.
+    static COMING: Cell<Option<(Instant, usize)>> = const { Cell::new(None) };
 }
 
-fn bytes<T>() -> u32 {
-    u32::try_from(size_of::<T>()).unwrap_or_default()
-}
-
-fn window() -> HWND {
-    PANEL.with(|panel| panel.window.get())
-}
-
-fn list(which: List) -> Option<HWND> {
-    let at = List::ALL.iter().position(|list| *list == which)?;
-    PANEL.with(|panel| panel.lists.borrow().get(at).map(|(_, list)| *list))
+fn list(which: List) -> HWND {
+    LISTS.get()[which as usize].1
 }
 
 fn send(window: HWND, message: u32, wparam: usize, lparam: isize) -> isize {
@@ -151,15 +129,13 @@ fn send(window: HWND, message: u32, wparam: usize, lparam: isize) -> isize {
 
 /// The entry of a list that is chosen.
 fn chosen(which: List) -> Option<usize> {
-    let at = send(list(which)?, LB_GETCURSEL, 0, 0);
+    let at = send(list(which), LB_GETCURSEL, 0, 0);
     usize::try_from(at).ok()
 }
 
 /// Marks an entry. This does not count as choosing it.
 fn mark(which: List, at: usize) {
-    if let Some(list) = list(which) {
-        send(list, LB_SETCURSEL, at, 0);
-    }
+    send(list(which), LB_SETCURSEL, at, 0);
 }
 
 fn control(parent: HWND, class: *const u16, style: WINDOW_STYLE, id: usize) -> HWND {
@@ -225,31 +201,27 @@ pub(in crate::app) fn open(app: &App) {
     if window.is_null() {
         return;
     }
-    let lists = List::ALL.iter().zip(FIRST..).map(|(which, id)| {
+    WINDOW.set(window);
+    LISTS.set(List::ALL.map(|which| {
         let label = control(window, w!("STATIC"), 0, 0);
         let text = wide(which.label());
         // SAFETY: the text ends with a zero and outlives the call.
         unsafe { SetWindowTextW(label, text.as_ptr()) };
         let notify = (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT).cast_unsigned();
         let style = notify | WS_BORDER | WS_VSCROLL | WS_TABSTOP;
-        let list = control(window, w!("LISTBOX"), style, id);
+        let list = control(window, w!("LISTBOX"), style, FIRST + which as usize);
         for entry in which.entries() {
             let entry = wide(entry);
             send(list, LB_ADDSTRING, 0, entry.as_ptr().addr().cast_signed());
         }
         (label, list)
-    });
-    let lists: Vec<_> = lists.collect();
-    PANEL.with(|panel| {
-        panel.window.set(window);
-        panel.lists.replace(lists);
-        panel.note.set(control(window, w!("STATIC"), 0, 0));
-    });
+    }));
+    NOTE.set(control(window, w!("STATIC"), 0, 0));
     for which in List::ALL {
         mark(which, 0);
     }
-    arrange();
-    centre();
+    arrange(window);
+    centre(window);
     follow_look(app);
     say();
     app.keep_map_open(None);
@@ -263,15 +235,13 @@ pub(in crate::app) fn open(app: &App) {
     unsafe { SetTimer(window, 1, LOOK_EVERY, None) };
     // SAFETY: the window was just made.
     unsafe { SetForegroundWindow(window) };
-    if let Some(list) = list(List::State) {
-        // SAFETY: the list belongs to this thread.
-        unsafe { SetFocus(list) };
-    }
+    // SAFETY: the list belongs to this thread.
+    unsafe { SetFocus(list(List::State)) };
 }
 
 /// Whether a message was for going from one list to another, and is done with.
 pub(in crate::app) fn takes(message: &MSG) -> bool {
-    let window = window();
+    let window = WINDOW.get();
     // SAFETY: the message is a valid one. A window that is gone has none.
     !window.is_null() && unsafe { IsDialogMessageW(window, message) } != 0
 }
@@ -279,28 +249,19 @@ pub(in crate::app) fn takes(message: &MSG) -> bool {
 /// How many lines a list with so many entries shows, if there is room for
 /// this many lines of the `all` there are above each other.
 fn lines(entries: i32, all: i32, room: i32) -> i32 {
-    if room >= all {
-        return entries;
-    }
-    (entries * room / all.max(1)).clamp(2.min(entries), entries)
+    (entries * room.min(all) / all).clamp(2, entries)
 }
 
-/// How high the work area of the screen is that has the window.
-fn room(window: HWND) -> Option<i32> {
-    // SAFETY: the call takes no pointers to memory.
-    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
-    let mut info = MONITORINFO {
-        cbSize: bytes::<MONITORINFO>(),
-        ..Default::default()
-    };
-    // SAFETY: the structure is writable and has its size.
-    let known = unsafe { GetMonitorInfoW(monitor, &raw mut info) } != 0;
-    known.then(|| info.rcWork.bottom - info.rcWork.top)
+/// The place of the window on the screen.
+fn place_of(window: HWND) -> Rect {
+    let mut own = RECT::default();
+    // SAFETY: the rectangle is writable.
+    unsafe { GetWindowRect(window, &raw mut own) };
+    rect(own)
 }
 
 /// Puts everything in its place, for the density of the screen.
-fn arrange() {
-    let window = window();
+fn arrange(window: HWND) {
     // SAFETY: the window is this thread's own.
     let dpi = unsafe { GetDpiForWindow(window) }.max(96);
     let px = |dip| scale(dip, dpi);
@@ -320,106 +281,75 @@ fn arrange() {
     };
     // SAFETY: the font is described in full.
     let font = unsafe { CreateFontIndirectW(&raw const metrics.lfMessageFont) };
-    let (lists, note, old) = PANEL.with(|panel| {
-        let old = panel.font.replace(font);
-        (panel.lists.borrow().clone(), panel.note.get(), old)
-    });
-    let place = |control: HWND, x: i32, y: i32, w: i32, h: i32| {
+    let (lists, note) = (LISTS.get(), NOTE.get());
+    let controls = lists.iter().flat_map(|(label, list)| [*label, *list]);
+    for control in controls.chain([note]) {
         send(control, WM_SETFONT, font.addr(), 0);
-        // SAFETY: only values are passed.
-        unsafe {
-            SetWindowPos(
-                control,
-                null_mut(),
-                x,
-                y,
-                w,
-                h,
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            )
-        };
-    };
-    let (edge, gap, wide) = (px(12), px(8), px(290));
-    let mut bottom = edge;
-    let mut line = px(15);
-    let mut frame = RECT::default();
-    // SAFETY: the rectangle is writable.
-    unsafe { AdjustWindowRectExForDpi(&raw mut frame, STYLE, 0, EX_STYLE, dpi) };
-    // What there is in the left column, and the room for it.
-    let left = List::ALL.into_iter().filter(|which| *which != List::State);
-    let counts = left.map(|which| i32::try_from(which.entries().len()).unwrap_or_default());
-    let (column, all) = counts.fold((0, 0), |(lists, all), count| (lists + 1, all + count));
-    let around = column * (px(18) + px(4) + gap) + 2 * edge + frame.bottom - frame.top;
-    let most = room(window).unwrap_or(i32::MAX);
-    let right = edge + wide + edge;
-    for (which, (label, list)) in List::ALL.into_iter().zip(lists) {
-        let (x, y) = match which {
-            List::State => (right, edge),
-            _ => (edge, bottom),
-        };
-        place(label, x, y, wide, px(16));
-        // The height of a line is known once the list has its font.
-        place(list, x, y + px(18), wide, 0);
-        line = i32::try_from(send(list, LB_GETITEMHEIGHT, 0, 0)).unwrap_or(line);
-        let count = i32::try_from(which.entries().len()).unwrap_or_default();
-        let shown = lines(count, all, (most - around) / line.max(1));
-        let height = shown * line + px(4);
-        place(list, x, y + px(18), wide, height);
-        let end = y + px(18) + height + gap;
-        if which == List::State {
-            place(note, right, end, wide, bottom - end - gap);
-        } else {
-            bottom = end;
-        }
     }
-    let mut area = RECT {
-        left: 0,
-        top: 0,
-        right: right + wide + edge,
-        bottom: bottom - gap + edge,
-    };
-    // SAFETY: the rectangle is writable.
-    unsafe { AdjustWindowRectExForDpi(&raw mut area, STYLE, 0, EX_STYLE, dpi) };
-    // SAFETY: only values are passed.
-    unsafe {
-        SetWindowPos(
-            window,
-            null_mut(),
-            0,
-            0,
-            area.right - area.left,
-            area.bottom - area.top,
-            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
-        )
-    };
+    let old = FONT.replace(font);
     if !old.is_null() {
         // SAFETY: every control has the new font.
         unsafe { DeleteObject(old) };
     }
+    let line = send(list(List::State), LB_GETITEMHEIGHT, 0, 0);
+    let line = i32::try_from(line).unwrap_or_default().max(1);
+    // The same size with the frame around it.
+    let framed = |width, height| {
+        let mut area = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        // SAFETY: the rectangle is writable.
+        unsafe { AdjustWindowRectExForDpi(&raw mut area, STYLE, 0, EX_STYLE, dpi) };
+        rect(area)
+    };
+    let (edge, gap, wide) = (px(12), px(8), px(290));
+    // The words above a list, its frame, and what is free below.
+    let around = px(18) + px(4) + gap;
+    let count = |which: List| i32::try_from(which.entries().len()).unwrap_or_default();
+    let all = List::LEFT.map(count).iter().sum();
+    let most = monitor(place_of(window)).map_or(i32::MAX, |(work, _)| work.h);
+    let left = i32::try_from(List::LEFT.len()).unwrap_or_default();
+    let room = (most - framed(0, 2 * edge + left * around - gap).h) / line;
+    let place = |control: HWND, x, y, w, h| {
+        let flags = SWP_NOACTIVATE | SWP_NOZORDER;
+        // SAFETY: only values are passed.
+        unsafe { SetWindowPos(control, null_mut(), x, y, w, h, flags) };
+    };
+    // Returns where the next one goes.
+    let put = |which: List, x, y| {
+        let (label, list) = lists[which as usize];
+        let height = lines(count(which), all, room) * line + px(4);
+        place(label, x, y, wide, px(16));
+        place(list, x, y + px(18), wide, height);
+        y + px(18) + height + gap
+    };
+    let right = edge + wide + edge;
+    let bottom = List::LEFT
+        .into_iter()
+        .fold(edge, |y, which| put(which, edge, y))
+        - gap;
+    let end = put(List::State, right, edge);
+    place(note, right, end, wide, bottom - end);
+    let size = framed(right + wide + edge, bottom + edge);
+    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER;
+    // SAFETY: only values are passed.
+    unsafe { SetWindowPos(window, null_mut(), 0, 0, size.w, size.h, flags) };
 }
 
 /// Puts the window in the middle of the main screen, which leaves the corner
 /// with the icons to the map, and shows it.
-fn centre() {
-    let window = window();
-    let (mut work, mut own) = (RECT::default(), RECT::default());
-    // SAFETY: the rectangle is writable.
-    unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut work).cast(), 0) };
-    // SAFETY: as above.
-    unsafe { GetWindowRect(window, &raw mut own) };
-    let middle = |from: i32, to: i32, size: i32| from + ((to - from - size) / 2).max(0);
+fn centre(window: HWND) {
+    // The main screen starts at the origin.
+    let (work, _) = monitor(Rect::new(0, 0, 1, 1)).unwrap_or_default();
+    let own = place_of(window);
+    let x = work.x + ((work.w - own.w) / 2).max(0);
+    let y = work.y + ((work.h - own.h) / 2).max(0);
+    let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW;
     // SAFETY: only values are passed.
-    unsafe {
-        SetWindowPos(
-            window,
-            null_mut(),
-            middle(work.left, work.right, own.right - own.left),
-            middle(work.top, work.bottom, own.bottom - own.top),
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW,
-        )
-    };
+    unsafe { SetWindowPos(window, null_mut(), x, y, 0, 0, flags) };
 }
 
 /// Says what there is to know about what was chosen.
@@ -454,16 +384,15 @@ fn say() {
         }
     };
     let text = wide(more);
-    let note = PANEL.with(|panel| panel.note.get());
     // SAFETY: the text ends with a zero and outlives the call.
-    unsafe { SetWindowTextW(note, text.as_ptr()) };
+    unsafe { SetWindowTextW(NOTE.get(), text.as_ptr()) };
 }
 
 /// Marks the skin in use, which the menu of the icon can change as well.
 fn follow_look(app: &App) {
     let (choice, large) = (app.skins.choice(), app.skins.large());
     let worn = LOOKS.iter().position(|(skin, letters, _)| {
-        choice == Choice::BuiltIn(*skin) && (*letters == large || *skin == BuiltIn::Classic)
+        choice == Choice::BuiltIn(*skin) && letters.is_none_or(|letters| letters == large)
     });
     if worn != chosen(List::Look) {
         // Nothing is marked for a skin that is on no list.
@@ -475,7 +404,7 @@ fn wear(app: &App, at: usize) {
     let Some((skin, large, _)) = LOOKS.get(at) else {
         return;
     };
-    if *skin == BuiltIn::Corelane && app.skins.large() != *large {
+    if large.is_some_and(|large| large != app.skins.large()) {
         app.resize_letters();
     }
     app.wear(Choice::BuiltIn(*skin));
@@ -494,7 +423,7 @@ fn earlier(minutes: u32) -> String {
     format!("{day} {:02}:{:02}:{second}", then / 60, then % 60)
 }
 
-/// Fills LOGS, and opens it unless this is about its lamp.
+/// Fills LOGS.
 fn tell(app: &App, told: Told) {
     let entries = match told {
         Told::Nothing => &[],
@@ -510,42 +439,49 @@ fn tell(app: &App, told: Told) {
         app.shared.say(text);
     }
     *app.shared.logs() = logs;
-    PANEL.with(|panel| {
-        panel.told.set(told);
-        panel.came.set((Instant::now(), 1));
-    });
-    app.keep_map_open(Some(told != Told::Unseen));
+    COMING.set((told == Told::Coming).then(|| (Instant::now(), 1)));
 }
 
 fn choose(app: &App, which: List, at: usize) {
+    // Whether LOGS is to be open, if that matters.
+    let mut logs = None;
     match which {
-        List::Processor | List::State => {
-            if which == List::Processor {
-                world().choose(Some(at), None);
-            } else {
-                world().choose(None, Some(at));
+        List::Processor => {
+            if let Some(processor) = PROCESSORS.get(at) {
+                world().set_processor(processor);
+                ANEW.set(true);
+            }
+        }
+        List::State => {
+            if let Some((state, _)) = STATES.get(at) {
+                world().set_state(*state);
+                ANEW.set(true);
                 // Not with another processor: somebody may have put it right.
-                let state = world().state();
-                if state == State::BadConfig {
+                if *state == State::BadConfig {
                     paths::spoil();
                 }
             }
-            PANEL.with(|panel| panel.anew.set(true));
-            start_anew(app);
-            say();
         }
         List::Work => {
-            world().load(at);
-            PANEL.with(|panel| panel.young.set(true));
+            if let Some((work, _)) = WORK.get(at) {
+                let mut bench = app.shared.bench();
+                let mut world = world();
+                world.set_work(*work);
+                bench.view.past = world.past();
+            }
         }
         List::Told => {
             if let Some((told, _)) = TOLD.get(at) {
                 tell(app, *told);
+                // Its lamp is only on while it is closed.
+                logs = Some(*told != Told::Unseen);
             }
         }
         List::Look => wear(app, at),
     }
-    app.keep_map_open(None);
+    start_anew(app);
+    say();
+    app.keep_map_open(logs);
 }
 
 /// Has corelane stop and start again if something was chosen that needs it.
@@ -553,42 +489,41 @@ fn choose(app: &App, which: List, at: usize) {
 fn start_anew(app: &App) {
     // Whatever a thread that is away has read is not what was chosen. Once it
     // is back there is another look.
-    if app.away(false).get() || !PANEL.with(|panel| panel.anew.replace(false)) {
+    if app.away(false).get() || !ANEW.replace(false) {
         return;
     }
     if let Some(remote) = app.remote.take() {
         let _ = remote.stop_and_wait(Duration::from_secs(2));
     }
+    // The last thing it does is to say that it stopped.
     if let Some(thread) = app.serving.take() {
         let _ = thread.join();
     }
     // That it was stopped for this is nothing to tell.
     app.shared.board().hush();
     app.send(Errand::Start(By::Menu));
-    PANEL.with(|panel| panel.young.set(true));
 }
 
 /// Does what is due.
 fn look(app: &App) {
     start_anew(app);
     follow_look(app);
-    // Once there is a sample, there has been one for a minute.
-    if PANEL.with(|panel| panel.young.get()) {
+    {
+        // Once there is a sample, there has been one for a minute.
         let mut bench = app.shared.bench();
-        if bench.view.reading.is_some() {
+        if bench.view.reading.is_some() && bench.view.past.loads().len() < Past::MOST / 2 {
             bench.view.past = world().past();
-            PANEL.with(|panel| panel.young.set(false));
         }
     }
-    let (told, (came, nth)) = PANEL.with(|panel| (panel.told.get(), panel.came.get()));
-    if told == Told::Coming && came.elapsed() >= COMING {
-        let all = ENTRIES.iter().chain(LONG_ENTRIES);
-        if let Some((_, text, trouble)) = all.cycle().nth(nth) {
+    if let Some((came, nth)) = COMING.get()
+        && came.elapsed() >= COMES_EVERY
+    {
+        let mut all = ENTRIES.iter().chain(LONG_ENTRIES).cycle();
+        if let Some((_, text, trouble)) = all.nth(nth) {
             app.shared.say(text);
             app.shared.record(text, *trouble);
         }
-        let next = (nth + 1) % (ENTRIES.len() + LONG_ENTRIES.len());
-        PANEL.with(|panel| panel.came.set((Instant::now(), next)));
+        COMING.set(Some((Instant::now(), nth + 1)));
     }
 }
 
@@ -606,10 +541,11 @@ unsafe extern "system" fn procedure(
     let app = unsafe { app.as_ref() }.filter(|app| !app.over.get());
     match (message, app) {
         (WM_COMMAND, Some(app)) if wparam >> 16 == LBN_SELCHANGE as usize => {
-            let which = (wparam & 0xffff).checked_sub(FIRST);
-            let which = which.and_then(|at| List::ALL.get(at).copied());
-            if let Some((which, at)) = which.and_then(|which| Some((which, chosen(which)?))) {
-                choose(app, which, at);
+            let which = List::ALL.get((wparam & 0xffff).wrapping_sub(FIRST));
+            if let Some(which) = which
+                && let Some(at) = chosen(*which)
+            {
+                choose(app, *which, at);
             }
             0
         }
@@ -617,13 +553,12 @@ unsafe extern "system" fn procedure(
         // front, and not to the list that had it.
         (WM_COMMAND, Some(_)) if wparam >> 16 == LBN_SETFOCUS as usize => {
             let list = std::ptr::with_exposed_provenance_mut(lparam.cast_unsigned());
-            PANEL.with(|panel| panel.focus.set(list));
+            FOCUS.set(list);
             0
         }
         (WM_SETFOCUS, Some(_)) => {
-            let list = PANEL.with(|panel| panel.focus.get());
             // SAFETY: the list belongs to this thread, or is null.
-            unsafe { SetFocus(list) };
+            unsafe { SetFocus(FOCUS.get()) };
             0
         }
         (WM_TIMER, Some(app)) => {
@@ -650,7 +585,7 @@ unsafe extern "system" fn procedure(
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 )
             };
-            arrange();
+            arrange(window);
             0
         }
         // SAFETY: the arguments are those Windows gave.

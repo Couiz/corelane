@@ -33,15 +33,12 @@
 #[cfg_attr(test, allow(dead_code, unused_imports))]
 mod demo;
 mod flyout;
-#[cfg_attr(feature = "demo", allow(dead_code))]
 mod front;
 mod meter;
 #[cfg(not(all(feature = "demo", not(test))))]
 mod outside;
 mod saved;
 mod skins;
-#[cfg_attr(feature = "demo", allow(dead_code))]
-mod unelevated;
 
 use std::cell::{Cell, RefCell};
 use std::fs::File;
@@ -88,7 +85,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 #[cfg(all(feature = "demo", not(test)))]
 use self::demo as outside;
 use self::outside::run::{self, Inbox, Recovered, Remote, RunError, Served};
-use self::outside::{DataDir, install, paths, topology, unelevated as desktop};
+use self::outside::{DataDir, install, paths, topology, unelevated};
 use crate::BRAND;
 use crate::logs::Logs;
 use crate::model::{
@@ -330,6 +327,11 @@ fn kept(file: &Path) -> io::Result<String> {
     let mut text = String::new();
     File::open(file)?.take(256).read_to_string(&mut text)?;
     Ok(text)
+}
+
+/// The size of a structure, as Windows wants it told.
+fn bytes<T>() -> u32 {
+    u32::try_from(size_of::<T>()).unwrap_or_default()
 }
 
 /// Where a message puts the pointer, or something else on the screen.
@@ -665,7 +667,7 @@ fn edit() -> Option<(Kind, String)> {
 /// Opens a file or a folder of the person's with a program of theirs, or says
 /// that it could not be opened and where it is.
 fn open(what: &str, path: &Path) -> Result<(), String> {
-    desktop::open(path).map_err(|error| {
+    unelevated::open(path).map_err(|error| {
         format!(
             "{what} could not be opened: {error}.\n\nIt is {}",
             path.display()

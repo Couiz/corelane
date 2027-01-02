@@ -22,6 +22,12 @@ const fn cores(cores: u8, threads: u8, l3: (u16, u32)) -> Run {
     }
 }
 
+impl Run {
+    const fn fast(self) -> Self {
+        Self { fast: true, ..self }
+    }
+}
+
 /// A processor somebody could have. All but the first were put together from
 /// what is known of them, numbered the way Windows does it there.
 pub(super) struct Processor {
@@ -44,33 +50,15 @@ pub(super) const PROCESSORS: &[Processor] = &[
     },
     Processor {
         label: "Core i9-14900K: 8 P with HT + 16 E",
-        runs: &[
-            Run {
-                fast: true,
-                ..cores(8, 2, (0, 36))
-            },
-            cores(16, 1, (0, 36)),
-        ],
+        runs: &[cores(8, 2, (0, 36)).fast(), cores(16, 1, (0, 36))],
     },
     Processor {
         label: "Core Ultra 9 285K: 8 P + 16 E, no HT",
-        runs: &[
-            Run {
-                fast: true,
-                ..cores(8, 1, (0, 36))
-            },
-            cores(16, 1, (0, 36)),
-        ],
+        runs: &[cores(8, 1, (0, 36)).fast(), cores(16, 1, (0, 36))],
     },
     Processor {
         label: "Core i5-1235U: 2 P with HT + 8 E",
-        runs: &[
-            Run {
-                fast: true,
-                ..cores(2, 2, (0, 12))
-            },
-            cores(8, 1, (0, 12)),
-        ],
+        runs: &[cores(2, 2, (0, 12)).fast(), cores(8, 1, (0, 12))],
     },
     Processor {
         label: "Ryzen 7 9800X3D: 8 alike, SMT",

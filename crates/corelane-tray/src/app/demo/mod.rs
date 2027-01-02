@@ -22,7 +22,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use corelane_core::meter::CpuTimes;
-use corelane_core::process::{Listed, Measured, ProcessError, ProcessKey};
+use corelane_core::process::{Details, Listed, Measured, ProcessError, ProcessKey};
 
 use self::situations::State;
 use self::world::world;
@@ -59,6 +59,9 @@ main = true
 coers = \"freq\"
 ";
 
+/// The name of that one.
+const BROKEN_FILE: &str = "with-mistakes.toml";
+
 /// Where the demo keeps its things: beside the program, so that nothing is
 /// left when that folder is deleted.
 fn folder() -> io::Result<PathBuf> {
@@ -88,38 +91,39 @@ pub(super) mod install {
     // An installer asks the corelane it finds by these to leave, and a second
     // one looks for the first by them. The demo is neither.
     pub(in crate::app) const TRAY_WINDOW_CLASS: &str = "corelane-demo-tray";
-    pub(in crate::app) const TRAY_WINDOW_TITLE: &str = "corelane demo";
+    pub(in crate::app) const TRAY_WINDOW_TITLE: &str = crate::BRAND;
 }
 
 pub(super) mod paths {
-    use super::{BROKEN, PathBuf, State, folder, fs, world};
+    use super::{BROKEN, BROKEN_FILE, PathBuf, State, folder, fs, world};
 
-    /// Any code will do: it is only shown.
-    fn code(error: &std::io::Error) -> u32 {
-        error.raw_os_error().unwrap_or_default().cast_unsigned()
+    fn file(name: &str) -> Result<PathBuf, u32> {
+        // Any code will do: it is only shown.
+        let code = |error: std::io::Error| error.raw_os_error().unwrap_or_default();
+        let folder = folder().map_err(|error| code(error).cast_unsigned())?;
+        Ok(folder.join(name))
     }
 
     pub(in crate::app) fn config_file() -> Result<PathBuf, u32> {
         let state = world().state();
-        let name = match state {
+        file(match state {
             State::NoConfig => "not-there.toml",
-            State::BadConfig => "with-mistakes.toml",
+            State::BadConfig => BROKEN_FILE,
             _ => "config.toml",
-        };
-        Ok(folder().map_err(|error| code(&error))?.join(name))
+        })
     }
 
     /// Puts the mistakes back that somebody may have put right.
     pub(super) fn spoil() {
-        if let Ok(folder) = folder() {
+        if let Ok(file) = file(BROKEN_FILE) {
             // If it cannot be written, there is no configuration, which is
             // told as well.
-            let _ = fs::write(folder.join("with-mistakes.toml"), BROKEN);
+            let _ = fs::write(file, BROKEN);
         }
     }
 
     pub(in crate::app) fn skins_folder() -> Result<PathBuf, u32> {
-        Ok(folder().map_err(|error| code(&error))?.join("skins"))
+        file("skins")
     }
 }
 
@@ -146,15 +150,13 @@ pub(super) fn processor_times() -> Result<Vec<CpuTimes>, ProcessError> {
 /// The processes of the made-up computer.
 pub(super) struct System;
 
-/// What there is to know of one by its number.
-pub(super) struct Details {
-    pub(super) process: ProcessKey,
-}
-
 impl System {
     pub(super) fn details(self, pid: u32) -> Result<Details, ProcessError> {
-        let process = world().process(pid).ok_or(ProcessError::Gone)?;
-        Ok(Details { process })
+        world().details(pid).ok_or(ProcessError::Gone)
+    }
+
+    pub(super) fn list(self) -> Result<Vec<u32>, ProcessError> {
+        Ok(world().pids())
     }
 
     pub(super) fn measure(self, process: ProcessKey) -> Result<Measured, ProcessError> {
@@ -166,13 +168,12 @@ impl System {
     }
 }
 
-pub(super) mod front {
-    use std::sync::Arc;
+/// What the program in this file calls itself.
+pub(super) fn description(path: &str) -> Option<String> {
+    world().about(path)
+}
 
-    use corelane_core::config::Config;
-    use corelane_core::meter::{CoreMap, CpuTimes, Front};
-    use corelane_core::process::ProcessKey;
-    use corelane_core::topology::Cpus;
+pub(super) mod desktop {
     use windows_sys::Win32::Foundation::HWND;
 
     use super::world;
@@ -182,60 +183,12 @@ pub(super) mod front {
         None
     }
 
+    pub(in crate::app) fn in_front() -> Option<u32> {
+        world().front()
+    }
+
     pub(in crate::app) fn uppermost() -> Option<(HWND, u32)> {
         None
-    }
-
-    /// The last look at the program in front.
-    struct Look {
-        process: ProcessKey,
-        spent: u64,
-        cpus: Option<Cpus>,
-        processors: Vec<CpuTimes>,
-    }
-
-    #[derive(Default)]
-    pub(in crate::app) struct Watch(Option<Look>);
-
-    impl Watch {
-        pub(in crate::app) fn rest(&mut self) {
-            self.0 = None;
-        }
-
-        pub(in crate::app) fn look(
-            &mut self,
-            map: &CoreMap,
-            _: impl Fn() -> Option<Arc<Config>>,
-        ) -> Option<(Front, bool)> {
-            let mut world = world();
-            let processors = world.times();
-            let (process, mut front, read) = world.front()?;
-            let usage = map.usage([(&read.cpu_sets, read.affinity)]);
-            let before = self.0.take().filter(|before| before.process == process);
-            let first = before.is_none();
-            let cpus = usage.map(|usage| usage.cpus);
-            front.usage = usage.map(|usage| match before {
-                Some(before) => {
-                    let spent = read.cpu_time.checked_sub(before.spent);
-                    usage.measured(before.cpus, spent, &before.processors, &processors)
-                }
-                None => usage,
-            });
-            self.0 = Some(Look {
-                process,
-                spent: read.cpu_time,
-                cpus,
-                processors,
-            });
-            Some((front, first))
-        }
-
-        /// Whether a process of this name is of the program found last.
-        pub(in crate::app) fn found(&self, name: &str) -> bool {
-            world()
-                .front()
-                .is_some_and(|(_, front, _)| front.file == name)
-        }
     }
 }
 
@@ -417,18 +370,15 @@ pub(super) mod run {
             }
         }
         loop {
-            if placing && lists > 0 {
+            let patience = if placing && lists > 0 {
                 lists -= 1;
                 let roster = world().roster();
                 report(Report::Roster(roster));
-            }
-            let ask = if placing && lists > 0 {
-                inbox.asked.recv_timeout(SOON)
+                SOON
             } else {
-                let ask = inbox.asked.recv();
-                ask.map_err(|_| RecvTimeoutError::Disconnected)
+                Duration::MAX
             };
-            match ask {
+            match inbox.asked.recv_timeout(patience) {
                 Err(RecvTimeoutError::Timeout) => {}
                 Ok(Ask::Stop) | Err(RecvTimeoutError::Disconnected) => return ended(Vec::new()),
                 Ok(Ask::Pause) => {

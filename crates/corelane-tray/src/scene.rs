@@ -1,10 +1,10 @@
 //! One view of the latest sample for the icon, its tip and the core map.
 
-use crate::BRAND;
 use crate::flyout::Turned;
 use crate::model::{self, Status};
 use crate::palette::Appearance;
 use crate::spectrum::{Level, Spectrum};
+use crate::{BRAND, DEMO};
 use corelane_core::engine::{Reasserted, Reassertion};
 use corelane_core::meter::{
     Alert, Assignment, Busy, CoreReading, Finding, Front, GameReading, Home, Load, Monitor,
@@ -559,7 +559,7 @@ impl Scene {
         let (name, file) = turned.title(name, self.file.as_deref());
         let more = self.verdict.as_deref().or(self.subtitle.as_deref());
         // Beside the window of an installed corelane it says which one it is.
-        let brand = cfg!(all(feature = "demo", not(test))).then_some(BRAND);
+        let brand = DEMO.then_some(BRAND);
         let parts = [brand, Some(name), file, more];
         parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
     }
